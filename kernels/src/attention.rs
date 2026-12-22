@@ -2446,15 +2446,17 @@ impl Attention for CpuAttention {
 }
 
 /// The R1.5 Attention-trait SELECTOR over the par-prefill twin (SCAFFOLD
-/// SIMD R1-②③ built the twin; R1.5 moves the engine's dispatch INTO the
-/// trait impl). The DELEGATION SHAPE: the plain `forward`'s seq>1 body is
-/// the STOCK `par_attention_prefill` (the env-bisected twin — the armed
-/// ②③ lever arms resolve inside it, behind the TEMPURA_NO_PAR_PREFILL
-/// impl switch below); EVERY other shape — decode (seq==1), the
-/// below-gate prefill fallback, windowed, paged — DELEGATES to
+/// SIMD R1-②③ built the twin; R1.5 moved the engine's dispatch INTO the
+/// trait impl; R4 re-armed the WINDOWED seq>1 body). The DELEGATION
+/// SHAPE: the plain `forward`'s seq>1 body and the `forward_windowed`'s
+/// seq>1 body run the STOCK `par_attention_prefill` (the env-bisected
+/// twin — the armed ②③ lever arms resolve inside it, windowed rows
+/// passing Some(window); TEMPURA_NO_PAR_PREFILL=1 keeps both on the
+/// reference); EVERY other shape — decode (seq==1), the below-gate
+/// prefill fallback, windowed decode, paged — DELEGATES to
 /// `CpuAttention`'s existing bodies verbatim (no reimplementation; the
-/// delegated arms are bit-identical to the reference by construction, the
-/// armed twin arm is the REASSOCIATION-class banded twin — the
+/// delegated arms are bit-identical to the reference by construction,
+/// the armed twin arms are the REASSOCIATION-class banded twin — the
 /// attention-TENSOR-level DualPipeline arm and the `VerifiedEquivalent`
 /// row cite this type; a dot-level compare cannot express ③'s
 /// per-output-element axpy accumulation). This is the construction-site
@@ -2486,6 +2488,16 @@ pub fn par_prefill_enabled() -> bool {
 /// calls do NOT pass through the selector and never bump it.
 #[cfg(feature = "cpu")]
 pub static PAR_PREFILL_DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The windowed twin of PAR_PREFILL_DISPATCH_CALLS (SCAFFOLD SIMD R4,
+/// the gemma windowed re-arm): one bump per seq>1 WINDOWED attention call
+/// routed to the twin's window path. Its own counter — the wiring
+/// children must prove the windowed re-arm independently of the plain
+/// arm (the delta is the re-arm's non-vacuity: 0 == bisected, one per
+/// SWA layer == armed). seq==1 windowed decode and every delegated
+/// shape never bump it.
+#[cfg(feature = "cpu")]
+pub static PAR_PREFILL_WINDOWED_DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "cpu")]
 impl Attention for CpuAttentionPrefillTwin {
@@ -2558,6 +2570,35 @@ impl Attention for CpuAttentionPrefillTwin {
         scale: f32,
         window_size: usize,
     ) -> Result<()> {
+        // SCAFFOLD SIMD R4 (the gemma windowed re-arm): the seq>1
+        // windowed body routes through the twin's window path — the
+        // same armed ②③ levers, the SAME window slicing
+        // (`window_start` per query row) the forced body already
+        // carries, pinned bit-exact vs naive_attention at the standing
+        // window shapes (the R1-②③ gates). Class: the armed arms are
+        // the ②③ REASSOCIATION band, identical to the plain arm;
+        // the bisected arm delegates to CpuAttention's naive body —
+        // bit-exact vs the pre-re-arm reference. seq==1 (windowed
+        // decode) keeps the delegation: CpuAttention's m=1 arm runs
+        // the parallel decode kernel with the windowed kv_start.
+        if seq_len > 1 && par_prefill_enabled() {
+            PAR_PREFILL_WINDOWED_DISPATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+            par_attention_prefill(
+                q,
+                k,
+                v,
+                output,
+                batch,
+                seq_len,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+                Some(window_size),
+            );
+            return Ok(());
+        }
         CpuAttention.forward_windowed(
             q,
             k,
@@ -3164,6 +3205,43 @@ mod kani_proofs {
         let end2 = start2 + stride;
 
         assert!(end1 <= start2 || end2 <= start1);
+    }
+
+    /// SCAFFOLD SIMD R4 (the gemma windowed re-arm): the window slicing
+    /// every windowed prefill row computes — `window_start` never
+    /// underflows (the `causal_limit >= w` guard), never exceeds
+    /// `causal_limit`, and every UNMASKED kv row index stays inside the
+    /// cache (`kv_s <= causal_limit < kv_len`). The same match body
+    /// serves naive_attention and par_attention_prefill_forced; the
+    /// armed twin's window path (the R4 selector arm) reuses it verbatim.
+    /// Pure integer, concrete dims (the round-9 pattern).
+    #[kani::proof]
+    fn attention_window_mask_in_bounds() {
+        let seq_len: usize = kani::any();
+        let kv_len: usize = kani::any();
+        let w: usize = kani::any();
+        kani::assume(seq_len >= 1 && seq_len <= 8);
+        kani::assume(kv_len >= seq_len && kv_len <= 16);
+        kani::assume(w >= 1 && w <= 32);
+
+        let s: usize = kani::any();
+        kani::assume(s < seq_len);
+
+        let cache_offset = kv_len - seq_len;
+        let causal_limit = cache_offset + s;
+        assert!(causal_limit < kv_len);
+
+        let window_start = match Some(w) {
+            Some(w) if causal_limit >= w => causal_limit - w + 1,
+            _ => 0,
+        };
+        assert!(window_start <= causal_limit);
+
+        // Every unmasked row: window_start <= kv_s <= causal_limit.
+        let kv_s: usize = kani::any();
+        kani::assume(kv_s >= window_start);
+        kani::assume(kv_s <= causal_limit);
+        assert!(kv_s < kv_len);
     }
 
     #[kani::proof]

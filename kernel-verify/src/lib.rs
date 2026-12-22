@@ -2498,32 +2498,23 @@ mod tests {
         }
     }
 
-    /// SCAFFOLD SIMD R1.5: the DELEGATION pin — the selector's
-    /// non-twin arms (windowed, decode, batch>1 seq==1) DELEGATE to
-    /// CpuAttention's bodies verbatim, so through the trait they must be
-    /// BIT-EXACT vs the reference on every host, env-INDEPENDENTLY (the
-    /// delegated arms never consult the bisect OnceLocks). The windowed
-    /// row is the discriminating one: the pre-R1.5 armed twin carried a
-    /// forced window arm that reassociates on SIMD hosts, so a bit-exact
-    /// window row proves the delegation restructure took.
+    /// SCAFFOLD SIMD R1.5/R4: the DELEGATION pin — the selector's
+    /// still-delegated arms (windowed decode seq==1, batch>1 seq==1)
+    /// route to CpuAttention's bodies verbatim, so through the trait
+    /// they must be BIT-EXACT vs the reference on every host,
+    /// env-INDEPENDENTLY (the delegated arms never consult the bisect
+    /// OnceLocks). The windowed seq>1 row MOVED OUT in R4 (the gemma
+    /// windowed re-arm: it now routes through the twin's window path on
+    /// the armed arm) — its env-aware banded coverage is
+    /// `attention_windowed_twin_rearm_banded` below.
     #[test]
     fn attention_prefill_twin_delegation_bit_exact() {
         let runner = DualPipelineRunner::new(1e-4);
         let ref_k = CpuAttention;
         let opt_k = tempura_kernels::attention::CpuAttentionPrefillTwin;
         let configs = vec![
-            // windowed seq>1 (the SWA arm), window smaller than kv:
-            AttentionConfig {
-                batch: 1,
-                seq_len: 80,
-                kv_len: 80,
-                num_heads: 4,
-                num_kv_heads: 2,
-                head_dim: 64,
-                window: Some(32),
-            },
             // windowed decode shape (seq==1): the windowed decode kernel
-            // arm, also delegated.
+            // arm, still delegated.
             AttentionConfig {
                 batch: 1,
                 seq_len: 1,
@@ -2546,7 +2537,7 @@ mod tests {
             },
         ];
         let report = runner.compare_attention(
-            "CpuAttention vs CpuAttentionPrefillTwin delegation (R1.5)",
+            "CpuAttention vs CpuAttentionPrefillTwin delegation (R1.5/R4)",
             &ref_k,
             &opt_k,
             &configs,
@@ -2557,6 +2548,78 @@ mod tests {
                 r.max_abs_diff, 0.0,
                 "delegated arm must be bit-identical to the reference: {r:?}"
             );
+        }
+    }
+
+    /// SCAFFOLD SIMD R4 (the gemma windowed re-arm): the WINDOWED seq>1
+    /// row through the selector. The BISECTED arm (TEMPURA_NO_PAR_PREFILL
+    /// set) delegates to CpuAttention's naive windowed body and must be
+    /// BIT-EXACT vs the reference; the ARMED arm on a SIMD host runs the
+    /// twin's window path — the ②③ reassociation band, and it MUST differ
+    /// from the reference somewhere (the re-arm is real). The shapes sit
+    /// above the twin's pool gate (kv_len >= 64, items > 1) with head_dim
+    /// 64 so every SIMD lane width is live; the window (32) BINDS below
+    /// kv_len 80, exercising the window slicing the armed path carries.
+    #[test]
+    fn attention_windowed_twin_rearm_banded() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let ref_k = CpuAttention;
+        let opt_k = tempura_kernels::attention::CpuAttentionPrefillTwin;
+        let configs = vec![
+            AttentionConfig {
+                batch: 1,
+                seq_len: 80,
+                kv_len: 80,
+                num_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: Some(32),
+            },
+            // window >= kv_len: the window never binds — the pp512
+            // gemma shape class (w=512, kv=512).
+            AttentionConfig {
+                batch: 2,
+                seq_len: 64,
+                kv_len: 64,
+                num_heads: 2,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: Some(512),
+            },
+        ];
+        let env_bisected = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ATTN_AVX512",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| v != "0").unwrap_or(false));
+        let report = runner.compare_attention(
+            "CpuAttention vs CpuAttentionPrefillTwin windowed (R4 re-arm)",
+            &ref_k,
+            &opt_k,
+            &configs,
+        );
+        assert!(report.pass, "windowed re-arm arm: {:?}", report.results);
+        if env_bisected {
+            // Delegation collapse: bit-exact on every host.
+            for r in &report.results {
+                assert_eq!(
+                    r.max_abs_diff, 0.0,
+                    "bisected windowed arm must be bit-identical: {r:?}"
+                );
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    assert!(
+                        report.results[0].max_abs_diff > 0.0,
+                        "armed windowed twin is bit-identical to the reference on a SIMD host -- vacuous"
+                    );
+                }
+            }
         }
     }
 

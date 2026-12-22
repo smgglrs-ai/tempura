@@ -1387,8 +1387,16 @@ where
                             .unwrap();
                     } else if let Some(w) = cfg.layer_sliding_window(layer) {
                         // Interleaved-SWA layers (Gemma-3 5:1, Llama-4 3:1):
-                        // causal + window mask through the reference kernel.
-                        tempura_kernels::attention::CpuAttention
+                        // causal + window mask. SCAFFOLD SIMD R4: the
+                        // contiguous windowed arm routes through the
+                        // pipeline's Attention selector — seq>1 armed
+                        // dispatches the parallel prefill twin's window
+                        // path (TEMPURA_NO_PAR_PREFILL=1 restores the
+                        // scalar reference), seq==1 delegates to the
+                        // windowed decode kernel (identical to the
+                        // pre-R4 explicit reference call).
+                        self.pipeline
+                            .attention
                             .forward_windowed(
                                 &q,
                                 &k_cache,
@@ -7196,11 +7204,46 @@ where
                                 1.0 / (head_dim as f32).sqrt(),
                             )
                             .unwrap();
+                    } else if seq_len > 1
+                        && cfg.layer_sliding_window(layer).is_some()
+                    {
+                        // SCAFFOLD SIMD R4 (the gemma windowed re-arm):
+                        // the seq>1 SWA arm routes through the selector's
+                        // windowed twin path — the parallel prefill over
+                        // the SAME buffers the reference arm reads
+                        // (contiguous cache, or the paged gather above).
+                        // NUMERICS NOTE: this APPLIES the layer's window
+                        // on the quantized prefill — the standing arm
+                        // below dropped it (the recorded "quantized-decode
+                        // SWA" gap; the f32 route and llama.cpp are
+                        // windowed), so at kv_len > window this is a
+                        // class change on BOTH arms, not just the armed
+                        // one; at window >= kv_len it never binds and the
+                        // re-arm is pure parallelization. m=1 keeps the
+                        // standing decode arm below (the m=1 SWA window
+                        // gap stays the recorded gap).
+                        let w = cfg.layer_sliding_window(layer).unwrap();
+                        self.pipeline
+                            .attention
+                            .forward_windowed(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                                w,
+                            )
+                            .unwrap();
                     } else {
-                        // Paged / SWA shapes keep the EXPLICIT reference
-                        // kernel: the twin has no paged or window arm on
-                        // this route (the recorded gemma-3 gap stays
-                        // untouched), and the pipeline's plain arm is now
+                        // Paged / m=1 SWA shapes keep the EXPLICIT
+                        // reference kernel: the twin has no paged arm on
+                        // this route, and the pipeline's plain arm is now
                         // the twin-bearing selector.
                         tempura_kernels::attention::CpuAttention
                             .forward(
@@ -14788,6 +14831,260 @@ mod tests {
                 rel <= LOGIT_BAND,
                 "armed child route {route}: rel-to-max {rel:.3e} exceeded the {LOGIT_BAND} band"
             );
+        }
+    }
+
+    // -- SCAFFOLD SIMD R4: the gemma windowed re-arm bisect wiring ------
+    //
+    // The seq>1 WINDOWED attention layers (gemma-3's interleaved SWA)
+    // now route through the selector's twin window path, so the re-arm
+    // needs its own child pair: the armed child's windowed dispatch
+    // counter must move exactly once per SWA layer per route (the plain
+    // counter owns the global layers), the bisected child's must stay 0
+    // (delegated to CpuAttention's naive body), and the armed-vs-
+    // bisected logits must sit inside the ②③ reassociation band. The
+    // counter delta is the re-arm's non-vacuity (host-independent); the
+    // fp must-differ is asserted only on SIMD hosts (hd=64 keeps every
+    // lane width live, unlike the plain-arm children's hd=16).
+
+    fn swa_windowed_child_logits_fp() -> String {
+        fn fp(logits: &[f32]) -> String {
+            logits
+                .iter()
+                .map(|x| format!("{:08x}", x.to_bits()))
+                .collect::<Vec<_>>()
+                .join("")
+        }
+
+        // Gemma-3-shaped: 4 layers, pattern 3 -> layers {0,1,3} SWA,
+        // layer {2} global; window 2 BINDS at the 128-token prompt
+        // (kv_len 128 >> w); head_dim 64 keeps the ②③ SIMD lanes live.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.head_dim = 64;
+        cfg.max_seq_len = 256;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(3);
+        let prompt: Vec<u32> = (0..128).collect();
+        let loader = RandomWeightLoader::from_config(&cfg, 7);
+
+        let w0 = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let p0 = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kd0 = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ks0 = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        // f32 route (TransformerModel::forward, the contiguous arm).
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.load_weights(&loader).unwrap();
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_f32 = model.forward(&mut s, &prompt);
+        let w_f32 = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - w0;
+        let p_f32 = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - p0;
+
+        // quantized route (forward_quantized over typed f32 weights).
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut qmodel = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        qmodel.quantized_weights = Some(qw);
+        let mut sq = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_q = qmodel.forward(&mut sq, &prompt);
+        let w_q = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - w0
+            - w_f32;
+        let p_q = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - p0
+            - p_f32;
+        let kd = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kd0;
+        let ksd = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - ks0;
+
+        let bisected = std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let exact = std::env::var("SWA_WINDOWED_CHILD_EXACT")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        // 3 SWA layers + 1 global layer per route, two routes.
+        if bisected {
+            assert_eq!(
+                w_f32, 0,
+                "bisected f32 route: windowed layers must keep the reference arm"
+            );
+            assert_eq!(
+                w_q, 0,
+                "bisected quant route: windowed layers must keep the reference arm"
+            );
+        } else if exact {
+            assert_eq!(w_f32, 3, "armed f32 route: windowed dispatch count");
+            assert_eq!(w_q, 3, "armed quant route: windowed dispatch count");
+            assert_eq!(p_f32, 1, "armed f32 route: plain dispatch count (global layers)");
+            assert_eq!(p_q, 1, "armed quant route: plain dispatch count (global layers)");
+            // Every twin call (plain + windowed) counts exactly one dot arm.
+            assert_eq!(kd + ksd, 8, "every twin call counts exactly one dot arm");
+        }
+        println!("SWA_WINDOWED_FP_F32 {}", fp(&l_f32));
+        println!("SWA_WINDOWED_FP_QUANT {}", fp(&l_q));
+        println!("SWA_WINDOWED_N {} {} {} {}", w_f32, w_q, p_f32, p_q);
+        format!("{}|{}", fp(&l_f32), fp(&l_q))
+    }
+
+    #[test]
+    fn swa_windowed_bisect_child() {
+        swa_windowed_child_logits_fp();
+    }
+
+    #[test]
+    fn swa_windowed_bisect_wiring() {
+        fn fnv64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for c in s.as_bytes() {
+                h = (h ^ u64::from(*c)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
+        const LOGIT_BAND: f32 = 1e-4;
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "model::tests::swa_windowed_bisect_child";
+        let all_lever_vars = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ATTN_AVX512",
+            "TEMPURA_NO_ROPE_CACHE",
+            "TEMPURA_NO_RMSNORM_MUL_SIMD",
+        ];
+        let arms: [(&str, &[(&str, &str)]); 2] = [
+            ("swa-windowed-armed", &[]),
+            (
+                "swa-windowed-bisected",
+                &[("TEMPURA_NO_PAR_PREFILL", "1")],
+            ),
+        ];
+        let mut fps: Vec<(String, String)> = Vec::new();
+        let mut counts: Vec<[u64; 4]> = Vec::new();
+        for (tag, env) in arms.iter() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            cmd.env("SWA_WINDOWED_CHILD_EXACT", "1");
+            for v in all_lever_vars {
+                cmd.env_remove(v);
+            }
+            for (k, v) in env.iter() {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let grab = |marker: &str| -> String {
+                stdout
+                    .lines()
+                    .find(|l| l.contains(marker))
+                    .map(|l| l.split_once(marker).unwrap().1.to_string())
+                    .unwrap_or_default()
+            };
+            let trace = grab("SWA_WINDOWED_FP_F32 ");
+            let trace2 = grab("SWA_WINDOWED_FP_QUANT ");
+            assert!(!trace.is_empty(), "{tag}: child printed no f32 fingerprint");
+            assert!(!trace2.is_empty(), "{tag}: child printed no quant fingerprint");
+            let n: Vec<u64> = grab("SWA_WINDOWED_N ")
+                .split_whitespace()
+                .map(|x| x.parse().expect("counter"))
+                .collect();
+            assert_eq!(n.len(), 4, "{tag}: counter line malformed");
+            eprintln!(
+                "{tag}: fnv64(f32) = {:#x} fnv64(quant) = {:#x} windowed={} {} plain={} {}",
+                fnv64(&trace),
+                fnv64(&trace2),
+                n[0],
+                n[1],
+                n[2],
+                n[3]
+            );
+            counts.push([n[0], n[1], n[2], n[3]]);
+            fps.push((trace, trace2));
+        }
+
+        // The counter delta proves the re-arm (host-independent):
+        // armed = 3 windowed + 1 plain per route; bisected = all zero.
+        assert_eq!(counts[0], [3, 3, 1, 1], "armed child counter deltas");
+        assert_eq!(counts[1], [0, 0, 0, 0], "bisected child counter deltas");
+
+        // The class relation: armed (twin window path, ②③ reassociation
+        // + FMA fusion) vs bisected (CpuAttention naive windowed body)
+        // inside the band; on SIMD hosts they must differ SOMEWHERE
+        // (hd=64 keeps the lanes live — the non-vacuity the plain-arm
+        // children lack at hd=16).
+        let parse = |hex: &str| -> Vec<f32> {
+            hex.as_bytes()
+                .chunks_exact(8)
+                .map(|c| {
+                    let bits =
+                        u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).expect("hex bits");
+                    f32::from_bits(bits)
+                })
+                .collect::<Vec<f32>>()
+        };
+        for route in 0..2 {
+            let armed_hex = if route == 0 {
+                &fps[0].0
+            } else {
+                &fps[0].1
+            };
+            let ref_hex = if route == 0 {
+                &fps[1].0
+            } else {
+                &fps[1].1
+            };
+            let armed = parse(armed_hex);
+            let reference = parse(ref_hex);
+            assert_eq!(armed.len(), reference.len());
+            let mut max_abs = 0.0f32;
+            let mut max_ref = 0.0f32;
+            let mut differ = false;
+            for (a, b) in armed.iter().zip(&reference) {
+                if a.to_bits() != b.to_bits() {
+                    differ = true;
+                }
+                max_abs = max_abs.max((a - b).abs());
+                max_ref = max_ref.max(b.abs());
+            }
+            let rel = max_abs / max_ref.max(1e-30);
+            eprintln!(
+                "swa-windowed armed-vs-bisected route {route}: max_abs={max_abs:.3e} rel-to-max={rel:.3e} differ={differ}"
+            );
+            assert!(
+                rel <= LOGIT_BAND,
+                "swa-windowed route {route}: rel-to-max {rel:.3e} exceeded the {LOGIT_BAND} band"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    assert!(
+                        differ,
+                        "swa-windowed route {route}: armed twin is bit-identical to the naive windowed reference on a SIMD host -- vacuous"
+                    );
+                }
+            }
         }
     }
 
