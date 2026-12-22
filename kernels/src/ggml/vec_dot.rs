@@ -769,11 +769,20 @@ pub fn vec_dot_iq2_xxs_q8_k(n: usize, x: &[BlockIQ2XXS], y: &[BlockQ8K]) -> f32 
         for ib32 in 0..QK / 32 {
             let aux32_0 = q2[ib32 * 4] as u32 | ((q2[ib32 * 4 + 1] as u32) << 16);
             let aux32_1 = q2[ib32 * 4 + 2] as u32 | ((q2[ib32 * 4 + 3] as u32) << 16);
+            // the four bytes of aux32_0 ONLY (llama.cpp's
+            // (const uint8_t*)aux32 -- aux8[2..4] are aux32_0's bits
+            // 16..31, NOT aux32_1's low bytes). The pre-IQ-3 form read
+            // aux32_1's low bytes here -- a silent per-element corruption
+            // on every stock IQ2_XXS dot since the translation, caught by
+            // driver_grid_band_table's tiled-vs-stock band (the IQ-0
+            // tile proptest had pinned the TILE against the _generic, so
+            // the tiled arm was the CORRECT side); no C-vector covers the
+            // registry row (the recorded oracle gap).
             let aux8 = [
                 (aux32_0 & 0xFF) as u8,
                 ((aux32_0 >> 8) & 0xFF) as u8,
-                (aux32_1 & 0xFF) as u8,
-                ((aux32_1 >> 8) & 0xFF) as u8,
+                ((aux32_0 >> 16) & 0xFF) as u8,
+                ((aux32_0 >> 24) & 0xFF) as u8,
             ];
             let ls = 2 * ((aux32_1 >> 28) as i32) + 1;
             let mut sumi = 0i32;
