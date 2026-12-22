@@ -2920,6 +2920,74 @@ mod crossval {
         );
     }
 
+    // -- IQ-3 (2026-12-22): the grid-family DOT vectors -- the REGISTRY-row
+    // oracle gap closed. The bit-exact class here is the strongest form:
+    // our registry rows are scalar translations of ggml's own scalar
+    // generic kernels, so ulps=0 is the expectation on every fixture (the
+    // iq2_xxs row's pre-IQ-3 aux8 bug would have failed this by ~686x --
+    // the detection chain that DID catch it was the driver band table;
+    // this vector set makes the class regressable at the unit level).
+
+    #[test]
+    fn ggml_crossval_dot_iq2_xxs_mb() {
+        check_dot(
+            "IQ2_XXS x Q8_K mb dot",
+            GgmlType::IQ2XXS,
+            1024,
+            "iq2xxs_mb_weights.bin",
+            "iq2xxs_mb_activations.bin",
+            "iq2xxs_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq2_xs_mb() {
+        check_dot(
+            "IQ2_XS x Q8_K mb dot",
+            GgmlType::IQ2XS,
+            1024,
+            "iq2xs_mb_weights.bin",
+            "iq2xs_mb_activations.bin",
+            "iq2xs_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq2_s_mb() {
+        check_dot(
+            "IQ2_S x Q8_K mb dot",
+            GgmlType::IQ2S,
+            1024,
+            "iq2s_mb_weights.bin",
+            "iq2s_mb_activations.bin",
+            "iq2s_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq3_xxs_mb() {
+        check_dot(
+            "IQ3_XXS x Q8_K mb dot",
+            GgmlType::IQ3XXS,
+            1024,
+            "iq3xxs_mb_weights.bin",
+            "iq3xxs_mb_activations.bin",
+            "iq3xxs_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq3_s_mb() {
+        check_dot(
+            "IQ3_S x Q8_K mb dot",
+            GgmlType::IQ3S,
+            1024,
+            "iq3s_mb_weights.bin",
+            "iq3s_mb_activations.bin",
+            "iq3s_mb_ggml_dot.bin",
+        );
+    }
+
     /// The Rust AVX2 decode kernels vs ggml's own AVX2 fold (the arch-arm
     /// dump of the fixtures above). BIT-EXACT gated: both sides are the
     /// same fold tree term for term (explicit intrinsics, no reordering
