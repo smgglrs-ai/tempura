@@ -45,3 +45,10 @@ required-features = ["uverbs"]
 name = "tp-uv-gpu"
 path = "src/bin/tp_uv_gpu.rs"
 required-features = ["uverbs"]
+
+# ROUND 33: the wire-level coherence gate — the round-32 COH-F/COH-R probes
+# promoted to the real ring protocol over composite wire buffers.
+[[bin]]
+name = "tp-uv-coh"
+path = "src/bin/tp_uv_coh.rs"
+required-features = ["uverbs"]

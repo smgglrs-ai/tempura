@@ -108,6 +108,13 @@ pub mod schedule;
 #[cfg(feature = "nixl")]
 pub mod nixl;
 
+/// ROUND 33 — the composite wire-buffer registration (GPU phase round 2):
+/// host wire buffers that the NIC (RDMA) and the SMs (cuMemHostRegister
+/// DEVICEMAP) share with zero staging. CUDA via runtime dlopen, zero deps;
+/// degrades to CPU-only on CUDA-less hosts.
+#[cfg(feature = "uverbs")]
+pub mod composite;
+
 #[cfg(feature = "uverbs")]
 pub mod uverbs;
 #[cfg(feature = "uverbs")]
