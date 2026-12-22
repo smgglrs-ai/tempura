@@ -8,8 +8,8 @@
 #   5. tp-ring uverbs BUILD (x86 has no RDMA device: build + unit gates
 #      only; the RUN gates live on the GB10s)
 #   6. engine nixl + server nixl test batteries
-#   7. pd-quality BOTH anchors (gemma 14548.260667 bits 40cc6a215d8c1ec1,
-#      qwen3 13156.103714 bits 40c9b20d467fc76c)
+#   7. pd-quality BOTH anchors (gemma 14547.155997 bits 40cc6993f7b8e392,
+#      qwen3 13160.893604 bits 40c9b47261a060f3)
 # FAIL-CLOSED. Grep UVWIRE-BATTERY PASS.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -48,7 +48,7 @@ cargo test -q -p tempura-engine --features nixl 2>&1 | tail -3; check ${PIPESTAT
 cargo test -q -p tempura-server --features nixl 2>&1 | tail -3; check ${PIPESTATUS[0]} "server nixl"
 
 step "7: pd-quality both anchors"
-bash scripts/pd-quality.sh 2>&1 | tail -8; check $? "pd-quality (gemma 14548.260667 bits 40cc6a215d8c1ec1 / qwen3 13156.103714 bits 40c9b20d467fc76c)"
+bash scripts/pd-quality.sh 2>&1 | tail -8; check $? "pd-quality (gemma 14547.155997 bits 40cc6993f7b8e392 / qwen3 13160.893604 bits 40c9b47261a060f3)"
 
 if [ "$fail" -eq 0 ]; then
     echo "UVWIRE-BATTERY PASS"
