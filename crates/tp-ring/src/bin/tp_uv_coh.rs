@@ -115,7 +115,7 @@ const PTX: &str = r#"
   ld.param.u32 %rr32, [rank];
   cvt.u64.u32 %rr, %rr32;
   cvt.u64.u32 %rn64, %rn;
-  shl.u64 %rr, %rr, 24;
+  mul.lo.u64 %rr, %rr, 16777216;
   mov.u64 %ri, 0;
 LOOP:
   setp.ge.u64 %p, %ri, %rn64;
