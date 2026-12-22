@@ -86,12 +86,27 @@ probe + drivers under /data/iqbench/scaffold-r3-*.)**
   at every shape), crossval STRICT 69/69 (after copying the R1-②③
   f32dot_ggml_avx512.bin vector into the worktree's tests-ggml/ — the
   documented generated-on-box workflow, untracked by design), the engine
-  fifth-child equality holds. [KANI BILL: PENDING — the driver
-  /data/iqbench/scaffold-r3-kani-driver.sh live, 14 harnesses under the
-  R1.5 relaxed bar, verdicts to scaffold-r3-kani-done.txt.]
-  [COMPOSITE A/B: PENDING — the driver scaffold-r3-composite.sh live,
-  armed vs bisected back-to-back at equal ambient, yields to our-CBMC
-  and the R1.5 true-quiet driver.]
+  fifth-child equality holds. **THE KANI BILL: 14/14** — 13/14 in the
+  driver pass (3-164s each, /data/iqbench/scaffold-r3-kani-done.txt) +
+  the rmsnorm_mul_simd_tail_bounds re-solve SUCCESS at 54feab7 (the
+  concrete-dims rewrite; the pass's FAILED rc=124 was the SYMBOLIC-N CBMC
+  WALL CLASS at the pre-fix tip — CBMC unwound the while-loop past
+  iteration 10189 under the 2400s cap; the fix is commit 3d9103d, the
+  re-solve's REAL wall is 4s — the "4207s" in the ledger is the
+  finalizer's $SECONDS bookkeeping artifact). **THE COMPOSITE A/B:
+  INCONCLUSIVE ON THIS BOX TONIGHT, HONESTLY RECORDED** — attempt 1:
+  armed 70.78 median (ambient 1.62) vs bisected 68.59 (ambient 3.75),
+  +3% confounded by unequal ambient; attempt 2 (the "matched-window"
+  re-pair) fired while the 5-min loadavg was still ~13 from the merge
+  battery's pd_eval burst — armed measured 58-62 during the settle vs
+  bisected 69.58 clean, an IMPOSSIBLE inverse, discarded; the strict
+  re-pair (sustained <1.0 before each arm) never got its window — the
+  dashi CBMC pins the 1-min loadavg at EXACTLY 1.00, below the strict
+  bar, all night. VERDICT: no regression observed (the armed class runs
+  in the same 68-71 band under comparable ambient), the ~1.2-1.5%
+  projected effect is at/below tonight's measurable floor, and the
+  op-level probe (2.4 -> 1.0 ms/call x 64 calls) remains the lever's
+  direct evidence.
 - **(4) TWO PRE-EXISTING FINDINGS PRECISELY ATTRIBUTED (both reproduced
   at the pre-R3 tip 968cca5 with IDENTICAL values — neither an R3
   effect):**
@@ -127,6 +142,50 @@ probe + drivers under /data/iqbench/scaffold-r3-*.)**
   is R1-scope work (the R1.5 close retired the twin's forced-window
   arm by design), NOT elementwise polish — projected ~2.5x gemma pp512
   (65 → ~150 tok/s class). ROUTED to the owner with this projection.
+- **(6) THE NIGHTSHIFT QUEUE (the recorded follow-ups, executed the same
+  night):**
+  - **THE tg128 IN-BOUNDS DECODE PROTOCOL (the R2 follow-up): CLOSED.**
+    gemma-3-1b (the only family where the rope bisect changes decode —
+    the 8B's Norm rope is the prebuilt table on both arms), 256-token
+    round-trip-verified prompt + max_tokens=128 (IN-BOUNDS: 384 <<
+    max_seq_len 4096 — the R2 boundary-504 class eliminated), 3 reps per
+    arm, matched ambient: armed 8.39 tok/s median (ambient 1.12) vs
+    rope-bisected 8.34 (ambient 2.22) — **+0.6% ± noise**, confirming
+    R2's ~1%-class projection (the decode trig chain is memory-bound
+    and LLVM-hoisted; the R2 phantom-composite lesson holds on the
+    decode side too). Two driver bugs found + fixed on the way (the v1
+    doubled corpus path; the v2 missing "model" field in the
+    completions payload — the server schema requires it, 422 otherwise).
+    NOTE: gemma's ~8.4 tok/s decode is itself windowed-naive-bound (the
+    same (5) gap — the local layers' m=1 attention runs the naive
+    single-threaded branch).
+  - **THE pd-quality ANCHOR RE-RECORD: CLOSED** (commit 7ee2b13) — the
+    armed-class anchors re-recorded at the R3 tip via the full four-arm
+    gate (every arm BIT-EXACT vs mono, 0 NaN, PASS): gemma nll
+    14547.155997 bits 40cc6993f7b8e392; qwen3 nll 13160.893604 bits
+    40c9b47261a060f3; the r28/r29/r30-anchor-x86 greps updated (5/5
+    verified against the real pd_eval lines); the r30-battery's GB10
+    qwen3 step now gates on pd-quality's own verdict + the bits printed
+    for the record — the aarch64 ABSOLUTE bits are stale at the armed
+    tip and can only be re-recorded ON THE GB10s (ROUTED to the GB10
+    owner; the x86-vs-aarch64 divergence note preserved). NOTE: the
+    qwen3 armed-vs-powf delta is +4.79 nll on the pd_eval path (count
+    4080) while the R2 ppl-gate measured -1.08 on its own path — the
+    two eval harnesses chunk the corpus differently; both internal
+    contracts hold.
+  - **THE NEON SCAFFOLD-TWIN RECON: RECORDED** (the design doc's
+    out-of-scope section) — the aarch64 inventory, the value-ordered
+    twin set for the GB10 a772 leg, the standing caveats.
+  - **THE IQXS-DIAG WORKTREE FIX (the assigned queue item): DONE** —
+    the 21e bill's worktree was at /data/iqbench/wt-iqxs-diag (the
+    R1.5 worktree-depth hazard: the cuda-oxide path deps unresolvable);
+    recreated at ~/Code/github.com/smgglrs-ai/wt-iqxs-diag @ 6006448,
+    the v2 driver (waiting, empty ledger — nothing lost) replaced by
+    iqxs-diag-kani-v3.sh pointing at the correct depth. Its 5-harness
+    bill remains GATED: the dashi CBMC pins the loadavg at 1.00, and
+    both its gates (no-foreign-cbmc + load < 8) and the R1.5
+    true-quiet composite's strict <1.0 bar wait behind that single
+    core. BOTH STAY LIVE for the day shift (never killed).
 - **CLOSE-OUT:** R3 is CLOSED. The honest verdict: the round's projected
   ~0.3-0.5 s prize collapsed under the audit to ~90 ms banked (the
   phantom/washed inventory recorded with numbers), the machinery cost
@@ -134,7 +193,8 @@ probe + drivers under /data/iqbench/scaffold-r3-*.)**
   the wave's next two findings (the gemma windowed gap; the host-class
   wiring constants). The 88-vs-370 remaining ladder belongs to the
   tiled-GEMM lane (89% of the chunk is qmm) + the gemma windowed re-arm.
-  PUSHED: origin/scaffold-r1 e0de5d7 + 02db024.
+  PUSHED: origin/scaffold-r1 e0de5d7 + 02db024 + 3d9103d + 54feab7 +
+  7ee2b13 + this entry.
 
 
 **STATUS 2026-12-21f (branch `scaffold-r1` — SCAFFOLD SIMD R1.5 CLOSED: THE
