@@ -1201,8 +1201,15 @@ mod tests {
                 arm_collisions < m * n,
                 "{tag}: scalar-tiled == avx2 everywhere (discriminator input degraded)"
             );
-            let expected_vnni = if vnni_host && !vnni_bisected { 1 } else { 0 };
-            assert_eq!(vnni_delta, expected_vnni, "{tag}: vnni dispatch counter delta");
+            // engaged-vs-not, not the exact count (the 2026-12-23a fishtank
+            // lesson: the vnni counter ticks per band dispatch -- 2 per
+            // 16x16 microtile on vnni hosts; the exact-count pin was the
+            // laptop AVX2-only class)
+            if vnni_host && !vnni_bisected {
+                assert!(vnni_delta > 0, "{tag}: the vnni arm must engage by default (delta {vnni_delta})");
+            } else {
+                assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected/off-host");
+            }
             // the unpack counter ticks per (macrotile, kblk) -- the
             // discriminator is engaged-vs-not, not the exact count
             if unpack_bisected {
@@ -1327,8 +1334,17 @@ mod tests {
                 }
             }
             assert!(collisions < m * n, "{tag}: scalar == avx2 everywhere (discriminator degraded)");
-            let expected_vnni = if vnni_host && !vnni_bisected { 1 } else { 0 };
-            assert_eq!(vnni_delta, expected_vnni, "{tag}: vnni dispatch counter delta");
+            // the vnni counter ticks per band dispatch -- a 16x16 microtile
+            // is TWO 8x16 band calls on vnni hosts (observed delta 2 on the
+            // Zen 5 host; the laptop's AVX2-only class never engages it and
+            // the original exact-count pin was written from that class --
+            // the 2026-12-23a fishtank battery caught it). Engaged-vs-not
+            // is the wiring proof's non-vacuity, not the exact count.
+            if vnni_host && !vnni_bisected {
+                assert!(vnni_delta > 0, "{tag}: the vnni arm must engage by default (delta {vnni_delta})");
+            } else {
+                assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected/off-host");
+            }
             if vnni_host && !vnni_bisected {
                 let mut f_vnni = vec![0.0f32; m * n];
                 forced_nb16(TiledArm::Avx512Vnni, TiledFormat::Iq2Xs, &w, &preq.data, &mut f_vnni, m, n, k);
