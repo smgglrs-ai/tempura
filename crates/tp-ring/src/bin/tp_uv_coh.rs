@@ -36,7 +36,8 @@ use tp_ring::uvwire::UvWire;
 struct Cu {
     init: unsafe extern "C" fn(i32) -> i32,
     device_get: unsafe extern "C" fn(*mut i32, i32) -> i32,
-    ctx_create: unsafe extern "C" fn(*mut u64, u32, i32) -> i32,
+    primary_ctx_retain: unsafe extern "C" fn(*mut u64, i32) -> i32,
+    ctx_set_current: unsafe extern "C" fn(u64) -> i32,
     mem_alloc: unsafe extern "C" fn(*mut u64, usize) -> i32,
     memcpy_dtoh: unsafe extern "C" fn(*mut u8, u64, usize) -> i32,
     module_load_data: unsafe extern "C" fn(*mut u64, *const u8) -> i32,
@@ -78,9 +79,10 @@ fn cu_open() -> Cu {
         let cu = Cu {
             init: std::mem::transmute(sym(&["cuInit"])),
             device_get: std::mem::transmute(sym(&["cuDeviceGet"])),
-            ctx_create: std::mem::transmute(sym(&["cuCtxCreate", "cuCtxCreate_v4", "cuCtxCreate_v2"])),
-            mem_alloc: std::mem::transmute(sym(&["cuMemAlloc", "cuMemAlloc_v2"])),
-            memcpy_dtoh: std::mem::transmute(sym(&["cuMemcpyDtoH", "cuMemcpyDtoH_v2"])),
+            primary_ctx_retain: std::mem::transmute(sym(&["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"])),
+            ctx_set_current: std::mem::transmute(sym(&["cuCtxSetCurrent_v2", "cuCtxSetCurrent"])),
+            mem_alloc: std::mem::transmute(sym(&["cuMemAlloc_v2", "cuMemAlloc"])),
+            memcpy_dtoh: std::mem::transmute(sym(&["cuMemcpyDtoH_v2", "cuMemcpyDtoH"])),
             module_load_data: std::mem::transmute(sym(&["cuModuleLoadData"])),
             module_get_function: std::mem::transmute(sym(&["cuModuleGetFunction"])),
             launch_kernel: std::mem::transmute(sym(&["cuLaunchKernel"])),
@@ -170,8 +172,15 @@ impl Gpu {
         let cu = cu_open();
         let mut dev = 0i32;
         cu_check(unsafe { (cu.device_get)(&mut dev, 0) }, "cuDeviceGet");
+        // THE PRODUCTION SHAPE (round 33 blocker fix): RETAIN the PRIMARY
+        // context — the SAME context the wire's composite registration and
+        // (in the engine) cuda-core use. A second cuCtxCreate'd context is
+        // what poisoned the pre-tip composed flow; one ctx per process, and
+        // every dlopen'd symbol bound _v2-FIRST (the unversioned legacy
+        // entry points fail rc=201 under the primary on this stack).
         let mut ctx = 0u64;
-        cu_check(unsafe { (cu.ctx_create)(&mut ctx, 0, dev) }, "cuCtxCreate");
+        cu_check(unsafe { (cu.primary_ctx_retain)(&mut ctx, dev) }, "cuDevicePrimaryCtxRetain");
+        cu_check(unsafe { (cu.ctx_set_current)(ctx) }, "cuCtxSetCurrent");
         let mut out = 0u64;
         cu_check(unsafe { (cu.mem_alloc)(&mut out, 8) }, "cuMemAlloc(out)");
         let mut module = 0u64;

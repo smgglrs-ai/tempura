@@ -497,6 +497,23 @@ fn main() {
             let wire = tp_ring::uvwire::UvWire::bind_a2a(&ring, &a2a, &coord)
                 .unwrap_or_else(|e| panic!("bind a2a wire: {e}"));
             println!("wire bound in {:.2}s", t_wire.elapsed().as_secs_f32());
+            // ROUND 33 blocker fix — THE ENGAGEMENT ASSERTION: with
+            // TEMPURA_WIRE_COMPOSITE=1 the wire MUST carry live composite
+            // dev ptrs. A silent CPU-only degradation (the merge battery's
+            // finding: the capstone ran with dead composite buffers) is a
+            // GATE FAILURE, not a fallback.
+            if std::env::var("TEMPURA_WIRE_COMPOSITE").as_deref() == Ok("1") {
+                let p = wire.composite_ptrs().unwrap_or_else(|| {
+                    panic!(
+                        "rank {}: TEMPURA_WIRE_COMPOSITE=1 but the wire carries NO composite dev ptrs — silent CPU-only degradation is a gate failure (see rank log tail)",
+                        a.rank
+                    )
+                });
+                println!(
+                    "COMPOSITE_ENGAGED rank={} data={:#x} stage={:#x} a2a_stage_fwd={:#x} a2a_stage_rev={:#x} a2a_send_fwd={:#x} a2a_send_rev={:#x} ring_bytes={}",
+                    a.rank, p.data, p.stage, p.a2a_stage_fwd, p.a2a_stage_rev, p.a2a_send_fwd, p.a2a_send_rev, p.ring_bytes
+                );
+            }
             let mut ep: EpRun<_> =
                 EpRun::new(wire, a.rank, a.world, n_experts, h, max_rows, a.seg_bytes, a.slots);
             // ROUND 30 — the composed arm: validate the qwen4 config for

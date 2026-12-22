@@ -60,8 +60,15 @@ fn cu_state() -> &'static CuState {
         if lib.is_null() {
             return CuState::Unavailable("dlopen libcuda.so.1 failed".into());
         }
-        // dlsym with versioned-name fallbacks (some driver symbols
-        // publish only _v2 variants).
+        // dlsym with versioned-name fallbacks. THE _v2 SPELLING IS
+        // LOAD-BEARING (round 33's blocker, proven by tp-uv-ctx on 9b99):
+        // the UNVERSIONED legacy entry points return rc=201
+        // (INVALID_CONTEXT) under a RETAINED PRIMARY context on this
+        // driver stack, while the _v2 entry points (cuda_bindings' /
+        // cuda-core's spelling) succeed — the whole "composite cannot
+        // engage in-process with cuda-core" contradiction was this ABI
+        // split, not a driver wall. Bind _v2 FIRST; the unversioned name
+        // stays only as a last-resort fallback for old drivers.
         let sym = |names: &[&str]| -> Result<*mut std::ffi::c_void, String> {
             for n in names {
                 let c = std::ffi::CString::new(*n).unwrap().into_raw();
@@ -89,23 +96,23 @@ fn cu_state() -> &'static CuState {
             ),
             primary_ctx_retain: tfn2!(
                 unsafe extern "C" fn(*mut u64, i32) -> i32,
-                ["cuDevicePrimaryCtxRetain", "cuDevicePrimaryCtxRetain_v2"]
+                ["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"]
             ),
             ctx_set_current: tfn2!(
                 unsafe extern "C" fn(u64) -> i32,
-                ["cuCtxSetCurrent", "cuCtxSetCurrent_v2"]
+                ["cuCtxSetCurrent_v2", "cuCtxSetCurrent"]
             ),
             host_register: tfn2!(
                 unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
-                ["cuMemHostRegister", "cuMemHostRegister_v2"]
+                ["cuMemHostRegister_v2", "cuMemHostRegister"]
             ),
             host_unregister: tfn2!(
                 unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
-                ["cuMemHostUnregister", "cuMemHostUnregister_v2"]
+                ["cuMemHostUnregister_v2", "cuMemHostUnregister"]
             ),
             host_get_device_ptr: tfn2!(
                 unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
-                ["cuMemHostGetDevicePointer", "cuMemHostGetDevicePointer_v2"]
+                ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]
             ),
         };
         let rc = (cu.init)(0);

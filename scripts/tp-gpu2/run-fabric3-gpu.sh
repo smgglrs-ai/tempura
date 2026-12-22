@@ -160,6 +160,19 @@ if [ -n "${MONO_CHAIN:-}" ] && [ "$MONO_CHAIN" != "$CH" ]; then
     echo "MONO-GPU-vs-COMPOSED GREEDY CHAIN MISMATCH"; ok=0
 fi
 [ "$fail" = 0 ] || { echo "a rank process FAILED"; ok=0; }
+# ROUND 33 blocker fix — THE ENGAGEMENT ASSERTION: with the composite on,
+# EVERY rank must show live composite dev ptrs in its log (the silent
+# CPU-only degradation hole closed structurally).
+if [ -z "${NO_COMPOSITE:-}" ]; then
+    for r in 0 1 2; do
+        if grep -q "COMPOSITE_ENGAGED rank=$r " "$WORK/rank-$r.log"; then
+            grep "COMPOSITE_ENGAGED rank=$r " "$WORK/rank-$r.log" | head -1
+        else
+            echo "RANK $r COMPOSITE NOT ENGAGED (no COMPOSITE_ENGAGED line) — silent degradation is a gate failure"
+            ok=0
+        fi
+    done
+fi
 if [ "$ok" = 1 ]; then
     echo "GPU-EP+TP-FABRIC3 PASS (bit-exact vs mono-GPU, greedy parity)"
 else
