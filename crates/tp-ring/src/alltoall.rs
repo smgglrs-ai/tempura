@@ -1413,8 +1413,8 @@ mod kani_proofs {
                 len: usize,
             }
             impl SendSlotStream for One {
-                fn current(&self) -> SendSeg {
-                    SendSeg { host: self.buf, dev: 0, len: self.len }
+                fn current(&mut self) -> Result<SendSeg, A2aError> {
+                    Ok(SendSeg { host: self.buf, dev: 0, len: self.len })
                 }
                 fn advance(&mut self, _written: usize) -> Result<(), A2aError> {
                     unreachable!("One is a single full-frame segment")
