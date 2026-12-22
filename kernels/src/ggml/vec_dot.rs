@@ -208,18 +208,15 @@ pub fn vec_dot_q4_k_q8_k(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
         utmp[2] = uaux;
         utmp[0] &= KMASK1;
 
-        let scales = utmp[0]
-            .to_le_bytes()
-            .iter()
-            .chain(utmp[1].to_le_bytes().iter())
-            .copied()
-            .collect::<Vec<u8>>();
-        let mins = utmp[2]
-            .to_le_bytes()
-            .iter()
-            .chain(utmp[3].to_le_bytes().iter())
-            .copied()
-            .collect::<Vec<u8>>();
+        // stack arrays, not Vec: this ran per output row per block and the
+        // two heap allocs were 15% of the 8B IQ4_XS pp512 composite
+        // (the IQ-2b round-1 alloc fix; byte-identical values)
+        let mut scales = [0u8; 8];
+        scales[..4].copy_from_slice(&utmp[0].to_le_bytes());
+        scales[4..].copy_from_slice(&utmp[1].to_le_bytes());
+        let mut mins = [0u8; 8];
+        mins[..4].copy_from_slice(&utmp[2].to_le_bytes());
+        mins[4..].copy_from_slice(&utmp[3].to_le_bytes());
 
         // unpack Q4 nibbles to aux8
         let mut aux8 = [0i8; QK];
@@ -504,18 +501,14 @@ pub fn vec_dot_q5_k_q8_k(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) -> f32 {
         utmp[2] = uaux;
         utmp[0] &= KMASK1;
 
-        let scales_bytes: Vec<u8> = utmp[0]
-            .to_le_bytes()
-            .iter()
-            .chain(utmp[1].to_le_bytes().iter())
-            .copied()
-            .collect();
-        let mins_bytes: Vec<u8> = utmp[2]
-            .to_le_bytes()
-            .iter()
-            .chain(utmp[3].to_le_bytes().iter())
-            .copied()
-            .collect();
+        // stack arrays, not Vec (the IQ-2b round-1 alloc fix -- same class
+        // as the q4_k dot above; byte-identical values)
+        let mut scales_bytes = [0u8; 8];
+        scales_bytes[..4].copy_from_slice(&utmp[0].to_le_bytes());
+        scales_bytes[4..].copy_from_slice(&utmp[1].to_le_bytes());
+        let mut mins_bytes = [0u8; 8];
+        mins_bytes[..4].copy_from_slice(&utmp[2].to_le_bytes());
+        mins_bytes[4..].copy_from_slice(&utmp[3].to_le_bytes());
 
         let mut summs = 0i32;
         for j in 0..QK / 16 {
@@ -1924,6 +1917,49 @@ mod kani_proofs {
         for byte in utmp[3].to_le_bytes() {
             assert!(byte <= 63);
         }
+    }
+
+    #[kani::proof]
+    fn q5k_scale_unpack_bounds() {
+        // the q5_k unpack is the same KMASK chain as q4_k; born-split at
+        // the IQ-2b round-1 alloc fix (first touch naming this fn)
+        let scales: [u8; 12] = kani::any();
+        let mut utmp = [0u32; 4];
+        utmp[0] = u32::from_le_bytes([scales[0], scales[1], scales[2], scales[3]]);
+        utmp[1] = u32::from_le_bytes([scales[4], scales[5], scales[6], scales[7]]);
+        utmp[2] = u32::from_le_bytes([scales[8], scales[9], scales[10], scales[11]]);
+
+        const KMASK1: u32 = 0x3f3f3f3f;
+        const KMASK2: u32 = 0x0f0f0f0f;
+        const KMASK3: u32 = 0x03030303;
+
+        utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
+        let uaux = utmp[1] & KMASK1;
+        utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= KMASK1;
+
+        let mut scales_bytes = [0u8; 8];
+        scales_bytes[..4].copy_from_slice(&utmp[0].to_le_bytes());
+        scales_bytes[4..].copy_from_slice(&utmp[1].to_le_bytes());
+        let mut mins_bytes = [0u8; 8];
+        mins_bytes[..4].copy_from_slice(&utmp[2].to_le_bytes());
+        mins_bytes[4..].copy_from_slice(&utmp[3].to_le_bytes());
+
+        for byte in scales_bytes {
+            assert!(byte <= 63);
+        }
+        for byte in mins_bytes {
+            assert!(byte <= 63);
+        }
+        // the q5_k consumer bounds: is in 0..8 (QK/64 chunks x 2 scales),
+        // mins index j/2 with j < QK/16 = 16 -> max 7
+        let is: usize = kani::any();
+        kani::assume(is < 8);
+        let j: usize = kani::any();
+        kani::assume(j < 16);
+        assert!(scales_bytes[is] <= 63);
+        assert!(mins_bytes[j / 2] <= 63);
     }
 
     #[kani::proof]

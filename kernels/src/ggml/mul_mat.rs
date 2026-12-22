@@ -92,6 +92,29 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                     *result = unsafe { super::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(n, x, y) };
                     return;
                 }
+                GgmlType::Q5K => {
+                    // TEMPURA_NO_AVX2_Q5K=1 bisects the Q5_K dot to the
+                    // scalar registry arm (the IQ-2b round-1 dispatch fix:
+                    // the AVX2 body -- quants_llama::ggml_vec_dot_q5_k_q8_k,
+                    // the Tier-B decode-graph production arm -- existed but
+                    // vec_dot_best never routed to it, so every prefill
+                    // Q5_K projection ran scalar: 27% of the 8B IQ4_XS
+                    // pp512 composite, the tiled-ON profile's #2 symbol).
+                    // The steps-5..8 per-family env pattern, OnceLock for
+                    // the per-row call rate.
+                    static NO_AVX2_Q5K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let no_avx2_q5k = *NO_AVX2_Q5K.get_or_init(|| {
+                        std::env::var("TEMPURA_NO_AVX2_Q5K")
+                            .map(|v| v != "0")
+                            .unwrap_or(false)
+                    });
+                    if !no_avx2_q5k {
+                        let x = cast_blocks::<BlockQ5K>(vx, n / 256);
+                        let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                        *result = unsafe { super::quants_llama::ggml_vec_dot_q5_k_q8_k(n, x, y) };
+                        return;
+                    }
+                }
                 _ => {}
             }
         }
@@ -467,6 +490,53 @@ mod tests {
             da < 0.03 && ds < 0.03,
             "avx2 {r_avx} scalar {r_sc} vs ref {r_ref}"
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_vec_dot_best_routes_q5k_to_avx2() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(202612221);
+        let n = 1536usize;
+        let row_bytes = crate::ggml::quantize::quantized_row_size(n, crate::ggml::GgmlType::Q5K);
+        let mut wbytes: Vec<u8> = vec![0u8; row_bytes];
+        rng.fill(&mut wbytes[..]);
+        // BlockQ5K: d(f16) dmin(f16) scales[12] qh[32] qs[128] -- d is FIRST;
+        // force finite f16 d/dmin (random bytes give NaN patterns)
+        for b in 0..(row_bytes / 176) {
+            wbytes[b * 176] = 0x00;
+            wbytes[b * 176 + 1] = 0x3c;
+            wbytes[b * 176 + 2] = 0x00;
+            wbytes[b * 176 + 3] = 0x3c;
+        }
+        let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() - 0.5).collect();
+        let nb = n / 256;
+        use crate::ggml::blocks::{BlockQ5K, BlockQ8K};
+        let mut act: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
+        crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
+        let wx: &[BlockQ5K] =
+            unsafe { std::slice::from_raw_parts(wbytes.as_ptr() as *const BlockQ5K, nb) };
+        let r_direct = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q5_k_q8_k(n, wx, &act) };
+        let act_bytes = unsafe {
+            std::slice::from_raw_parts(
+                act.as_ptr() as *const u8,
+                nb * std::mem::size_of::<BlockQ8K>(),
+            )
+        };
+        let mut r_best: f32 = 0.0;
+        super::vec_dot_best(n, &mut r_best, &wbytes, act_bytes, crate::ggml::GgmlType::Q5K);
+        // exact f32 reference over the dequantized weights x raw src
+        let w = crate::ggml::dequantize::dequantize_to_f32(crate::ggml::GgmlType::Q5K, &wbytes, n);
+        let r_ref: f32 = w.iter().zip(src.iter()).map(|(a, b)| a * b).sum();
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // the wiring pin: vec_dot_best must return the AVX2 body's
+            // EXACT bits (the IQ-2b round-1 dispatch fix -- the pre-fix
+            // arm fell through to the scalar registry, whose reassociation
+            // band differs on this random data)
+            assert_eq!(r_best.to_bits(), r_direct.to_bits());
+        }
+        let d = (r_best - r_ref).abs() / r_ref.abs().max(1.0);
+        assert!(d < 0.03, "best {r_best} vs ref {r_ref}");
     }
 
     #[test]
@@ -1468,6 +1538,112 @@ mod tests {
                 cmd.env("TEMPURA_NO_AVX2_Q6K", "1");
             } else {
                 cmd.env_remove("TEMPURA_NO_AVX2_Q6K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// The q5_k bisect pair's counterexample rows (the quants_llama
+    /// avx2_q5_k_lane_reassociation_counterexample data verbatim: scalar
+    /// 1.0 vs AVX2 0.0, bitwise).
+    fn q5k_bisect_counterexample_rows() -> (Vec<u8>, Vec<u8>) {
+        let f16 = |v: f32| half::f16::from_f32(v).to_bits();
+        let mut a_qs = [0u8; 128];
+        a_qs[0] = 28;
+        a_qs[4] = 28;
+        let mut a_qh = [0u8; 32];
+        a_qh[0] = 0x01;
+        a_qh[4] = 0x01;
+        let block_a = BlockQ5K {
+            d: f16(8192.0),
+            dmin: f16(0.0),
+            scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            qh: a_qh,
+            qs: a_qs,
+        };
+        let mut a_act = [0i8; 256];
+        a_act[0] = 127;
+        a_act[4] = -127;
+        let act_a = BlockQ8K {
+            d: 1.0,
+            qs: a_act,
+            bsums: [0i16; 16],
+        };
+        let mut b_qs = [0u8; 128];
+        b_qs[0] = 1;
+        let block_b = BlockQ5K {
+            d: f16(1.0),
+            dmin: f16(0.0),
+            scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            qh: [0u8; 32],
+            qs: b_qs,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: [0i16; 16],
+        };
+        fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
+            unsafe {
+                std::slice::from_raw_parts(
+                    blocks.as_ptr() as *const u8,
+                    blocks.len() * std::mem::size_of::<T>(),
+                )
+                .to_vec()
+            }
+        }
+        (as_bytes(&[block_a, block_b]), as_bytes(&[act_a, act_b]))
+    }
+
+    /// Child half of `q5k_dot_bisect_reaches_scalar_arm` (the step-5/7
+    /// pattern, the IQ-2b round-1 Q5K dispatch arm): bisected -> the
+    /// SCALAR registry arm's 1.0; default -> the AVX2 body's 0.0.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q5k_dot_bisect_child() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP q5k-bisect-child: host lacks AVX2+FMA");
+            return;
+        }
+        let (w, a) = q5k_bisect_counterexample_rows();
+        let bisected = std::env::var("TEMPURA_NO_AVX2_Q5K")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let expected = if bisected { 1.0f32 } else { 0.0f32 };
+        let mut r = 0.0f32;
+        super::vec_dot_best(512, &mut r, &w, &a, GgmlType::Q5K);
+        assert_eq!(
+            r.to_bits(),
+            expected.to_bits(),
+            "q5k-bisect-child: vec_dot_best Q5K arm got {r} (bisected={bisected})"
+        );
+        eprintln!("q5k-bisect-child: Q5K arm produced {expected} (bisected={bisected})");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q5k_dot_bisect_reaches_scalar_arm() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP: host lacks AVX2+FMA -- q5k bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "ggml::mul_mat::tests::q5k_dot_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q5K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q5K");
             }
             let out = cmd.output().expect("spawn test binary");
             assert!(

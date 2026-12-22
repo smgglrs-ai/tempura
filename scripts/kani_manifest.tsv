@@ -50,6 +50,7 @@ microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	micro
 # rides compare_vec_dot + the counterexamples + the C crossval) ----
 q4_0_nibble_extraction	kernels/src/ggml/vec_dot.rs	vec_dot_q4_0_q8_0
 q4k_scale_unpack_bounds	kernels/src/ggml/vec_dot.rs	vec_dot_q4_k_q8_k
+q5k_scale_unpack_bounds	kernels/src/ggml/vec_dot.rs	vec_dot_q5_k_q8_k
 q6k_dequant_indices	kernels/src/ggml/vec_dot.rs	vec_dot_q6_k_q8_k
 tq2_trit_range	kernels/src/ggml/vec_dot.rs	vec_dot_tq2_0_q8_k
 q4_0_accumulator_no_i32_overflow	kernels/src/ggml/vec_dot.rs	vec_dot_q4_0_q8_0
