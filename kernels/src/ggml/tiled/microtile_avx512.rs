@@ -569,9 +569,13 @@ mod kani_proofs {
         const NG: usize = 8;
 
         let j0: usize = kani::any();
-        kani::assume(j0 % MICRO == 0 && j0 + MICRO <= 256);
+        // the bound as a subtraction: j0 + MICRO in the assume itself
+        // overflows on unconstrained symbolic usize (the CBMC round-9
+        // class -- the 2026-12-22f bill caught this harness bug, the
+        // production arm only ever sees bounded values)
+        kani::assume(j0 % MICRO == 0 && j0 <= 256 - MICRO);
         let i0: usize = kani::any();
-        kani::assume(i0 + 8 <= 256);
+        kani::assume(i0 <= 256 - 8);
         let s: usize = kani::any();
         kani::assume(s < NB);
         let g: usize = kani::any();
