@@ -137,6 +137,65 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-22d (MERGE-AGENT ENTRY, branch `tp-gpu2-merge`: THE ROUND-33
+MERGE IS STOPPED AT THE STOP RULE — the wire-level COH gate is RED at the
+tip, and the close-out's "loopback AND fabric PASS" claim is STALE. The
+regression is `e49f0e9` ("the composite handle RETAINS the PRIMARY
+context"), proven by gate re-runs across the boundary:**
+
+- **(0) THE FINDING.** At the tip, `tp-uv-coh` fails the ALLOC leg
+  deterministically on every rank — `cuMemHostGetDevicePointer rc=201`
+  under the PRIMARY context (the wire's registration falls back to
+  "CPU-only buffer" and the ALLOC leg hard-asserts dev ptrs). Raw
+  ctypes probes on ALL THREE GB10s pin the driver behavior: retain +
+  SetCurrent the primary ctx → `cuMemHostRegister` succeeds but
+  `cuMemHostGetDevicePointer` returns 201 (even after full runtime-API
+  activation via cudaSetDevice+cudaMalloc); a `cuCtxCreate`'d context
+  → the SAME sequence succeeds (dev ptr 0x8e00000). The GB10 driver
+  (620.70.10) does not serve device pointers for host-registered
+  memory under the primary context, period.
+- **(1) THE GATE EVIDENCE (bisected by commit).** COH loopback gate at
+  `53b7ce1` (the last pre-switch tree, 08:33): **PASS** — all four
+  legs (ALLOC/SM-CPU/COH-R/COH-F), both ranks, composite dev ptrs
+  live. At `e49f0e9` (08:34, primary-ctx switch) and at the tip
+  `e30d987`: **FAIL** at ALLOC. The branch's recorded COH PASS
+  (~03:50) predates the switch — the gate was never re-run after it.
+- **(2) THE COMPOSED-GATE IMPLICATION (honest re-read).** The
+  composite registration failure is NON-FATAL by design, so the
+  TOK=4/16 capstone at the tip ran with the wire's composite SILENTLY
+  DEGRADED to CPU-only buffers — the bit-exactness fingerprints stand
+  (the protocol is unchanged), but "TEMPURA_WIRE_COMPOSITE=1 engaged"
+  does NOT hold for the composed flow at the tip. The e49f0e9 commit
+  did not make composite+cuda-core work; it made the registration
+  fail quietly (no second ctx → no cuda-core OOM). On this driver the
+  two flows have CONTRADICTORY requirements: stand-alone binaries
+  (tp-uv-coh) need a CREATED ctx (primary getdev is broken), while
+  any cuda-core-hosting process cannot tolerate a second created ctx
+  (the DriverError(2) OOM) AND cannot get device pointers from the
+  primary — so composite host-registration can NEVER engage
+  in-process with cuda-core on this driver state. The reconciliation
+  (e.g. kernels writing cuda-core-ALLOCATED memory instead of
+  host-registered pages, or a single shared created ctx threaded
+  through cuda-core) is the branch owner's next-round design call —
+  beyond merge-agent fix-forward, whose validation would be the
+  multi-hour 35B fabric capstone re-run.
+- **(3) THE REST OF THE MERGE BATTERY IS GREEN (the merge branch is
+  otherwise healthy).** Sync: origin/main UNMOVED at the branch base
+  7fee7bb (empty sync delta). x86 fishtank: workspace + engine
+  cuda,cutile + kernels oxide-gemv + tp-ring uverbs,nixl builds ALL
+  GREEN; `cargo test --workspace` 1298 passed / 0 failed across 53
+  binaries (one first-run flake — `test_qwen4_gpu_forward_matches_cpu`
+  "prefill-after-decode diverges max 1.060e-1" under intra-binary GPU
+  contention, the recorded qwen4 GPU nondeterminism class; green on
+  full rerun + 4/4 in isolation); engine nixl **369/0**; tp-ring
+  nixl,uverbs **16/0(+2 ignored) + 10/0**; R30-ANCHOR-X86 **PASS** — gemma
+  nll 14548.260667 / bits 40cc6a215d8c1ec1 AND qwen3 (CHUNKS=16) nll
+  13156.103714 / bits 40c9b20d467fc76c BOTH BIT-EXACT; Kani
+  diff-scoped **2/2** (ple_row_indices_in_bounds 0.75 s +
+  ple_ctx_cut_propagates 0.66 s, engine/nixl feature set, ulimit
+  cap). aarch64 9b99: workspace + engine uverbs,cutile builds GREEN. NO MERGE PERFORMED — origin/main
+  untouched; tp-gpu2 stays the owner's to reconcile.**
+
 **STATUS 2026-12-22c (GPU PHASE ROUND 2 — ROUND 33, branch `tp-gpu2`: THE
 COMPOSITE IN THE WIRE + THE COMPOSED 35B ACROSS THREE GB10 GPUs. THE
 CAPSTONE GATE PASSES: `forward_qwen4_ep_tp_on_gpu` — the composed
