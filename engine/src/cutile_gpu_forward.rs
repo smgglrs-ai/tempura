@@ -5069,7 +5069,7 @@ impl CutileGpuModel {
                         let on = format!("{p}.self_attn.o_proj.weight");
                         let o_k = qw
                             .get_typed(&on)
-                            .map(|(dt, bytes)| (bytes / dt.type_size()) * dt.block_size())
+                            .map(|(dt, bytes)| (bytes.len() / dt.type_size()) * dt.block_size())
                             .or_else(|| qw.get_f32(&on).map(|w| w.len()))
                             .map(|elems| elems / h)
                             .unwrap_or(q_dim);
