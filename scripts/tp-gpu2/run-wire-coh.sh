@@ -45,7 +45,7 @@ echo "== coord"
 "$BIN" coord --world 2 --port "$PORT" > "$WORK/coord.log" 2>&1 &
 COORD_PID=$!
 sleep 1
-cleanup() { kill "$COORD_PID" 2>/dev/null || true; ssh "$R1" "pkill -x tp-uv-coh" 2>/dev/null || true; }
+cleanup() { kill "$COORD_PID" 2>/dev/null || true; pkill -x tp-uv-coh 2>/dev/null || true; ssh "$R1" "pkill -x tp-uv-coh" 2>/dev/null || true; }
 trap cleanup EXIT
 
 run_rank() { # rank host dev coord log
