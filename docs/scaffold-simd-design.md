@@ -56,10 +56,25 @@ The protocol from here on:
   ambient ~3.5 are different measurements of the same code; foreign load
   steals cores from the 16-thread memory-bound pool directly (measured
   2026-12-21f: 23% under the standing class at ambient 2.1).
-- The standing honest composite record is **~70 tok/s pp512 at moderate
-  ambient** (the 68.18-70.78 band) vs llama's ~74 at its recorded ambient
-  3.3-4.0; the 88-class stands as the empty-box artifact that overstates
-  the gap.
+- **Record the tenant mix too (the 2026-12-22b refinement):** the R4
+  re-measure found the ambient loadavg scalar is NOT a sufficient
+  statistic — the composite reproduced the 87-88 class at 1-min ambient
+  1.3-2.5 with a single steady single-threaded CBMC tenant (87.48/89.58
+  median/best; the pre-tip control 85.80/88.53 — the code didn't move
+  the number), while the R1.5/R3 68-class records sat at 1-min ambient
+  ~2.1 under/after multi-core compile-storm tenants (kani bills, pd_eval
+  bursts). A bandwidth-competing tenant class moves the composite ~20%
+  at the SAME loadavg; record WHAT is running (the R4 driver does).
+- The standing composite records, honestly read: **87.48 median at
+  ambient ~1.3-2.5, single-solver tenant** (the R4 definitive record)
+  and **68-71 at ambient ~2.0-3.8 under compile-storm tenants** (the
+  R1.5/R3 records) — vs llama's 74.08 at its recorded ambient 3.3-4.0
+  (tenant mix unrecorded). NEITHER cross-record comparison is clean;
+  the 88-class is the no-bandwidth-tenant class, not purely an
+  empty-box artifact, and the 68-class is tenant-depressed, not the
+  moderate-ambient truth. A llama re-measure under the recorded-tenant
+  discipline (or acceptance of cross-tenant risk) is the only way to a
+  clean ratio; the wave records both classes with their tenants.
 
 ## The rounds (measured-prize x admission-easiness)
 
@@ -127,6 +142,13 @@ The protocol from here on:
   kernel-verify windowed re-arm comparator row, the born-split window-mask
   Kani shard, the gemma pp512 before/after A/B at recorded ambient, and
   the pd-quality gemma four-arm gate with re-recorded anchors.
+  MEASURED (fishtank, record-ambient protocol, interleaved pre/post x2):
+  pre 64.90/65.43 median (reproduces the standing 65.65 class) vs post
+  135.73/136.82 median = **2.09x** (7.88 s -> 3.74 s/forward; the
+  projection was ~2.5x — the honest shortfall recorded). pd-quality
+  gemma: VERDICT PASS, all four arms BIT-EXACT vs mono, 0 NaN; the
+  anchor moves to nll 14536.398604 / bits 40cc64330577bdf9 (-10.76 nll
+  — the window-binding fix, the r28/r29/r30 greps re-recorded).
 - **R4 (original numbering) — DECODE COMPOSITE: measure before building**
   (llama's own tg128 on this box is 8.45 tok/s — the ceiling may be low).
   One protocol run (tg128, 3 reps, recorded ambient), then decide.

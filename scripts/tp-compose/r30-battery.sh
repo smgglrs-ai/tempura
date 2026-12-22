@@ -9,8 +9,13 @@
 #   3. tp-ring default + nixl + uverbs unit batteries
 #   4. engine nixl + server nixl test batteries
 #   5. pd-quality BOTH anchors — the x86 anchors are the ARMED rope class
-#      (re-recorded 2026-12-22: gemma nll 14547.155997 bits 40cc6993f7b8e392;
-#      qwen3 CHUNKS=16 nll 13160.893604 bits 40c9b47261a060f3): CPU f32
+#      (re-recorded 2026-12-22b, SCAFFOLD SIMD R4: gemma nll 14536.398604
+#      bits 40cc64330577bdf9 — the gemma windowed re-arm APPLIES the SWA
+#      window on the quantized prefill (the standing arm dropped it, the
+#      recorded gap), a -10.76 nll class change at kv>window, gate
+#      PASS on all four arms; qwen3 CHUNKS=16 nll 13160.893604 bits
+#      40c9b47261a060f3 — UNCHANGED, no SWA layers, bit-exact at the R4
+#      tip): CPU f32
 #      math is deterministic cross-arch for these paths — a bit delta on
 #      aarch64 is a REAL FINDING, not noise. (The GB10-side qwen3 step
 #      gates on internal four-arm consistency; the aarch64 ABSOLUTE pin
@@ -75,7 +80,7 @@ $PIN cargo test -q -p tempura-server --features nixl; check $? "server nixl"
 # the R2 rope class shift + the armed-tip re-record 2026-12-22 made the
 # recorded aarch64 bits 40c9b1079d96493f stale; the ABSOLUTE pin returns
 # after the GB10 re-record, ROUTED to the GB10 owner); the gemma arm is
-# SKIPPED here and its x86 anchor (nll 14547.155997 bits 40cc6993f7b8e392,
+# SKIPPED here and its x86 anchor (nll 14536.398604 bits 40cc64330577bdf9,
 # the armed rope class, re-recorded 2026-12-22) runs on FISHTANK
 # (scripts/tp-compose/r30-anchor-x86.sh) as the compile-check host.
 step "5a: pd-quality gemma anchor — BLOCKED on aarch64 (the recorded pre-main mono panic)"

@@ -1,3 +1,154 @@
+**STATUS 2026-12-22b (branch `scaffold-r1` — TWO DELIVERABLES: (A) the
+MEASUREMENT-PROTOCOL AMENDMENT executed (the owner's correction, with a
+refinement the definitive re-measure itself surfaced) and (B) SCAFFOLD
+SIMD R4, THE GEMMA WINDOWED RE-ARM — the R3 audit's next-ladder
+recommendation, landed: gemma-3-1b pp512 65 → 137 tok/s = **2.09x**, the
+21 naive windowed layers now run the parallel twin's window path behind
+the standing bisect. On the way the round CLOSED the quantized-SWA
+window gap (a recorded gap that turned out to be a real correctness
+fix: the gemma pd_eval nll moves -10.76 with the window applied). All
+gates green; the qwen3 regression anchor held BIT-EXACT. Commits 36bae6d
+(code) + b1f9812 (docs) + this entry.)**
+
+- **(A) THE MEASUREMENT-PROTOCOL AMENDMENT (the owner's direction,
+  2026-12-22):** the "true-quiet" bar (sustained load <1.0) was WRONG
+  for fishtank (16 cores/32 threads — load 1.0 is ~3% utilization) and
+  produced an artificially favorable headline: our 88.22/88.45 pp512
+  was measured at ambient 0.16 (empty box) while llama's standing
+  74.08/370.07 were recorded at ambient 3.3-4.0. AMENDED: measure at a
+  recorded ambient (any load, just record it), compare at matched
+  ambient, NO absolute load bar; solver legs gate on MEMORY only. The
+  correction addendum is appended to the 2026-12-22 R3 entry below
+  (history stays as written); the design doc carries the protocol
+  section; verify-delta.sh's solve-recipe comment moved to the
+  memory-only bar; the R1.5 PENDING true-quiet driver leg is CANCELED
+  and the /data/iqbench/scaffold-r15-composite.sh strict gate is marked
+  SUPERSEDED in place.
+- **(A2) THE DEFINITIVE COMPOSITE RE-MEASURE + THE TENANT FINDING (the
+  amendment's refinement — SURFACED, the one result this round did not
+  expect):** ONE pp512 composite on the 8B IQ4_XS per the amended
+  protocol: **87.48 median / 89.58 best at 1-min ambient 1.32-2.28
+  (5-min ~2.3), tenant = ONE steady single-threaded dashi CBMC solver**
+  (scaffold-r4-composite-091135.log) — the 88-CLASS at moderate ambient.
+  The pre-tip control (b4fdd0d, same protocol, same window):
+  **85.80/88.53 at ambient 1.05-1.79** — the R4 code did NOT move the
+  8B (no SWA layers; within the ±3% spread), i.e. BOTH tips reproduce
+  the 87-88 class today. That CONTRADICTS the R1.5/R3 68-class records
+  (68.18-70.78 at 1-min ambient ~1.6-2.1) — and the discriminator is
+  NOT the loadavg: those records were measured under/after MULTI-CORE
+  COMPILE-STORM tenants (the kani bills' rustc fleets, the merge
+  battery's pd_eval bursts) while today's tenant is a single
+  bandwidth-quiet solver core. THE AMBIENT SCALAR IS NOT A SUFFICIENT
+  STATISTIC — a bandwidth-competing tenant class moves the composite
+  ~20% at the SAME loadavg. Protocol refined (the R4 driver now records
+  the tenant mix with every measurement): record ambient AND what is
+  running. HONEST READING: the 88-class is the no-bandwidth-tenant
+  class (not purely an empty-box artifact), the 68-class is
+  tenant-depressed (not the moderate-ambient truth), and NEITHER
+  cross-record comparison against llama's 74.08@3.3-4.0 (tenant mix
+  unrecorded) is clean — a llama re-measure under the recorded-tenant
+  discipline is the only path to a clean ratio; ROUTED to the owner
+  with both classes recorded. The amendment's core point STANDS: no
+  more empty-box numbers, no more absolute bars.
+- **(B) THE GEMMA WINDOWED RE-ARM (the R3 (5) recommendation,
+  executed):** `CpuAttentionPrefillTwin::forward_windowed`'s seq>1 body
+  now routes through the STOCK `par_attention_prefill(.., Some(w))` —
+  the same armed ②③ levers + the same window slicing the forced body
+  already carried (pinned bit-exact vs naive at the standing window
+  shapes since R1-②③) — behind the SAME TEMPURA_NO_PAR_PREFILL
+  OnceLock, with its OWN `PAR_PREFILL_WINDOWED_DISPATCH_CALLS` counter
+  (the wiring children prove the re-arm independently of the plain
+  arm; seq==1 windowed decode keeps the delegation verbatim). The
+  engine's SWA prefill arms route through the selector: the f32
+  route's contiguous windowed branch AND a NEW quantized-route branch
+  for seq>1 SWA layers — contiguous OR paged-gathered buffers (the
+  paged case must apply windows too or the PD arms would diverge from
+  mono at kv>window). The gemma-4 route's explicit CpuAttention stays
+  (R1.5's recorded follow-up, its own gated round); tp.rs bypasses the
+  selector and the twin body is untouched (the TP gates are
+  structurally unaffected — recorded, not re-run).
+- **(B2) THE FINDING THE RE-ARM SURFACED — THE QUANTIZED-SWA WINDOW GAP
+  CLOSED (a recorded gap that was a real bug):** the quantized route's
+  SWA PREFILL arm ran `CpuAttention.forward` — WINDOW DROPPED — so at
+  kv_len > 512 gemma's 21 local layers attended over the FULL cache on
+  the serving/pd_eval path (the f32 route and llama.cpp apply the
+  window; the "quantized-decode SWA" gap was recorded 2026-11-28 but
+  its prefill reach was not). The re-arm passes the TRUE window —
+  a class change on BOTH arms at kv>window (the bisected arm too: it
+  now delegates to CpuAttention.forward_windowed), NOT just the armed
+  reassociation. At pp512 (window 512 ≥ kv 512) it never binds — the
+  A/B is pure parallelization. The eval.rs ppl protocol (fresh KV per
+  chunk, kv ≤ 512) never binds either — the standing 1.0038 llama-ratio
+  validation is unaffected. m=1 decode keeps the standing arms (the
+  m=1 SWA window gap stays the RECORDED gap, now the wave's only one).
+- **(B3) THE MEASUREMENT (fishtank, record-ambient protocol,
+  interleaved pre/post ×2, 3 reps each):**
+
+  | arm | pp512 median | best | ambient (1-min) |
+  |---|---|---|---|
+  | pre (b4fdd0d) ×2 | 64.90 / 65.43 | 64.98 / 65.49 | 1.90 / 1.44 |
+  | post (36bae6d) ×2 | 135.73 / 136.82 | 136.23 / 137.95 | 1.76 / 2.48 |
+
+  **2.09x (7.88 → 3.74 s/forward)** — against the R3 projection ~2.5x:
+  the naive windowed attention's 43% left the chunk and the parallel
+  twin's attention is not free (the honest shortfall recorded; the
+  gemma pp512 class is now 135-137 tok/s). The pre-arm reproduces the
+  standing 65.65 (R2) exactly. Greedy completions identical pre/post
+  (' was'). The gemma DECODE side is UNTOUCHED (seq==1 delegates
+  verbatim; the R3 tg128 8.4 tok/s windowed-decode-bound note stands as
+  the recorded decode gap).
+- **(B4) THE ADMISSION APPARATUS (all green):** the engine
+  `swa_windowed_bisect_wiring` child pair (gemma-3-shaped tiny config,
+  4 layers/pattern 3/window 2 BINDS at the 128-token prompt/hd 64):
+  armed = windowed counter 3+3 (per route), plain 1+1, lever counters
+  == every twin call; bisected = all-zero; armed-vs-bisected BANDED
+  5.5e-7 rel-to-max with the SIMD-host must-differ (hd 64 keeps the
+  lanes live — the non-vacuity the plain-arm children lack at hd 16).
+  kernel-verify 55/55: the delegation pin keeps the STILL-delegated
+  rows (windowed decode seq==1, batch>1) bit-exact env-independently;
+  the windowed seq>1 row moved to the env-aware
+  `attention_windowed_twin_rearm_banded` comparator (bisected →
+  bit-exact collapse; armed on SIMD hosts → banded + must-differ;
+  includes the never-binds window≥kv row = the pp512 shape class).
+  Born-split Kani shard `attention_window_mask_in_bounds` (pure
+  integer, the window_start slicing both bodies share) + manifest row.
+- **(B5) THE GATES:** LOCAL: kernels --lib 665/0, engine --lib 369/0
+  (367 + the 2 new), kernel-verify 55/55 (54 + 1), crossval STRICT
+  69/69, workspace --exclude bench-gpu 27 suites green. FISHTANK:
+  **THE KANI BILL 22/22 SUCCESS** (the verify-delta queue at the R4
+  tip; the new shard solves in 0.03 s; DRIVER NOTE: the two rope.rs
+  `unified_*` harnesses must run with --package tempura-KERNELS — the
+  R4 driver mis-assigned them to the engine package, caught by the
+  "no harnesses matched" error and re-run correct; verdicts in
+  /data/iqbench/scaffold-r4-kani-done.txt). **pd-quality gemma:
+  VERDICT PASS** — all four arms + mono BIT-EXACT, 0 NaN, count 4080;
+  the ARMED-CLASS ANCHOR MOVES to **nll 14536.398604 / bits
+  40cc64330577bdf9** (-10.76 vs the 2026-12-22 armed record — the
+  window-binding fix, r28/r29/r30-anchor greps re-recorded per the
+  7ee2b13 precedent). **pd-quality qwen3: VERDICT PASS — the anchor
+  HELD BIT-EXACT (nll 13160.893604 / bits 40c9b47261a060f3)** — the
+  regression proof the re-arm did not leak outside the SWA branch
+  (qwen3 has no windowed layers).
+- **(B6) OPEN ITEMS ROUTED:** the m=1 windowed-DECODE gap (gemma decode
+  still drops the SWA window on the quantized route — the recorded
+  gap, now the wave's only one; the R3 tg128 finding says it is also a
+  decode-perf item); the gemma ppl-vs-llama ratio at the NEW windowed
+  class (pd_eval is internal-consistency; a llama.cpp gemma ppl
+  comparison at the windowed semantics would quantify the fix's
+  quality effect — the eval.rs fresh-KV protocol never binds so its
+  1.0038 record is silent on this); the llama composite re-measure
+  under the recorded-tenant discipline (A2).
+- **CLOSE-OUT:** R4 is CLOSED. The gemma windowed re-arm delivered the
+  projected class (2.09x, 65 → 137 tok/s pp512), the quantized-SWA
+  gap closed as a side effect with the anchor honestly re-recorded,
+  and the measurement protocol now records ambient + tenant mix (the
+  R4 re-measure's own finding). The wave's remaining ladder: the
+  decode composite question (the original R4 numbering, measure
+  before building) + the tiled-GEMM lane (89% of the 8B chunk).
+  PUSHED: origin/scaffold-r1 36bae6d + b1f9812 + this entry + the
+  anchor-grep updates.
+
+
 **STATUS 2026-12-22 (branch `scaffold-r1` — SCAFFOLD SIMD R3 CLOSED: THE
 ELEMENTWISE POLISH ROUND, DISPATCH-AUDIT-FIRST — the R2 lesson made
 mandatory and executed verbatim: the audit BEFORE any SIMD, the probe
