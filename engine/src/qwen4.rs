@@ -1117,6 +1117,55 @@ pub fn forward_qwen4_ep(
     forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep), None)
 }
 
+/// ROUND 33 (GPU phase round 2) — the composed GPU forward, stage-1
+/// class: [`forward_qwen4_ep_tp`]'s exact structure with every
+/// projection GEMM on the device through the `qwen4_gpu_qmm` bridge
+/// (`Q4Exec{gpu}`) — the per-rank weight shards live in device memory
+/// (`CutileGpuModel::from_quantized` on the shard), the collectives
+/// exchange host slices over the wire unchanged, the layer loop /
+/// windowed attention / routing stay the CPU reference.
+///
+/// BIT-EXACTNESS vs the mono-GPU arm holds by the CPU composed engine's
+/// copy/slice construction, PROVIDED both arms run the same GEMM class:
+/// the mono reference must bisect off the m>1 device MoE/QSA arms
+/// (TEMPURA_NO_Q4_MOE_PF_FULL_PREFILL=1 + TEMPURA_NO_Q4_QSA_PREFILL=1)
+/// so its MoE runs the same per-expert bridge GEMMs and its attention
+/// the CPU reference, and the composed arm must NOT route m=1 into the
+/// device-resident decode stack (it never does — the res stack is
+/// mono-only; the mono reference bisects TEMPURA_NO_Q4_RES=1 to match).
+/// The GEMM classes the two arms then share: m=1 GEMV (bit-identical
+/// per row, n-independent) and the m>1 mmq (the (J,S) table is n-only
+/// and every composed site lands in its mono twin's bucket).
+#[cfg(feature = "cutile")]
+#[allow(clippy::too_many_arguments)]
+pub fn forward_qwen4_ep_tp_on_gpu(
+    gpu: &crate::cutile_gpu_forward::CutileGpuModel,
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    q4: &Qwen4Extras,
+    session: &mut InferenceSession,
+    token_ids: &[u32],
+    ep: &mut dyn crate::ep::EpExchange,
+    dims: &TpDims,
+) -> Vec<f32> {
+    debug_assert!(
+        cfg.num_attention_heads == dims.heads_loc && cfg.num_kv_heads == dims.kv_heads_loc,
+        "forward_qwen4_ep_tp_on_gpu: build the session with the LOCAL config"
+    );
+    forward_qwen4_exec(
+        &Q4Exec {
+            gpu: Some(gpu),
+        },
+        qw,
+        cfg,
+        q4,
+        session,
+        token_ids,
+        Some(ep),
+        Some(dims),
+    )
+}
+
 /// ROUND 30 — the COMPOSED TP+EP CPU forward: attention sublayers
 /// TP-windowed (q|gate/k/v column-sharded, per-rank KV window, the
 /// attn_out COPY GATHER, replicated o_proj — see [`qsa_sublayer_tp`]),
@@ -2495,8 +2544,12 @@ fn moe_ffn_ep(
     e_inter: usize,
     ep: &mut (dyn crate::ep::EpExchange + '_),
 ) {
-    #[cfg(feature = "cutile")]
-    debug_assert!(exec.gpu.is_none(), "EP is the CPU forward in v1");
+    // ROUND 33: the GPU exec is legal here — the per-expert gate/up/down
+    // GEMMs bridge through `qwen4_gpu_qmm` (the m=1 GEMV /
+    // m>1 per-expert-bridge class the mono reference bisects to; see
+    // forward_qwen4_ep_tp_on_gpu's doc). Foreign-expert tensors are
+    // absent from the shard either way — the block loop never queries
+    // them.
     let h = cfg.hidden_size;
     let prefix = format!("model.layers.{layer}");
     let n_experts = cfg.n_experts;
