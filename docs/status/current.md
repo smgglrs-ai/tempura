@@ -137,6 +137,35 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-22e (GPU PHASE ROUND 2 — THE MERGE ENTRY: `3d5e372`
+landed on main, --no-ff over the 31-commit `tp-gpu2`+`tp-gpu3` chain
+(branch `tp-gpu-merge2`, worktree `tempura-tp-gpu-merge2`; the prior
+attempt's `tp-gpu2-merge` correctly stopped at the red COH gate and its
+worktree is untouched). origin/main was UNMOVED at merge time (7fee7bb;
+the merge-base of main and the chain IS main's tip — no sync delta, no
+conflicts; all three GB10s were already at the chain tip 00fe869 from
+the reconciliation, no re-sync needed). MERGE-SIDE BATTERY, all green:
+x86 fishtank — workspace build + tests 1298/0, engine nixl 369/0,
+tp-ring nixl,uverbs 10/0, R30-ANCHOR-X86 PASS (gemma nll
+14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 nll 13156.103714 bits
+40c9b20d467fc76c BOTH BIT-EXACT), Kani diff bill 2/2 (the seeded
+qwen4.rs rows ple_row_indices_in_bounds + ple_ctx_cut_propagates,
+VERIFICATION:- SUCCESSFUL each under the ulimit -v cap — NOTE the
+harnesses live in tempura-ENGINE, `cargo kani -p tempura-kernels
+--harness ple_*` matches nothing). aarch64 9b99 — workspace build +
+engine uverbs,cutile ep_gate build green, tp-ring nixl,uverbs 26/0.
+THE MERGE GATES THEMSELVES: UV-COH-loopback N=2 PASS on 9b99 (live
+composite dev ptrs per rank, COH-R/COH-F bit-exact, X925-pinned) and
+the TOK=4 capstone PASS across the three GB10s — mono-GPU fp
+9171b1bad59a462c == all three composed ranks == the recorded value,
+greedy chain parity, COMPOSITE_ENGAGED x3 with the full dev VA sets
+(ring + both a2a pairs), all three nodes drained clean after (no
+compute processes). TOK=16 (fp 7ef1ba9b71305857, the recorded chain)
+stands verified at the identical tree by the 2026-12-22d
+reconciliation battery; TOK=64 stays BLOCKED by the pre-existing
+m>16 bridge pathology (kernels-side follow-up, unchanged). No
+DeepSeek anywhere; models never touched /tmp.)**
+
 **STATUS 2026-12-22d (GPU PHASE ROUND 2 — ROUND 33 BLOCKER RESOLVED, branch
 `tp-gpu3` (a fix branch off `tp-gpu2` at e30d987): THE CONTEXT
 RECONCILIATION — the contradiction was an ABI SPLIT, not a driver wall.
