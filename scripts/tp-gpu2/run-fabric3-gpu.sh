@@ -86,6 +86,17 @@ if [ -z "${SKIP_BUILD:-}" ]; then
 fi
 
 echo "== mono-GPU arm (9b99, the reference — the SASS class stays inside)"
+# ENV AUDIT: both arms run under the SAME explicitly-constructed
+# CLASS_ENV (the class-pinning bisects are the GATE'S DESIGN, not debug
+# residue — see forward_qwen4_ep_tp_on_gpu's doc; a mono with the fast
+# arms ON would be a DIFFERENT numerics class than the composed arm and
+# the fingerprint comparison would be vacuous). The active TEMPURA_* env
+# is echoed into every arm's log so contamination is auditable
+# post-hoc (the 2026-12-22c TOK=64 incident: a wedged mono burned 5.5 h
+# on the m>16 per-call host-dequant bridge fallback — the pins were
+# deliberate, the m=64 bridge pathology was the wedge; TOK=64 is the
+# recorded blocked leg).
+echo "ENV: $(env | grep -E "^TEMPURA_" | sort | tr "\n" " ")" > "$WORK/env-mono.txt"
 if [ -z "${MONO_FP:-}" ]; then
     env $CLASS_ENV $PIN "$BIN" mono --gpu --model "$SPLIT" --tokens "$TOK" --decode "$DEC" \
         --bench "$BENCH" > "$WORK/mono.log" 2>&1
@@ -98,6 +109,7 @@ fi
 echo "mono-GPU fp: $MONO_FP  chain: ${MONO_CHAIN:-<recorded>}"
 
 echo "== composed GPU EP+TP=$N across the fabric"
+echo "ENV: $(env | grep -E "^TEMPURA_" | sort | tr "\n" " ")" > "$WORK/env-ranks.txt"
 "$BIN" coord --world "$N" --port "$PORT" > "$WORK/coord.log" 2>&1 &
 COORD_PID=$!
 sleep 1

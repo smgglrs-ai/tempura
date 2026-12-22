@@ -210,7 +210,22 @@ CPU sum) — loopback AND cross-node PASS.)**
   - TOK=16: fp `7ef1ba9b71305857` == mono on all three ranks, the
     greedy chain EXACTLY the mono arm's (tok=112723 10992 198 21742
     21742 2005 98771 828).
-  - TOK=64: [PENDING]
+  - TOK=64: **BLOCKED — the m>16 bridge pathology, honestly recorded.**
+    The class-pinned mono reference at m=64 burned 5.5 h on ONE core
+    (killed; forensics: the four CLASS_ENV pins were the gate's own
+    deliberate same-class design — the TOK=16 mono ran the identical
+    env and finished in seconds — the wedge is `gemm_any_d2d_slot`'s
+    per-call HOST-DEQUANT f32 fallback for m>16 per-expert GEMMs: the
+    TEMPURA_Q4_GEMM_STATS probe shows <10k bridge calls in 7 min vs
+    the 18k+ an m=64 prefill needs, ~40 ms+/call). The COMPOSED arm
+    pays the same class (3x fewer experts per rank — still hours),
+    so both legs are blocked, not just the reference. The fix — the
+    m>16 batch GEMM (mma128/mmq class) serving the per-expert bridge
+    calls — is a kernels-side follow-up. The gate now echoes each
+    arm's active TEMPURA_* env into its log (auditable contamination).
+    INCIDENT NOTE per convention: a wedged reference process held the
+    GPU for 5.5 h before the user spotted the single-core burn; the
+    env-audit echo + the pathological-shape record are the failsafes.
 - **(4) MEASURED (9b99/a772/d33b, class-pinned arms — the pins are
   for bit-exactness, NOT throughput; the unpinned GPU ceiling is the
   next round's lever):** composed prefill TOK=16 median 2.698
@@ -227,10 +242,9 @@ CPU sum) — loopback AND cross-node PASS.)**
   per projection) pays ~74 µs/crossing and the NO_Q4_RES pin bars
   the m=1 CUDA-graph res stack; the composed res-stack decode is the
   recorded follow-up (the sharded `forward_qwen4_res`).
-- **(5) HONEST SCOPE.** (a) The TOK=64 mono reference arm under the
-  class pins is PATHOLOGICALLY SLOW (per-expert bridge at m=64 — over
-  an hour vs 5.4 s at m=16; running at close, the gate leg pending
-  its fingerprint). (b) v1 is stage-1-class: the m=1 device-resident
+- **(5) HONEST SCOPE.** (a) The TOK=64 gate leg is BLOCKED by the
+  m>16 per-call host-dequant bridge fallback (see the gate section —
+  both arms pay it; the kernels-side fix is the follow-up). (b) v1 is stage-1-class: the m=1 device-resident
   decode stack (forward_qwen4_res/graph) is NOT composed — the
   composed arm routes m=1 through the bridge; sharding it is the
   next round. (c) The a2a send path still COPIES frames into the
