@@ -178,13 +178,16 @@ impl<const ROWS: usize, const SLABS: usize, const NB: usize>
 /// (`PreQuantizedQ8` bytes -- the `quantize_activations` output that every
 /// mul_mat call site already produces). Upstream tiled_tile_src1.
 ///
-/// `q[r][s][e]`: i8 q8_K codes; `bsums[r][s][g]`: the per-16 code sums
-/// widened to i32 (q8_K stores i16; the microtile loads them directly);
+/// `q[r][s][e]`: i8 q8_K codes; `bsums[s][g][r]`: the per-16 code sums
+/// widened to i32 (q8_K stores i16), GROUP-MAJOR (upstream
+/// `bsums[(k/16)*TILED_TILE_ROWS + row]`, tiled-kernel.h -- the IQ-2b
+/// round-2 fix: the VNNI band loads one group's 16 rows as a single
+/// 512-bit load; the recorded IQ-1 row-major deviation is removed);
 /// `d[s][r]`: the q8_K f32 row scale.
 #[repr(align(64))]
 pub struct TileSrc1<const ROWS: usize, const SLABS: usize> {
     pub q: [[[i8; TILE_K]; SLABS]; ROWS],
-    pub bsums: [[[i32; NB_MAX]; SLABS]; ROWS],
+    pub bsums: [[[i32; ROWS]; NB_MAX]; SLABS],
     pub d: [[f32; ROWS]; SLABS],
 }
 
@@ -192,7 +195,7 @@ impl<const ROWS: usize, const SLABS: usize> TileSrc1<ROWS, SLABS> {
     pub fn zeroed() -> Self {
         Self {
             q: [[[0i8; TILE_K]; SLABS]; ROWS],
-            bsums: [[[0i32; NB_MAX]; SLABS]; ROWS],
+            bsums: [[[0i32; ROWS]; NB_MAX]; SLABS],
             d: [[0.0f32; ROWS]; SLABS],
         }
     }
@@ -274,7 +277,7 @@ mod tests {
         assert_eq!(t.q[7][1][255], 0);
         assert_eq!(t.scales[7][1][15], 0);
         let t1: TileSrc1<8, 2> = TileSrc1::zeroed();
-        assert_eq!(t1.bsums[0][0][15], 0);
+        assert_eq!(t1.bsums[0][15][7], 0);
         assert_eq!(t1.q[7][1][255], 0);
     }
 

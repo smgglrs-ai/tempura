@@ -435,7 +435,7 @@ pub fn unpack_src1_q8_k<const ROWS: usize, const SLABS: usize>(
             let blk = &row[kblk + slab];
             tile.q[r][slab] = blk.qs;
             for s in 0..NB_MAX {
-                tile.bsums[r][slab][s] = blk.bsums[s] as i32;
+                tile.bsums[slab][s][r] = blk.bsums[s] as i32;
             }
             tile.d[slab][r] = blk.d;
         }
@@ -445,7 +445,9 @@ pub fn unpack_src1_q8_k<const ROWS: usize, const SLABS: usize>(
     for r in n_rows..ROWS {
         for slab in 0..SLABS {
             tile.q[r][slab] = [0i8; TILE_K];
-            tile.bsums[r][slab] = [0i32; NB_MAX];
+            for s in 0..NB_MAX {
+                tile.bsums[slab][s][r] = 0;
+            }
             tile.d[slab][r] = 0.0;
         }
     }
@@ -474,7 +476,7 @@ pub fn unpack_src1_q8_k_contig<const ROWS: usize, const SLABS: usize>(
             let blk = &rows[r * row_stride + kblk + slab];
             tile.q[r][slab] = blk.qs;
             for s in 0..NB_MAX {
-                tile.bsums[r][slab][s] = blk.bsums[s] as i32;
+                tile.bsums[slab][s][r] = blk.bsums[s] as i32;
             }
             tile.d[slab][r] = blk.d;
         }
@@ -482,7 +484,9 @@ pub fn unpack_src1_q8_k_contig<const ROWS: usize, const SLABS: usize>(
     for r in n_rows..ROWS {
         for slab in 0..SLABS {
             tile.q[r][slab] = [0i8; TILE_K];
-            tile.bsums[r][slab] = [0i32; NB_MAX];
+            for s in 0..NB_MAX {
+                tile.bsums[slab][s][r] = 0;
+            }
             tile.d[slab][r] = 0.0;
         }
     }
@@ -665,13 +669,13 @@ mod tests {
         let mut t_ct: TileSrc1<4, 1> = TileSrc1::zeroed();
         // pre-dirty the pad region: the pad contract must hold here too
         t_ct.q[2][0][0] = 77;
-        t_ct.bsums[3][0][15] = 999;
+        t_ct.bsums[0][15][3] = 999;
         unpack_src1_q8_k_contig(&flat, 2, 0, 2, &mut t_ct);
 
         for r in 0..4 {
             assert_eq!(t_ct.d[0][r], t_ind.d[0][r]);
             for g in 0..NB_MAX {
-                assert_eq!(t_ct.bsums[r][0][g], t_ind.bsums[r][0][g]);
+                assert_eq!(t_ct.bsums[0][g][r], t_ind.bsums[0][g][r]);
             }
             for e in 0..TILE_K {
                 assert_eq!(t_ct.q[r][0][e], t_ind.q[r][0][e]);
@@ -698,18 +702,18 @@ mod tests {
         let mut t1: TileSrc1<4, 1> = TileSrc1::zeroed();
         // pre-dirty the pad region: the zero-pad contract must hold
         t1.q[2][0][0] = 77;
-        t1.bsums[3][0][15] = 999;
+        t1.bsums[0][15][3] = 999;
         unpack_src1_q8_k(&rows, 0, 2, &mut t1);
         assert_eq!(t1.q[0][0][7], (((7 + 0 * 37) % 251) - 125) as i32 as i8); // = -118
         assert_eq!(t1.q[1][0][255], (((255 * 3) % 199) - 99) as i32 as i8); // = 70
-        assert_eq!(t1.bsums[0][0][3], 3 * 7 + 0 - 40);
+        assert_eq!(t1.bsums[0][3][0], 3 * 7 + 0 - 40);
         assert_eq!(t1.d[0][0], 0.5);
         assert_eq!(t1.d[0][1], 1.5);
         // pad rows zeroed
         for r in 2..4 {
             assert_eq!(t1.d[0][r], 0.0);
             for g in 0..NB_MAX {
-                assert_eq!(t1.bsums[r][0][g], 0);
+                assert_eq!(t1.bsums[0][g][r], 0);
             }
             for e in 0..TILE_K {
                 assert_eq!(t1.q[r][0][e], 0);
@@ -1442,7 +1446,7 @@ mod kani_proofs {
         let mut t1: TileSrc1<4, 1> = TileSrc1::zeroed();
         // pre-dirty pad rows: the zero-pad contract must hold for any prior
         t1.q[3][0][0] = 42i8;
-        t1.bsums[2][0][0] = 7;
+        t1.bsums[0][0][2] = 7;
         t1.d[0][3] = 1.0;
         unpack_src1_q8_k(&rows, 0, 1, &mut t1);
         let e: usize = kani::any();
@@ -1450,12 +1454,12 @@ mod kani_proofs {
         let g: usize = kani::any();
         kani::assume(g < NB_MAX);
         assert_eq!(t1.q[0][0][e], row0.qs[e]);
-        assert_eq!(t1.bsums[0][0][g], row0.bsums[g] as i32);
+        assert_eq!(t1.bsums[0][g][0], row0.bsums[g] as i32);
         assert_eq!(t1.d[0][0].to_bits(), row0.d.to_bits());
         let r: usize = kani::any();
         kani::assume(r >= 1 && r < 4);
         assert_eq!(t1.q[r][0][0], 0i8);
-        assert_eq!(t1.bsums[r][0][0], 0);
+        assert_eq!(t1.bsums[0][0][r], 0);
         assert_eq!(t1.d[0][r], 0.0f32);
     }
 
