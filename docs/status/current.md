@@ -1,3 +1,131 @@
+**STATUS 2026-12-22c (branch `scaffold-r1` — SCAFFOLD SIMD R4b: THE m=1
+WINDOWED-DECODE CLOSE — the wave's last recorded gap, closed by an audit
+that overturned its framing: the parallel windowed-decode kernel ALREADY
+EXISTED (since 2026-06); the real gap was the ENGINE's quantized route
+DROPPING the window at m=1 — a correctness bug whose A/B surfaced a
+qualitative corruption at long context (degenerate output), fixed + gated
+this round; the decode-share perf question answered by direct A/B:
+~1.5-2% at the BINDING shape, decisively below the 10% bar. Commit
+dac4c59 (code, pushed) + this entry.)**
+
+- **(1) THE AUDIT VERDICT (assess-first, executed):** the gap as recorded
+  ("gemma's 21 local layers at m=1 run the naive windowed body — no
+  parallel/SIMD twin") is FALSE at the kernel level:
+  `CpuAttention::forward_windowed` at seq==1 routes through
+  `par_attention_decode` with `kv_start = kv_len - window` — the parallel
+  (inference-pool per-head) + AVX2-dot decode kernel — since 2026-06
+  (b162841/60e79e7), and the R3 status note's "windowed-naive-bound"
+  claim about gemma's 8.4 tok/s tg128 was wrong on BOTH routes (the
+  quantized m=1 arm ran the parallel FULL-cache kernel — the window was
+  dropped, not the parallelism; the f32 m=1 arm the parallel windowed
+  one; the R4 selector comment already recorded the correct seq==1
+  delegation). What the m=1 path actually lacked: the quantized route's
+  ENGINE dispatch never CALLED the windowed arm — SWA layers fell to the
+  final `CpuAttention.forward` else-branch (full attention), and the
+  paged fast path ran a `par_attention_decode_paged` with NO window
+  parameter. So gemma-3-1b Q4 serving decode attended the FULL cache on
+  21/26 layers — diverging from llama.cpp and our own f32 route at
+  kv>512, and doing MORE work, not less (the window would SKIP ~7/8 of
+  the attention dots at long context).
+- **(2) THE FIX (small, surgical, unconditional — the R4 quantized-SWA
+  precedent: a correctness fix changes BOTH classes at kv>window):**
+  (a) `forward_quantized`'s window arm drops its `seq_len > 1` gate —
+  the selector's `forward_windowed` serves every seq (seq>1 the R4 twin
+  window path unchanged; seq==1 delegates to the windowed decode
+  kernel); (b) `par_attention_decode_paged`/`decode_one_head_paged` gain
+  the `kv_start` param (the contiguous `decode_one_head` mask verbatim —
+  bit-exact twin by construction; kv_start=0 reproduces the standing
+  full-cache class exactly) and the paged_fast arm passes
+  `kv_len.saturating_sub(w)`. Class change ONLY at kv_len>window on the
+  quantized decode path; at window >= kv_len (every pd-quality/eval
+  shape, kv <= 512) the bits are the standing class.
+- **(3) THE ADMISSION APPARATUS (all green):** the POISON test
+  (`swa_decode_window_poison_quantized`: out-of-window cache rows
+  INVISIBLE bit-exactly + in-window rows visible) — PROVEN to fail on
+  the pre-tip d7ad5a2 in a scratch worktree (the standing code leaks
+  the poison catastrophically: corrupted 1e30-scale logits vs clean
+  zeros); `swa_decode_window_paged_bitexact_quantized` (paged ==
+  contiguous at BINDING windows, m=1 + the m>1 gather fallback);
+  the kv_start arms in the kernels paged bit-exact pin (kv_start in
+  {0, kv/3, kv-2, kv-1}); the born-split
+  `paged_decode_kv_start_mask_in_bounds` Kani shard + manifest row (pure
+  integer: the masked branch never dereferences, the unmasked chain
+  in-bounds). NO bisect child pair applies — the fix is not behind a
+  bisect (unconditional correctness, the R4 window-application
+  precedent); the R1.5 comparator's windowed-decode delegation row is
+  UNCHANGED and green (the selector's seq==1 body still delegates
+  verbatim — kernel-verify 55/55).
+- **(4) THE MEASUREMENT (fishtank, record-ambient protocol, interleaved
+  pre/post x2, gemma-3-1b-it Q4_K_M; driver v2 derives the decode span
+  from request pairs — the mono /v1/completions ignores stream, the
+  documented PD-gate shape — span = med(max_tokens=129) - med(1) over
+  the same prompt; tenant = ONE steady single-core our-cbmc (the
+  parallel agent's kani leg, bandwidth-quiet class), ambient loadavg
+  4.2-6.3 during the binding arms after its qwen3 pd_eval finished):**
+
+  | shape | arm | decode_span med | dec-tok/s | text sha |
+  |---|---|---|---|---|
+  | tg128@ctx3800 (window BINDS) | pre (d7ad5a2) x2 | 14.007 / 13.996 s | 9.14 / 9.15 | c988fe07... DEGENERATE |
+  | tg128@ctx3800 | post (dac4c59) x2 | 13.797 / 13.733 s | 9.28 / 9.32 | 77c73e24... COHERENT |
+  | tg128@ctx256 (never binds) | pre x2 | 10.875 / 10.837 s | 11.77 / 11.81 | a6659cfd... |
+  | tg128@ctx256 | post x2 | 10.865 / 10.924 s | 11.78 / 11.72 | a6659cfd... |
+
+  **THE PERF ANSWER: the 21 SWA layers' m=1 attention owns ~1.5-2% of
+  the decode step at the BINDING shape (9.15 -> 9.30 dec-tok/s class)
+  — decisively BELOW the 10% bar; at the non-binding shape the delta is
+  zero (the step is not attention-bound; the recorded "windowed-decode
+  -bound" attribution of the 8.4-class tg128 was wrong, and that 8.4
+  number was end-to-end with the prefill amortized in — decode-only at
+  ctx 256 is 11.8 tok/s).** t1_med (the 3800-token prefill + 1 step) is
+  28.63-28.85 s on BOTH arms — the prefill path is bit-unchanged, the
+  A/B's own cross-check. **THE CORRECTNESS FINDING THE A/B SURFACED:**
+  the PRE-fix greedy continuation at 3800-token context is DEGENERATE
+  (' loyal . \n \n \n \n 3. \n \n...' — repeated whitespace), the
+  POST-fix continuation is COHERENT (' loyal friend , and a humble
+  servant . " = = = Legacy ...') — the dropped window was actively
+  corrupting gemma's long-context generation, not merely a ulp-class
+  divergence. The non-binding arms' TEXT SHA IS BYTE-IDENTICAL across
+  all four arms (the strongest real-model regression pin: at kv <=
+  window the fix changes nothing, by construction and by measurement).
+- **(5) THE GATES:** LOCAL: kernels --lib 665/0, engine --lib 371/0
+  (369 + the 2 new), kernel-verify 55/55, crossval STRICT 69/0,
+  workspace --exclude bench-gpu 1209/0. FISHTANK: **THE KANI BILL
+  23/23 SUCCESS** (the verify-delta queue at dac4c59; the born-split
+  `paged_decode_kv_start_mask_in_bounds` shard VERIFIES in 0.12 s;
+  DRIVER NOTE — the R4 lesson repeated and caught the same way: the two
+  rope.rs `unified_*` harnesses must run with `--package tempura-KERNELS`
+  — the driver's engine-package assignment fails fast with rc=1
+  "no harnesses matched", re-run SUCCESSFUL in 33.8/37.3 s under the
+  right package; verdicts in /data/iqbench/scaffold-m1-kani-done.txt).
+  **pd-quality gemma: VERDICT PASS** — all four arms + mono BIT-EXACT
+  (delta 0e0, tolerance 0), 0 NaN, count 4080; **THE ANCHOR HELD
+  EXACTLY: nll 14536.398604 / bits 40cc64330577bdf9** (the 2026-12-22b
+  armed-class record) — the regression proof the m=1 close did not leak
+  outside the kv>window class (the eval protocol's kv <= 512 never
+  binds; the mono/loopback/paged/nixl/nixlpaged chunk ladder reproduced
+  the standing values chunk-for-chunk).
+- **(6) SURFACED + ROUTED (NOT fixed — their own gated rounds):** the
+  f32 PAGED route drops SWA windows at EVERY seq (`forward_paged` has
+  no window param — mono-contiguous-f32 vs paged-f32 diverge at
+  kv>window, the same class this round closed on the quantized route);
+  gemma-2's softcap arm drops windows at every seq on the quantized
+  route (softcap takes precedence over the window arm in the dispatch
+  chain); the gemma ppl-vs-llama ratio at the windowed class (the
+  routed R4 item) now has decode-side teeth — the A/B's degenerate-vs-
+  -coherent evidence says the fix's quality effect is LARGE at
+  kv>window, and a llama.cpp greedy-parity check at long context would
+  quantify it.
+- **(7) CLOSE-OUT:** the wave's recorded gap list is ZERO. The honest
+  verdict: this gap was a CORRECTNESS gap wearing a perf gap's clothes
+  — the audit found the "missing parallel twin" already present since
+  June, the engine's dropped window made attention do MORE work (not
+  less), the fix's measurable decode delta is ~1.5% (below every bar),
+  and its real value is the restored long-context generation quality +
+  llama.cpp parity. The scaffold SIMD wave's remaining ladder is
+  unchanged (the tiled-GEMM lane + the decode composite question).
+  PUSHED: origin/scaffold-r1 dac4c59 + the docs commit + this entry.
+
+
 **STATUS 2026-12-22b (branch `scaffold-r1` — TWO DELIVERABLES: (A) the
 MEASUREMENT-PROTOCOL AMENDMENT executed (the owner's correction, with a
 refinement the definitive re-measure itself surfaced) and (B) SCAFFOLD

@@ -1151,7 +1151,14 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       + Gemma-3 (5:1 sliding/global interleave with per-layer rope base
       + query scale, real-model ppl-validated on gemma-3-1b-it, ratio
       1.0038; f32 prefill path wired, quantized-decode SWA +
-      paged-attention window = recorded gaps) + Llama-4 config-level only (rope pairing/patterns parsed;
+      paged-attention window = ~~recorded gaps~~ CLOSED 2026-12-22
+      scaffold-r1: the quantized route applies the SWA window at every
+      seq — prefill via the R4 twin window path, m=1 decode via
+      par_attention_decode(kv_start) contiguous +
+      par_attention_decode_paged(kv_start), bit-exact at kv ≤ window
+      and llama.cpp-window-semantics at kv > window; the still-open
+      window gaps are the f32 PAGED route (forward_paged has no window
+      param) and gemma-2's softcap arm) + Llama-4 config-level only (rope pairing/patterns parsed;
       chunked attention + interleaved MoE NOT wired — do not claim
       support); 2026-11-29 (branch gemma4): **Gemma-4 TEXT stack** —
       dedicated forward_gemma4_quantized (per-layer SWA pattern array,

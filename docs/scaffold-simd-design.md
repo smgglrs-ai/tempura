@@ -152,6 +152,47 @@ The protocol from here on:
 - **R4 (original numbering) — DECODE COMPOSITE: measure before building**
   (llama's own tg128 on this box is 8.45 tok/s — the ceiling may be low).
   One protocol run (tg128, 3 reps, recorded ambient), then decide.
+  **THE m=1 CLOSE'S AUDIT ANSWER (2026-12-22c):** the recorded
+  "windowed-decode-bound" reading of gemma's tg128 8.39 was WRONG — the
+  m=1 windowed attention has been the PARALLEL decode kernel
+  (`par_attention_decode` with `kv_start`) since 2026-06, and the tg128
+  protocol's number is end-to-end (prefill amortized in). The real m=1
+  gap was the ENGINE's quantized route dropping the window (a
+  correctness bug that made attention do MORE work, not less) — closed
+  below. The decode composite question itself (what owns the 8.4-class
+  step beyond attention) remains the tiled-GEMM lane's to answer.
+- **R4b — THE m=1 WINDOWED-DECODE CLOSE (2026-12-22c, the wave's last
+  recorded gap):** the audit overturned the gap's framing. The
+  kernel-level windowed decode twin ALREADY EXISTED
+  (`CpuAttention::forward_windowed` at seq==1 → `par_attention_decode`
+  with `kv_start` — parallel per-head + AVX2 dots — since 2026-06; the
+  R3 note's "naive single-threaded m=1 branch" claim was wrong, and the
+  pre-R4 selector comment already recorded the delegation). The REAL
+  gap: `forward_quantized`'s m=1 dispatch DROPPED the window on SWA
+  layers — the contiguous arm fell to `CpuAttention.forward` (full
+  attention) and the paged fast path ran a `par_attention_decode_paged`
+  with NO window parameter — so gemma-3-1b Q4 serving decode attended
+  the FULL cache on 21/26 layers (diverging from llama.cpp and our own
+  f32 route at kv>window, and doing MORE work, not less). THE FIX:
+  the window arm's `seq_len > 1` gate is gone (the selector serves
+  every seq — seq>1 the R4 twin window path unchanged, seq==1 the
+  windowed decode kernel), and the paged twin gained `kv_start` (the
+  contiguous mask verbatim — bit-exact twin by construction,
+  kv_start=0 reproduces the standing class). Class change ONLY at
+  kv_len>window on the quantized decode path (the correctness fix);
+  at window ≥ kv_len the bits are the standing class. Admission: the
+  POISON test (out-of-window cache rows invisible bit-exactly,
+  in-window visible — proven to FAIL on the pre-tip in a scratch
+  worktree), the paged==contiguous binding-window bit-exact pin (incl.
+  the m>1 gather fallback), the kv_start arms in the kernels paged
+  pin, the born-split `paged_decode_kv_start_mask_in_bounds` Kani
+  shard. Surfaced + routed (NOT fixed, their own rounds): the f32
+  PAGED route drops SWA windows at every seq (`forward_paged` has no
+  window param), and gemma-2's softcap arm drops windows at every seq
+  on the quantized route. MEASURED (fishtank, record-ambient
+  interleaved A/B): see the 2026-12-22c status entry — the decode-share
+  question (this round's actual perf question) answered at the
+  BINDING shape (tg128 at 3800-token context).
 - **R5 — hybrid attention share** (the 27B's softmax layers): rides R1's
   twin. Not its own round.
 
@@ -164,10 +205,17 @@ m>1 hybrid CPU paths; the residual ~8-10 s untiled-by-recipe GEMV aggregate
 (IQ-3's lane); ~~the gemma-3 WINDOWED-NOT-PARALLEL gap (R3's audit finding —
 21 local layers × naive single-threaded attention = ~43% of gemma's pp512
 chunk; R1-scope work, the twin already accepts `window`)~~ — CLOSED by the
-R4 re-arm above (2026-12-22); the gemma-3 m=1 windowed-DECODE gap (the
+R4 re-arm above (2026-12-22); ~~the gemma-3 m=1 windowed-DECODE gap (the
 standing recorded gap — the m=1 SWA window is still not applied on the
-quantized route) and the gemma-4 windowed route (explicit CpuAttention per
-R1.5, its own gated round) stay open.
+quantized route)~~ — CLOSED by R4b above (2026-12-22c: the window is now
+applied at every seq on the quantized route, contiguous + paged; the
+parallel windowed-decode kernel itself had existed since 2026-06 — the gap
+was the engine's dropped window, a correctness bug). STILL OPEN, routed to
+their own gated rounds (surfaced by the R4b audit, NOT fixed): the f32
+PAGED route's dropped SWA windows (`forward_paged` has no window param —
+at every seq) and gemma-2's softcap arm (windows dropped at every seq on
+the quantized route); the gemma-4 windowed route (explicit CpuAttention per
+R1.5, its own gated round) stays open.
 
 **NEON scaffold-twin reconnaissance (R3 queue item, read-only 2026-12-22 —
 what the GB10 a772 leg would need):** the aarch64 SIMD inventory today is
