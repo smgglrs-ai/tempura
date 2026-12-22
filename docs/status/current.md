@@ -137,7 +137,47 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-22b (GPU PHASE ROUND 1 — THE tp-gpu MERGE ENTRY:
+`ad54293` landed on main, --no-ff over the 20-commit `tp-gpu` stack
+based at 93b3b2c — origin/main was UNMOVED at merge time, no
+conflicts, no sync delta: the branch diff is the tp-uv-gpu probe
+binary + the Cargo bin stanza + the sync script + docs, zero
+kernels/engine surface. Merge-side verification: x86 fishtank —
+workspace build, engine cuda/cutile, kernels oxide-gemv (PTX
+present), tp-ring uverbs,nixl bins ALL GREEN; workspace test GREEN;
+engine nixl 369/0; tp-ring nixl,uverbs 24/0/2; pd-quality gemma
+14548.260667/40cc6a215d8c1ec1 and qwen3 CHUNKS=16
+13156.103714/40c9b20d467fc76c BIT-EXACT vs mono, 0 NaN. aarch64
+9b99 — workspace + engine cuda/cutile builds green, tp-ring
+nixl,uverbs battery 24/0/2. Kani diff-scoped bill EMPTY
+(verify-delta: no kani-bearing file touched; the new probe binary
+carries no harnesses and owes no manifest row until one lands).)**
+
+- **(1) THE ONE MERGE-SIDE FIX (pre-existing, proven at the base):
+  the stray `#[test]` on the `make_q6k_block_uniform` HELPER in the
+  cutile-gated kernels test module (`cutile_quantized_gemm.rs`) —
+  b406aab deleted the internal-consistency test that carried the
+  attribute but left it above the helper, and `cargo test
+  --workspace` on fishtank died with "functions used as tests can
+  not have any arguments". The debris only compiles under WORKSPACE
+  FEATURE UNIFICATION (cutile rides in on kernels via bench-gpu);
+  the standalone `cargo test -p tempura-kernels --lib` battery —
+  which the b406aab round itself ran — never compiles the module and
+  passed, which is how it slipped through. The file is
+  byte-identical between main and the branch (the branch's kernels
+  diff is zero lines); the attribute is removed, the helper stays
+  (3 live call sites), coverage unchanged. Commit `ec06cba`,
+  first-parent on the merge branch.**
+- **(2) HYGIENE NOTE (merge-side forensics): a PARALLEL SESSION's
+  pd_eval (Qwen3, /data/models path) was found running on fishtank
+  during the battery — untouched; the merge's own orphaned gemma
+  gate instance (an ssh-timeout survivor) was killed to restore the
+  one-instance rule. The gemma anchor ran to completion
+  uncontended-after-cleanup; both anchors reproduce the standing
+  values EXACTLY.**
+
 **STATUS 2026-12-22 (GPU PHASE ROUND 1 — branch `tp-gpu`: THE GB10
+
 DEVICE-RESIDENT BRING-UP. THE UNIFIED-MEMORY THESIS MEASURED — the
 straight reading is FALSE but the COMPOSITE form holds and is better:
 plain host malloc IS RDMA-registrable at line rate and, registered
