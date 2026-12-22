@@ -35,7 +35,16 @@
 //!     r * row_stride + slab stays inside the rows window for ANY
 //!     (n_rows, row_stride) satisfying the checked-span contract (the
 //!     multi-block form of the mul_mat_dst_index lemma; generalizes the
-//!     Kani window-stride harness).
+//!     Kani window-stride harness);
+//!   - `dpbusd_bias_correction` (IQ-2b round 2, 2026-12-22): the VNNI
+//!     arm's load-bearing identity for ALL inputs -- dpbusd's biased
+//!     dot `sum (w+128)*q` minus `128 * (the two per-16 activation
+//!     sums)` equals exactly the debiased dot `sum w*q` the
+//!     scalar/AVX2 arms compute directly (distributivity by an
+//!     inductive suffix walk; with the standing bounds this makes every
+//!     dpbusd dword-lane accumulation exact and the VNNI arm's integer
+//!     IDENTICAL to the AVX2 arm's -- the bit-identity claim's
+//!     arithmetic core).
 //!
 //! Block layout constants live in ggml_quants.rs (BOUND to blocks.rs by
 //! the drift rows in scripts/run-verus.sh: BLOCK_IQ2XXS/IQ2XS/IQ2S/
@@ -1091,6 +1100,137 @@ proof fn slab_bound_walk(qs: Seq<u8>, sl4: Seq<u8>, sh: u16, q8: Seq<i8>, g: int
             requires -16_646_144 <= sg <= 16_646_144,
                 -((7 - g) * 16_646_144) <= rest <= (7 - g) * 16_646_144;
     }
+}
+
+// ============================================================================
+// IQ-2b round 2 -- the VNNI arm's bias-correction identity (all inputs)
+// ============================================================================
+
+/// The dpbusd biased dot over a 32-element subblock, suffix-sum form:
+/// sum of b[e] * q[e] where b holds the BIASED u8 codes (w + 128) and q
+/// the i8 q8_K activations.
+spec fn dpbusd_biased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
+    recommends b.len() == 32, q.len() == 32, 0 <= e <= 32,
+    decreases 32 - e,
+{
+    if e >= 32 {
+        0
+    } else {
+        b[e] as int * q[e] as int + dpbusd_biased_dot(b, q, e + 1)
+    }
+}
+
+/// The debiased dot (the scalar/AVX2 arms' corr): sum of
+/// (b[e] - 128) * q[e].
+spec fn dpbusd_debiased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
+    recommends b.len() == 32, q.len() == 32, 0 <= e <= 32,
+    decreases 32 - e,
+{
+    if e >= 32 {
+        0
+    } else {
+        (b[e] as int - 128) * q[e] as int + dpbusd_debiased_dot(b, q, e + 1)
+    }
+}
+
+/// The activation code sum over [lo, hi).
+spec fn q8_sum_range(q: Seq<i8>, lo: int, hi: int) -> int
+    recommends q.len() == 32, 0 <= lo <= hi <= 32,
+    decreases hi - lo,
+{
+    if lo >= hi {
+        0
+    } else {
+        q[lo] as int + q8_sum_range(q, lo + 1, hi)
+    }
+}
+
+/// Range additivity: the sum over [lo, hi) splits at mid.
+proof fn q8_sum_range_split(q: Seq<i8>, lo: int, mid: int, hi: int)
+    requires
+        q.len() == 32, 0 <= lo <= mid <= hi <= 32,
+    ensures
+        q8_sum_range(q, lo, hi) == q8_sum_range(q, lo, mid) + q8_sum_range(q, mid, hi),
+    decreases mid - lo,
+{
+    if lo < mid {
+        q8_sum_range_split(q, lo + 1, mid, hi);
+        assert(q8_sum_range(q, lo, hi) == q[lo] as int + q8_sum_range(q, lo + 1, hi));
+        assert(q8_sum_range(q, lo, mid) == q[lo] as int + q8_sum_range(q, lo + 1, mid));
+    }
+}
+
+/// The induction step: the identity at suffix e implies it at e-1 (the
+/// debiased product's distributivity over the leading term).
+proof fn dpbusd_bias_correction_step(b: Seq<u8>, q: Seq<i8>, e: int)
+    requires
+        b.len() == 32, q.len() == 32, 1 <= e <= 32,
+        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, 32)
+            == dpbusd_debiased_dot(b, q, e),
+    ensures
+        dpbusd_biased_dot(b, q, e - 1) - 128 * q8_sum_range(q, e - 1, 32)
+            == dpbusd_debiased_dot(b, q, e - 1),
+    decreases e,
+{
+    // name the leading terms so the distributivity instance is visible
+    // to the arithmetic solver as plain products (a let-bound product
+    // compound does not trigger nonlinear_arith's product probes)
+    let be = b[e - 1] as int;
+    let qe = q[e - 1] as int;
+    assert(dpbusd_biased_dot(b, q, e - 1) == be * qe + dpbusd_biased_dot(b, q, e));
+    assert(dpbusd_debiased_dot(b, q, e - 1) == (be - 128) * qe + dpbusd_debiased_dot(b, q, e));
+    assert(q8_sum_range(q, e - 1, 32) == qe + q8_sum_range(q, e, 32));
+    assert(be * qe - 128 * qe == (be - 128) * qe) by (nonlinear_arith);
+}
+
+/// The walk driver: the identity at suffix e propagates down to 0.
+proof fn dpbusd_bias_correction_walk(b: Seq<u8>, q: Seq<i8>, e: int)
+    requires
+        b.len() == 32, q.len() == 32, 0 <= e <= 32,
+        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, 32)
+            == dpbusd_debiased_dot(b, q, e),
+    ensures
+        dpbusd_biased_dot(b, q, 0) - 128 * q8_sum_range(q, 0, 32)
+            == dpbusd_debiased_dot(b, q, 0),
+    decreases e,
+{
+    if e > 0 {
+        dpbusd_bias_correction_step(b, q, e);
+        dpbusd_bias_correction_walk(b, q, e - 1);
+    }
+}
+
+/// THE VNNI ARM'S LOAD-BEARING IDENTITY (IQ-2b round 2, all inputs):
+/// dpbusd computes the BIASED dot `sum (w+128)*q` over the subblock in
+/// exact i32, and the correction `raw - BIAS*bsums` -- BIAS = 128, bsums
+/// = the two per-16 activation sums the tile carries (by
+/// quantize_row_q8_k's construction) -- recovers exactly the DEBIASED
+/// dot the scalar/AVX2 arms compute directly:
+///
+///   sum_{e<32} b[e]*q[e] - 128 * (sum_{e<16} q[e] + sum_{16<=e<32} q[e])
+///     == sum_{e<32} (b[e] - 128) * q[e]
+///
+/// Since all partials are bounded (|b| <= 255, |q| <= 128 -> the
+/// subblock raw dot <= 32 * 255 * 128 = 1_044_480 << i32::MAX), dpbusd's
+/// dword-lane accumulation is EXACT for every input, and the integer the
+/// VNNI arm folds onward is the SAME exact i32 the AVX2 sign-trick arm
+/// produces -- the bit-identity claim's arithmetic core.
+proof fn dpbusd_bias_correction(b: Seq<u8>, q: Seq<i8>)
+    requires
+        b.len() == 32,
+        q.len() == 32,
+    ensures
+        dpbusd_biased_dot(b, q, 0)
+            - 128 * (q8_sum_range(q, 0, 16) + q8_sum_range(q, 16, 32))
+            == dpbusd_debiased_dot(b, q, 0),
+{
+    // the two per-16 halves partition the 32-element sum
+    q8_sum_range_split(q, 0, 16, 32);
+    // the identity at the empty suffix seeds the induction
+    assert(dpbusd_biased_dot(b, q, 32) == 0);
+    assert(dpbusd_debiased_dot(b, q, 32) == 0);
+    assert(q8_sum_range(q, 32, 32) == 0);
+    dpbusd_bias_correction_walk(b, q, 32);
 }
 
 } // verus!
