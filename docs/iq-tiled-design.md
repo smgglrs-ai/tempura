@@ -133,3 +133,59 @@ IQ1_S/IQ1_M DEFERRED. Q2_0 (PrismML) NOT in this wave.
 - Parallel decode leg (any time after IQ-1): IQ4_NL AVX2 dot first (cheap,
   independent, 79-class), then IQ4_XS/IQ2*/IQ3* AVX2/NEON dots — the
   steps-5-8 machinery, compare_vec_dot + the new dot C-vectors.
+
+## IQ-2 re-scope: the measured round-0 audit (2026-12-22d, branch scaffold-iq2b)
+
+The composite-gap decomposition at the 8B IQ4_XS pp512 (the scoping
+audit's A/B + sudo-perf attribution, interleaved x2, record-ambient;
+drivers at /data/iqbench/ on fishtank) OVERTURNED the original IQ-2
+framing. Measured, tiled-ON composite (8.03 s / 512 tokens):
+
+  50.0%  run_microtile_avx2_iq4xs::<256>   (the AVX2 microtile itself)
+  26.8%  vec_dot_q5_k_q8_k SCALAR          (36 Q5_K tensors in the UD mix:
+                                           all 32 attn_v + ffn_down blk 0-3;
+                                           vec_dot_best had NO Q5K arm —
+                                           the Tier-B AVX2 body existed but
+                                           was only wired via the decode-path
+                                           kernel_table TY_Q5K slot)
+  14.9%  Vec<u8> alloc churn              (the scalar q4_k/q5_k dots
+                                           allocated TWO heap Vecs per
+                                           256-elem block to unpack
+                                           scales/mins)
+   7.2%  par_attention_prefill            (the R1 twin — NOT a wall)
+
+The tiled ON/OFF A/B: 63.5-64.3 (ON) vs 40.5-40.8 (OFF) tok/s — the
+tiled GEMM slice owns 36.4% of the untiled composite; even an infinitely
+fast GEMM caps the composite at ~1.57x untiled. The honest decomposition
+of the ~8x gap to llama's tiled 509-513: ~87% of our tiled-ON composite
+is GEMM-side (microtile + scalar Q5_K + quantize churn), NOT scaffold —
+the "scaffold owns the composite" hypothesis from IQ-2a is dead.
+Attention is 7%. THE RE-RANKED LADDERS:
+
+- IQ-2b round 1 (LANDED, 831cdcc): the Q5K vec_dot_best dispatch arm
+  (TEMPURA_NO_AVX2_Q5K bisect) + the scalar-dot alloc kill (stack
+  arrays, byte-identical) — the two cheap levers, 42% of the composite.
+  Class change: x86 Q5_K PREFILL dots move scalar->AVX2 = the standing
+  documented reassociation band (<=3.1e-7 rel; kernel-verify
+  vec_dot_q5_k_avx2_vs_scalar_registry). Models WITHOUT Q5_K tensors
+  (gemma Q4_K_M, qwen3 Q8_0, the 8B Q4_K_M) are BIT-UNCHANGED.
+- IQ-2b round 2 (next): the AVX512VNNI microtile arm (upstream's
+  512-MACs/instr dpbusd bands vs our 256-bit ~85) + the SIMD src0
+  unpack (their nib4+pshufb LUT expansion vs our scalar) — the 50%
+  slice. The Zen 5 box HAS avx512f+vnni (target-cpu=native already
+  builds it); the narrow 8<=m<=16 path of the original IQ-2 is
+  nearly irrelevant at pp512 (m=512 never binds it) and moves to
+  the MoE prerequisites pile.
+- The serial per-call activation quantize (upstream quantizes src0
+  once per mat) is the remaining named lever after round 2.
+
+Host-coverage closure on the way (round 1): f32dot_ggml_avx512.bin —
+the crossval vector DESIGNED to be generated on avx512f hosts — was
+never generated (the R1-2 round ran laptop batteries only; fishtank
+crossval STRICT was never green). Generated at the pinned 279ba5e9 in
+a scratch worktree (the shared checkout moved to 786da859 and
+run_crossval.sh fails closed); committed so both host classes gate.
+The par_prefill_bisect_wiring engine failure on fishtank is the
+ALREADY-ROUTED host-class finding (pinned fingerprint is the laptop
+class; Zen 5 takes the AVX-512 f32 dot rows) — pre-existing at
+e83d987, reproduced, NOT this round's.
