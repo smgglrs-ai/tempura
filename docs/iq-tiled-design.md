@@ -189,3 +189,78 @@ The par_prefill_bisect_wiring engine failure on fishtank is the
 ALREADY-ROUTED host-class finding (pinned fingerprint is the laptop
 class; Zen 5 takes the AVX-512 f32 dot rows) — pre-existing at
 e83d987, reproduced, NOT this round's.
+
+## IQ-2b ROUND 2 DESIGN — the AVX512VNNI microtile (the design study,
+## 2026-12-22d; upstream citations at the PINNED oracle 279ba5e9)
+
+THE CENTRAL FINDING: the VNNI arm is BIT-IDENTICAL to the AVX2 arm by
+construction — dpbusd computes the biased dot in exact i32 and the
+correction `raw - BIAS*bsums` recovers exactly our debiased `corr`
+(bsums == the 16-col activation sums by quantize_row_q8_k's own
+construction, pinned by the IQ-0 identities; all partials far from
+i32 overflow, so every accumulation order yields the SAME integer);
+the f32 epilogue is the same op sequence our AVX2 arm already matches
+the C probe's tiled dst on. CONSEQUENCES: round 2 is a BIT-EXACT-CLASS
+admission (the rmsnorm-mul pattern): the bisect children assert
+dispatch-counter deltas + bits == forced arms, NOT value differences;
+non-vacuity comes from one adversarial discriminator (corrupted bsums
+-> VNNI must diverge — the correction path is live) plus the counters.
+kernel-verify's registry row carries max_relative_error = 0.0 (the
+ScalarVecDotRegistry pattern).
+
+THE ARM (upstream tiled-kernel.cpp:83-207 verbatim): 8-row x 16-col
+bands; per subblock one bsums 512-bit load -> bias32; per 4-elem group
+one shared activation load + per row one u32 broadcast + ONE
+_mm512_dpbusd_epi32; exact-i32 s1_acc; epilogue mul(d0, cvt) +
+fmadd(d1). New module tiled/microtile_avx512.rs (never churn the
+verified microtile_avx2.rs). THE SRC1 BAND REPACK (tiled-kernel.cpp:
+572-639): in-place 16x16 int32 transpose, just-in-time per band at the
+driver's j0 head — keeps TiledWs at the 512 KB slot contract.
+LAYOUT FIX EN ROUTE: TileSrc1.bsums flips to GROUP-MAJOR (upstream
+tiled-kernel.h:45) so the band load is one aligned 512-bit load;
+nothing reads bsums today (the recorded IQ-1 deviation — our arms
+compute the debiased dot directly), so the flip is free and removes
+the deviation.
+
+THE SIMD SRC0 UNPACK (tiled.cpp:238-285: tiled_unpk_nib4 +
+tiled_lut8, ~20 SIMD ops per 256-code block): byte-identical placement
+to our scalar unpack_iq4_xs_block (index maps verified to coincide) —
+include it, but honestly re-weighted: <~3% of the pp512 composite (the
+audit's attribution put the scalar unpack below attention's 7.2%);
+its real value is ragged tails + future MoE shapes. AVX2-gated
+OnceLock selector; scalar stays the forced/Kani entry.
+
+GATING: runtime probe avx512f+vl+dq+vnni (the laptop builds it under
+target_feature but never executes — bisects land on AVX2 there;
+fishtank's native build has the ISA). Bisects: TEMPURA_NO_TILED_AVX512
+(-> avx2 arm) + TEMPURA_NO_TILED_UNPACK_AVX2 (-> scalar unpack).
+
+VERIFICATION: vnni == avx2 bits through the driver at ragged shapes +
+the corrupted-bsums discriminator + the repack round-trip vs an
+explicit scalar mirror + SIMD-unpack == scalar byte-identical tiles
+(fixed seed + forall-random-blocks) [all fishtank-hosted, SKIP-loudly
+on the laptop]; born-split Kani shards (band address chain, repack
+permutation bijection, SIMD store offsets — concrete dims, symbolic
+placement; the symbolic-payload microtile body stays the documented
+OOM class, unnecessary given the bit-identity); ONE Verus lemma
+(dpbusd_bias_correction, unbounded pure integer); the C oracle
+regenerated ON FISHTANK at the pin as iq4xs_tiled_dst_on_vnni.bin
+(the standing dst_on pair keeps gating; record which host generated
+it); the ppl gate + the record-ambient composite A/B (default-vnni vs
+NO_TILED_AVX512 vs NO_TILED_MM, interleaved x2).
+
+GAIN PROJECTION (honest arithmetic from the audit): MAC density AVX2
+~5-6/instr vs VNNI ~20/instr -> realistic 2-3x on the 4.0 s microtile
+body -> composite ~2.6-3.2 s = ~160-200 tok/s pp512 (2.5-3.1x over
+today's tiled-ON) — STILL ~2.6-3.5x under llama's 509-513; the
+residual decomposes into band loads/u32 broadcast, unpack+quantize
+(~5%), threading (upstream's dynamic chunk queue vs our static
+split), and llama's fully-SIMD+MT scaffold. THE ONE UNKNOWN: Zen 5's
+vpdpbusd.zmm uop throughput — if the measured microtile speedup is
+<1.5x, fall back to 4-row band-width tuning before reshaping.
+
+THE SERIAL ACTIVATION QUANTIZE: measured <1% of the pp512 composite
+(7 sites x 32 layers x ~0.28 ms) — NOT round-2 scope; its own
+micro-round (upstream's ith/nth split tiled.cpp:1072-1074 + the
+shared-quantize-groups pattern) after round 2, likely with IQ-4's MoE
+work.
