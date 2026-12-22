@@ -137,6 +137,140 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-22 (GPU PHASE ROUND 1 — branch `tp-gpu`: THE GB10
+DEVICE-RESIDENT BRING-UP. THE UNIFIED-MEMORY THESIS MEASURED — the
+straight reading is FALSE but the COMPOSITE form holds and is better:
+plain host malloc IS RDMA-registrable at line rate and, registered
+AFTER the MR via cuMemHostRegister(DEVICEMAP), the SAME physical pages
+serve the NIC (9.1 GB/s cross-node) AND the SMs (coherently, both
+directions, fenced by cuStreamSynchronize) AND the CPU (31 GB/s
+direct) — one buffer, zero staging, the collectives' wire class. The
+sm_121 KERNEL MATRIX: the hand-written sm_120a PTX class and the
+cutile JIT both run on sm_121 via PTX JIT — probe-q4k-batch PASS in
+full; probe-q6k-batch PASS; bench-decode-ops arms PASS; the
+cutile JIT green; oxide kernel PTX is target-arch-neutral so the
+x86-built q6k/argmax/moe-route PTX (aarch64 native builds hit an
+arch-dependent cuda-oxide mir-importer bug) ships and runs.)**
+
+- **(0) THE TOOLCHAIN (9b99).** cuda-oxide @ 42786cc8a + the capture
+  patch, backend .so md5 9ca515f7 (the oxadopt3 build), CudaOxide
+  Lean lib rebuilt from the synced source (rm -rf .lake; 29 jobs —
+  the 9b99 checkout was a Dec-1-era COPY whose Lean lib predated the
+  atomic_rmw grammar; rebuilt = md5-identical to fishtank's
+  33c36a5e). The `~/Code/NVLabs` symlink (capital L) makes the
+  tempura path deps resolve from the smgglrs-ai worktrees. All six
+  oxide crates: q2 + q4k (incl. its Lean #[verify] obligations, elan
+  on PATH) BUILD NATIVELY on aarch64; q6k/argmax/moe-route FAIL with
+  "cuda_device launch-bounds marker has 0 generic arguments;
+  expected exactly 2" — an ARCH-DEPENDENT mir-importer failure (the
+  IDENTICAL tree builds green on fishtank x86, same backend .so, same
+  Lean lib; the launch_bounds+launch_contract kernel spelling is the
+  trigger, q4k has no launch_bounds and passes) — ROUTED to the
+  cuda-oxide owner. WORKAROUND SHIPPED: the x86-built PTX (md5s
+  d3298c9c/ce7e1c77/64250614) extracted on fishtank and dropped at
+  the 9b99 crate roots — PTX is target-arch-neutral text; kernels
+  build.rs picks it up and the runtime loads it via PTX JIT.
+- **(1) THE UNIFIED-MEMORY MATRIX (tp-uv-gpu, crates/tp-ring/src/bin/
+  tp_uv_gpu.rs — the decisive probe; CUDA via runtime dlopen, zero
+  deps; 9b99↔a772 over the verbs fabric, mlx5_0↔mlx5_1, X925-pinned):**
+  - `cuMemAlloc` (device): SM ✓, RDMA ✗ — ib_uverbs reg_mr EFAULT
+    (errno 14; GUP cannot pin nvidia-uvm pages; nvidia-peermem is NOT
+    installed on the GB10s — the classic GPUDirect path would need
+    the module + root, out of scope).
+  - `cuMemAllocManaged`: rc=201 NOT SUPPORTED — the GB10 rejects
+    managed memory outright (memory is already unified).
+  - plain host malloc: RDMA ✓ (reg_mr OK; cross-node host baseline
+    10.94 GB/s via tp-uv bw same-day), CPU ✓ (31 GB/s write / 21 GB/s
+    read+sum direct), SM ✗ — kernel access hard-faults (core dump
+    class; no HMM for arbitrary malloc on this stack).
+  - host malloc + cuMemHostRegister(DEVICEMAP) BEFORE reg_mr: RDMA ✗
+    (EFAULT — the registration remaps the VMA out of GUP's reach).
+  - **THE COMPOSITE (the architecture decision): host malloc →
+    reg_mr (mlx5 pins the pages) → THEN cuMemHostRegister(0x2) on the
+    SAME range: BOTH SUCCEED.** One buffer, three accessors:
+    - NIC: cross-node RDMA WRITE streaming 9.07-9.12 GB/s (2 GiB,
+      256-KiB messages, per-write-poll protocol; same class as the
+      10.94 host baseline modulo protocol — the tp-uv bw post-window
+      protocol is burstier).
+    - SM: COHERENT both directions — (a) RDMA-written bytes observed
+      by the peer's kernel (COH-F PASS cross-node: pattern shipped
+      9b99→a772, a772's sum64 kernel read it exactly); (b) SM-written
+      bytes RDMA-read by the NIC and observed by the peer's kernel
+      (COH-R PASS). Fence = cuStreamSynchronize on the writer side.
+    - CPU: direct at 31 GB/s (the wire buffer is plain host memory).
+    - flags=0 (no DEVICEMAP) gives NO SM access (kernel still faults);
+      DEVICEMAP costs NO bandwidth (9.07 vs 9.12 GB/s — noise).
+  - **VERDICT FOR THE PHASE: GPU TP/EP wire buffers = composite
+    host memory. The UvWire/NIXL send path can register cuda-free
+    host buffers, and the GPU kernels touch the SAME pages through
+    the device-mapped pointer with NO staging copies. The "device
+    memory IS host memory" thesis survives in this inverted form:
+    not "RDMA into cudaMalloc" but "SMs into malloc" — simpler than
+    the PCIe-bound classic shape, exactly as hoped, one register-call
+    in the other order.** The cutile/cuda-core DeviceBuffer class
+    stays unusable for RDMA on these boxes until nvidia-peermem lands
+    (recorded follow-up; needs root + the module build for this
+    kernel).
+- **(2) THE sm_121 KERNEL MATRIX (9b99, the GB10's Blackwell):**
+  - probe-q4k-batch **PASS in full** — every hand-written sm_120a PTX
+    kernel class (mma16/mma128/mma128w/streamk, mmq + k-split, GLU
+    epilogue, kpar8 batch + rows-parallel, the grouped MoE blobs) runs
+    on sm_121 through PTX JIT at the recorded tolerance gates vs the
+    CPU references (mma-class max rel 8.94e-8, mmq-vs-CPU-mirror
+    5.96e-8, GLU band ≤7.5e-9, kpar8 batch bit-identical per row).
+    dp4a/mma.sync/cp.async need NO per-target arm.
+  - probe-q6k-batch **PASS in full** (mma128/mm­q/j64/j128 arms +
+    db_batch bit-identical-to-per-row + the dispatch-vs-ptx_db arm).
+  - bench-kernels (the cuTile JIT — the ~/.cache/cutile/kernels cache
+    populates sm_121 entries on first run): **green** — attention
+    decode/prefill + the f32 GEMM ladder run and validate on sm_121
+    (the Q4K dequant-then-GEMM path is cuTile-slow exactly as it was
+    on x86 pre-oxide — the oxide GEMV PTX is the fix and it LOADS on
+    sm_121).
+  - bench-decode-ops: every observed arm **PASS** (flash-attn BR/BC
+    sweep max_abs 0.000000, q6k kpar GEMV 5e-6, rope paths exact) —
+    the full run's tail was still finishing at close; the observed
+    surface is clean, the unobserved remainder is routed to the next
+    battery run rather than claimed.
+- **(3) PHASE 3 — THE FIRST GB10 GPU GATE (Qwen4-35B-A3B, the
+  EP-round model 735bd421..., wikitext-2 sha 173c87a5..., n_ctx 512,
+  2 chunks, X925-pinned, records at /tmp/opencode/r32/gb10-{cuda,cpu}
+  -2ch.json):**
+  - tempura/cuda: **ppl 4.8947, nll 809.954, 0 NaN, 28.8 s** — the
+    FULL device-resident qwen4 stack (warmup_family_forwards 16.6 s,
+    per-chunk m=1 decode CUDA-graph capture 1 segment ×2, the grouped
+    MoE + QSA + PLE + HC kernels) runs on sm_121.
+  - tempura/cpu (same box, same shape): ppl 4.8188, nll 801.992,
+    173.7 s.
+  - **GPU/CPU ratio 1.0157 (nll 1.0099) — INSIDE the recorded
+    fishtank qwen4 class (1.0056-1.0182); 0 NaN both arms; the GPU
+    arm is 6.0x the CPU arm's wall time (17.7 vs 2.9 tok/s
+    end-to-end)** — the GB10's Blackwell beats its own CPU by 6x on
+    the 35B, the first GB10 GPU engine numbers of the phase. vs the
+    recorded sm_120a 2-chunk class (ppl 4.9984) the GB10 arm is 2%
+    lower — the SASS/ptxas-per-arch class + the recorded
+    prefill-ignition nondeterminism; a same-day sm_120a re-run was
+    not possible (the 35B GGUF was not locatable on fishtank at
+    close — recorded as the reference gap, the same-box CPU pairing
+    carries the gate).
+- **(4) SCOPE/HYGIENE.** Code surface: the tp-uv-gpu probe binary (tp-ring,
+  uverbs feature — CUDA via runtime dlopen, zero new deps) + sync script +
+  docs. No kani-bearing file was modified — the new binary carries no
+  harnesses and no manifest row is due (the first-touch contract seeds
+  when a harness lands in the file); the tp-ring aarch64 battery is clean
+  (24 passed / 0 failed across the lib + bins). No DeepSeek anywhere.
+  Node hygiene: both GB10s drained at close, no models in /tmp, X925
+  taskset on every CPU-side leg. The recorded follow-ups: (a) the
+  cuda-oxide aarch64 launch-bounds mir-importer bug (routed); (b)
+  nvidia-peermem for true cuMemAlloc RDMA (needs root + a module build
+  for this kernel — until then the composite IS the wire class);
+  (c) the composite wired into the UvWire send path (host-malloc wire
+  buffers + late cuMemHostRegister) = the next round's engine work;
+  (d) the full untruncated bench-decode-ops battery on a GB10 (the
+  900 s cap truncates; every observed arm PASS, 0 FAIL); (e) the
+  bench-real-model qwen4 probe position-0 panic still blocks the
+  fingerprint gates on ANY arch (pre-existing, docs/status 2026-12-10).
+
 **STATUS 2026-12-11c (ROUND 30, PHASE 2 — COMPOSED SERVING, branch
 `tp-compose`: THE COMPOSED 35B SERVED ACROSS THE THREE GB10s
 TEXT-IDENTICAL vs THE MONOLITHIC SERVER — EP-SERVER-EQUIVALENCE PASS
