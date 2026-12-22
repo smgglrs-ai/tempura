@@ -12,6 +12,7 @@
 pub mod driver;
 pub mod microtile;
 pub mod microtile_avx2;
+pub mod microtile_avx512;
 pub mod tile;
 pub mod unpack;
 
@@ -22,6 +23,7 @@ pub use driver::{
 pub use microtile::run_microtile_scalar_iq4xs;
 #[cfg(target_arch = "x86_64")]
 pub use microtile_avx2::tiled_avx2_supported;
+pub use microtile_avx512::{repack_src1_band_scalar, tiled_vnni_supported};
 pub use tile::{
     NB_MAX, TILE_K, TILE_ROWS, TileAcc, TiledFormatSpec, TileSrc0, TileSrc1, IQ2_S_SPEC,
     IQ2_XS_SPEC, IQ2_XXS_SPEC, IQ3_S_SPEC, IQ3_XXS_SPEC, IQ4_XS_SPEC, MICRO, WS_SLOT,
