@@ -210,9 +210,12 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
 /// tiled-kernel.cpp:95-202). `t1` must carry the REPACKED band
 /// ([`repack_src1_band_avx512`] / [`repack_src1_band_scalar`] at j0).
 ///
-/// IQ4_XS constants (upstream tiled.cpp:1182): SUBBLK=32 -> NB=8
-/// subblocks per slab, NS=2 per-16 bsums per subblock, NG=8 4-element
-/// groups per subblock; BIAS=128; HAS_MIN=false (no s2_acc).
+/// NB-GENERIC (IQ-3): `SUBBLK = TILE_K / NB` (NB=8 -> the IQ4_XS class
+/// NS=2/NG=8; NB=16 -> the iq2_xs/iq2_s class NS=1/NG=4) -- upstream's
+/// template pair <SUBBLK, NB> collapses to one const-generic. BIAS=128,
+/// HAS_MIN=false for every landed format (tile.rs's spec_asserts pins
+/// it); the kg = s*NG + g interleave addressing is NB-independent (kg
+/// still spans 0..64 over the slab).
 ///
 /// # Safety
 /// AVX512F+VL+DQ+VNNI (+FMA) must be available at runtime; the caller
@@ -220,18 +223,19 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
 /// the debug_asserts and the driver's entry asserts.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
-pub unsafe fn run_microtile_vnni_8x16_iq4xs<const AW: usize>(
-    t0: &TileSrc0<256, 1, NB_IQ4_XS>,
+pub unsafe fn run_microtile_vnni_8x16<const NB: usize, const AW: usize>(
+    t0: &TileSrc0<256, 1, NB>,
     t1: &TileSrc1<256, 1>,
     i0: usize,
     j0: usize,
     acc: &mut TileAcc<AW>,
 ) {
-    const NB: usize = NB_IQ4_XS; // 8
-    const NS: usize = 2; // SUBBLK / 16
-    const NG: usize = 8; // SUBBLK / 4
+    const { assert!(NB == 8 || NB == 16, "the landed formats are SUBBLK=32/16") };
     const BIAS: i32 = 128;
     const NUM_ROWS: usize = 8;
+    let subblk = TILE_K / NB;
+    let ns = subblk / MICRO;
+    let ng = subblk / 4;
     debug_assert!(i0 + NUM_ROWS <= 256 && j0 + MICRO <= 256);
     debug_assert!(i0 + NUM_ROWS <= AW && j0 + MICRO <= AW);
 
@@ -246,18 +250,18 @@ pub unsafe fn run_microtile_vnni_8x16_iq4xs<const AW: usize>(
         // bsums32 = bsums[s*NS] + bsums[s*NS+1] over the band's 16 rows
         // (group-major layout: one unaligned 512-bit load per group)
         let mut bsums32 =
-            _mm512_loadu_si512(t1.bsums[0][s * NS].as_ptr().add(j0) as *const __m512i);
-        for u in 1..NS {
+            _mm512_loadu_si512(t1.bsums[0][s * ns].as_ptr().add(j0) as *const __m512i);
+        for u in 1..ns {
             bsums32 = _mm512_add_epi32(
                 bsums32,
-                _mm512_loadu_si512(t1.bsums[0][s * NS + u].as_ptr().add(j0) as *const __m512i),
+                _mm512_loadu_si512(t1.bsums[0][s * ns + u].as_ptr().add(j0) as *const __m512i),
             );
         }
         let bias32 = _mm512_mullo_epi32(bsums32, _mm512_set1_epi32(BIAS));
 
         let mut acc16 = [_mm512_setzero_si512(); NUM_ROWS];
-        for g in 0..NG {
-            let kg = s * NG + g;
+        for g in 0..ng {
+            let kg = s * ng + g;
             // the shared activation operand: dword lane r holds row
             // (j0+r)'s 4 bytes for k-group kg (the interleave layout)
             let codes = _mm512_loadu_si512(
@@ -303,7 +307,7 @@ pub unsafe fn run_microtile_vnni_8x16_iq4xs<const AW: usize>(
 /// const-generic accumulator width for the 16-wide Kani windows).
 ///
 /// # Safety
-/// See [`run_microtile_vnni_8x16_iq4xs`]; `t1` must be repacked at j0.
+/// See [`run_microtile_vnni_8x16`]; `t1` must be repacked at j0.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
 pub unsafe fn run_microtile_vnni_iq4xs<const AW: usize>(
@@ -313,8 +317,26 @@ pub unsafe fn run_microtile_vnni_iq4xs<const AW: usize>(
     j0: usize,
     acc: &mut TileAcc<AW>,
 ) {
-    run_microtile_vnni_8x16_iq4xs(t0, t1, i0, j0, acc);
-    run_microtile_vnni_8x16_iq4xs(t0, t1, i0 + 8, j0, acc);
+    run_microtile_vnni_8x16::<NB_IQ4_XS, AW>(t0, t1, i0, j0, acc);
+    run_microtile_vnni_8x16::<NB_IQ4_XS, AW>(t0, t1, i0 + 8, j0, acc);
+}
+
+/// The NB-generic 16x16 VNNI microtile (IQ-3): the grid family's
+/// production arm on vnni hosts.
+///
+/// # Safety
+/// See [`run_microtile_vnni_8x16`]; `t1` must be repacked at j0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
+pub unsafe fn run_microtile_vnni<const NB: usize, const AW: usize>(
+    t0: &TileSrc0<256, 1, NB>,
+    t1: &TileSrc1<256, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<AW>,
+) {
+    run_microtile_vnni_8x16::<NB, AW>(t0, t1, i0, j0, acc);
+    run_microtile_vnni_8x16::<NB, AW>(t0, t1, i0 + 8, j0, acc);
 }
 
 #[cfg(test)]
@@ -483,6 +505,132 @@ mod tests {
     /// must diverge the VNNI output while the AVX2 arm (which never
     /// reads bsums) is unchanged. Proves the correction path is live
     /// and the bit-identity pin is not vacuously equal-zeroes.
+    // Heap-construction helpers: a debug-build test frame allocates a
+    // stack slot for EVERY Box::new(x) temporary, so this test's frame
+    // alone would exceed the 2-MB test-thread stack (found live: the
+    // naively-boxed test still overflowed). Routing each construction
+    // through a small fn keeps the temporaries in short-lived frames.
+    fn acc256() -> Box<TileAcc<256>> {
+        Box::new(TileAcc::zeroed())
+    }
+    fn t0_nb16() -> Box<TileSrc0<256, 1, 16>> {
+        Box::new(TileSrc0::zeroed())
+    }
+    fn t0_nb8() -> Box<TileSrc0<256, 1, NB_IQ4_XS>> {
+        Box::new(TileSrc0::zeroed())
+    }
+    fn t1_256(q8rows: &[BlockQ8K]) -> Box<TileSrc1<256, 1>> {
+        Box::new(build_t1(q8rows, 16))
+    }
+
+    /// The grid family's VNNI-vs-scalar arm (IQ-3, fishtank-hosted): the
+    /// documented REASSOCIATION class (one cvt of the exact i32 per
+    /// slab vs the per-subblock f32 folds -- NEVER bit-exact, the IQ-1
+    /// avx2-vs-scalar pattern), the determinism arm, and the
+    /// corrupted-bsums discriminator proving the bias-correction path
+    /// is live for the grids too.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn microtile_vnni_grid_vs_scalar_band() {
+        use super::super::microtile::run_microtile_scalar;
+        use super::super::unpack::{unpack_iq2_xs, unpack_iq3_xxs};
+        use crate::ggml::blocks::{BlockIQ2XS, BlockIQ3XXS};
+        use crate::ggml::helpers::f32_to_f16;
+        if !tiled_vnni_supported() {
+            eprintln!("SKIP: host lacks AVX512F+VNNI");
+            return;
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x621D);
+        let d = f32_to_f16(0.05 + rng.random::<f32>() * 0.5);
+
+        // (a) NB=16 geometry (iq2_xs, SUBBLK=16). The tiles/accumulators
+        // are BOXED: six 256-KB accumulator planes on the test thread's
+        // 2-MB stack overflow (the round-2 tests fit; this one does not).
+        let w2xs: Vec<BlockIQ2XS> = (0..256)
+            .map(|_| BlockIQ2XS {
+                d,
+                qs: std::array::from_fn(|_| rng.random::<u16>()),
+                scales: std::array::from_fn(|_| rng.random::<u8>()),
+            })
+            .collect();
+        let q8rows = make_q8k(0x621E, 16);
+        let mut t0 = t0_nb16();
+        unpack_iq2_xs(&w2xs, 1, 256, &mut t0);
+        let mut t1 = t1_256(&q8rows);
+        let mut t1_v = t1_256(&q8rows);
+
+        let mut acc_scalar = acc256();
+        run_microtile_scalar::<256, 256, 256, 16>(&t0, &t1, 0, 0, &mut acc_scalar);
+        // SAFETY: gated above; t1_v repacked at band 0
+        unsafe { repack_src1_band_avx512(&mut t1_v, 0) };
+        let mut acc_vnni = acc256();
+        unsafe { run_microtile_vnni::<16, 256>(&t0, &t1_v, 0, 0, &mut acc_vnni) };
+        // determinism arm
+        let mut acc_vnni2 = acc256();
+        unsafe { run_microtile_vnni::<16, 256>(&t0, &t1_v, 0, 0, &mut acc_vnni2) };
+        // the reassociation band
+        for i in 0..MICRO {
+            for j in 0..MICRO {
+                assert_eq!(acc_vnni.v[i][j].to_bits(), acc_vnni2.v[i][j].to_bits(), "det ({i},{j})");
+                let d = (acc_vnni.v[i][j] - acc_scalar.v[i][j]).abs();
+                assert!(
+                    d <= 1e-4 * acc_scalar.v[i][j].abs().max(1e-3),
+                    "iq2_xs band exceeded at ({i},{j}): vnni={} scalar={}",
+                    acc_vnni.v[i][j], acc_scalar.v[i][j]
+                );
+            }
+        }
+        assert!(acc_scalar.v[0][0] != 0.0);
+        // the corrupted-bsums discriminator at NB=16 (NS=1: one bsum
+        // group per subblock)
+        let mut t1_bad = t1_256(&q8rows);
+        t1_bad.bsums[0][0][3] = t1_bad.bsums[0][0][3].wrapping_add(0x4000);
+        let mut acc_bad = acc256();
+        // SAFETY: gated above
+        unsafe {
+            repack_src1_band_avx512(&mut t1_bad, 0);
+            run_microtile_vnni::<16, 256>(&t0, &t1_bad, 0, 0, &mut acc_bad)
+        };
+        let mut diff = 0usize;
+        for i in 0..MICRO {
+            for j in 0..MICRO {
+                if acc_vnni.v[i][j].to_bits() != acc_bad.v[i][j].to_bits() {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff > 0, "iq2_xs: corrupted bsums must diverge the VNNI arm");
+        drop((t1, t1_v, t1_bad, acc_scalar, acc_vnni, acc_vnni2, acc_bad));
+
+        // (b) NB=8 grid geometry (iq3_xxs, SUBBLK=32)
+        let w3xxs: Vec<BlockIQ3XXS> = (0..256)
+            .map(|_| BlockIQ3XXS {
+                d,
+                qs: std::array::from_fn(|_| rng.random::<u8>()),
+            })
+            .collect();
+        let mut t0b = t0_nb8();
+        unpack_iq3_xxs(&w3xxs, 1, 256, &mut t0b);
+        let mut t1b = t1_256(&q8rows);
+        let mut t1bv = t1_256(&q8rows);
+        let mut acc_scalar_b = acc256();
+        run_microtile_scalar::<256, 256, 256, NB_IQ4_XS>(&t0b, &t1b, 0, 0, &mut acc_scalar_b);
+        // SAFETY: gated above
+        unsafe { repack_src1_band_avx512(&mut t1bv, 0) };
+        let mut acc_vnni_b = acc256();
+        unsafe { run_microtile_vnni::<NB_IQ4_XS, 256>(&t0b, &t1bv, 0, 0, &mut acc_vnni_b) };
+        for i in 0..MICRO {
+            for j in 0..MICRO {
+                let d = (acc_vnni_b.v[i][j] - acc_scalar_b.v[i][j]).abs();
+                assert!(
+                    d <= 1e-4 * acc_scalar_b.v[i][j].abs().max(1e-3),
+                    "iq3_xxs band exceeded at ({i},{j})"
+                );
+            }
+        }
+        assert!(acc_scalar_b.v[0][0] != 0.0);
+    }
+
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn microtile_vnni_corrupted_bsums_diverges() {
@@ -557,16 +705,18 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// The band address chain of `run_microtile_vnni_8x16_iq4xs`
+    /// The band address chain of `run_microtile_vnni_8x16`
     /// (model): for EVERY in-range placement (i0, j0, s, g, t) the four
     /// addresses the kernel derives -- the bsums load, the interleave
     /// codes load, the weight u32 load, and the acc store -- stay
-    /// inside their planes' bounds.
+    /// inside their planes' bounds. The NB=16 twin covers the IQ-3
+    /// grid geometry (NS=1/NG=4; the kg span is unchanged).
     #[kani::proof]
     fn vnni_band_address_in_bounds() {
         const NB: usize = NB_IQ4_XS; // 8
-        const NS: usize = 2;
-        const NG: usize = 8;
+        const SUBBLK: usize = TILE_K / NB;
+        const NS: usize = SUBBLK / MICRO;
+        const NG: usize = SUBBLK / 4;
 
         let j0: usize = kani::any();
         kani::assume(j0 % MICRO == 0 && j0 + MICRO <= 256);
@@ -584,7 +734,7 @@ mod kani_proofs {
         assert!(bs_off + 16 <= 16 * 256);
 
         // interleave codes load: band_base + (kg%16)*256 + (kg/16)*64
-        let kg = s * NG + g;
+        let kg = s * ng + g;
         assert!(kg < 64);
         let band_base = j0 * TILE_K;
         let codes_off = band_base + (kg % MICRO) * TILE_K + (kg / MICRO) * (MICRO * 4);
@@ -597,6 +747,43 @@ mod kani_proofs {
         assert!(w_off + 4 <= 256 * TILE_K);
 
         // acc store: row ar, col j0..j0+16 (AW == 256 at production)
+        assert!(ar * 256 + j0 + 16 <= 256 * 256);
+    }
+
+    /// The NB=16 twin (IQ-3): the same address chain at the grid
+    /// geometry (SUBBLK=16 -> NS=1/NG=4; NB=16 scale slots).
+    #[kani::proof]
+    fn vnni_band_address_in_bounds_nb16() {
+        const NB: usize = 16;
+        const SUBBLK: usize = TILE_K / NB;
+        const NS: usize = SUBBLK / MICRO;
+        const NG: usize = SUBBLK / 4;
+
+        let j0: usize = kani::any();
+        kani::assume(j0 % MICRO == 0 && j0 + MICRO <= 256);
+        let i0: usize = kani::any();
+        kani::assume(i0 + 8 <= 256);
+        let s: usize = kani::any();
+        kani::assume(s < NB);
+        let g: usize = kani::any();
+        kani::assume(g < NG);
+        let t: usize = kani::any();
+        kani::assume(t < 8);
+
+        let bs_off = (s * NS) * 256 + j0;
+        assert!(bs_off + 16 <= 16 * 256);
+
+        let kg = s * ng + g;
+        assert!(kg < 64);
+        let band_base = j0 * TILE_K;
+        let codes_off = band_base + (kg % MICRO) * TILE_K + (kg / MICRO) * (MICRO * 4);
+        assert!(codes_off + 64 <= band_base + MICRO * TILE_K);
+
+        let ar = i0 + t;
+        assert!(ar < 256);
+        let w_off = ar * TILE_K + kg * 4;
+        assert!(w_off + 4 <= 256 * TILE_K);
+
         assert!(ar * 256 + j0 + 16 <= 256 * 256);
     }
 
