@@ -3168,8 +3168,7 @@ mod tests {
     /// kernels (the ggml_crossval_iq4xs_tiled_dst consumer: real C
     /// data, both C dsts, plus the quantizer byte-pin).
     #[test]
-    fn gemm_iq4xs_tiled_vs_vec_dot_reference() {
-        let runner = DualPipelineRunner::new(1e-5);
+    fn gemm_iq4xs_tiled_vs_vec_dot_reference() {        let runner = DualPipelineRunner::new(1e-5);
         let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
         let report = runner.compare_gemm_iq4xs(
             "iq4xs scalar-tiled vs per-element vec_dot (fold shape)",
@@ -3199,6 +3198,43 @@ mod tests {
             &tiled_avx2_gemm,
             &shapes,
             1e-5,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
+    /// IQ-2b round 2: the AVX512VNNI tiled arm vs the AVX2 arm at
+    /// rel_tol = 0.0 -- the BIT-IDENTITY claim at the driver level
+    /// (dpbusd's biased dot minus BIAS*bsums = the AVX2 debiased corr;
+    /// the same f32 fold). SKIP-loudly on non-avx512 hosts (the laptop
+    /// bisects land on the AVX2 arm there); fishtank hosts pin it.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_iq4xs_vnni_vs_avx2_bitidentical() {
+        if !tempura_kernels::ggml::tiled::tiled_vnni_supported()
+            || !tempura_kernels::ggml::tiled::tiled_avx2_supported()
+        {
+            eprintln!("SKIP: host lacks AVX512F+VNNI or AVX2+FMA");
+            return;
+        }
+        fn tiled_vnni_gemm(m: usize, n: usize, k: usize, w: &[u8], aq: &[u8], dst: &mut [f32]) {
+            mul_mat_q_tiled_forced(TiledArm::Avx512Vnni, w, aq, dst, m, n, k);
+        }
+        let runner = DualPipelineRunner::new(0.0);
+        let shapes = [
+            (8usize, 48usize, 256usize),
+            (24, 40, 512),
+            (32, 64, 768),
+            (256, 72, 256),
+        ];
+        let report = runner.compare_gemm_iq4xs(
+            "iq4xs vnni-tiled vs avx2-tiled (bit-identity)",
+            &tiled_avx2_gemm,
+            &tiled_vnni_gemm,
+            &shapes,
+            0.0,
         );
         for r in &report.results {
             eprintln!("  {}: {}", r.test_name, r.detail);
@@ -4125,6 +4161,26 @@ mod tests {
                 reference: "TiledScalarGemmIq4xs",
                 error_bound: <tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmIq4xs>>::max_relative_error(),
                 proof: <tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmIq4xs>>::proof_name(),
+                tier: "tested",
+            },
+            // IQ-2b round 2 (2026-12-22): the AVX512VNNI tiled driver vs
+            // the AVX2 arm -- BIT-IDENTICAL (0.0, the
+            // ScalarVecDotRegistry bit-exact-row pattern): dpbusd's
+            // biased dot minus BIAS*bsums is exactly the AVX2 arm's
+            // debiased corr (the dpbusd_bias_correction Verus lemma),
+            // every partial far from i32 overflow so the accumulation
+            // order cannot change the integer, and the f32 epilogue is
+            // the same op sequence. Pinned by the fishtank-hosted
+            // gemm_iq4xs_vnni_vs_avx2_bitidentical comparator (SKIPs
+            // elsewhere) + the kernels unit/child pairs; the
+            // TEMPURA_NO_TILED_AVX512 bisect wiring is gated by the
+            // counter-delta child (the bit-exact class cannot use a
+            // value discriminator).
+            Row {
+                kernel: "TiledAvx512VnniGemmIq4xs",
+                reference: "TiledAvx2GemmIq4xs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs>>::proof_name(),
                 tier: "tested",
             },
             // Wave-1 step 7: the Q6_K row-wise family -- THREE reachable

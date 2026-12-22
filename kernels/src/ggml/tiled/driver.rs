@@ -462,6 +462,39 @@ impl crate::VerifiedEquivalent<TiledScalarGemmIq4xs> for TiledAvx2GemmIq4xs {
     }
 }
 
+/// Optimized-side marker: the IQ-2b round-2 AVX512VNNI driver (the
+/// default arm on avx512f+vl+dq+vnni hosts).
+pub struct TiledAvx512VnniGemmIq4xs;
+
+impl crate::VerifiedEquivalent<TiledAvx2GemmIq4xs> for TiledAvx512VnniGemmIq4xs {
+    /// BIT-IDENTICAL to the AVX2 arm (the round-2 design's central
+    /// finding): dpbusd computes the biased dot in exact i32 and the
+    /// correction `raw - BIAS*bsums` recovers exactly the AVX2 arm's
+    /// debiased corr (bsums by quantize_row_q8_k's construction, the
+    /// IQ-0 identities), every partial far from i32 overflow so every
+    /// accumulation order yields the SAME integer, and the f32
+    /// epilogue is the same op sequence (one cvt per (i,j) per slab,
+    /// x d0, FMA with d1) -- so the bound is 0.0 (the
+    /// ScalarVecDotRegistry bit-exact-row pattern), pinned by
+    /// microtile_avx512::tests::microtile_vnni_matches_avx2_bitexact +
+    /// the driver-level child assertions (fishtank-hosted).
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+
+    fn proof_name() -> &'static str {
+        "test:microtile_avx512::tests::microtile_vnni_matches_avx2_bitexact + \
+         test:driver::tiled_mm_bisect_child (the driver-level f_vnni == \
+         f_avx2 bit-identity, counter-delta wiring) + \
+         verus:ggml_tiled_unpack::dpbusd_bias_correction (the biased-dot \
+         correction identity, all inputs)"
+    }
+
+    fn verification_tier() -> tempura_kernel_api::VerificationTier {
+        tempura_kernel_api::VerificationTier::Tested
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
@@ -857,15 +890,32 @@ mod tests {
         let (w, acts, m, n, k) = bisect_input();
         let preq = PreQuantizedQ8::from_f32(&acts, k, GgmlType::IQ4XS);
 
-        let mut seam = vec![0.0f32; m * n];
-        mul_mat_q(GgmlType::IQ4XS, &w, &acts, &mut seam, m, n, k);
-
         let mm_bisected = std::env::var("TEMPURA_NO_TILED_MM")
             .map(|v| v != "0")
             .unwrap_or(false);
         let avx2_bisected = std::env::var("TEMPURA_NO_TILED_AVX2")
             .map(|v| v != "0")
             .unwrap_or(false);
+        let vnni_bisected = std::env::var("TEMPURA_NO_TILED_AVX512")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let unpack_bisected = std::env::var("TEMPURA_NO_TILED_UNPACK_AVX2")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let vnni_host = super::super::microtile_avx512::tiled_vnni_supported();
+
+        // the dispatch counters (the bit-exact-class wiring proof: the
+        // vnni/unpack-simd arms are BIT/BYTE-IDENTICAL to their
+        // fallbacks, so the COUNTER DELTA -- not a value difference --
+        // proves which arm the seam engaged)
+        let vnni_before = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let unpack_before = super::super::unpack::TILED_UNPACK_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        let mut seam = vec![0.0f32; m * n];
+        mul_mat_q(GgmlType::IQ4XS, &w, &acts, &mut seam, m, n, k);
+
+        let vnni_delta = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed) - vnni_before;
+        let unpack_delta = super::super::unpack::TILED_UNPACK_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed) - unpack_before;
 
         if mm_bisected {
             let mut stock = vec![0.0f32; m * n];
@@ -883,6 +933,11 @@ mod tests {
         mul_mat_q_tiled_forced(TiledArm::Avx2, &w, &preq.data, &mut f_avx2, m, n, k);
 
         if avx2_bisected {
+            // the scalar-arm case: on vnni hosts the vnni bisect must be
+            // set TOO (the selection checks vnni first)
+            if vnni_host {
+                assert!(vnni_bisected, "{tag}: the scalar-arm case needs NO_TILED_AVX512 too on vnni hosts");
+            }
             let mut arm_collisions = 0usize;
             for i in 0..m * n {
                 assert_eq!(seam[i].to_bits(), f_scalar[i].to_bits(), "{tag}: AVX2-bisected seam must equal scalar-tiled [{i}]");
@@ -897,8 +952,12 @@ mod tests {
                 arm_collisions < m * n,
                 "{tag}: scalar-tiled == avx2 everywhere (discriminator input degraded)"
             );
+            assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected");
             eprintln!("{tag}: seam == scalar-tiled (AVX2 off); arms differ at {}/{}", m * n - arm_collisions, m * n);
         } else {
+            // default / vnni-bisected / unpack-bisected: all produce the
+            // SAME bits (the bit-identity claim -- vnni == avx2, and the
+            // simd unpack is byte-identical); the counters discriminate
             let mut arm_collisions = 0usize;
             for i in 0..m * n {
                 assert_eq!(seam[i].to_bits(), f_avx2[i].to_bits(), "{tag}: default seam must equal avx2-tiled [{i}]");
@@ -910,6 +969,25 @@ mod tests {
                 arm_collisions < m * n,
                 "{tag}: scalar-tiled == avx2 everywhere (discriminator input degraded)"
             );
+            let expected_vnni = if vnni_host && !vnni_bisected { 1 } else { 0 };
+            assert_eq!(vnni_delta, expected_vnni, "{tag}: vnni dispatch counter delta");
+            // the unpack counter ticks per (macrotile, kblk) -- the
+            // discriminator is engaged-vs-not, not the exact count
+            if unpack_bisected {
+                assert_eq!(unpack_delta, 0, "{tag}: the simd unpack must not engage when bisected");
+            } else {
+                assert!(unpack_delta > 0, "{tag}: the simd unpack must engage by default on avx2 hosts");
+            }
+            // on vnni hosts the default arm is vnni: pin the
+            // driver-level bit-identity + the engagement
+            if vnni_host && !vnni_bisected {
+                let mut f_vnni = vec![0.0f32; m * n];
+                mul_mat_q_tiled_forced(TiledArm::Avx512Vnni, &w, &preq.data, &mut f_vnni, m, n, k);
+                for i in 0..m * n {
+                    assert_eq!(seam[i].to_bits(), f_vnni[i].to_bits(), "{tag}: default seam must equal vnni-tiled [{i}]");
+                    assert_eq!(f_vnni[i].to_bits(), f_avx2[i].to_bits(), "{tag}: the bit-identity claim broken at [{i}]");
+                }
+            }
             // the stock path never engages when the driver runs: the seam
             // must NOT be bit-equal to stock SOMEWHERE (the fold classes
             // differ)
@@ -957,12 +1035,35 @@ mod tests {
         distinct(&stock, &f_avx2, "stock", "avx2-tiled");
         distinct(&f_scalar, &f_avx2, "scalar-tiled", "avx2-tiled");
 
+        // the round-2 bit-identity at the DRIVER level (host-gated --
+        // fishtank): the forced vnni arm's full dst == the forced avx2
+        // arm's, bit for bit, through the repack + band structure
+        if super::super::microtile_avx512::tiled_vnni_supported() {
+            let mut f_vnni = vec![0.0f32; m * n];
+            mul_mat_q_tiled_forced(TiledArm::Avx512Vnni, &w, &preq.data, &mut f_vnni, m, n, k);
+            for i in 0..m * n {
+                assert_eq!(
+                    f_vnni[i].to_bits(),
+                    f_avx2[i].to_bits(),
+                    "the bit-identity claim broken at [{i}] (driver level)"
+                );
+            }
+            eprintln!("driver-level bit-identity: vnni == avx2 at {m}x{n}x{k}");
+        }
+
         let exe = std::env::current_exe().expect("test binary path");
         let child_name = "ggml::tiled::driver::tests::tiled_mm_bisect_child";
-        for (mm, avx2, tag) in [
-            (false, false, "default"),
-            (false, true, "avx2-bisected"),
-            (true, false, "mm-bisected"),
+        // (mm, scalar-arms, vnni, unpack-simd, tag): the scalar-arm case
+        // sets BOTH arm bisects on vnni hosts (the selection checks
+        // vnni first); the vnni-bisected and unpack-bisected cases are
+        // the new round-2 bit-exact-class rows (bits unchanged, the
+        // counters discriminate -- the child asserts the deltas).
+        for (mm, scalar_arms, vnni_off, unpack_off, tag) in [
+            (false, false, false, false, "default"),
+            (false, false, true, false, "vnni-bisected"),
+            (false, true, true, false, "scalar-bisected"),
+            (false, false, false, true, "unpack-bisected"),
+            (true, false, false, false, "mm-bisected"),
         ] {
             let mut cmd = std::process::Command::new(&exe);
             cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
@@ -971,10 +1072,20 @@ mod tests {
             } else {
                 cmd.env_remove("TEMPURA_NO_TILED_MM");
             }
-            if avx2 {
+            if scalar_arms {
                 cmd.env("TEMPURA_NO_TILED_AVX2", "1");
             } else {
                 cmd.env_remove("TEMPURA_NO_TILED_AVX2");
+            }
+            if vnni_off {
+                cmd.env("TEMPURA_NO_TILED_AVX512", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_TILED_AVX512");
+            }
+            if unpack_off {
+                cmd.env("TEMPURA_NO_TILED_UNPACK_AVX2", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_TILED_UNPACK_AVX2");
             }
             let out = cmd.output().expect("spawn test binary");
             assert!(

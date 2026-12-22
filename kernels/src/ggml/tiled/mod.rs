@@ -18,7 +18,7 @@ pub mod unpack;
 
 pub use driver::{
     mul_mat_q_tiled, mul_mat_q_tiled_forced, tiled_eligible, TiledArm, TiledAvx2GemmIq4xs,
-    TiledScalarGemmIq4xs,
+    TiledAvx512VnniGemmIq4xs, TiledScalarGemmIq4xs,
 };
 pub use microtile::run_microtile_scalar_iq4xs;
 #[cfg(target_arch = "x86_64")]

@@ -25,6 +25,13 @@ iq3s_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq3_s_block
 src1_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_src1_q8_k
 iq4xs_window_stride_index_safety	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs,cast_blocks
 src0_span_check_accepts_valid_windows	kernels/src/ggml/tiled/unpack.rs	check_src0_span
+unpack_iq4xs_simd_store_bounds	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_block_simd,unpack_iq4_xs_simd
+# ---- kernels/src/ggml/tiled/microtile_avx512.rs (IQ-2b round 2, born-split:
+# pure-integer models of the new index math; the SIMD bodies are probe-gated
+# machine code -- the vec_llama.rs manifest precedent -- and the
+# symbolic-payload microtile body is the documented OOM class) ----
+vnni_band_address_in_bounds	kernels/src/ggml/tiled/microtile_avx512.rs	run_microtile_vnni_8x16_iq4xs,run_microtile_vnni_iq4xs
+repack_src1_band_permutation_in_bounds	kernels/src/ggml/tiled/microtile_avx512.rs	repack_src1_band_scalar,repack_src1_band_avx512,interleave_offset
 # ---- kernels/src/ggml/tiled/driver.rs ----
 driver_macrotile_partition_bounds	kernels/src/ggml/tiled/driver.rs	macrotile_of,choose_win_n
 driver_span_blocks_window_bounds	kernels/src/ggml/tiled/driver.rs	window_span_blocks
