@@ -31,6 +31,9 @@ R1=${R1:-gx10-a772.local}
 R2=${R2:-gx10-d33b.local}
 COORD_IP=${COORD_IP:-192.168.1.91}
 PORT=${PORT:-29541}
+# W overridable (round 34: the tp-m16 worktrees carry the F32 dequant
+# cache; the default stays the round-33 tp-gpu worktree).
+W=${W:-$HOME/Code/github.com/smgglrs-ai/tempura-tp-gpu}
 W=~/Code/github.com/smgglrs-ai/tempura-tp-gpu
 BIN="$W/target/release/examples/ep_gate"
 M=~/models/qwen4
