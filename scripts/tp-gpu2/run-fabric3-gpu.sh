@@ -47,6 +47,11 @@ if [ -n "${NO_COMPOSITE:-}" ]; then
 else
     WIRE_ENV="TEMPURA_WIRE_COMPOSITE=1"
 fi
+# ROUND 34: the zero-copy a2a send path is the DEFAULT; ZCPOFF=1 bisects
+# to the copy arm (the A/B wall-time + copy-inventory measurement).
+if [ -n "${ZCPOFF:-}" ]; then
+    WIRE_ENV="$WIRE_ENV TEMPURA_NO_ZCP_A2A=1"
+fi
 # Panic backtraces passthrough (the shard-geometry hunt).
 if [ -n "${RUST_BACKTRACE:-}" ]; then
     WIRE_ENV="$WIRE_ENV RUST_BACKTRACE=$RUST_BACKTRACE"
@@ -141,6 +146,8 @@ for p in "${pids[@]}"; do wait "$p" || fail=1; done
 
 echo "================ RESULTS ================="
 grep -hE "EP-GATE (RANK|WIRE|VmHWM|BENCH|model:)|composed rank" "$WORK"/rank-*.log | sort || true
+# ROUND 34 — the send-path copy inventory per rank (zcp vs copy frames)
+grep -hE "A2A_ZCP" "$WORK"/rank-*.log | sort || true
 for r in 0 1 2; do
     echo "--- rank $r tail ---"; tail -4 "$WORK/rank-$r.log" || true
 done
