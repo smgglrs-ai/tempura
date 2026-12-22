@@ -108,6 +108,7 @@ paged_row_offset_affine_one_page_per_tile	kernels/src/attention.rs	paged_row_off
 alibi_slopes_no_panic	kernels/src/attention.rs	alibi_slopes
 gpu_attention_thread_decomposition_in_bounds	kernels/src/attention.rs	
 paged_decode_row_offset_in_bounds	kernels/src/attention.rs	par_attention_decode_paged
+paged_decode_kv_start_mask_in_bounds	kernels/src/attention.rs	par_attention_decode_paged,decode_one_head_paged
 # ---- kernels/src/ggml/vec_llama.rs (seeded at first touch, SCAFFOLD SIMD
 # R1-② 2026-12-21c: the file's first shard. The SIMD arms are probe-gated
 # machine code and out of kani scope -- their evidence is the C-vector

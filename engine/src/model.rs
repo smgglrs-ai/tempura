@@ -1328,6 +1328,10 @@ where
                         && cfg.attn_logit_softcapping.is_none()
                         && cfg.layer_sliding_window(layer).is_none()
                     {
+                        // kv_start=0: the condition excludes SWA layers, so
+                        // this arm is always the full-context shape (the
+                        // paged twin's kv_start param exists for the
+                        // quantized route's windowed m=1 arm).
                         tempura_kernels::attention::par_attention_decode_paged(
                             &q,
                             paged.k_pages(cl),
@@ -1335,6 +1339,7 @@ where
                             paged.block_table(cl).as_slice(),
                             paged.block_size(),
                             &mut attn_out,
+                            0,
                             kv_len,
                             n_heads,
                             n_kv_heads,
@@ -7067,6 +7072,18 @@ where
                         // The paged decode twin (bit-exact vs the contiguous
                         // m=1 arm below: same values, same op order, only
                         // the row addressing goes through the block table).
+                        // SCAFFOLD SIMD m=1 windowed-decode close
+                        // (2026-12-22c): kv_start carries the layer's SWA
+                        // window — the standing arm attended the FULL cache
+                        // on windowed layers (the recorded m=1 gap; the
+                        // contiguous arm and llama.cpp are windowed), so
+                        // at kv_len > window this is a class change. At
+                        // window >= kv_len (kv_start=0) the bits are the
+                        // standing full-cache class exactly.
+                        let kv_start = cfg
+                            .layer_sliding_window(layer)
+                            .map(|w| kv_len.saturating_sub(w))
+                            .unwrap_or(0);
                         let paged = session.paged_cache.as_ref().unwrap();
                         tempura_kernels::attention::par_attention_decode_paged(
                             &q,
@@ -7075,6 +7092,7 @@ where
                             paged.block_table(cl_q).as_slice(),
                             paged.block_size(),
                             &mut attn_out[..seq_len * q_dim],
+                            kv_start,
                             kv_len,
                             n_heads,
                             n_kv_heads,
@@ -7204,24 +7222,22 @@ where
                                 1.0 / (head_dim as f32).sqrt(),
                             )
                             .unwrap();
-                    } else if seq_len > 1
-                        && cfg.layer_sliding_window(layer).is_some()
-                    {
-                        // SCAFFOLD SIMD R4 (the gemma windowed re-arm):
-                        // the seq>1 SWA arm routes through the selector's
-                        // windowed twin path — the parallel prefill over
-                        // the SAME buffers the reference arm reads
-                        // (contiguous cache, or the paged gather above).
-                        // NUMERICS NOTE: this APPLIES the layer's window
-                        // on the quantized prefill — the standing arm
-                        // below dropped it (the recorded "quantized-decode
-                        // SWA" gap; the f32 route and llama.cpp are
-                        // windowed), so at kv_len > window this is a
-                        // class change on BOTH arms, not just the armed
-                        // one; at window >= kv_len it never binds and the
-                        // re-arm is pure parallelization. m=1 keeps the
-                        // standing decode arm below (the m=1 SWA window
-                        // gap stays the recorded gap).
+                    } else if cfg.layer_sliding_window(layer).is_some() {
+                        // SCAFFOLD SIMD R4 (the gemma windowed re-arm) +
+                        // the m=1 windowed-decode close (2026-12-22c): the
+                        // SWA arm routes through the selector's windowed
+                        // twin path — seq>1 the parallel prefill over the
+                        // SAME buffers the reference arm reads (contiguous
+                        // cache, or the paged gather above), seq==1 the
+                        // windowed decode kernel (par_attention_decode with
+                        // kv_start — the parallel+SIMD twin that has served
+                        // the f32 route's m=1 windowed arm all along).
+                        // NUMERICS NOTE: this APPLIES the layer's window on
+                        // the quantized route at EVERY seq — the standing
+                        // arm dropped it at m=1 (the recorded m=1 gap; the
+                        // f32 route and llama.cpp are windowed), a class
+                        // change at kv_len > window; at window >= kv_len
+                        // (kv_start=0) the re-arm is pure parallelization.
                         let w = cfg.layer_sliding_window(layer).unwrap();
                         self.pipeline
                             .attention
@@ -15086,6 +15102,170 @@ mod tests {
                 }
             }
         }
+    }
+
+    // -- SCAFFOLD SIMD 2026-12-22c: the m=1 windowed-decode close ------------
+
+    #[test]
+    fn swa_decode_window_poison_quantized() {
+        // The quantized route's m=1 arm must APPLY the SWA window (the
+        // recorded gap: the standing arm ran full attention at m=1).
+        // Discriminator: out-of-window K/V cache rows are INVISIBLE to
+        // the m=1 forward (bit-identical logits clean vs poisoned) while
+        // an in-window row is NOT — the standing arm fails the first
+        // leg, the vacuity guard fails the second. All 4 layers SWA
+        // (pattern 5 > num_layers) so no global layer leaks the poison.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(5);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 11);
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+
+        let prompt: Vec<u32> = (0..8u32).collect();
+        let stride = cfg.num_kv_heads * cfg.head_dim;
+
+        // Clean baseline: prefill + two m=1 steps (the window BINDS at
+        // every step: kv 9 attends rows 7-8, kv 10 rows 8-9).
+        let mut s_clean = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_clean, &prompt);
+        let clean: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_clean, &[t]))
+            .collect();
+
+        // Poisoned twin: identical prefill, then poison rows 0..=6 (out
+        // of window at BOTH decode steps) of every cache layer.
+        let mut s_poison = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_poison, &prompt);
+        for l in 0..s_poison.cache.k.len() {
+            for row in s_poison.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_poison.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let poisoned: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_poison, &[t]))
+            .collect();
+        for (i, (a, b)) in clean.iter().zip(&poisoned).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "m=1 step {i}: out-of-window poison leaked — the SWA window is not applied at decode"
+            );
+        }
+
+        // Vacuity guard: poisoning the IN-WINDOW row 7 (visible at step 0)
+        // must change the logits.
+        let mut s_inwin = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_inwin, &prompt);
+        for l in 0..s_inwin.cache.k.len() {
+            for row in s_inwin.cache.k[l].chunks_mut(stride).skip(7).take(1) {
+                row.fill(1e30);
+            }
+        }
+        let inwin = model.forward(&mut s_inwin, &[17]);
+        assert_ne!(
+            clean[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            inwin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "in-window poison must be visible — the window test is vacuous otherwise"
+        );
+    }
+
+    #[test]
+    fn swa_decode_window_paged_bitexact_quantized() {
+        // The paged arm of the m=1 windowed-decode close: kv_start through
+        // the block table must be bit-identical to the contiguous windowed
+        // arm at BINDING windows (the standing paged-resident test covers
+        // the kv_start=0 class). Pattern 3 interleaves SWA/global so both
+        // m=1 dispatch classes run per step; the m>1 leg guards the
+        // restructured seq-agnostic window arm (the gather fallback).
+        use crate::kv_cache::PagedKvCache;
+        use crate::net_transfer::PagedSession;
+
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(3);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 13);
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+
+        let prompt: Vec<u32> = (0..9u32).collect();
+
+        // Contiguous baseline.
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s, &prompt);
+        let contig: Vec<Vec<f32>> = [5u32, 9, 2]
+            .iter()
+            .map(|&t| model.forward(&mut s, &[t]))
+            .collect();
+
+        // Paged twin (the paged_resident staging shape).
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s2, &prompt);
+        let transfer = s2.to_transfer_with_logits(Vec::new());
+        let block_size = 4;
+        let total_pages =
+            cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(block_size);
+        let mut paged = PagedKvCache::new(&cfg, total_pages, block_size);
+        for layer in 0..transfer.cache.num_layers {
+            paged.append_kv(
+                layer,
+                &transfer.cache.k_data[layer],
+                &transfer.cache.v_data[layer],
+                transfer.cache.seq_len,
+            );
+        }
+        paged.advance(transfer.cache.seq_len);
+        let ps = PagedSession {
+            cache: paged,
+            position: transfer.position,
+            seed: 3,
+            last_logits: transfer.last_logits.clone(),
+            extra: None,
+        };
+        let mut sp = InferenceSession::from_paged_session(ps, &cfg, TraceLevel::Off);
+        assert_eq!(
+            tempura_kernel_api::VerifiedSession::cache_seq_len(&sp),
+            transfer.cache.seq_len
+        );
+        let paged_steps: Vec<Vec<f32>> = [5u32, 9, 2]
+            .iter()
+            .map(|&t| model.forward(&mut sp, &[t]))
+            .collect();
+        for (i, l) in paged_steps.iter().enumerate() {
+            assert_eq!(
+                l.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                contig[i].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "m=1 paged step {i} must be bit-identical to contiguous at binding windows"
+            );
+        }
+
+        // m>1 windowed gather fallback through the restructured arm.
+        let l_paged = model.forward(&mut sp, &[7u32, 3]);
+        let l_contig = model.forward(&mut s, &[7u32, 3]);
+        assert_eq!(
+            l_paged.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            l_contig.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "m>1 windowed gather fallback must be bit-identical to contiguous"
+        );
     }
 
     // ---- Gemma-4 forward (dedicated quantized/f32-weights path) ----

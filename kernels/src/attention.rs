@@ -1611,6 +1611,12 @@ pub fn par_attention_decode(
 /// `(kv_s * num_kv_heads + kv_h) * head_dim`. Bit-exact vs the contiguous
 /// kernel by construction: the addressed values and the op sequence are
 /// identical, only the address computation differs.
+///
+/// `kv_start` is the contiguous twin's windowing bound (the m=1 SWA close,
+/// 2026-12-22c): rows below it are masked to NEG_INF without a dot — the
+/// same branch `decode_one_head` carries — so the paged windowed call is
+/// bit-exact vs the contiguous windowed call (kv_start=0 reproduces the
+/// standing full-cache class exactly).
 #[cfg(feature = "cpu")]
 #[inline(always)]
 fn decode_one_head_paged(
@@ -1621,6 +1627,7 @@ fn decode_one_head_paged(
     block_size: usize,
     out_head: &mut [f32],
     scores: &mut [f32],
+    kv_start: usize,
     kv_len: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -1629,6 +1636,10 @@ fn decode_one_head_paged(
 ) {
     let stride = num_kv_heads * head_dim;
     for kv_s in 0..kv_len {
+        if kv_s < kv_start {
+            scores[kv_s] = f32::NEG_INFINITY;
+            continue;
+        }
         let k_offset = paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
         scores[kv_s] =
             crate::ggml::vec_llama::vec_dot_f32(q_head, &k_pages[k_offset..k_offset + head_dim])
@@ -1670,11 +1681,12 @@ fn decode_one_head_paged(
     }
 }
 
-/// Paged twin of [`par_attention_decode`] (kv_start is always 0 here: the
-/// engine's paged arm is the full-context decode shape). Reads the K/V pool
-/// through the block table directly — no k_contiguous/v_contiguous
-/// materialization — and is bit-exact vs the contiguous kernel by
-/// construction (see [`decode_one_head_paged`]).
+/// Paged twin of [`par_attention_decode`]. Reads the K/V pool through the
+/// block table directly — no k_contiguous/v_contiguous materialization —
+/// and is bit-exact vs the contiguous kernel by construction (see
+/// [`decode_one_head_paged`]). `kv_start` carries the m=1 SWA window
+/// (0 = full context, the standing paged-decode class; `kv_len - w` = the
+/// windowed decode, bit-exact vs the contiguous windowed call).
 #[cfg(feature = "cpu")]
 #[allow(clippy::too_many_arguments)]
 pub fn par_attention_decode_paged(
@@ -1684,6 +1696,7 @@ pub fn par_attention_decode_paged(
     block_table: &[u32],
     block_size: usize,
     output: &mut [f32],
+    kv_start: usize,
     kv_len: usize,
     num_heads: usize,
     num_kv_heads: usize,
@@ -1705,6 +1718,7 @@ pub fn par_attention_decode_paged(
                 block_size,
                 out_head,
                 &mut scores,
+                kv_start,
                 kv_len,
                 num_kv_heads,
                 head_dim,
@@ -1743,6 +1757,7 @@ pub fn par_attention_decode_paged(
                 block_size,
                 out_head,
                 sc,
+                kv_start,
                 kv_len,
                 num_kv_heads,
                 head_dim,
@@ -3245,6 +3260,48 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    fn paged_decode_kv_start_mask_in_bounds() {
+        // SCAFFOLD SIMD m=1 windowed-decode close (2026-12-22c): the paged
+        // decode twin's kv_start mask. Pure integer, concrete dims (the
+        // symbolic-length lesson). The masked branch writes scores[kv_s]
+        // without touching the pool; every UNMASKED kv_s reaches the
+        // paged_row_offset address chain in-bounds, and the block-table
+        // index stays below the table length for every kv_s < kv_len.
+        const BLOCK_SIZE: usize = 4;
+        const NUM_BLOCKS: usize = 3;
+        const N_KV_HEADS: usize = 2;
+        const HEAD_DIM: usize = 4;
+        const KV_LEN: usize = NUM_BLOCKS * BLOCK_SIZE - 3; // 9 (a partial tail block)
+        const NUM_POOL_PAGES: usize = 5;
+
+        let kv_start: usize = kani::any();
+        kani::assume(kv_start <= KV_LEN);
+
+        let stride = N_KV_HEADS * HEAD_DIM;
+        let kv_h: usize = kani::any();
+        kani::assume(kv_h < N_KV_HEADS);
+
+        let block_table: [u32; NUM_BLOCKS] = kani::any();
+        for b in block_table {
+            kani::assume((b as usize) < NUM_POOL_PAGES);
+        }
+
+        let kv_s: usize = kani::any();
+        kani::assume(kv_s < KV_LEN);
+        // The mask branch: no pool dereference at all below kv_start.
+        if kv_s < kv_start {
+            assert!(kv_s < KV_LEN); // scores[kv_s] write in bounds
+        } else {
+            // The address chain the unmasked branch dereferences.
+            let block = block_table[kv_s / BLOCK_SIZE] as usize;
+            assert!(block < NUM_POOL_PAGES);
+            let page_row = block * BLOCK_SIZE + kv_s % BLOCK_SIZE;
+            let offset = (page_row * N_KV_HEADS + kv_h) * HEAD_DIM;
+            assert!(offset + HEAD_DIM <= NUM_POOL_PAGES * BLOCK_SIZE * stride);
+        }
+    }
+
+    #[kani::proof]
     fn paged_row_offset_in_bounds() {
         // The tile->page->offset arithmetic of the paged attention
         // reference (and the cutile gather's sparse index chain).  Concrete
@@ -3509,6 +3566,61 @@ mod tests {
                 pool
             };
 
+            // kv_start arms: 0 = the standing full-cache class, and a
+            // BINDING window (the m=1 SWA close — kv_start>0 must match the
+            // contiguous windowed call bit-for-bit; window >= kv_len must
+            // collapse to the full-cache bits).
+            for kv_start in [0usize, kv_len / 3, kv_len.saturating_sub(2), kv_len.saturating_sub(1)] {
+                let mut contig_w = vec![0.0f32; num_heads * head_dim];
+                par_attention_decode(
+                    &q,
+                    &k,
+                    &v,
+                    &mut contig_w,
+                    kv_start,
+                    kv_len,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
+                );
+                if kv_start == 0 {
+                    for (i, (a, b)) in contig_w.iter().zip(&contig).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "kv_start=0 elem {i}");
+                    }
+                }
+
+                for table in [
+                    (0..num_blocks as u32).collect::<Vec<u32>>(),
+                    (0..num_blocks)
+                        .map(|i| ((i + 1) % num_blocks) as u32)
+                        .collect::<Vec<u32>>(),
+                ] {
+                    let mut paged = vec![0.0f32; num_heads * head_dim];
+                    par_attention_decode_paged(
+                        &q,
+                        &scatter(&k, &table),
+                        &scatter(&v, &table),
+                        &table,
+                        block_size,
+                        &mut paged,
+                        kv_start,
+                        kv_len,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        scale,
+                    );
+                    for (i, (a, b)) in paged.iter().zip(&contig_w).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "kv={kv_len} bs={block_size} kv_start={kv_start} table={table:?} elem {i}: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+
             for table in [
                 (0..num_blocks as u32).collect::<Vec<u32>>(),
                 (0..num_blocks)
@@ -3523,6 +3635,7 @@ mod tests {
                     &table,
                     block_size,
                     &mut paged,
+                    0,
                     kv_len,
                     num_heads,
                     num_kv_heads,
