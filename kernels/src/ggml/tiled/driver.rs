@@ -41,7 +41,11 @@
 //! | scalar-tiled vs its own doc fold    | bit-exact       | 0.0  |
 //! | scalar-tiled vs scalar-tiled        | determinism     | 0.0  |
 //! | avx2-tiled vs scalar-tiled          | reassociation   | 1e-4 |
-//! | tiled (either) vs per-element vec_dot| fold-shape      | 1e-4 |
+//! | vnni-tiled vs avx2-tiled            | BIT-IDENTICAL   | 0.0  |
+//! |   (the IQ-2b round-2 arm: dpbusd's biased dot minus BIAS*bsums  |
+//! |    is exactly the avx2 debiased corr, and the f32 fold is the   |
+//! |    same op sequence -- microtile_avx512's module docs)          |
+//! | tiled (either) vs per-element vec_dot| fold-shape     | 1e-4 |
 //! | tiled (either) vs C tiled-ON dst     | fold-shape      | 1e-4 |
 //! | per-element vs C tiled-OFF dst       | quantizer+fold  | 1e-4 |
 //!
@@ -93,6 +97,11 @@ pub enum TiledArm {
     ScalarTiled,
     /// The production sign-trick AVX2 arm.
     Avx2,
+    /// The IQ-2b round-2 AVX512VNNI arm (upstream
+    /// tiled_run_microtile_vnni) -- BIT-IDENTICAL to Avx2 by
+    /// construction (see microtile_avx512's module docs); requires the
+    /// src1 band repack (interleave layout) at each j0 head.
+    Avx512Vnni,
 }
 
 // -- eligibility ---------------------------------------------------------------
@@ -112,6 +121,23 @@ fn tiled_avx2_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| !env_flag("TEMPURA_NO_TILED_AVX2"))
 }
+
+/// TEMPURA_NO_TILED_AVX512: selects the AVX2 microtile arm (the
+/// IQ-2b round-2 bisect; the VNNI arm is the default wherever the
+/// host probes avx512f+vl+dq+vnni).
+fn tiled_vnni_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !env_flag("TEMPURA_NO_TILED_AVX512") && super::microtile_avx512::tiled_vnni_supported()
+    })
+}
+
+/// The VNNI arm's dispatch counter (the bisect wiring proof's
+/// non-vacuity: the arm is BIT-IDENTICAL to Avx2, so the counter delta
+/// -- not a value difference -- proves the default arm engaged; the
+/// PAR_PREFILL_WINDOWED_DISPATCH_CALLS pattern).
+pub static TILED_VNNI_DISPATCH_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_arch = "x86_64")]
 fn tiled_arch_ok() -> bool {
@@ -201,7 +227,10 @@ pub fn mul_mat_q_tiled(
     if !tiled_eligible(src0_type, m, k) {
         return false;
     }
-    let arm = if tiled_avx2_enabled() {
+    let arm = if tiled_vnni_enabled() {
+        TILED_VNNI_DISPATCH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TiledArm::Avx512Vnni
+    } else if tiled_avx2_enabled() {
         TiledArm::Avx2
     } else {
         TiledArm::ScalarTiled
@@ -297,6 +326,24 @@ pub fn mul_mat_q_tiled_forced(
                     unpack_src1_q8_k_contig(a_win, kblocks, kblk, m_win, &mut ws.t1);
 
                     for j0 in (0..m_win).step_by(MICRO) {
+                        // The VNNI arm reads the INTERLEAVE layout:
+                        // repack the band JUST-IN-TIME (upstream
+                        // tiled.cpp:1010) so the same repacked bytes
+                        // serve every weight-row window of the band
+                        // and stay L1-hot. Destructive in place, but
+                        // the arm is fixed per call -- the
+                        // natural-layout arms never run alongside it.
+                        // SAFETY: gated on tiled_vnni_supported() at
+                        // the seam (and forced-entry callers gate
+                        // themselves); offsets stay inside the band
+                        // (the repack shard pins the address chain).
+                        if matches!(arm, TiledArm::Avx512Vnni) {
+                            unsafe {
+                                super::microtile_avx512::repack_src1_band_avx512(
+                                    &mut ws.t1, j0,
+                                )
+                            };
+                        }
                         for i0 in (0..n_win).step_by(MICRO) {
                             match arm {
                                 TiledArm::ScalarTiled => {
@@ -306,6 +353,9 @@ pub fn mul_mat_q_tiled_forced(
                                 }
                                 TiledArm::Avx2 => {
                                     run_avx2(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                }
+                                TiledArm::Avx512Vnni => {
+                                    run_vnni(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                                 }
                             }
                         }
@@ -346,6 +396,22 @@ fn run_avx2(
     // runtime AVX2+FMA detection, and the forced entry asserts the
     // production window dims the kernel is written for.
     unsafe { super::microtile_avx2::run_microtile_avx2_iq4xs::<TILE_ROWS>(t0, t1, i0, j0, acc) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn run_vnni(
+    t0: &TileSrc0<TILE_ROWS, 1, NB_IQ4_XS>,
+    t1: &TileSrc1<TILE_ROWS, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<TILE_ROWS>,
+) {
+    // SAFETY: tiled_vnni_enabled() gated the seam on runtime
+    // avx512f+vl+dq+vnni detection (forced-entry callers gate
+    // themselves); ws.t1 carries the repacked band at j0 (the driver
+    // repacks just-in-time before this call).
+    unsafe { super::microtile_avx512::run_microtile_vnni_iq4xs::<TILE_ROWS>(t0, t1, i0, j0, acc) }
 }
 
 /// Zero the weight tile's ragged tail rows (upstream leaves them stale
