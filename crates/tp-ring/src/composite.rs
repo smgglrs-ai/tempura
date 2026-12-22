@@ -30,6 +30,8 @@ const HOST_REGISTER_FLAGS: u32 = 0x2; // CU_MEMHOSTREGISTER_DEVICEMAP
 #[allow(clippy::type_complexity)]
 struct Cu {
     init: unsafe extern "C" fn(i32) -> i32,
+    device_get: unsafe extern "C" fn(*mut i32, i32) -> i32,
+    ctx_create: unsafe extern "C" fn(*mut u64, u32, i32) -> i32,
     host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
     host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
     host_get_device_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
@@ -80,6 +82,14 @@ fn cu_state() -> &'static CuState {
         }
         let cu = Cu {
             init: tfn2!(unsafe extern "C" fn(i32) -> i32, ["cuInit"]),
+            device_get: tfn2!(
+                unsafe extern "C" fn(*mut i32, i32) -> i32,
+                ["cuDeviceGet"]
+            ),
+            ctx_create: tfn2!(
+                unsafe extern "C" fn(*mut u64, u32, i32) -> i32,
+                ["cuCtxCreate", "cuCtxCreate_v4", "cuCtxCreate_v2"]
+            ),
             host_register: tfn2!(
                 unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
                 ["cuMemHostRegister", "cuMemHostRegister_v2"]
@@ -96,6 +106,21 @@ fn cu_state() -> &'static CuState {
         let rc = (cu.init)(0);
         if rc != 0 {
             return CuState::Unavailable(format!("cuInit rc={rc}"));
+        }
+        // cuMemHostRegister requires a CURRENT context on the calling
+        // thread (rc=201 without one — the round-33 COH gate's find).
+        // Create one on device 0 and keep it for the process lifetime;
+        // later contexts (cuda-core's own) coexist — the tp-uv-gpu
+        // probe's exact pattern.
+        let mut dev = 0i32;
+        let rc = (cu.device_get)(&mut dev, 0);
+        if rc != 0 {
+            return CuState::Unavailable(format!("cuDeviceGet rc={rc}"));
+        }
+        let mut ctx = 0u64;
+        let rc = (cu.ctx_create)(&mut ctx, 0, dev);
+        if rc != 0 {
+            return CuState::Unavailable(format!("cuCtxCreate rc={rc}"));
         }
         CuState::Ready(cu)
     })
