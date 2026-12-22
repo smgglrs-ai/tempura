@@ -87,44 +87,44 @@ fn cu_open() -> Cu {
             device_get: tfn2!(unsafe extern "C" fn(*mut i32, i32) -> i32, ["cuDeviceGet"]),
             primary_ctx_retain: tfn2!(
                 unsafe extern "C" fn(*mut u64, i32) -> i32,
-                ["cuDevicePrimaryCtxRetain", "cuDevicePrimaryCtxRetain_v2"]
+                ["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"]
             ),
             primary_ctx_release: tfn2!(
                 unsafe extern "C" fn(i32) -> i32,
-                ["cuDevicePrimaryCtxRelease", "cuDevicePrimaryCtxRelease_v2"]
+                ["cuDevicePrimaryCtxRelease_v2", "cuDevicePrimaryCtxRelease"]
             ),
             ctx_create: tfn2!(
                 unsafe extern "C" fn(*mut u64, u32, i32) -> i32,
-                ["cuCtxCreate", "cuCtxCreate_v4", "cuCtxCreate_v2"]
+                ["cuCtxCreate_v4", "cuCtxCreate_v2", "cuCtxCreate"]
             ),
             ctx_set_current: tfn2!(
                 unsafe extern "C" fn(u64) -> i32,
-                ["cuCtxSetCurrent", "cuCtxSetCurrent_v2"]
+                ["cuCtxSetCurrent_v2", "cuCtxSetCurrent"]
             ),
             ctx_get_current: tfn2!(
                 unsafe extern "C" fn(*mut u64) -> i32,
-                ["cuCtxGetCurrent", "cuCtxGetCurrent_v2"]
+                ["cuCtxGetCurrent_v2", "cuCtxGetCurrent"]
             ),
             mem_alloc: tfn2!(
                 unsafe extern "C" fn(*mut u64, usize) -> i32,
-                ["cuMemAlloc", "cuMemAlloc_v2"]
+                ["cuMemAlloc_v2", "cuMemAlloc"]
             ),
-            mem_free: tfn2!(unsafe extern "C" fn(u64) -> i32, ["cuMemFree", "cuMemFree_v2"]),
+            mem_free: tfn2!(unsafe extern "C" fn(u64) -> i32, ["cuMemFree_v2", "cuMemFree"]),
             host_alloc: tfn2!(
                 unsafe extern "C" fn(*mut u64, usize, u32) -> i32,
-                ["cuMemHostAlloc", "cuMemHostAlloc_v2"]
+                ["cuMemHostAlloc_v2", "cuMemHostAlloc"]
             ),
             host_register: tfn2!(
                 unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
-                ["cuMemHostRegister", "cuMemHostRegister_v2"]
+                ["cuMemHostRegister_v2", "cuMemHostRegister"]
             ),
             host_unregister: tfn2!(
                 unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
-                ["cuMemHostUnregister", "cuMemHostUnregister_v2"]
+                ["cuMemHostUnregister_v2", "cuMemHostUnregister"]
             ),
             host_get_device_ptr: tfn2!(
                 unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
-                ["cuMemHostGetDevicePointer", "cuMemHostGetDevicePointer_v2"]
+                ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]
             ),
             module_load_data: tfn2!(
                 unsafe extern "C" fn(*mut u64, *const u8) -> i32,
