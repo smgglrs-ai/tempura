@@ -661,6 +661,72 @@ impl crate::VerifiedEquivalent<TiledAvx2GemmIq4xs> for TiledAvx512VnniGemmIq4xs 
     }
 }
 
+
+// -- IQ-3: the grid family's arm markers -----------------------------------
+
+/// Reference-side marker: the NB-generic scalar-tiled driver over the
+/// grid family (iq2_xxs/xs/s, iq3_xxs/s -- one set for all five; the
+/// arm kernels are shared, the per-format bands are pinned by the
+/// kernels-side tests each row cites).
+pub struct TiledScalarGemmGrid;
+
+/// Optimized-side marker: the NB-generic AVX2 sign-trick arm (the
+/// SUBBLK=16 packed-scales branch + the standing SUBBLK=32 body).
+pub struct TiledAvx2GemmGrid;
+
+impl crate::VerifiedEquivalent<TiledScalarGemmGrid> for TiledAvx2GemmGrid {
+    /// Reassociation band (the IQ-1 avx2-vs-scalar class): identical
+    /// EXACT-i32 slab content, only the f32 epilogue folds differ (the
+    /// per-subblock scalar accumulation vs the one-cvt-per-slab SIMD
+    /// fold). Measured by the kernels-side band tests at both grid
+    /// geometries; the gate sits two-plus orders above the measured
+    /// 6.4e-4 worst rel-to-stock class.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+
+    fn proof_name() -> &'static str {
+        "test:microtile_avx2::tests::microtile_avx2_grid_nb16_vs_scalar_band + \
+         test:microtile_avx2::tests::microtile_avx2_grid_nb8_vs_scalar_band + \
+         test:driver::tests::driver_grid_band_table (the seam vs the stock \
+         per-element path, all five formats, three ragged shapes) + \
+         verus:ggml_tiled_unpack::dpbusd_bias_correction (the exact-i32 \
+         correction identity, all inputs)"
+    }
+
+    fn verification_tier() -> tempura_kernel_api::VerificationTier {
+        tempura_kernel_api::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: the NB-generic AVX512VNNI arm over the grid
+/// family.
+pub struct TiledAvx512VnniGemmGrid;
+
+impl crate::VerifiedEquivalent<TiledAvx2GemmGrid> for TiledAvx512VnniGemmGrid {
+    /// BIT-IDENTICAL to the AVX2 arm at both grid geometries (the
+    /// round-2 claim extended: dpbusd's biased dot minus BIAS*bsums is
+    /// exactly the sign-trick arm's debiased corr at SUBBLK=32 AND at
+    /// SUBBLK=16, and the f32 epilogue is the same one-cvt-per-slab
+    /// fold) -- 0.0, pinned by the fishtank-hosted grid bit-identity
+    /// arm of microtile_avx512::tests::microtile_vnni_grid_vs_scalar_band.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+
+    fn proof_name() -> &'static str {
+        "test:microtile_avx512::tests::microtile_vnni_grid_vs_scalar_band \
+         (the vnni-vs-avx2 bit-identity arm at NB=16 and NB=8-grid, \
+         fishtank-hosted) + test:driver::tests::tiled_grid_bisect_child \
+         (the driver-level bit-identity + counter-delta wiring) + \
+         verus:ggml_tiled_unpack::dpbusd_bias_correction"
+    }
+
+    fn verification_tier() -> tempura_kernel_api::VerificationTier {
+        tempura_kernel_api::VerificationTier::Tested
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
@@ -1278,6 +1344,51 @@ mod tests {
     #[test]
     fn tiled_grid_bisect_child() {
         run_grid_bisect_child("tiled-grid-bisect-child");
+    }
+
+    /// The fresh-process spawner for the grid bisect child (the
+    /// tiled_mm_bisect_reaches_arms pattern on the NB=16 class): the
+    /// OnceLock bisects are env-read at child init, so the wiring proof
+    /// needs one process per env combination.
+    #[test]
+    fn tiled_grid_bisect_reaches_arms() {
+        if !super::super::microtile_avx2::tiled_avx2_supported() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "ggml::tiled::driver::tests::tiled_grid_bisect_child";
+        for (mm, scalar_arms, vnni_off, tag) in [
+            (false, false, false, "default"),
+            (false, false, true, "vnni-bisected"),
+            (false, true, true, "scalar-bisected"),
+            (true, false, false, "mm-bisected"),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if mm {
+                cmd.env("TEMPURA_NO_TILED_MM", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_TILED_MM");
+            }
+            if scalar_arms {
+                cmd.env("TEMPURA_NO_TILED_AVX2", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_TILED_AVX2");
+            }
+            if vnni_off {
+                cmd.env("TEMPURA_NO_TILED_AVX512", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_TILED_AVX512");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     /// The grid driver's value admission: every landed grid format

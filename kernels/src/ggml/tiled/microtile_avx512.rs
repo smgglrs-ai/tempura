@@ -600,7 +600,6 @@ mod tests {
             }
         }
         assert!(diff > 0, "iq2_xs: corrupted bsums must diverge the VNNI arm");
-        drop((t1, t1_v, t1_bad, acc_scalar, acc_vnni, acc_vnni2, acc_bad));
 
         // (b) NB=8 grid geometry (iq3_xxs, SUBBLK=32)
         let w3xxs: Vec<BlockIQ3XXS> = (0..256)
@@ -629,6 +628,46 @@ mod tests {
             }
         }
         assert!(acc_scalar_b.v[0][0] != 0.0);
+
+        // THE BIT-IDENTITY PIN at BOTH grid geometries: the vnni and avx2
+        // arms share the one-cvt-per-slab fold, so they must agree
+        // BIT-FOR-BIT (the round-2 claim extended to the grids -- the
+        // band comparisons above are vs the scalar reference and cannot
+        // establish this).
+        if super::super::microtile_avx2::tiled_avx2_supported() {
+            let mut acc_avx2_a = acc256();
+            // SAFETY: gated on avx2 support just above
+            unsafe {
+                super::super::microtile_avx2::run_microtile_avx2::<16, 256>(
+                    &t0, &t1, 0, 0, &mut acc_avx2_a,
+                )
+            };
+            for i in 0..MICRO {
+                for j in 0..MICRO {
+                    assert_eq!(
+                        acc_vnni.v[i][j].to_bits(),
+                        acc_avx2_a.v[i][j].to_bits(),
+                        "iq2_xs: vnni vs avx2 bit mismatch at ({i},{j})"
+                    );
+                }
+            }
+            let mut acc_avx2_b = acc256();
+            // SAFETY: gated on avx2 support just above
+            unsafe {
+                super::super::microtile_avx2::run_microtile_avx2::<NB_IQ4_XS, 256>(
+                    &t0b, &t1b, 0, 0, &mut acc_avx2_b,
+                )
+            };
+            for i in 0..MICRO {
+                for j in 0..MICRO {
+                    assert_eq!(
+                        acc_vnni_b.v[i][j].to_bits(),
+                        acc_avx2_b.v[i][j].to_bits(),
+                        "iq3_xxs: vnni vs avx2 bit mismatch at ({i},{j})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

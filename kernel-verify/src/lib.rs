@@ -4183,6 +4183,37 @@ mod tests {
                 proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs>>::proof_name(),
                 tier: "tested",
             },
+            // IQ-3 (2026-12-22): the grid family (iq2_xxs/xs/s,
+            // iq3_xxs/s) through the NB-generic arms -- ONE row set for
+            // the five formats (the arm kernels are shared; the
+            // per-format evidence is the kernels-side band table +
+            // the per-geometry microtile bands each row cites). The
+            // AVX2-vs-scalar pair is the standing REASSOCIATION class;
+            // the VNNI-vs-AVX2 pair is BIT-IDENTICAL at both grid
+            // geometries (the round-2 claim extended -- the same
+            // one-cvt-per-slab fold, the exact-i32 content proven by
+            // the dpbusd_bias_correction Verus lemma at both SUBBLKs).
+            // NOTE: the tiled-vs-stock fold-shape row is carried
+            // kernels-side (driver_grid_band_table) -- the grid
+            // compare_gemm arms are the recorded follow-up (the
+            // IQ4_XS comparator's payload builders are
+            // format-coupled); the band test's discovery of the
+            // registry's iq2_xxs aux8 bug is the evidence that row is
+            // non-vacuous.
+            Row {
+                kernel: "TiledAvx2GemmGrid",
+                reference: "TiledScalarGemmGrid",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx2GemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmGrid>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx2GemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmGrid>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmGrid",
+                reference: "TiledAvx2GemmGrid",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmGrid>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmGrid>>::proof_name(),
+                tier: "tested",
+            },
             // Wave-1 step 7: the Q6_K row-wise family -- THREE reachable
             // x86 bodies, one distinct f32 grouping class each, every one
             // PINNED bitwise by a constructed counterexample in kernels:

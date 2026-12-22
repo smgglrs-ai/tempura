@@ -30,7 +30,8 @@ unpack_iq4xs_simd_store_bounds	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_bl
 # pure-integer models of the new index math; the SIMD bodies are probe-gated
 # machine code -- the vec_llama.rs manifest precedent -- and the
 # symbolic-payload microtile body is the documented OOM class) ----
-vnni_band_address_in_bounds	kernels/src/ggml/tiled/microtile_avx512.rs	run_microtile_vnni_8x16_iq4xs,run_microtile_vnni_iq4xs
+vnni_band_address_in_bounds	kernels/src/ggml/tiled/microtile_avx512.rs	run_microtile_vnni_8x16,run_microtile_vnni_iq4xs,run_microtile_vnni
+vnni_band_address_in_bounds_nb16	kernels/src/ggml/tiled/microtile_avx512.rs	run_microtile_vnni_8x16,run_microtile_vnni
 repack_src1_band_permutation_in_bounds	kernels/src/ggml/tiled/microtile_avx512.rs	repack_src1_band_scalar,repack_src1_band_avx512,interleave_offset
 # ---- kernels/src/ggml/tiled/driver.rs ----
 driver_macrotile_partition_bounds	kernels/src/ggml/tiled/driver.rs	macrotile_of,choose_win_n
@@ -45,6 +46,7 @@ driver_choose_win_n_shapes	kernels/src/ggml/tiled/driver.rs	choose_win_n
 microtile_corr_subblock_no_overflow	kernels/src/ggml/tiled/microtile.rs	corr_iq4xs_subblock
 microtile_epilogue_term_compose_no_overflow	kernels/src/ggml/tiled/microtile.rs	epilogue_term_iq4xs
 microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_iq4xs,corr_iq4xs_subblock,epilogue_term_iq4xs
+microtile_cell_generic_nb16_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_generic,run_microtile_scalar,subblk_of_nb
 # run_microtile_scalar_iq4xs (the storeback component) has NO kani row by
 # the recorded soft-float-volume boundary (the 12-10l microtile.rs NOTE):
 # its coverage rides the unit tests + driver_band_table + compare_gemm;
