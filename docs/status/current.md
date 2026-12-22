@@ -253,6 +253,23 @@ arch-dependent cuda-oxide mir-importer bug) ships and runs.)**
     not possible (the 35B GGUF was not locatable on fishtank at
     close — recorded as the reference gap, the same-box CPU pairing
     carries the gate).
+- **(4) SCOPE/HYGIENE.** Code surface: the tp-uv-gpu probe binary (tp-ring,
+  uverbs feature — CUDA via runtime dlopen, zero new deps) + sync script +
+  docs. No kani-bearing file was modified — the new binary carries no
+  harnesses and no manifest row is due (the first-touch contract seeds
+  when a harness lands in the file); the tp-ring aarch64 battery is clean
+  (24 passed / 0 failed across the lib + bins). No DeepSeek anywhere.
+  Node hygiene: both GB10s drained at close, no models in /tmp, X925
+  taskset on every CPU-side leg. The recorded follow-ups: (a) the
+  cuda-oxide aarch64 launch-bounds mir-importer bug (routed); (b)
+  nvidia-peermem for true cuMemAlloc RDMA (needs root + a module build
+  for this kernel — until then the composite IS the wire class);
+  (c) the composite wired into the UvWire send path (host-malloc wire
+  buffers + late cuMemHostRegister) = the next round's engine work;
+  (d) the full untruncated bench-decode-ops battery on a GB10 (the
+  900 s cap truncates; every observed arm PASS, 0 FAIL); (e) the
+  bench-real-model qwen4 probe position-0 panic still blocks the
+  fingerprint gates on ANY arch (pre-existing, docs/status 2026-12-10).
 
 **STATUS 2026-12-11c (ROUND 30, PHASE 2 — COMPOSED SERVING, branch
 `tp-compose`: THE COMPOSED 35B SERVED ACROSS THE THREE GB10s
