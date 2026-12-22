@@ -926,6 +926,197 @@ impl Clone for NoGraphRowBufs {
     }
 }
 
+/// ROUND 34 (tp-m16): per-weight F32 dequant cache for the m>1
+/// host-dequant tail of `gemm_any_d2d_slot`.
+///
+/// THE TOK=64 BLOCKER (round-33 forensics): every m>1 GEMM against a Q4K
+/// device weight whose batch path is unavailable (the gate build carries no
+/// `oxide-gemv` feature, so `OxideQ4kGemv::try_load` returns None and
+/// `gemm_q4k_prefill_batch` bails at its first line) re-downloads the packed
+/// weight, dequants it to f32 on the host, re-uploads, and runs the cuTile
+/// f32 GEMM -- PER CALL, ~40 ms at expert shapes and seconds at lm_head
+/// shapes. TOK=4/16 dodge it by call count; TOK=64 needs 18k+ bridge calls
+/// in that class and wedges.
+///
+/// THE FIX is the observation that the tail is idempotent per weight: the
+/// dequant arithmetic and the cuTile f32 GEMM are identical on every call,
+/// so RETAINING the uploaded f32 weight turns every call after the first
+/// into a pure device GEMM -- BIT-IDENTICAL to the standing per-call class
+/// by construction (same f32 bytes, same kernel, same k_pad). Enabling the
+/// oxide batch kernels instead would flip the Q4K upload format
+/// (uses_raw_gguf) and change BOTH the m=1 decode class and the m<=16
+/// prefill class, breaking the standing TOK=4/16 fingerprints -- the oxide
+/// enablement is the recorded follow-up (with re-registered fingerprints).
+///
+/// Memory is guarded by an LRU byte budget
+/// (TEMPURA_F32_DEQUANT_CACHE_MAX_MB, default 12288; 0 or
+/// TEMPURA_NO_F32_DEQUANT_CACHE=1 disable -- the per-call path restores
+/// exactly). A single weight larger than the budget is never cached.
+#[derive(Default)]
+struct F32DequantCache {
+    map: std::collections::HashMap<String, F32DequantEntry>,
+    bytes: u64,
+    tick: u64,
+    budget: u64,
+}
+
+struct F32DequantEntry {
+    w: Arc<Tensor<f32>>,
+    n: usize,
+    k_pad: usize,
+    bytes: u64,
+    last: u64,
+}
+
+impl F32DequantCache {
+    fn new(budget: u64) -> Self {
+        F32DequantCache { budget, ..Default::default() }
+    }
+}
+
+/// Dequantize `[n, k]` Q4_K weights from the packed GPU format into f32,
+/// rows `[row_lo, row_hi)` into `out` (exactly `(row_hi - row_lo) * k`
+/// elements). PURE: element-independent, so the row-parallel driver below is
+/// bit-identical to the serial loop. `u32s_per_block` is 42 (packed) or 36
+/// (raw GGUF), detected by the caller from the block count.
+fn dequant_q4k_rows(
+    packed: &[u32],
+    u32s_per_block: usize,
+    k_blocks: usize,
+    k: usize,
+    row_lo: usize,
+    row_hi: usize,
+    out: &mut [f32],
+) {
+    for row in row_lo..row_hi {
+        for blk in 0..k_blocks {
+            let base = (row * k_blocks + blk) * u32s_per_block;
+            let k_base = blk * Q4K_BLOCK_SIZE;
+            let (d, dmin, sc, m_sc) = if u32s_per_block == 36 {
+                // Raw GGUF: u32[0]=f16(d)|f16(dmin)<<16, u32[1..4]=6-bit scales
+                let dd = packed[base];
+                let d_f16 = dd & 0xFFFF;
+                let dmin_f16 = (dd >> 16) & 0xFFFF;
+                let d_v = f16_bits_to_f32_inline(d_f16 as u16);
+                let dmin_v = f16_bits_to_f32_inline(dmin_f16 as u16);
+                let ps0 = packed[base + 1];
+                let ps1 = packed[base + 2];
+                let ps2 = packed[base + 3];
+                // Unpack 6-bit scales: sc[i]=ps[i]&0x3F for i=0..3,
+                //   sc[i+4]=((ps[i+8]&0xF)|((ps[i]>>6)<<4))&0x3F
+                //   m[i]=ps[i+4]&0x3F, m[i+4]=((ps[i+8]>>4)|((ps[i+4]>>6)<<4))&0x3F
+                let byte = |word: u32, i: u32| -> u32 { (word >> ((i % 4) * 8)) & 0xFF };
+                let mut sc_arr = [0u8; 8];
+                let mut m_arr = [0u8; 8];
+                for i in 0..4u32 {
+                    let p0 = byte(ps0, i);
+                    let p4 = byte(ps1, i);
+                    let p8 = byte(ps2, i);
+                    sc_arr[i as usize] = (p0 & 0x3F) as u8;
+                    sc_arr[4 + i as usize] =
+                        (((p8 & 0x0F) | ((p0 >> 6) << 4)) & 0x3F) as u8;
+                    m_arr[i as usize] = (p4 & 0x3F) as u8;
+                    m_arr[4 + i as usize] =
+                        (((p8 >> 4) | ((p4 >> 6) << 4)) & 0x3F) as u8;
+                }
+                (d_v, dmin_v, sc_arr, m_arr)
+            } else {
+                // Packed format: d/dmin as f32 bits, scales as 8-bit pairs
+                let d_v = f32::from_bits(packed[base]);
+                let dmin_v = f32::from_bits(packed[base + 1]);
+                let mut sc_arr = [0u8; 8];
+                let mut m_arr = [0u8; 8];
+                for j in 0..4usize {
+                    let sp = packed[base + 2 + j];
+                    let mp = packed[base + 6 + j];
+                    sc_arr[2 * j] = (sp & 0xFF) as u8;
+                    sc_arr[2 * j + 1] = ((sp >> 8) & 0xFF) as u8;
+                    m_arr[2 * j] = (mp & 0xFF) as u8;
+                    m_arr[2 * j + 1] = ((mp >> 8) & 0xFF) as u8;
+                }
+                (d_v, dmin_v, sc_arr, m_arr)
+            };
+            let nibble_base = if u32s_per_block == 36 { base + 4 } else { base + 10 };
+            for j in 0..4usize {
+                let sc_lo = sc[2 * j] as f32;
+                let sc_hi = sc[2 * j + 1] as f32;
+                let m_lo = m_sc[2 * j] as f32;
+                let m_hi = m_sc[2 * j + 1] as f32;
+                let d1 = d * sc_lo;
+                let m1 = dmin * m_lo;
+                let d2 = d * sc_hi;
+                let m2 = dmin * m_hi;
+                for l in 0..32usize {
+                    let qs_word_idx = (j * 32 + l) / 4;
+                    let byte_shift = ((j * 32 + l) % 4) * 8;
+                    let qs_word = packed[nibble_base + qs_word_idx];
+                    let byte_val = (qs_word >> byte_shift) & 0xFF;
+                    let lo = (byte_val & 0xF) as f32;
+                    let hi = (byte_val >> 4) as f32;
+                    let idx = (row - row_lo) * k + k_base + j * 64 + l;
+                    out[idx] = d1 * lo - m1;
+                    let idx2 = (row - row_lo) * k + k_base + j * 64 + 32 + l;
+                    out[idx2] = d2 * hi - m2;
+                }
+            }
+        }
+    }
+}
+
+/// Row-parallel driver for [`dequant_q4k_rows`] -- BIT-IDENTICAL to the
+/// serial fill (every output element is a pure function of its own block's
+/// packed bytes; rows are disjoint). The round-33 wedge was single-core
+/// scalar dequant; this spreads the one-time fill over the pinned cores.
+fn dequant_q4k_packed_parallel(
+    packed: &[u32],
+    u32s_per_block: usize,
+    n: usize,
+    k_blocks: usize,
+    k: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * k];
+    let workers = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(16)
+        .min(n);
+    if workers <= 1 || n < 32 {
+        dequant_q4k_rows(packed, u32s_per_block, k_blocks, k, 0, n, &mut out);
+        return out;
+    }
+    let rows_per = n.div_ceil(workers);
+    std::thread::scope(|s| {
+        for w in 0..workers {
+            let lo = w * rows_per;
+            let hi = (lo + rows_per).min(n);
+            if lo >= hi {
+                break;
+            }
+            let out = &mut out[lo * k..hi * k];
+            s.spawn(move || {
+                dequant_q4k_rows(packed, u32s_per_block, k_blocks, k, lo, hi, out);
+            });
+        }
+    });
+    out
+}
+
+/// ROUND 34 (tp-m16): the F32 dequant cache's byte budget.
+/// TEMPURA_F32_DEQUANT_CACHE_MAX_MB (default 12288) caps the retained f32
+/// weights; 0 or TEMPURA_NO_F32_DEQUANT_CACHE=1 disable the cache entirely
+/// (the per-call host-dequant path restores exactly -- the bisect).
+fn f32_dequant_cache_budget() -> u64 {
+    if std::env::var("TEMPURA_NO_F32_DEQUANT_CACHE").as_deref() == Ok("1") {
+        return 0;
+    }
+    std::env::var("TEMPURA_F32_DEQUANT_CACHE_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(12288)
+        * 1024
+        * 1024
+}
+
 /// Scratch pool for the no-graph ragged batch decode path
 /// (`forward_batch_decode`'s generic fallback -- the serving path).
 ///
@@ -1862,6 +2053,9 @@ pub struct CutileGpuModel {
     /// and must never be reallocated.
     prefill_mxfp4_packed: RefCell<Option<Arc<Tensor<u8>>>>,
     prefill_mxfp4_scales: RefCell<Option<Arc<Tensor<u8>>>>,
+    /// ROUND 34 (tp-m16): per-weight F32 dequant cache (see F32DequantCache
+    /// -- the m>1 Q4K host-dequant tail's retention lever).
+    f32_dequant_cache: RefCell<F32DequantCache>,
 
     // -- CUDA graph capture fields ---------------------------------------------
     //
@@ -6474,6 +6668,9 @@ impl CutileGpuModel {
             prefill_scratch: RefCell::new(std::array::from_fn(|_| None)),
             prefill_mxfp4_packed: RefCell::new(None),
             prefill_mxfp4_scales: RefCell::new(None),
+            f32_dequant_cache: RefCell::new(F32DequantCache::new(
+                f32_dequant_cache_budget(),
+            )),
             d_embed,
             d_kv_len,
             kv_len_stage,
@@ -6989,6 +7186,9 @@ impl CutileGpuModel {
             prefill_scratch: RefCell::new(std::array::from_fn(|_| None)),
             prefill_mxfp4_packed: RefCell::new(None),
             prefill_mxfp4_scales: RefCell::new(None),
+            f32_dequant_cache: RefCell::new(F32DequantCache::new(
+                f32_dequant_cache_budget(),
+            )),
             d_embed,
             d_kv_len,
             kv_len_stage,
@@ -11192,6 +11392,65 @@ impl CutileGpuModel {
     /// chunked sm120 q6k batch GEMV when the activation is layout-compatible;
     /// otherwise fall back to host-side dequantization + f32 GEMM.
     /// TEMPURA_NO_GPU_PREFILL=1 bisects both GPU fast paths off.
+    ///
+    /// ROUND 34 (tp-m16): the Q4K host-dequant tail consults the per-weight
+    /// F32 dequant cache first (see [`F32DequantCache`]) -- the retained f32
+    /// weight makes every call after the first a pure device GEMM,
+    /// bit-identical to the per-call class.
+    fn f32_dequant_get(
+        &self,
+        weight_name: &str,
+        n: usize,
+        k_pad: usize,
+    ) -> Option<Arc<Tensor<f32>>> {
+        let mut cache = self.f32_dequant_cache.borrow_mut();
+        let tick = cache.tick;
+        let entry = cache.map.get_mut(weight_name)?;
+        debug_assert!(
+            entry.n == n && entry.k_pad == k_pad,
+            "f32_dequant_get: {weight_name} cached (n={}, k_pad={}) but called with (n={n}, k_pad={k_pad})",
+            entry.n, entry.k_pad
+        );
+        entry.last = tick;
+        Some(Arc::clone(&entry.w))
+    }
+
+    /// Insert a freshly uploaded f32 weight into the dequant cache, evicting
+    /// LRU entries to fit the budget. Weights larger than the budget are
+    /// never cached (the per-call path serves them).
+    fn f32_dequant_put(&self, weight_name: &str, w: Arc<Tensor<f32>>, n: usize, k_pad: usize) {
+        let bytes = (w.size() * 4) as u64;
+        let mut cache = self.f32_dequant_cache.borrow_mut();
+        if cache.budget == 0 || bytes > cache.budget {
+            return;
+        }
+        // Re-insert of the same name: account for the old entry's bytes.
+        if let Some(old) = cache.map.remove(weight_name) {
+            cache.bytes = cache.bytes.saturating_sub(old.bytes);
+        }
+        while cache.bytes + bytes > cache.budget {
+            let victim = cache
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.last)
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    if let Some(e) = cache.map.remove(&k) {
+                        cache.bytes = cache.bytes.saturating_sub(e.bytes);
+                    }
+                }
+                None => break,
+            }
+        }
+        cache.tick += 1;
+        cache.bytes += bytes;
+        cache.map.insert(
+            weight_name.to_string(),
+            F32DequantEntry { w, n, k_pad, bytes, last: cache.tick },
+        );
+    }
+
     fn gemm_any_d2d_slot(
         &self,
         a: &Arc<Tensor<f32>>,
@@ -11329,6 +11588,34 @@ impl CutileGpuModel {
             // Q4_K prefill: reconstruct f32 from GPU format (packed 42-u32 or raw GGUF 36-u32).
             if let Some(dw) = self.device_weights_q4k.get(weight_name) {
                 let k = dw.k_blocks * Q4K_BLOCK_SIZE;
+                let k_pad = next_pow2(k.div_ceil(BK) * BK);
+                // ROUND 34 (tp-m16): the per-weight F32 dequant cache. The
+                // per-call path below re-downloads + re-dequants + re-uploads
+                // the weight EVERY call (~40 ms at expert shapes, seconds at
+                // lm_head shapes -- the round-33 TOK=64 wedge); retaining the
+                // uploaded f32 weight makes every subsequent call a pure
+                // device GEMM over byte-identical operands (same dequant
+                // arithmetic, same cuTile f32 GEMM, same k_pad) -- the output
+                // is BIT-IDENTICAL to the standing per-call class.
+                if let Some(w_dev) = self.f32_dequant_get(weight_name, dw.n, k_pad) {
+                    let a_gemm = if m == 1 {
+                        // f32_decode bisect: decode activations arrive rank-1.
+                        let host = self.download_device_tensor(a);
+                        self.to_device_padded(&host, 1, k, k_pad)
+                    } else {
+                        self.pad_prefill_activation_for_f32_gemm(a, m, k, k_pad)
+                    };
+                    let out = self
+                        .matmul
+                        .forward_bt_device_to_device(&a_gemm, &w_dev, m, dw.n, k_pad)
+                        .expect("gemm_any_d2d_slot Q4_K prefill GEMM failed");
+                    if m == 1 {
+                        let host = self.download_device_tensor(&out);
+                        return self.to_device_flat_padded(&host, 1, dw.n, dw.n);
+                    }
+                    return out;
+                }
+                let t_hd = std::time::Instant::now();
                 let packed_host: Vec<u32> = Arc::clone(&dw.tensor)
                     .to_host_vec()
                     .sync_on(self.matmul.stream())
@@ -11336,82 +11623,39 @@ impl CutileGpuModel {
                 // Detect format from block size: 42 u32 = packed, 36 u32 = raw GGUF.
                 let total_blocks = dw.n * dw.k_blocks;
                 let u32s_per_block = packed_host.len() / total_blocks;
-                let raw_gguf = u32s_per_block == 36;
-                let mut f32_weights = vec![0.0f32; dw.n * k];
-                for row in 0..dw.n {
-                    for blk in 0..dw.k_blocks {
-                        let base = (row * dw.k_blocks + blk) * u32s_per_block;
-                        let k_base = blk * Q4K_BLOCK_SIZE;
-                        let (d, dmin, sc, m_sc) = if raw_gguf {
-                            // Raw GGUF: u32[0]=f16(d)|f16(dmin)<<16, u32[1..4]=6-bit scales
-                            let dd = packed_host[base];
-                            let d_f16 = dd & 0xFFFF;
-                            let dmin_f16 = (dd >> 16) & 0xFFFF;
-                            let d_v = f16_bits_to_f32_inline(d_f16 as u16);
-                            let dmin_v = f16_bits_to_f32_inline(dmin_f16 as u16);
-                            let ps0 = packed_host[base + 1];
-                            let ps1 = packed_host[base + 2];
-                            let ps2 = packed_host[base + 3];
-                            // Unpack 6-bit scales: sc[i]=ps[i]&0x3F for i=0..3,
-                            //   sc[i+4]=((ps[i+8]&0xF)|((ps[i]>>6)<<4))&0x3F
-                            // m[i]=ps[i+4]&0x3F, m[i+4]=((ps[i+8]>>4)|((ps[i+4]>>6)<<4))&0x3F
-                            let byte =
-                                |word: u32, i: u32| -> u32 { (word >> ((i % 4) * 8)) & 0xFF };
-                            let mut sc_arr = [0u8; 8];
-                            let mut m_arr = [0u8; 8];
-                            for i in 0..4u32 {
-                                let p0 = byte(ps0, i);
-                                let p4 = byte(ps1, i);
-                                let p8 = byte(ps2, i);
-                                sc_arr[i as usize] = (p0 & 0x3F) as u8;
-                                sc_arr[4 + i as usize] =
-                                    (((p8 & 0x0F) | ((p0 >> 6) << 4)) & 0x3F) as u8;
-                                m_arr[i as usize] = (p4 & 0x3F) as u8;
-                                m_arr[4 + i as usize] =
-                                    (((p8 >> 4) | ((p4 >> 6) << 4)) & 0x3F) as u8;
-                            }
-                            (d_v, dmin_v, sc_arr, m_arr)
-                        } else {
-                            // Packed format: d/dmin as f32 bits, scales as 8-bit pairs
-                            let d_v = f32::from_bits(packed_host[base]);
-                            let dmin_v = f32::from_bits(packed_host[base + 1]);
-                            let mut sc_arr = [0u8; 8];
-                            let mut m_arr = [0u8; 8];
-                            for j in 0..4usize {
-                                let sp = packed_host[base + 2 + j];
-                                let mp = packed_host[base + 6 + j];
-                                sc_arr[2 * j] = (sp & 0xFF) as u8;
-                                sc_arr[2 * j + 1] = ((sp >> 8) & 0xFF) as u8;
-                                m_arr[2 * j] = (mp & 0xFF) as u8;
-                                m_arr[2 * j + 1] = ((mp >> 8) & 0xFF) as u8;
-                            }
-                            (d_v, dmin_v, sc_arr, m_arr)
-                        };
-                        let nibble_base = if raw_gguf { base + 4 } else { base + 10 };
-                        for j in 0..4usize {
-                            let sc_lo = sc[2 * j] as f32;
-                            let sc_hi = sc[2 * j + 1] as f32;
-                            let m_lo = m_sc[2 * j] as f32;
-                            let m_hi = m_sc[2 * j + 1] as f32;
-                            let d1 = d * sc_lo;
-                            let m1 = dmin * m_lo;
-                            let d2 = d * sc_hi;
-                            let m2 = dmin * m_hi;
-                            for l in 0..32usize {
-                                let qs_word_idx = (j * 32 + l) / 4;
-                                let byte_shift = ((j * 32 + l) % 4) * 8;
-                                let qs_word = packed_host[nibble_base + qs_word_idx];
-                                let byte_val = (qs_word >> byte_shift) & 0xFF;
-                                let lo = (byte_val & 0xF) as f32;
-                                let hi = (byte_val >> 4) as f32;
-                                f32_weights[row * k + k_base + j * 64 + l] = d1 * lo - m1;
-                                f32_weights[row * k + k_base + j * 64 + 32 + l] = d2 * hi - m2;
-                            }
-                        }
+                // Row-parallel fill: element-independent arithmetic, so this
+                // is bit-identical to the previous serial loop while
+                // spreading the one-time dequant over the pinned cores.
+                let f32_weights = dequant_q4k_packed_parallel(
+                    &packed_host,
+                    u32s_per_block,
+                    dw.n,
+                    dw.k_blocks,
+                    k,
+                );
+                let w_dev = self.to_device_padded(&f32_weights, dw.n, k, k_pad);
+                self.f32_dequant_put(weight_name, Arc::clone(&w_dev), dw.n, k_pad);
+                if std::env::var("TEMPURA_Q4_GEMM_STATS").is_ok() {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static HD_TOTAL: AtomicU64 = AtomicU64::new(0);
+                    static HD_M16: AtomicU64 = AtomicU64::new(0);
+                    static HD_MS: AtomicU64 = AtomicU64::new(0);
+                    let t = HD_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    if m > 16 {
+                        HD_M16.fetch_add(1, Ordering::Relaxed);
+                    }
+                    HD_MS.fetch_add(t_hd.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    if t % 256 == 0 {
+                        eprintln!(
+                            "[q4-hd-stats] host-dequant fills={} (m>16: {}) total_ms={} \
+                             (weight {weight_name} m={m} n={} k={k})",
+                            t + 1,
+                            HD_M16.load(Ordering::Relaxed),
+                            HD_MS.load(Ordering::Relaxed),
+                            dw.n
+                        );
                     }
                 }
-                let k_pad = next_pow2(k.div_ceil(BK) * BK);
-                let w_dev = self.to_device_padded(&f32_weights, dw.n, k, k_pad);
                 let a_gemm = if m == 1 {
                     // f32_decode bisect: decode activations arrive rank-1.
                     let host = self.download_device_tensor(a);
@@ -32352,3 +32596,87 @@ fn fc_r2_helper(t: &Arc<Tensor<f32>>, m: usize, k: usize) -> Arc<Tensor<f32>> {
         .into()
 }
 
+
+#[cfg(test)]
+mod f32_dequant_cache_tests {
+    //! ROUND 34 (tp-m16): the row-parallel Q4K dequant must be BIT-IDENTICAL
+    //! to the serial fill (the cache retains its output as the standing
+    //! per-call class -- any divergence would silently change the TOK=4/16
+    //! fingerprints). Pure integer/float arithmetic, no CUDA needed.
+
+    use super::{dequant_q4k_packed_parallel, dequant_q4k_rows};
+
+    /// Deterministic pseudo-random packed blocks in either GPU format.
+    fn fake_packed(n: usize, k_blocks: usize, u32s_per_block: usize, seed: u64) -> Vec<u32> {
+        let mut x = seed | 1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        (0..n * k_blocks * u32s_per_block).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn parallel_matches_serial_bit_exact() {
+        for &u32s in &[36usize, 42usize] {
+            let (n, k_blocks) = (71usize, 3usize);
+            let k = k_blocks * 256;
+            let packed = fake_packed(n, k_blocks, u32s, 0xdead_beef);
+            let mut serial = vec![0.0f32; n * k];
+            dequant_q4k_rows(&packed, u32s, k_blocks, k, 0, n, &mut serial);
+            let parallel = dequant_q4k_packed_parallel(&packed, u32s, n, k_blocks, k);
+            assert_eq!(serial.len(), parallel.len());
+            // BIT-exact, not tolerance: the cache's whole contract.
+            assert_eq!(serial, parallel, "u32s_per_block={u32s}");
+        }
+    }
+
+    #[test]
+    fn row_window_matches_full_fill() {
+        // The parallel driver hands each worker a [row_lo, row_hi) window;
+        // a windowed fill must equal the same rows of the full fill.
+        let (n, k_blocks, u32s) = (40usize, 2usize, 42usize);
+        let k = k_blocks * 256;
+        let packed = fake_packed(n, k_blocks, u32s, 0x1234_abcd);
+        let mut full = vec![0.0f32; n * k];
+        dequant_q4k_rows(&packed, u32s, k_blocks, k, 0, n, &mut full);
+        let mut window = vec![0.0f32; 17 * k];
+        dequant_q4k_rows(&packed, u32s, k_blocks, k, 11, 11 + 17, &mut window);
+        assert_eq!(&full[11 * k..(11 + 17) * k], &window[..]);
+    }
+
+    #[test]
+    fn packed_format_hand_vector() {
+        // One packed-42 block, hand-computed: d=1.0, dmin=0.5, sc/m all
+        // uniform, nibble pattern known -- pins the layout against drift.
+        let k_blocks = 1usize;
+        let k = 256usize;
+        let mut packed = vec![0u32; 42];
+        packed[0] = 1.0f32.to_bits(); // d
+        packed[1] = 0.5f32.to_bits(); // dmin
+        for j in 0..4usize {
+            packed[2 + j] = 0x0202_0202; // sc bytes = 2
+            packed[6 + j] = 0x0101_0101; // m bytes = 1
+        }
+        // nibbles: qs bytes alternate 0x21 / 0x43 ...
+        for w in packed.iter_mut().skip(10) {
+            *w = 0x4343_2121;
+        }
+        let mut out = vec![0.0f32; k];
+        dequant_q4k_rows(&packed, 42, k_blocks, k, 0, 1, &mut out);
+        // Sub-block j covers elements [j*64, j*64+64): sc_lo=sc[2j]=2,
+        // sc_hi=sc[2j+1]=2, m=1. lo nibble of 0x21 = 1, hi = 2; of 0x43: 3, 4.
+        for j in 0..4usize {
+            for l in 0..32usize {
+                let word_byte_idx = ((j * 32 + l) / 4) % 4;
+                let b = (0x4343_2121u32 >> (word_byte_idx * 8)) & 0xFF;
+                let expect_lo = 1.0 * 2.0 * ((b & 0xF) as f32) - 0.5 * 1.0;
+                let expect_hi = 1.0 * 2.0 * ((b >> 4) as f32) - 0.5 * 1.0;
+                assert_eq!(out[j * 64 + l], expect_lo, "j={j} l={l}");
+                assert_eq!(out[j * 64 + 32 + l], expect_hi, "j={j} l={l}");
+            }
+        }
+    }
+}
