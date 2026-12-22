@@ -11626,6 +11626,14 @@ impl CutileGpuModel {
                 );
             }
         }
+        // The bridge contract: x is EXACTLY m*k (to_device_padded indexes
+        // rows at k stride). A violation is a caller bug — name it.
+        assert_eq!(
+            x.len(),
+            m * k,
+            "qwen4_gpu_qmm: {weight_name} m={m} n={n} k={k} but x.len()={}",
+            x.len()
+        );
         if let Some(dw) = self.device_weights.get(weight_name) {
             let a = self.to_device_padded(x, m, k, dw.k_pad);
             let out = self
