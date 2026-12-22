@@ -34,7 +34,6 @@ PORT=${PORT:-29541}
 # W overridable (round 34: the tp-m16 worktrees carry the F32 dequant
 # cache; the default stays the round-33 tp-gpu worktree).
 W=${W:-$HOME/Code/github.com/smgglrs-ai/tempura-tp-gpu}
-W=~/Code/github.com/smgglrs-ai/tempura-tp-gpu
 BIN="$W/target/release/examples/ep_gate"
 M=~/models/qwen4
 SPLIT=${MODEL:-$M/model.gguf}
