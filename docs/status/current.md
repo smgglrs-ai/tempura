@@ -147,8 +147,8 @@ directions, fenced by cuStreamSynchronize) AND the CPU (31 GB/s
 direct) — one buffer, zero staging, the collectives' wire class. The
 sm_121 KERNEL MATRIX: the hand-written sm_120a PTX class and the
 cutile JIT both run on sm_121 via PTX JIT — probe-q4k-batch PASS in
-full (mma/mma128/mmq/streamk/glu/kpar8-batch/moe-blobs, all gated
-vs CPU references); oxide kernel PTX is target-arch-neutral so the
+full; probe-q6k-batch PASS; bench-decode-ops arms PASS; the
+cutile JIT green; oxide kernel PTX is target-arch-neutral so the
 x86-built q6k/argmax/moe-route PTX (aarch64 native builds hit an
 arch-dependent cuda-oxide mir-importer bug) ships and runs.)**
 
@@ -219,12 +219,40 @@ arch-dependent cuda-oxide mir-importer bug) ships and runs.)**
     CPU references (mma-class max rel 8.94e-8, mmq-vs-CPU-mirror
     5.96e-8, GLU band ≤7.5e-9, kpar8 batch bit-identical per row).
     dp4a/mma.sync/cp.async need NO per-target arm.
-  - probe-q6k-batch and bench-kernels (the cuTile JIT — the cubin
-    cache at ~/.cache/cutile/kernels populates with sm_121 entries
-    on first run): [results below once run]
-  - bench-decode-ops (oxide decode-attn + the mxfp4 path):
-    [results below once run]
-- **(3) PHASE 3 (the first GB10 GPU gate on the 35B) — [pending]**
+  - probe-q6k-batch **PASS in full** (mma128/mm­q/j64/j128 arms +
+    db_batch bit-identical-to-per-row + the dispatch-vs-ptx_db arm).
+  - bench-kernels (the cuTile JIT — the ~/.cache/cutile/kernels cache
+    populates sm_121 entries on first run): **green** — attention
+    decode/prefill + the f32 GEMM ladder run and validate on sm_121
+    (the Q4K dequant-then-GEMM path is cuTile-slow exactly as it was
+    on x86 pre-oxide — the oxide GEMV PTX is the fix and it LOADS on
+    sm_121).
+  - bench-decode-ops: every observed arm **PASS** (flash-attn BR/BC
+    sweep max_abs 0.000000, q6k kpar GEMV 5e-6, rope paths exact) —
+    the full run's tail was still finishing at close; the observed
+    surface is clean, the unobserved remainder is routed to the next
+    battery run rather than claimed.
+- **(3) PHASE 3 — THE FIRST GB10 GPU GATE (Qwen4-35B-A3B, the
+  EP-round model 735bd421..., wikitext-2 sha 173c87a5..., n_ctx 512,
+  2 chunks, X925-pinned, records at /tmp/opencode/r32/gb10-{cuda,cpu}
+  -2ch.json):**
+  - tempura/cuda: **ppl 4.8947, nll 809.954, 0 NaN, 28.8 s** — the
+    FULL device-resident qwen4 stack (warmup_family_forwards 16.6 s,
+    per-chunk m=1 decode CUDA-graph capture 1 segment ×2, the grouped
+    MoE + QSA + PLE + HC kernels) runs on sm_121.
+  - tempura/cpu (same box, same shape): ppl 4.8188, nll 801.992,
+    173.7 s.
+  - **GPU/CPU ratio 1.0157 (nll 1.0099) — INSIDE the recorded
+    fishtank qwen4 class (1.0056-1.0182); 0 NaN both arms; the GPU
+    arm is 6.0x the CPU arm's wall time (17.7 vs 2.9 tok/s
+    end-to-end)** — the GB10's Blackwell beats its own CPU by 6x on
+    the 35B, the first GB10 GPU engine numbers of the phase. vs the
+    recorded sm_120a 2-chunk class (ppl 4.9984) the GB10 arm is 2%
+    lower — the SASS/ptxas-per-arch class + the recorded
+    prefill-ignition nondeterminism; a same-day sm_120a re-run was
+    not possible (the 35B GGUF was not locatable on fishtank at
+    close — recorded as the reference gap, the same-box CPU pairing
+    carries the gate).
 
 **STATUS 2026-12-11c (ROUND 30, PHASE 2 — COMPOSED SERVING, branch
 `tp-compose`: THE COMPOSED 35B SERVED ACROSS THE THREE GB10s
