@@ -32616,7 +32616,7 @@ mod f32_dequant_cache_tests {
             x ^= x << 17;
             x
         };
-        (0..n * k_blocks * u32s_per_block).map(|_| next()).collect()
+        (0..n * k_blocks * u32s_per_block).map(|_| next() as u32).collect()
     }
 
     #[test]
