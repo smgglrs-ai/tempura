@@ -69,6 +69,34 @@ default-affinity — re-measure pinned before comparing.
   GB10. GPU-resident wire buffers for TP/EP = composite host memory
   (crates/tp-ring/src/bin/tp_uv_gpu.rs is the probe;
   TEMPURA_HR_FLAGS selects the register flags).
+  **GB10 GPU COMPOSED (round 33, 2026-12-22, branch tp-gpu2):** the
+  composite is IN THE WIRE — `crates/tp-ring/src/composite.rs`
+  (dlopen'd libcuda, zero deps, degrades to CPU-only without a
+  driver; RETAINS the primary context — a second cuCtxCreate'd
+  context makes cuda-core's Device::new OOM, DriverError(2)) +
+  `TEMPURA_WIRE_COMPOSITE=1` in the UvWire bind (the ring data/stage
+  + a2a stage/send pairs become page-aligned reg_mr->
+  cuMemHostRegister(DEVICEMAP) allocations; `composite_ptrs()` gives
+  the kernel-facing dev VAs). Wire-level coherence gate:
+  `tp-uv-coh` / scripts/tp-gpu2/run-wire-coh.sh (ALLOC/SM-CPU/COH-R/
+  COH-F legs; loopback + fabric PASS). THE COMPOSED GPU ENGINE
+  (stage-1 class): `forward_qwen4_ep_tp_on_gpu` (qwen4.rs) +
+  ep_gate `--gpu` — per-rank shards in DEVICE memory, bridge GEMMs,
+  BIT-EXACT vs mono-GPU under the class-pinning bisects (see
+  forward_qwen4_ep_tp_on_gpu's doc; NO_Q4_RES/NO_Q4_QSA_PREFILL/
+  NO_Q4_MOE_PF_FULL_PREFILL/NO_Q4_MOE_GROUPED both arms) — gated at
+  TOK=4/16 across the three GB10s (scripts/tp-gpu2/run-fabric3-gpu.sh,
+  fingerprints == mono-GPU, greedy parity; composed 2.2x prefill /
+  1.7x decode vs mono-GPU, 0.385x VmHWM). THREE from_quantized
+  shard-geometry rules (lm_head + BOTH o_proj upload sites derive
+  dims from the TENSOR, never the config — a composed shard's
+  replicated o_proj is full-width while the local config q_dim is
+  windowed). The x86 laptop cannot compile-check cutile-gated code
+  (no toolkit) — fishtank compile-check before every GB10 build; GB10
+  cargo builds went STALE silently twice (touch + rm-first, verify a
+  marker string in the binary). The composed m=1 res-stack decode,
+  the zero-copy a2a send, and the per-rank grouped MoE blobs are the
+  recorded follow-ups.
   d33b WAS off-limits through rounds 21-26
 (a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
