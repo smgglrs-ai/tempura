@@ -137,6 +137,85 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-22d (GPU PHASE ROUND 2 — ROUND 33 BLOCKER RESOLVED, branch
+`tp-gpu3` (a fix branch off `tp-gpu2` at e30d987): THE CONTEXT
+RECONCILIATION — the contradiction was an ABI SPLIT, not a driver wall.
+The merge battery's stop-rule finding — `cuMemHostRegister` succeeds but
+`cuMemHostGetDevicePointer` returns rc=201 under a RETAINED PRIMARY
+context, the identical sequence "working" under a `cuCtxCreate`d context,
+and cuda-core unable to coexist with a second created ctx (DriverError(2))
+— is ROOT-CAUSED to the UNVERSIONED-legacy-vs-`_v2` CUDA driver symbol
+split on this stack (driver 620.70.10). The probe `tp-uv-ctx` (one process
+per leg, dlopen zero-dep) proved it on 9b99: with UNVERSIONED bindings
+(the tip's `composite.rs` binding order) the retained-primary legs fail
+rc=201 on `cuMemHostGetDevicePointer` AND `cuMemAlloc`; with `_v2`-FIRST
+bindings (cuda_bindings'/cuda-core's spelling — `cuMemAlloc_v2`,
+`cuMemHostGetDevicePointer_v2`, ...) EVERY shape passes: retained primary
+register+getptr rc=0, created ctx rc=0, created-then-primary (the
+pre-switch order) rc=0 — **the recorded DriverError(2) does NOT reproduce
+under `_v2` either**; it was the pre-switch UNVERSIONED `cuCtxCreate`'s
+legacy-context poison interacting with cuda-core's primary, not a
+two-context memory wall. The three candidate designs were measured:
+OPTION A (adopt) unnecessary — cuda-core DOES have
+`Context::borrow_with_owner` (checked, the adoption API exists) but no
+adoption is needed; OPTION B (invert: `cuMemHostAlloc` under the primary
+→ `ibv reg_mr`) measured VIABLE (getptr rc=0 + reg_mr OK on the
+`optb` leg — recorded as the fallback shape); OPTION C (out-of-process)
+never needed. **THE FIX: e49f0e9's shared-primary design was RIGHT; its
+symbol binding order was the bug** — `composite.rs` now binds `_v2`-FIRST
+(the load-bearing comment), and the fix is two lines of dlsym order.)**
+
+- **(0) THE ENGAGEMENT ASSERTIONS (the silent-degradation hole closed
+  structurally).** The round-33 capstones ran with the composite silently
+  degraded to CPU-only wire buffers (register failed → the wire logged
+  "CPU-only buffer" and continued). Now: `ep_gate` PANICS when
+  `TEMPURA_WIRE_COMPOSITE=1` finds no composite dev ptrs and prints
+  `COMPOSITE_ENGAGED rank=R data=… stage=… a2a_{stage,send}_{fwd,rev}=…
+  ring_bytes=…` per rank; `run-fabric3-gpu.sh` greps
+  `COMPOSITE_ENGAGED` on all three ranks and FAILS without it; the
+  wire-level `tp-uv-coh` gate always asserted (`composite_ptrs().expect`)
+  and its GPU legs now RETAIN THE PRIMARY themselves (the production
+  shape — one ctx per process) with `_v2` bindings, so the gate exercises
+  exactly the engine's sequence.
+- **(1) THE RE-GATES, COMPOSITE VERIFIABLY ENGAGED (all three GB10s).**
+  - `tp-uv-coh` loopback N=2 (9b99) **PASS** — COH_ALLOC/SMCPU/COH-R/
+    COH-F, live dev ptrs under the retained primary per rank.
+  - `tp-uv-coh` fabric 9b99↔a772 (10.12.0.0/31) **PASS** — same, SM↔NIC
+    coherent cross-node through the real ring protocol.
+  - **TOK=4 capstone: fp `9171b1bad59a462c` == the recorded round-33
+    value, chain parity, COMPOSITE_ENGAGED ×3 ranks.**
+  - **TOK=16 capstone: fp `7ef1ba9b71305857` == the recorded value on all
+    three ranks, greedy chain tok=112723 10992 198 21742 21742 2005
+    98771 828 == the recorded chain, COMPOSITE_ENGAGED ×3.** BENCH class:
+    composed prefill median 2.715 s/rank (5.9 tok/s) vs mono-GPU 5.975 s
+    (2.7 tok/s) = 2.2x — the recorded class held (2.698/5.99); VmHWM
+    62.86 GB mono vs 24.06-24.27 GB/rank.
+- **(2) THE PROBE (`tp-uv-ctx`, kept as the round's forensics):** legs
+  `primary` / `primary-active` / `primary-kernel` (the lazy-init
+  hypothesis — REFUTED, activation doesn't help the legacy symbols),
+  `created` / `created-then-primary` / `primary-then-created` (the
+  DriverError(2) attribution legs — all green under `_v2`), `optb`
+  (Option B's both halves). The legacy-unversioned `cuCtxCreate_v4`
+  dlsym trap is recorded in the probe (wrong-ABI symbol, rc=101).
+- **(3) THE BATTERY AT THE FIX TIP.** x86 fishtank: workspace build +
+  tests GREEN (0 failed across the battery incl. kernels 698, server
+  386), engine nixl 369/0, tp-ring nixl,uverbs 10/0, **R30-ANCHOR-X86
+  PASS — gemma nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 nll
+  13156.103714 bits 40c9b20d467fc76c BOTH BIT-EXACT**. aarch64 9b99:
+  workspace build GREEN, tp-ring nixl,uverbs battery 10/0 GREEN, engine
+  uverbs,cutile ep_gate build GREEN. Kani
+  diff-scoped bill EMPTY (verify-delta vs origin/tp-gpu2: no kani-bearing
+  file touched; the new probe binary carries no harnesses and owes no
+  manifest row until one lands — the round-32/33 precedent). No DeepSeek
+  anywhere. The round-33 tp-ring kani TIMEOUT class (see the 2026-12-22c
+  battery note) is pre-existing at the base and untouched by this diff.
+- **(4) HYGIENE.** The GB10s drained clean at close (TOK=4/16 gates
+  completed, no zombie ranks); X925 taskset on every CPU leg; models
+  never touched /tmp. The round-32 `tp-uv-gpu` probe binary keeps its
+  unversioned bindings deliberately (its recorded matrix ran under the
+  created ctx where the legacy symbols work; changing it would rewrite
+  recorded evidence).
+
 **STATUS 2026-12-22c (GPU PHASE ROUND 2 — ROUND 33, branch `tp-gpu2`: THE
 COMPOSITE IN THE WIRE + THE COMPOSED 35B ACROSS THREE GB10 GPUs. THE
 CAPSTONE GATE PASSES: `forward_qwen4_ep_tp_on_gpu` — the composed

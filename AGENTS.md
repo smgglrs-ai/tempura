@@ -72,12 +72,18 @@ default-affinity — re-measure pinned before comparing.
   **GB10 GPU COMPOSED (round 33, 2026-12-22, branch tp-gpu2):** the
   composite is IN THE WIRE — `crates/tp-ring/src/composite.rs`
   (dlopen'd libcuda, zero deps, degrades to CPU-only without a
-  driver; RETAINS the primary context — a second cuCtxCreate'd
-  context makes cuda-core's Device::new OOM, DriverError(2)) +
+  driver; RETAINS the primary context — ONE context per process,
+  shared with cuda-core; and binds the _v2 driver symbols FIRST:
+  the unversioned legacy entry points return rc=201 INVALID_CONTEXT
+  under a retained primary on this driver stack — the round-33
+  "context contradiction" was this ABI split, root-caused by
+  `tp-uv-ctx` on 9b99, not a driver wall) +
   `TEMPURA_WIRE_COMPOSITE=1` in the UvWire bind (the ring data/stage
   + a2a stage/send pairs become page-aligned reg_mr->
   cuMemHostRegister(DEVICEMAP) allocations; `composite_ptrs()` gives
-  the kernel-facing dev VAs). Wire-level coherence gate:
+  the kernel-facing dev VAs; a composite-enabled bind with NO live
+  dev ptrs is a GATE FAILURE, never a fallback — ep_gate panics +
+  COMPOSITE_ENGAGED per rank, the fabric3 gate asserts it). Wire-level coherence gate:
   `tp-uv-coh` / scripts/tp-gpu2/run-wire-coh.sh (ALLOC/SM-CPU/COH-R/
   COH-F legs; loopback + fabric PASS). THE COMPOSED GPU ENGINE
   (stage-1 class): `forward_qwen4_ep_tp_on_gpu` (qwen4.rs) +
