@@ -18,7 +18,7 @@ set -euo pipefail
 PIN=${PIN:-taskset -c 5-9,15-19}
 PORT=${PORT:-29539}
 ELEMS=${ELEMS:-8192}
-W=~/Code/github.com/smgglrs-ai/tempura-tp-gpu2
+W=${W:-~/Code/github.com/smgglrs-ai/tempura-tp-gpu}
 BIN="$W/target/release/tp-uv-coh"
 R1=${R1:-gx10-a772.local}
 MODE=${MODE:-loopback}
