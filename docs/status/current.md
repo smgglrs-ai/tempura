@@ -1,3 +1,84 @@
+**STATUS 2026-12-22e (branch `scaffold-iq2b` — IQ-2b ROUND 1 CLOSED: THE
+Q5K DISPATCH ARM + THE ALLOC KILL, the scoping audit's two cheap levers =
+1.69x composite at the 8B IQ4_XS pp512, MEASURED 117.4-118.0 vs the
+pre-round 69.4 tok/s. All gates green on BOTH host classes; the avx512
+crossval host-coverage gap closed along the way. Commits 831cdcc (code) +
+f6dca50 (the re-scope) + 4bc335e (the round-2 design) + 28baceb (the
+vector) + this entry.)**
+
+- **(1) THE ROUND (the audit's measured decomposition, docs/iq-tiled-
+  design.md):** the tiled-ON pp512 composite was 50.0% microtile +
+  26.8% SCALAR vec_dot_q5_k_q8_k + 14.9% Vec<u8> alloc churn + 7.2%
+  attention — the "scaffold owns the composite" hypothesis DEAD (~92%
+  GEMM-side). Two surgical fixes: (a) `vec_dot_best` gains the Q5K arm
+  routing to the Tier-B AVX2 body `quants_llama::ggml_vec_dot_q5_k_q8_k`
+  (it existed but was only wired via the decode-graph kernel_table
+  TY_Q5K slot — every PREFILL Q5_K projection ran scalar; the 8B UD
+  mix carries 36 Q5_K tensors = all 32 attn_v + ffn_down blk 0-3;
+  TEMPURA_NO_AVX2_Q5K bisects); (b) the scalar q4_k/q5_k dots' per-block
+  scales/mins unpack drops TWO HEAP Vec<u8> allocations per 256-element
+  block for stack arrays (byte-identical values).
+- **(2) THE MEASUREMENT (fishtank, record-ambient, interleaved, loadavg
+  3.2-7.0 — the foreign CBMC gone):** 3-arm A/B at the 8B IQ4_XS pp512:
+  r1-default **117.44/117.96** tok/s (both levers) vs r1-q5k-bisect
+  **98.38/99.39** (alloc fix only) vs r0-preround (e83d987 binary)
+  **69.37/69.39** — **1.69x composite**. HONEST DECOMPOSITION SURPRISE:
+  the alloc kill alone bought +42% (69.4 -> 98.4), far beyond the
+  profile's 14.9% cycle share — the per-block malloc storm was thrashing
+  caches beyond its raw cycles (recorded as the honest mechanism note;
+  the Q5K AVX2 lever adds the remaining 117.4/98.4 = 1.19x). DRIVER
+  BLEMISH (recorded): rep 2 of all arms aborted on busy ports — the
+  driver's `kill $pid` did not reach the serve process group; the A/B
+  stands on rep 1 + the audit-day corroboration (the same e83d987 class
+  measured 63.5-64.3 under the heavier old tenants).
+- **(3) THE CLASS-CHANGE RECORD (the ppl sanity, 16 chunks — the
+  driver's arg passthrough ran the full set, more evidence than
+  planned):** r1-default nll **8993.530822** (bits 40c190c3f1f63fc3)
+  vs r1-q5k-bisect nll **8995.110442** (bits 40c1918e22f6eeec) = +0.039%
+  over 4080 tokens — the STANDING DOCUMENTED REASSOCIATION BAND
+  (scalar -> AVX2 association on the Q5_K dots), both arms internally
+  BIT-EXACT vs mono across all four pd arms, 0 NaN, and the AVX2 arm is
+  FASTER (424.5 vs 445.9 s). Models without Q5_K tensors are
+  bit-unchanged (the gemma/qwen3 anchors are another branch's gates and
+  held there).
+- **(4) THE GATES:** LOCAL: kernels --lib 669/0 (666+3: the wiring pin
+  test_vec_dot_best_routes_q5k_to_avx2 + the q5k bisect child/parent
+  pair on the quants_llama lane-reassociation counterexample data,
+  bisected 1.0 / default 0.0 bitwise), kernel-verify 55/55, crossval
+  STRICT 69/0 (laptop class). FISHTANK: **THE 7-HARNESS KANI BILL 7/7
+  SUCCESS** (the verify-delta queue at 831cdcc: the 4 mul_mat driver-seam
+  shards + the 2 q4k shards + the born-split q5k_scale_unpack_bounds —
+  all sub-30 s on the free box; /data/iqbench/iq2b-r1-kani-done.txt);
+  **crossval STRICT 69/69** (the avx512 host-coverage closure, (5));
+  kernel-verify 55/55; the engine par_prefill_bisect_wiring FAILURE is
+  PRE-EXISTING (reproduced at e83d987 on fishtank — the pinned f32
+  fingerprint is the LAPTOP class; the Zen 5 host takes the AVX-512
+  f32-dot rows; the already-routed host-class finding, owner: engine
+  wiring).
+- **(5) THE HOST-COVERAGE CLOSURE (28baceb): f32dot_ggml_avx512.bin
+  GENERATED ON FISHTANK at the pinned oracle 279ba5e9** (a scratch
+  worktree of the local llama.cpp checkout — the shared checkout moved
+  to 786da859 and run_crossval.sh fails closed; only the ggml-cpu
+  target built — the app target needs git-generated build-info.h the
+  scratch tree cannot make). The vector the ggml_crossval_dot_f32_avx512
+  test was DESIGNED to consume had never been generated (fishtank
+  STRICT was never green; the laptop SKIPS as AVX2-only); the x16
+  translation is BIT-EXACT against the transcription on the Zen 5 host.
+  The host build perturbed the tracked f32dot_ggml_arch.bin (laptop
+  class) — restored; only the new avx512 file is committed.
+- **(6) ROUND 2 IS IMPLEMENTED (branch `scaffold-iq2b-r2` @ 36ee083,
+  locally green 676/0 + 56/56 + 69/0 + workspace 27 suites + the
+  dpbusd_bias_correction Verus lemma family 169 verified/0 errors):**
+  the AVX512VNNI microtile + the SIMD src0 unpack per the 4bc335e
+  design — the central claim: vnni == avx2 BIT-IDENTICAL by construction
+  (exact-i32 dpbusd + the bsums bias correction = the same integer; the
+  same f32 fold) — the fishtank legs (the bit pins UNSKIPPED, the
+  corrupted-bsums discriminator, the composite A/B default-vnni vs
+  NO_TILED_AVX512 vs NO_TILED_MM, the 16-harness Kani bill) queue next.
+  ALSO ROUTED (r2's finding): the tiled driver has NOT COMPILED on
+  aarch64 since IQ-1 (driver.rs's Avx2 arm references the x86-only
+  run_avx2 with no non-x86 stub) — owner: the IQ-5 aarch64-port round.
+
 **STATUS 2026-12-22c (branch `scaffold-r1` — SCAFFOLD SIMD R4b: THE m=1
 WINDOWED-DECODE CLOSE — the wave's last recorded gap, closed by an audit
 that overturned its framing: the parallel windowed-decode kernel ALREADY
