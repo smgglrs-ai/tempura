@@ -32607,7 +32607,10 @@ mod f32_dequant_cache_tests {
 
     use super::{dequant_q4k_packed_parallel, dequant_q4k_rows};
 
-    /// Deterministic pseudo-random packed blocks in either GPU format.
+    /// Deterministic pseudo-random packed blocks in either GPU format. The
+    /// scale words (f32 bits in the packed format, f16 pairs in raw GGUF)
+    /// are forced to SMALL FINITE values -- random bits would make d/dmin
+    /// NaN/Inf and NaN != NaN would fail every bit-equality comparison.
     fn fake_packed(n: usize, k_blocks: usize, u32s_per_block: usize, seed: u64) -> Vec<u32> {
         let mut x = seed | 1;
         let mut next = || {
@@ -32616,7 +32619,20 @@ mod f32_dequant_cache_tests {
             x ^= x << 17;
             x
         };
-        (0..n * k_blocks * u32s_per_block).map(|_| next() as u32).collect()
+        let mut v: Vec<u32> = (0..n * k_blocks * u32s_per_block)
+            .map(|_| next() as u32)
+            .collect();
+        for b in 0..n * k_blocks {
+            let base = b * u32s_per_block;
+            if u32s_per_block == 36 {
+                // f16(0.5)=0x3800 for both halves of the d|dmin word.
+                v[base] = 0x3800_3800;
+            } else {
+                v[base] = 1.0f32.to_bits();
+                v[base + 1] = 0.5f32.to_bits();
+            }
+        }
+        v
     }
 
     #[test]
@@ -32671,7 +32687,10 @@ mod f32_dequant_cache_tests {
         // sc_hi=sc[2j+1]=2, m=1. lo nibble of 0x21 = 1, hi = 2; of 0x43: 3, 4.
         for j in 0..4usize {
             for l in 0..32usize {
-                let word_byte_idx = ((j * 32 + l) / 4) % 4;
+                // Element (j, l) reads byte ((j*32+l)%4) of qs word
+                // ((j*32+l)/4) -- the dequant's own addressing, replicated
+                // here so the expectation tracks the layout, not a guess.
+                let word_byte_idx = (j * 32 + l) % 4;
                 let b = (0x4343_2121u32 >> (word_byte_idx * 8)) & 0xFF;
                 let expect_lo = 1.0 * 2.0 * ((b & 0xF) as f32) - 0.5 * 1.0;
                 let expect_hi = 1.0 * 2.0 * ((b >> 4) as f32) - 0.5 * 1.0;
