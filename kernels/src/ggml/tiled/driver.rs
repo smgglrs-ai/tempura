@@ -57,21 +57,27 @@
 //! arm), the sign-trick maddubs/madd chain (AVX2 arm), or the scalar
 //! vec_dot generic's per-group sums.
 
-use super::microtile::run_microtile_scalar_iq4xs;
+use super::microtile::{run_microtile_scalar, run_microtile_scalar_iq4xs};
 use super::tile::{MICRO, TILE_K, TILE_ROWS, TileAcc, TileSrc0, TileSrc1};
 use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig, NB_IQ4_XS};
-use crate::ggml::blocks::{cast_blocks, BlockIQ4XS, BlockQ8K};
+use crate::ggml::blocks::{
+    cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS,
+    BlockQ8K,
+};
 use crate::ggml::GgmlType;
 
 /// The per-thread workspace (upstream `struct tiled_ws` in the 512 KB
 /// TILED_WS_SLOT; ours is ~423 KB, allocated lazily per pool worker).
-pub(crate) struct TiledWs {
-    pub t0: TileSrc0<TILE_ROWS, 1, NB_IQ4_XS>,
+/// IQ-3: const-generic over NB -- the SUBBLK=16 formats' scale plane is
+/// twice the size; a pool thread serving both classes holds one of each
+/// (~510 KB, still inside the slot-class budget).
+pub(crate) struct TiledWs<const NB: usize> {
+    pub t0: TileSrc0<TILE_ROWS, 1, NB>,
     pub t1: TileSrc1<TILE_ROWS, 1>,
     pub acc: TileAcc<TILE_ROWS>,
 }
 
-impl TiledWs {
+impl<const NB: usize> TiledWs<NB> {
     #[inline]
     pub(crate) fn zeroed() -> Self {
         Self {
@@ -85,8 +91,12 @@ impl TiledWs {
 thread_local! {
     /// One workspace per pool worker thread (the Q8K_BUF precedent's
     /// lazy-init shape; the pool never runs two closures concurrently on
-    /// one thread, so RefCell's exclusive borrow is structural).
-    static TILED_WS: std::cell::RefCell<Option<Box<TiledWs>>> =
+    /// one thread, so RefCell's exclusive borrow is structural). IQ-3:
+    /// one slot per NB class (thread_locals cannot be const-generic;
+    /// lazily allocated per class actually used).
+    static TILED_WS_NB8: std::cell::RefCell<Option<Box<TiledWs<8>>>> =
+        const { std::cell::RefCell::new(None) };
+    static TILED_WS_NB16: std::cell::RefCell<Option<Box<TiledWs<16>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -102,6 +112,55 @@ pub enum TiledArm {
     /// construction (see microtile_avx512's module docs); requires the
     /// src1 band repack (interleave layout) at each j0 head.
     Avx512Vnni,
+}
+
+/// The landed tiled formats (IQ-3): upstream's dispatch table at
+/// tiled.cpp:1170-1196 restricted to the BIAS=128/HAS_MIN=false family
+/// our tile structs + arms serve (the K-quants' HAS_MIN arms and
+/// IQ1_S/IQ1_M stay out per the design's format-coverage decision).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TiledFormat {
+    Iq4Xs,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+}
+
+impl TiledFormat {
+    pub fn from_type(t: GgmlType) -> Option<Self> {
+        match t {
+            GgmlType::IQ4XS => Some(Self::Iq4Xs),
+            GgmlType::IQ2XXS => Some(Self::Iq2Xxs),
+            GgmlType::IQ2XS => Some(Self::Iq2Xs),
+            GgmlType::IQ2S => Some(Self::Iq2S),
+            GgmlType::IQ3XXS => Some(Self::Iq3Xxs),
+            GgmlType::IQ3S => Some(Self::Iq3S),
+            _ => None,
+        }
+    }
+
+    /// Scale slots per 256-slab (= 256 / SUBBLK; the microtile arms'
+    /// const-generic parameter).
+    pub fn nb(&self) -> usize {
+        match self {
+            Self::Iq2Xs | Self::Iq2S => 16,
+            _ => 8,
+        }
+    }
+
+    /// Raw block size in bytes (the driver's cast/stride unit).
+    pub fn block_size(&self) -> usize {
+        match self {
+            Self::Iq4Xs => std::mem::size_of::<BlockIQ4XS>(),
+            Self::Iq2Xxs => std::mem::size_of::<BlockIQ2XXS>(),
+            Self::Iq2Xs => std::mem::size_of::<BlockIQ2XS>(),
+            Self::Iq2S => std::mem::size_of::<BlockIQ2S>(),
+            Self::Iq3Xxs => std::mem::size_of::<BlockIQ3XXS>(),
+            Self::Iq3S => std::mem::size_of::<BlockIQ3S>(),
+        }
+    }
 }
 
 // -- eligibility ---------------------------------------------------------------
@@ -149,10 +208,10 @@ fn tiled_arch_ok() -> bool {
     false
 }
 
-/// The engagement gate (owner-pinned): IQ4_XS, m >= 8, k % 256 == 0,
-/// x86 AVX2+FMA, and the master bisect unset.
+/// The engagement gate (owner-pinned): a landed tiled format, m >= 8,
+/// k % 256 == 0, x86 AVX2+FMA, and the master bisect unset.
 pub fn tiled_eligible(src0_type: GgmlType, m: usize, k: usize) -> bool {
-    src0_type == GgmlType::IQ4XS
+    TiledFormat::from_type(src0_type).is_some()
         && m >= 8
         && k % 256 == 0
         && k >= 256
@@ -224,6 +283,9 @@ pub fn mul_mat_q_tiled(
     n: usize,
     k: usize,
 ) -> bool {
+    let Some(fmt) = TiledFormat::from_type(src0_type) else {
+        return false;
+    };
     if !tiled_eligible(src0_type, m, k) {
         return false;
     }
@@ -235,7 +297,10 @@ pub fn mul_mat_q_tiled(
     } else {
         TiledArm::ScalarTiled
     };
-    mul_mat_q_tiled_forced(arm, src0, act_q8k, dst, m, n, k);
+    match fmt.nb() {
+        8 => forced_nb8(arm, fmt, src0, act_q8k, dst, m, n, k),
+        _ => forced_nb16(arm, fmt, src0, act_q8k, dst, m, n, k),
+    }
     true
 }
 
@@ -246,6 +311,8 @@ pub fn mul_mat_q_tiled(
 /// Panics (fail-closed) on shape violations: src0.len() == n*k/256*136,
 /// act_q8k.len() == m*k/256*292, dst.len() == m*n, m >= 8, k % 256 == 0.
 #[expect(clippy::too_many_arguments)]
+/// The IQ4_XS forced entry (the round-2 signature preserved for
+/// kernel-verify's compare_gemm sides and the bisect wiring proofs).
 pub fn mul_mat_q_tiled_forced(
     arm: TiledArm,
     src0: &[u8],
@@ -255,138 +322,237 @@ pub fn mul_mat_q_tiled_forced(
     n: usize,
     k: usize,
 ) {
-    assert!(m >= 8, "tiled driver is m>=8-gated (owner-pinned)");
-    assert!(k >= 256 && k % 256 == 0, "tiled driver needs k % 256 == 0, got {k}");
-    let kblocks = k / 256;
-    let w_row_bytes = kblocks * std::mem::size_of::<BlockIQ4XS>();
-    let a_row_bytes = kblocks * std::mem::size_of::<BlockQ8K>();
-    assert_eq!(src0.len(), n * w_row_bytes, "tiled: src0 size mismatch");
-    assert_eq!(act_q8k.len(), m * a_row_bytes, "tiled: act size mismatch");
-    assert_eq!(dst.len(), m * n, "tiled: dst size mismatch");
+    forced_nb8(arm, TiledFormat::Iq4Xs, src0, act_q8k, dst, m, n, k)
+}
 
-    let w_blocks: &[BlockIQ4XS] = cast_blocks(src0, std::mem::size_of::<BlockIQ4XS>());
-    debug_assert_eq!(w_blocks.len(), n * kblocks);
-    let a_blocks: &[BlockQ8K] = cast_blocks(act_q8k, std::mem::size_of::<BlockQ8K>());
-    debug_assert_eq!(a_blocks.len(), m * kblocks);
+/// The per-format src0 window unpack at NB=8 (the four SUBBLK=32
+/// formats share the TileSrc0<.., 8> tile type; each arm calls its
+/// IQ-0 unpacker on the window's raw bytes).
+fn unpack_win_nb8(
+    w_win: &[u8],
+    kblocks: usize,
+    n_win: usize,
+    fmt: TiledFormat,
+    t0: &mut TileSrc0<TILE_ROWS, 1, 8>,
+) {
+    match fmt {
+        TiledFormat::Iq2Xxs => {
+            let wb: &[BlockIQ2XXS] = cast_blocks(w_win, std::mem::size_of::<BlockIQ2XXS>());
+            super::unpack::unpack_iq2_xxs(wb, kblocks, n_win, t0);
+        }
+        TiledFormat::Iq3Xxs => {
+            let wb: &[BlockIQ3XXS] = cast_blocks(w_win, std::mem::size_of::<BlockIQ3XXS>());
+            super::unpack::unpack_iq3_xxs(wb, kblocks, n_win, t0);
+        }
+        TiledFormat::Iq3S => {
+            let wb: &[BlockIQ3S] = cast_blocks(w_win, std::mem::size_of::<BlockIQ3S>());
+            super::unpack::unpack_iq3_s(wb, kblocks, n_win, t0);
+        }
+        // IQ4_XS (the default/forced case): the round-2 SIMD selector.
+        _ => unpack_iq4_xs_best(
+            cast_blocks(w_win, std::mem::size_of::<BlockIQ4XS>()),
+            kblocks,
+            n_win,
+            t0,
+        ),
+    }
+}
 
-    let threads = crate::inference_pool::n_threads().max(1);
-    let win_n = choose_win_n(n, m, threads);
-    let wm_count = m.div_ceil(TILE_ROWS);
-    let wn_count = n.div_ceil(win_n);
-    let total = wn_count * wm_count;
+/// The per-format src0 window unpack at NB=16 (the two SUBBLK=16
+/// formats).
+fn unpack_win_nb16(
+    w_win: &[u8],
+    kblocks: usize,
+    n_win: usize,
+    fmt: TiledFormat,
+    t0: &mut TileSrc0<TILE_ROWS, 1, 16>,
+) {
+    match fmt {
+        TiledFormat::Iq2S => {
+            let wb: &[BlockIQ2S] = cast_blocks(w_win, std::mem::size_of::<BlockIQ2S>());
+            super::unpack::unpack_iq2_s(wb, kblocks, n_win, t0);
+        }
+        _ => {
+            let wb: &[BlockIQ2XS] = cast_blocks(w_win, std::mem::size_of::<BlockIQ2XS>());
+            super::unpack::unpack_iq2_xs(wb, kblocks, n_win, t0);
+        }
+    }
+}
 
-    // SAFETY (the step-10 discipline): the three raw pointers below feed
-    // par_run's closures, which the pool executes on multiple workers and
-    // which cannot borrow src0/act/dst (par_run's run_raw bypasses the
-    // Sync bound -- the same structural-unsafe map as mul_mat_q's stock
-    // block). Soundness rests on (1) the three asserts above: every
-    // block offset below is bounded by (col0 + n_win)*kblocks <= n*kblocks
-    // (w), (row0 + m_win)*kblocks <= m*kblocks (a), and every write index
-    // by (row0+j)*n + col0+i < m*n (dst) -- the macrotile partition
-    // derives them from idx < wn_count*wm_count; (2) par_run's contract:
-    // [0, total) partitions into disjoint ranges, so each macrotile --
-    // and therefore each dst element -- is written by exactly one worker;
-    // (3) the workspace: thread_local, one worker thread = one slot,
-    // RefCell-exclusively borrowed while the macrotiles run.
-    let dst_ptr = dst.as_mut_ptr();
-    let w_ptr = w_blocks.as_ptr();
-    let a_ptr = a_blocks.as_ptr();
+/// The NB-class forced cores. Two concrete fns (NOT one const-generic
+/// core): the workspace thread_local and the unpack fn-pointer are
+/// NB-typed, and a generic core's dead branch would not typecheck --
+/// the named-fn pattern keeps each instantiation sound by construction.
+/// The ~80-line macrotile body is shared via [`macrotile_range`].
+macro_rules! forced_core {
+    ($name:ident, $nb:expr, $ws:ident, $unpack_win:ident) => {
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            arm: TiledArm,
+            fmt: TiledFormat,
+            src0: &[u8],
+            act_q8k: &[u8],
+            dst: &mut [f32],
+            m: usize,
+            n: usize,
+            k: usize,
+        ) {
+            assert!(m >= 8, "tiled driver is m>=8-gated (owner-pinned)");
+            assert!(k >= 256 && k % 256 == 0, "tiled driver needs k % 256 == 0, got {k}");
+            let kblocks = k / 256;
+            let bs = fmt.block_size();
+            let w_row_bytes = kblocks * bs;
+            let a_row_bytes = kblocks * std::mem::size_of::<BlockQ8K>();
+            assert_eq!(src0.len(), n * w_row_bytes, "tiled: src0 size mismatch");
+            assert_eq!(act_q8k.len(), m * a_row_bytes, "tiled: act size mismatch");
+            assert_eq!(dst.len(), m * n, "tiled: dst size mismatch");
 
-    crate::inference_pool::par_run(total, move |start, end| {
-        TILED_WS.with_borrow_mut(|slot| {
-            let ws = slot
-                .get_or_insert_with(|| Box::new(TiledWs::zeroed()));
-            for idx in start..end {
-                let (col0, n_win, row0, m_win) =
-                    macrotile_of(idx, wm_count, win_n, n, m);
-                ws.acc.zero_window(n_win);
+            let a_blocks: &[BlockQ8K] = cast_blocks(act_q8k, std::mem::size_of::<BlockQ8K>());
+            debug_assert_eq!(a_blocks.len(), m * kblocks);
 
-                for kblk in 0..kblocks {
-                    // SAFETY: per the entry asserts + macrotile partition
-                    // (see the block comment above): base col0*kblocks+kblk,
-                    // span (n_win-1)*kblocks+1 <= (col0+n_win)*kblocks -
-                    // (col0*kblocks+kblk) <= n*kblocks - base.
-                    let w_win = unsafe {
-                        std::slice::from_raw_parts(
-                            w_ptr.add(col0 * kblocks + kblk),
-                            window_span_blocks(n_win, kblocks, 0),
-                        )
-                    };
-                    unpack_iq4_xs_best(w_win, kblocks, n_win, &mut ws.t0);
-                    zero_pad_t0_tail(&mut ws.t0, n_win);
+            let threads = crate::inference_pool::n_threads().max(1);
+            let win_n = choose_win_n(n, m, threads);
+            let wm_count = m.div_ceil(TILE_ROWS);
+            let wn_count = n.div_ceil(win_n);
+            let total = wn_count * wm_count;
 
-                    // SAFETY: base row0*kblocks, span (m_win-1)*kblocks +
-                    // kblk+1 <= (row0+m_win)*kblocks <= m*kblocks.
-                    let a_win = unsafe {
-                        std::slice::from_raw_parts(
-                            a_ptr.add(row0 * kblocks),
-                            window_span_blocks(m_win, kblocks, kblk),
-                        )
-                    };
-                    unpack_src1_q8_k_contig(a_win, kblocks, kblk, m_win, &mut ws.t1);
+            // SAFETY (the step-10 discipline): the three raw pointers below
+            // feed par_run's closures, which the pool executes on multiple
+            // workers and which cannot borrow src0/act/dst (par_run's
+            // run_raw bypasses the Sync bound -- the same structural-unsafe
+            // map as mul_mat_q's stock block). Soundness rests on (1) the
+            // three asserts above: every block offset below is bounded by
+            // (col0 + n_win)*kblocks <= n*kblocks (w), (row0 +
+            // m_win)*kblocks <= m*kblocks (a), and every write index by
+            // (row0+j)*n + col0+i < m*n (dst) -- the macrotile partition
+            // derives them from idx < wn_count*wm_count; (2) par_run's
+            // contract: [0, total) partitions into disjoint ranges, so each
+            // macrotile -- and therefore each dst element -- is written by
+            // exactly one worker; (3) the workspace: thread_local, one
+            // worker thread = one slot, RefCell-exclusively borrowed while
+            // the macrotiles run.
+            let dst_ptr = dst.as_mut_ptr();
+            let w_bytes_ptr = src0.as_ptr();
+            let a_ptr = a_blocks.as_ptr();
 
-                    for j0 in (0..m_win).step_by(MICRO) {
-                        // The VNNI arm reads the INTERLEAVE layout:
-                        // repack the band JUST-IN-TIME (upstream
-                        // tiled.cpp:1010) so the same repacked bytes
-                        // serve every weight-row window of the band
-                        // and stay L1-hot. Destructive in place, but
-                        // the arm is fixed per call -- the
-                        // natural-layout arms never run alongside it.
-                        // SAFETY: gated on tiled_vnni_supported() at
-                        // the seam (and forced-entry callers gate
-                        // themselves); offsets stay inside the band
-                        // (the repack shard pins the address chain).
-                        if matches!(arm, TiledArm::Avx512Vnni) {
-                            unsafe {
-                                super::microtile_avx512::repack_src1_band_avx512(
-                                    &mut ws.t1, j0,
-                                )
-                            };
-                        }
-                        for i0 in (0..n_win).step_by(MICRO) {
-                            match arm {
-                                TiledArm::ScalarTiled => {
-                                    run_microtile_scalar_iq4xs(
-                                        &ws.t0, &ws.t1, i0, j0, &mut ws.acc,
-                                    );
-                                }
-                                TiledArm::Avx2 => {
-                                    run_avx2(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
-                                }
-                                TiledArm::Avx512Vnni => {
-                                    run_vnni(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
-                                }
-                            }
-                        }
-                    }
+            crate::inference_pool::par_run(total, move |start, end| {
+                $ws.with_borrow_mut(|slot| {
+                    let ws = slot
+                        .get_or_insert_with(|| Box::new(TiledWs::<$nb>::zeroed()));
+                    macrotile_range::<$nb>(
+                        ws.as_mut(), arm, fmt, $unpack_win, dst_ptr, w_bytes_ptr, a_ptr,
+                        kblocks, n, m, win_n, wm_count, start, end,
+                    );
+                });
+            });
+        }
+    };
+}
+
+forced_core!(forced_nb8, 8, TILED_WS_NB8, unpack_win_nb8);
+forced_core!(forced_nb16, 16, TILED_WS_NB16, unpack_win_nb16);
+
+/// One worker's macrotile range over the NB-generic workspace (the
+/// shared body of the two forced cores).
+#[allow(clippy::too_many_arguments)]
+fn macrotile_range<const NB: usize>(
+    ws: &mut TiledWs<NB>,
+    arm: TiledArm,
+    fmt: TiledFormat,
+    unpack_win: fn(&[u8], usize, usize, TiledFormat, &mut TileSrc0<TILE_ROWS, 1, NB>),
+    dst_ptr: *mut f32,
+    w_bytes_ptr: *const u8,
+    a_ptr: *const BlockQ8K,
+    kblocks: usize,
+    n: usize,
+    m: usize,
+    win_n: usize,
+    wm_count: usize,
+    start: usize,
+    end: usize,
+) {
+    let bs = fmt.block_size();
+    for idx in start..end {
+        let (col0, n_win, row0, m_win) = macrotile_of(idx, wm_count, win_n, n, m);
+        ws.acc.zero_window(n_win);
+
+        for kblk in 0..kblocks {
+            // SAFETY: per the entry asserts + macrotile partition (the
+            // forced cores' step-10 block comment): base
+            // (col0*kblocks+kblk)*bs, span window_span_blocks(n_win,
+            // kblocks, 0)*bs bytes -- inside src0 by the src0.len()
+            // assert.
+            let w_win = unsafe {
+                std::slice::from_raw_parts(
+                    w_bytes_ptr.add((col0 * kblocks + kblk) * bs),
+                    window_span_blocks(n_win, kblocks, 0) * bs,
+                )
+            };
+            unpack_win(w_win, kblocks, n_win, fmt, &mut ws.t0);
+            zero_pad_t0_tail_nb::<NB>(&mut ws.t0, n_win);
+
+            // SAFETY: base row0*kblocks, span (m_win-1)*kblocks +
+            // kblk+1 <= (row0+m_win)*kblocks <= m*kblocks.
+            let a_win = unsafe {
+                std::slice::from_raw_parts(
+                    a_ptr.add(row0 * kblocks),
+                    window_span_blocks(m_win, kblocks, kblk),
+                )
+            };
+            unpack_src1_q8_k_contig(a_win, kblocks, kblk, m_win, &mut ws.t1);
+
+            for j0 in (0..m_win).step_by(MICRO) {
+                // The VNNI arm reads the INTERLEAVE layout: repack the
+                // band JUST-IN-TIME (upstream tiled.cpp:1010) so the same
+                // repacked bytes serve every weight-row window of the
+                // band and stay L1-hot. Destructive in place, but the arm
+                // is fixed per call -- the natural-layout arms never run
+                // alongside it.
+                // SAFETY: gated on tiled_vnni_supported() at the seam
+                // (and forced-entry callers gate themselves); offsets
+                // stay inside the band (the repack shard pins the
+                // address chain).
+                if matches!(arm, TiledArm::Avx512Vnni) {
+                    unsafe { super::microtile_avx512::repack_src1_band_avx512(&mut ws.t1, j0) };
                 }
-
-                // writeback: dst[(row0+j)*n + col0+i] = acc[i][j] -- the
-                // inner i loop is sequential in dst
-                // SAFETY: (row0+j)*n + col0, len n_win, with row0+j+m_win
-                // <= m, col0+n_win <= n: inside dst by the entry assert;
-                // disjoint across (wn, wm) by par_run's partition.
-                for j in 0..m_win {
-                    let dst_row = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            dst_ptr.add((row0 + j) * n + col0),
-                            n_win,
-                        )
-                    };
-                    for i in 0..n_win {
-                        dst_row[i] = ws.acc.v[i][j];
+                for i0 in (0..n_win).step_by(MICRO) {
+                    match arm {
+                        TiledArm::ScalarTiled => {
+                            run_microtile_scalar::<TILE_ROWS, TILE_ROWS, TILE_ROWS, NB>(
+                                &ws.t0, &ws.t1, i0, j0, &mut ws.acc,
+                            );
+                        }
+                        TiledArm::Avx2 => {
+                            run_avx2_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                        }
+                        TiledArm::Avx512Vnni => {
+                            run_vnni_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                        }
                     }
                 }
             }
-        });
-    });
+        }
+
+        // writeback: dst[(row0+j)*n + col0+i] = acc[i][j] -- the inner i
+        // loop is sequential in dst
+        // SAFETY: (row0+j)*n + col0, len n_win, with row0+j+m_win <= m,
+        // col0+n_win <= n: inside dst by the entry assert; disjoint
+        // across (wn, wm) by par_run's partition.
+        for j in 0..m_win {
+            let dst_row = unsafe {
+                std::slice::from_raw_parts_mut(dst_ptr.add((row0 + j) * n + col0), n_win)
+            };
+            for i in 0..n_win {
+                dst_row[i] = ws.acc.v[i][j];
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn run_avx2(
-    t0: &TileSrc0<TILE_ROWS, 1, NB_IQ4_XS>,
+fn run_avx2_nb<const NB: usize>(
+    t0: &TileSrc0<TILE_ROWS, 1, NB>,
     t1: &TileSrc1<TILE_ROWS, 1>,
     i0: usize,
     j0: usize,
@@ -395,13 +561,13 @@ fn run_avx2(
     // SAFETY: tiled_arch_ok()/tiled_eligible() gated the entry on
     // runtime AVX2+FMA detection, and the forced entry asserts the
     // production window dims the kernel is written for.
-    unsafe { super::microtile_avx2::run_microtile_avx2_iq4xs::<TILE_ROWS>(t0, t1, i0, j0, acc) }
+    unsafe { super::microtile_avx2::run_microtile_avx2::<NB, TILE_ROWS>(t0, t1, i0, j0, acc) }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn run_vnni(
-    t0: &TileSrc0<TILE_ROWS, 1, NB_IQ4_XS>,
+fn run_vnni_nb<const NB: usize>(
+    t0: &TileSrc0<TILE_ROWS, 1, NB>,
     t1: &TileSrc1<TILE_ROWS, 1>,
     i0: usize,
     j0: usize,
@@ -411,17 +577,17 @@ fn run_vnni(
     // avx512f+vl+dq+vnni detection (forced-entry callers gate
     // themselves); ws.t1 carries the repacked band at j0 (the driver
     // repacks just-in-time before this call).
-    unsafe { super::microtile_avx512::run_microtile_vnni_iq4xs::<TILE_ROWS>(t0, t1, i0, j0, acc) }
+    unsafe { super::microtile_avx512::run_microtile_vnni::<NB, TILE_ROWS>(t0, t1, i0, j0, acc) }
 }
 
 /// Zero the weight tile's ragged tail rows (upstream leaves them stale
 /// and clips at the store; we zero so every microtile read is defined
 /// zero state -- the same discipline as the src1 pad).
 #[inline]
-fn zero_pad_t0_tail(t0: &mut TileSrc0<TILE_ROWS, 1, NB_IQ4_XS>, n_rows: usize) {
+fn zero_pad_t0_tail_nb<const NB: usize>(t0: &mut TileSrc0<TILE_ROWS, 1, NB>, n_rows: usize) {
     for r in n_rows..TILE_ROWS {
         t0.q[r][0] = [0u8; TILE_K];
-        t0.scales[r][0] = [0i32; NB_IQ4_XS];
+        t0.scales[r][0] = [0i32; NB];
         t0.d[0][r] = 0.0;
     }
 }
@@ -1007,6 +1173,186 @@ mod tests {
     #[test]
     fn tiled_mm_bisect_child() {
         run_bisect_child("tiled-bisect-child");
+    }
+
+    /// The NB=16 grid bisect child (IQ-3): the same five-case env matrix
+    /// on an IQ2_XS input -- the wiring proof at the SUBBLK=16 class.
+    /// The unpack-simd counter does not apply (only IQ4_XS has the SIMD
+    /// unpacker; the grids run the scalar IQ-0 unpackers).
+    fn run_grid_bisect_child(tag: &str) {
+        if !super::super::microtile_avx2::tiled_avx2_supported() {
+            eprintln!("SKIP {tag}: host lacks AVX2+FMA");
+            return;
+        }
+        let (m, n, k) = (16usize, 48usize, 512usize);
+        let kblocks = k / 256;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x6210);
+        let w: Vec<u8> = (0..n * kblocks)
+            .map(|_| {
+                let blk = BlockIQ2XS {
+                    d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
+                    qs: std::array::from_fn(|_| rng.random::<u16>()),
+                    scales: std::array::from_fn(|_| rng.random::<u8>()),
+                };
+                unsafe {
+                    std::slice::from_raw_parts(
+                        &blk as *const BlockIQ2XS as *const u8,
+                        std::mem::size_of::<BlockIQ2XS>(),
+                    )
+                    .to_vec()
+                }
+            })
+            .flatten()
+            .collect();
+        let acts = make_acts(0x6211, m * k);
+        let preq = PreQuantizedQ8::from_f32(&acts, k, GgmlType::IQ2XS);
+
+        let mm_bisected = std::env::var("TEMPURA_NO_TILED_MM")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let avx2_bisected = std::env::var("TEMPURA_NO_TILED_AVX2")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let vnni_bisected = std::env::var("TEMPURA_NO_TILED_AVX512")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let vnni_host = super::super::microtile_avx512::tiled_vnni_supported();
+
+        let vnni_before = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut seam = vec![0.0f32; m * n];
+        mul_mat_q(GgmlType::IQ2XS, &w, &acts, &mut seam, m, n, k);
+        let vnni_delta = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed) - vnni_before;
+
+        if mm_bisected {
+            let mut stock = vec![0.0f32; m * n];
+            mul_mat_q_scalar(GgmlType::IQ2XS, &w, &acts, &mut stock, m, n, k);
+            for i in 0..m * n {
+                assert_eq!(seam[i].to_bits(), stock[i].to_bits(), "{tag}: MM-bisected seam must equal stock [{i}]");
+            }
+            eprintln!("{tag}: seam == stock (MM off) -- the fall-through contract");
+            return;
+        }
+
+        let mut f_scalar = vec![0.0f32; m * n];
+        forced_nb16(TiledArm::ScalarTiled, TiledFormat::Iq2Xs, &w, &preq.data, &mut f_scalar, m, n, k);
+        let mut f_avx2 = vec![0.0f32; m * n];
+        forced_nb16(TiledArm::Avx2, TiledFormat::Iq2Xs, &w, &preq.data, &mut f_avx2, m, n, k);
+
+        if avx2_bisected {
+            if vnni_host {
+                assert!(vnni_bisected, "{tag}: the scalar-arm case needs NO_TILED_AVX512 too on vnni hosts");
+            }
+            let mut collisions = 0usize;
+            for i in 0..m * n {
+                assert_eq!(seam[i].to_bits(), f_scalar[i].to_bits(), "{tag}: scalar-bisected seam must equal scalar-tiled [{i}]");
+                if seam[i].to_bits() == f_avx2[i].to_bits() {
+                    collisions += 1;
+                }
+            }
+            assert!(collisions < m * n, "{tag}: scalar == avx2 everywhere (discriminator degraded)");
+            assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected");
+            eprintln!("{tag}: seam == scalar-tiled (AVX2 off); arms differ at {}/{}", m * n - collisions, m * n);
+        } else {
+            let mut collisions = 0usize;
+            for i in 0..m * n {
+                assert_eq!(seam[i].to_bits(), f_avx2[i].to_bits(), "{tag}: default seam must equal avx2-tiled [{i}]");
+                if seam[i].to_bits() == f_scalar[i].to_bits() {
+                    collisions += 1;
+                }
+            }
+            assert!(collisions < m * n, "{tag}: scalar == avx2 everywhere (discriminator degraded)");
+            let expected_vnni = if vnni_host && !vnni_bisected { 1 } else { 0 };
+            assert_eq!(vnni_delta, expected_vnni, "{tag}: vnni dispatch counter delta");
+            if vnni_host && !vnni_bisected {
+                let mut f_vnni = vec![0.0f32; m * n];
+                forced_nb16(TiledArm::Avx512Vnni, TiledFormat::Iq2Xs, &w, &preq.data, &mut f_vnni, m, n, k);
+                for i in 0..m * n {
+                    assert_eq!(seam[i].to_bits(), f_vnni[i].to_bits(), "{tag}: default seam must equal vnni-tiled [{i}]");
+                    assert_eq!(f_vnni[i].to_bits(), f_avx2[i].to_bits(), "{tag}: the bit-identity claim broken at [{i}]");
+                }
+            }
+            eprintln!("{tag}: seam == avx2-tiled (default)");
+        }
+    }
+
+    #[test]
+    fn tiled_grid_bisect_child() {
+        run_grid_bisect_child("tiled-grid-bisect-child");
+    }
+
+    /// The grid driver's value admission: every landed grid format
+    /// through the SEAM (default arm) vs the stock per-element path at
+    /// the fold-shape band, at ragged shapes (the driver_band_table
+    /// pattern, one format per NB class + the remaining three).
+    #[test]
+    fn driver_grid_band_table() {
+        use crate::ggml::blocks::{BlockIQ2S, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS};
+        if !super::super::microtile_avx2::tiled_avx2_supported() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
+
+        // Byte-level block builder, uniform across the five grid layouts
+        // (d: u16 is the FIRST field of every landed grid block; random
+        // payload bytes are all-tables-valid per the IQ-0 no-panic
+        // harnesses; the controlled d keeps the outputs finite).
+        macro_rules! grid_weights {
+            ($ty:ty, $seed:expr, $n_blocks:expr) => {{
+                let mut rng = rand::rngs::StdRng::seed_from_u64($seed);
+                let mut w: Vec<u8> = Vec::with_capacity($n_blocks * std::mem::size_of::<$ty>());
+                for _ in 0..$n_blocks {
+                    let mut blk: $ty = unsafe { std::mem::zeroed() };
+                    let d_bits = f32_to_f16(0.05 + rng.random::<f32>() * 0.5);
+                    // SAFETY: d is the first field (blocks.rs's
+                    // assert_block_size! pins the layouts); the payload
+                    // bytes [2..size) are random
+                    unsafe {
+                        let p = &mut blk as *mut $ty as *mut u8;
+                        std::ptr::write_unaligned(p as *mut u16, d_bits);
+                        for b in 2..std::mem::size_of::<$ty>() {
+                            *p.add(b) = rng.random::<u8>();
+                        }
+                    }
+                    w.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(
+                            &blk as *const $ty as *const u8,
+                            std::mem::size_of::<$ty>(),
+                        )
+                    });
+                }
+                w
+            }};
+        }
+        macro_rules! grid_arm {
+            ($ty:ty, $ggml:ident, $seed:expr, $name:expr) => {
+                for &(m, n, k) in &shapes {
+                    let kblocks = k / 256;
+                    let w = grid_weights!($ty, $seed + m as u64, n * kblocks);
+                    let acts = make_acts($seed + k as u64, m * k);
+                    let mut seam = vec![0.0f32; m * n];
+                    mul_mat_q(GgmlType::$ggml, &w, &acts, &mut seam, m, n, k);
+                    let mut stock = vec![0.0f32; m * n];
+                    mul_mat_q_scalar(GgmlType::$ggml, &w, &acts, &mut stock, m, n, k);
+                    let (max_abs, max_rel) = band(&seam, &stock);
+                    eprintln!(
+                        "grid band {}: m={m} n={n} k={k} max_abs={max_abs:.3e} max_rel={max_rel:.3e}",
+                        $name
+                    );
+                    assert!(
+                        max_rel <= 1e-3,
+                        "{}: fold-shape band exceeded at ({m},{n},{k}): {max_rel:.3e}",
+                        $name
+                    );
+                    assert!(!seam.iter().all(|&v| v == 0.0), "{}: all-zero seam", $name);
+                }
+            };
+        }
+        grid_arm!(BlockIQ2XS, IQ2XS, 0x6300, "iq2_xs");
+        grid_arm!(BlockIQ2S, IQ2S, 0x6310, "iq2_s");
+        grid_arm!(BlockIQ2XXS, IQ2XXS, 0x6320, "iq2_xxs");
+        grid_arm!(BlockIQ3XXS, IQ3XXS, 0x6330, "iq3_xxs");
+        grid_arm!(BlockIQ3S, IQ3S, 0x6340, "iq3_s");
     }
 
     #[test]
