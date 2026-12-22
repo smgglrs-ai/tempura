@@ -11658,6 +11658,12 @@ impl CutileGpuModel {
             x.len()
         );
         if let Some(dw) = self.device_weights.get(weight_name) {
+            // ROUND 33 diag: same as the quant branch.
+            assert!(
+                k <= dw.k_pad,
+                "qwen4_gpu_qmm f32 branch: {weight_name} called with k={k} but stored k_pad={}",
+                dw.k_pad
+            );
             let a = self.to_device_padded(x, m, k, dw.k_pad);
             let out = self
                 .matmul
@@ -11680,6 +11686,12 @@ impl CutileGpuModel {
                     .map(|d| d.k_blocks * Q2_0_QK)
             })?;
         let pad = next_pow2(k_store.div_ceil(BK) * BK);
+        // ROUND 33 diag: the composed-shard geometry mismatch must name
+        // its weight (k vs the stored k_blocks).
+        assert_eq!(
+            k, k_store,
+            "qwen4_gpu_qmm quant branch: {weight_name} called with k={k} but stored k={k_store}"
+        );
         let a = self.to_device_padded(x, m, k, pad);
         let a: Arc<Tensor<f32>> = if m == 1 {
             Arc::clone(&a)
