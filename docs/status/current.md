@@ -244,8 +244,10 @@ CPU sum) — loopback AND cross-node PASS.)**
   now in the runbook).
 - **(6) THE BATTERY AT THE TIP.** x86 fishtank: workspace build +
   tests (643+50+82+8+3 passed, 0 failed), engine nixl 369/0, tp-ring
-  nixl 10/0, tp-ring uverbs 16/0(+2 ignored), R30-ANCHOR-X86
-  [PENDING]. Kani diff-scoped 2/2 (ple_row_indices_in_bounds 0.80 s +
+  nixl 10/0, tp-ring uverbs 16/0(+2 ignored), **R30-ANCHOR-X86 PASS**
+  (gemma nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 nll
+  13156.103714 bits 40c9b20d467fc76c BOTH BIT-EXACT). Kani
+  diff-scoped 2/2 (ple_row_indices_in_bounds 0.80 s +
   ple_ctx_cut_propagates 0.69 s — the qwen4.rs manifest rows seeded
   at first touch per the contract). No DeepSeek anywhere.
 
