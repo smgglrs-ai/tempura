@@ -52,3 +52,8 @@ required-features = ["uverbs"]
 name = "tp-uv-coh"
 path = "src/bin/tp_uv_coh.rs"
 required-features = ["uverbs"]
+
+[[bin]]
+name = "tp-uv-ctx"
+path = "src/bin/tp_uv_ctx.rs"
+required-features = ["uverbs"]
