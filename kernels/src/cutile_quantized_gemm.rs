@@ -1492,7 +1492,6 @@ mod tests {
         );
     }
 
-    #[test]
     // -- Q6_K upload format helper ---------------------------------------------
 
     /// Build a synthetic Q6_K block: d=scale, all elements = q_val ??? [0, 63].
