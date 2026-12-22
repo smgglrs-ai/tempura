@@ -67,6 +67,12 @@ struct Args {
     /// row shards + the expert block; the fingerpring gate runs
     /// forward_qwen4_ep_tp).
     tp: bool,
+    /// ROUND 33: GPU phase round 2 — the per-rank shards load onto the
+    /// device (CutileGpuModel::from_quantized) and every projection GEMM
+    /// bridges through the GPU (mono: forward_qwen4_on_gpu, the
+    /// stage-1/res ladder with the reference bisect envs; rank:
+    /// forward_qwen4_ep_tp_on_gpu). Requires the cutile feature.
+    gpu: bool,
 }
 
 fn parse_args() -> Args {
@@ -85,6 +91,7 @@ fn parse_args() -> Args {
         slots: 16,
         max_seq: 4096,
         tp: false,
+        gpu: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -106,6 +113,7 @@ fn parse_args() -> Args {
             "--slots" => a.slots = take(&mut i).parse().unwrap(),
             "--max-seq" => a.max_seq = take(&mut i).parse().unwrap(),
             "--tp" => a.tp = true,
+            "--gpu" => a.gpu = true,
             other => panic!("unknown arg {other}"),
         }
         i += 1;
@@ -365,7 +373,7 @@ fn main() {
         }
     }
 
-    let (config, qw) = load_config(&a.model, a.max_seq);
+    let (config, mut qw) = load_config(&a.model, a.max_seq);
     validate_ep(&config, a.world);
     let h = config.hidden_size;
     let q4 = config.qwen4.clone().unwrap();
@@ -385,22 +393,48 @@ fn main() {
 
     match a.mode.as_str() {
         "mono" => {
+            // ROUND 33: the GPU mono arm — the reference ladder's stage-1
+            // class (the gate's bisect envs pin the arms; see
+            // forward_qwen4_ep_tp_on_gpu's doc for the class contract).
+            #[cfg(feature = "cutile")]
+            let gpu_model = if a.gpu {
+                Some(
+                    tempura_engine::cutile_gpu_forward::CutileGpuModel::from_quantized(
+                        &mut qw,
+                        &config,
+                    )
+                    .unwrap_or_else(|e| panic!("mono GPU model: {e}")),
+                )
+            } else {
+                None
+            };
+            #[cfg(feature = "cutile")]
+            let fwd = |session: &mut tempura_engine::session::InferenceSession,
+                       toks: &[u32]| -> Vec<f32> {
+                match &gpu_model {
+                    Some(g) => {
+                        tempura_engine::qwen4::forward_qwen4_on_gpu(g, &qw, &config, &q4, session, toks)
+                    }
+                    None => {
+                        tempura_engine::qwen4::forward_qwen4(&qw, &config, &q4, session, toks)
+                    }
+                }
+            };
+            #[cfg(not(feature = "cutile"))]
+            let fwd = |session: &mut tempura_engine::session::InferenceSession,
+                       toks: &[u32]| -> Vec<f32> {
+                assert!(!a.gpu, "--gpu requires the cutile feature");
+                tempura_engine::qwen4::forward_qwen4(&qw, &config, &q4, session, toks)
+            };
             let mut session =
                 tempura_engine::session::InferenceSession::new(&config, tempura_engine::trace::TraceLevel::Off, 3);
             let t0 = Instant::now();
-            let logits =
-                tempura_engine::qwen4::forward_qwen4(&qw, &config, &q4, &mut session, &tokens);
+            let logits = fwd(&mut session, &tokens);
             let argmax = report("MONO", &logits, t0.elapsed(), "");
             let mut last = argmax;
             for _ in 0..a.decode {
                 let t1 = Instant::now();
-                let logits = tempura_engine::qwen4::forward_qwen4(
-                    &qw,
-                    &config,
-                    &q4,
-                    &mut session,
-                    &[last],
-                );
+                let logits = fwd(&mut session, &[last]);
                 let mut best = f32::NEG_INFINITY;
                 for (i, &v) in logits.iter().enumerate() {
                     if v > best {
@@ -420,7 +454,7 @@ fn main() {
                         3,
                     );
                     let t = Instant::now();
-                    tempura_engine::qwen4::forward_qwen4(&qw, &config, &q4, &mut s, &tokens);
+                    fwd(&mut s, &tokens);
                     times.push(t.elapsed().as_secs_f32());
                 }
                 times.sort_by(|x, y| x.partial_cmp(y).unwrap());
@@ -463,6 +497,23 @@ fn main() {
             let wire = tp_ring::uvwire::UvWire::bind_a2a(&ring, &a2a, &coord)
                 .unwrap_or_else(|e| panic!("bind a2a wire: {e}"));
             println!("wire bound in {:.2}s", t_wire.elapsed().as_secs_f32());
+            // ROUND 33 blocker fix — THE ENGAGEMENT ASSERTION: with
+            // TEMPURA_WIRE_COMPOSITE=1 the wire MUST carry live composite
+            // dev ptrs. A silent CPU-only degradation (the merge battery's
+            // finding: the capstone ran with dead composite buffers) is a
+            // GATE FAILURE, not a fallback.
+            if std::env::var("TEMPURA_WIRE_COMPOSITE").as_deref() == Ok("1") {
+                let p = wire.composite_ptrs().unwrap_or_else(|| {
+                    panic!(
+                        "rank {}: TEMPURA_WIRE_COMPOSITE=1 but the wire carries NO composite dev ptrs — silent CPU-only degradation is a gate failure (see rank log tail)",
+                        a.rank
+                    )
+                });
+                println!(
+                    "COMPOSITE_ENGAGED rank={} data={:#x} stage={:#x} a2a_stage_fwd={:#x} a2a_stage_rev={:#x} a2a_send_fwd={:#x} a2a_send_rev={:#x} ring_bytes={}",
+                    a.rank, p.data, p.stage, p.a2a_stage_fwd, p.a2a_stage_rev, p.a2a_send_fwd, p.a2a_send_rev, p.ring_bytes
+                );
+            }
             let mut ep: EpRun<_> =
                 EpRun::new(wire, a.rank, a.world, n_experts, h, max_rows, a.seg_bytes, a.slots);
             // ROUND 30 — the composed arm: validate the qwen4 config for
@@ -508,22 +559,58 @@ fn main() {
                 tempura_engine::trace::TraceLevel::Off,
                 2,
             );
-            let t0 = Instant::now();
-            let logits = if a.tp && tp_dims.is_some() {
-                let dims = tp_dims.as_ref().unwrap();
-                tempura_engine::qwen4::forward_qwen4_ep_tp(
-                    &qw, &fwd_cfg, &q4, &mut session, &tokens, &mut ep, dims,
+            // ROUND 33: the GPU rank arm — the SHARD uploads to this
+            // node's GPU (the memory split in device memory) and the
+            // composed forward bridges every projection GEMM. v1: --gpu
+            // on ranks is the composed (--tp) arm.
+            #[cfg(feature = "cutile")]
+            let gpu_model = if a.gpu {
+                assert!(a.tp && tp_dims.is_some(), "--gpu rank arm is the composed (--tp) arm in v1");
+                Some(
+                    tempura_engine::cutile_gpu_forward::CutileGpuModel::from_quantized(
+                        &mut qw,
+                        &fwd_cfg,
+                    )
+                    .unwrap_or_else(|e| panic!("rank {} GPU model: {e}", a.rank)),
                 )
             } else {
-                tempura_engine::qwen4::forward_qwen4_ep(
-                    &qw,
-                    &fwd_cfg,
-                    &q4,
-                    &mut session,
-                    &tokens,
-                    &mut ep,
-                )
+                None
             };
+            #[cfg(feature = "cutile")]
+            let fwd = |session: &mut tempura_engine::session::InferenceSession,
+                       ep: &mut EpRun<tp_ring::uvwire::UvWire>,
+                       toks: &[u32]| -> Vec<f32> {
+                if let (Some(g), Some(dims)) = (&gpu_model, tp_dims.as_ref()) {
+                    tempura_engine::qwen4::forward_qwen4_ep_tp_on_gpu(
+                        g, &qw, &fwd_cfg, &q4, session, toks, ep, dims,
+                    )
+                } else if let Some(dims) = tp_dims.as_ref() {
+                    tempura_engine::qwen4::forward_qwen4_ep_tp(
+                        &qw, &fwd_cfg, &q4, session, toks, ep, dims,
+                    )
+                } else {
+                    tempura_engine::qwen4::forward_qwen4_ep(
+                        &qw, &fwd_cfg, &q4, session, toks, ep,
+                    )
+                }
+            };
+            #[cfg(not(feature = "cutile"))]
+            let fwd = |session: &mut tempura_engine::session::InferenceSession,
+                       ep: &mut EpRun<tp_ring::uvwire::UvWire>,
+                       toks: &[u32]| -> Vec<f32> {
+                assert!(!a.gpu, "--gpu requires the cutile feature");
+                if let Some(dims) = tp_dims.as_ref() {
+                    tempura_engine::qwen4::forward_qwen4_ep_tp(
+                        &qw, &fwd_cfg, &q4, session, toks, ep, dims,
+                    )
+                } else {
+                    tempura_engine::qwen4::forward_qwen4_ep(
+                        &qw, &fwd_cfg, &q4, session, toks, ep,
+                    )
+                }
+            };
+            let t0 = Instant::now();
+            let logits = fwd(&mut session, &mut ep, &tokens);
             let argmax = report(
                 "RANK",
                 &logits,
@@ -540,27 +627,7 @@ fn main() {
             let mut last = argmax;
             for _ in 0..a.decode {
                 let t1 = Instant::now();
-                let logits = if a.tp && tp_dims.is_some() {
-                    let dims = tp_dims.as_ref().unwrap();
-                    tempura_engine::qwen4::forward_qwen4_ep_tp(
-                        &qw,
-                        &fwd_cfg,
-                        &q4,
-                        &mut session,
-                        &[last],
-                        &mut ep,
-                        dims,
-                    )
-                } else {
-                    tempura_engine::qwen4::forward_qwen4_ep(
-                        &qw,
-                        &fwd_cfg,
-                        &q4,
-                        &mut session,
-                        &[last],
-                        &mut ep,
-                    )
-                };
+                let logits = fwd(&mut session, &mut ep, &[last]);
                 let mut best = f32::NEG_INFINITY;
                 for (i, &v) in logits.iter().enumerate() {
                     if v > best {
@@ -589,16 +656,7 @@ fn main() {
                         2,
                     );
                     let t = Instant::now();
-                    if a.tp && tp_dims.is_some() {
-                        let dims = tp_dims.as_ref().unwrap();
-                        tempura_engine::qwen4::forward_qwen4_ep_tp(
-                            &qw, &fwd_cfg, &q4, &mut s, &tokens, &mut ep, dims,
-                        );
-                    } else {
-                        tempura_engine::qwen4::forward_qwen4_ep(
-                            &qw, &fwd_cfg, &q4, &mut s, &tokens, &mut ep,
-                        );
-                    }
+                    fwd(&mut s, &mut ep, &tokens);
                     times.push(t.elapsed().as_secs_f32());
                 }
                 times.sort_by(|x, y| x.partial_cmp(y).unwrap());

@@ -137,6 +137,213 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-22d (GPU PHASE ROUND 2 — ROUND 33 BLOCKER RESOLVED, branch
+`tp-gpu3` (a fix branch off `tp-gpu2` at e30d987): THE CONTEXT
+RECONCILIATION — the contradiction was an ABI SPLIT, not a driver wall.
+The merge battery's stop-rule finding — `cuMemHostRegister` succeeds but
+`cuMemHostGetDevicePointer` returns rc=201 under a RETAINED PRIMARY
+context, the identical sequence "working" under a `cuCtxCreate`d context,
+and cuda-core unable to coexist with a second created ctx (DriverError(2))
+— is ROOT-CAUSED to the UNVERSIONED-legacy-vs-`_v2` CUDA driver symbol
+split on this stack (driver 620.70.10). The probe `tp-uv-ctx` (one process
+per leg, dlopen zero-dep) proved it on 9b99: with UNVERSIONED bindings
+(the tip's `composite.rs` binding order) the retained-primary legs fail
+rc=201 on `cuMemHostGetDevicePointer` AND `cuMemAlloc`; with `_v2`-FIRST
+bindings (cuda_bindings'/cuda-core's spelling — `cuMemAlloc_v2`,
+`cuMemHostGetDevicePointer_v2`, ...) EVERY shape passes: retained primary
+register+getptr rc=0, created ctx rc=0, created-then-primary (the
+pre-switch order) rc=0 — **the recorded DriverError(2) does NOT reproduce
+under `_v2` either**; it was the pre-switch UNVERSIONED `cuCtxCreate`'s
+legacy-context poison interacting with cuda-core's primary, not a
+two-context memory wall. The three candidate designs were measured:
+OPTION A (adopt) unnecessary — cuda-core DOES have
+`Context::borrow_with_owner` (checked, the adoption API exists) but no
+adoption is needed; OPTION B (invert: `cuMemHostAlloc` under the primary
+→ `ibv reg_mr`) measured VIABLE (getptr rc=0 + reg_mr OK on the
+`optb` leg — recorded as the fallback shape); OPTION C (out-of-process)
+never needed. **THE FIX: e49f0e9's shared-primary design was RIGHT; its
+symbol binding order was the bug** — `composite.rs` now binds `_v2`-FIRST
+(the load-bearing comment), and the fix is two lines of dlsym order.)**
+
+- **(0) THE ENGAGEMENT ASSERTIONS (the silent-degradation hole closed
+  structurally).** The round-33 capstones ran with the composite silently
+  degraded to CPU-only wire buffers (register failed → the wire logged
+  "CPU-only buffer" and continued). Now: `ep_gate` PANICS when
+  `TEMPURA_WIRE_COMPOSITE=1` finds no composite dev ptrs and prints
+  `COMPOSITE_ENGAGED rank=R data=… stage=… a2a_{stage,send}_{fwd,rev}=…
+  ring_bytes=…` per rank; `run-fabric3-gpu.sh` greps
+  `COMPOSITE_ENGAGED` on all three ranks and FAILS without it; the
+  wire-level `tp-uv-coh` gate always asserted (`composite_ptrs().expect`)
+  and its GPU legs now RETAIN THE PRIMARY themselves (the production
+  shape — one ctx per process) with `_v2` bindings, so the gate exercises
+  exactly the engine's sequence.
+- **(1) THE RE-GATES, COMPOSITE VERIFIABLY ENGAGED (all three GB10s).**
+  - `tp-uv-coh` loopback N=2 (9b99) **PASS** — COH_ALLOC/SMCPU/COH-R/
+    COH-F, live dev ptrs under the retained primary per rank.
+  - `tp-uv-coh` fabric 9b99↔a772 (10.12.0.0/31) **PASS** — same, SM↔NIC
+    coherent cross-node through the real ring protocol.
+  - **TOK=4 capstone: fp `9171b1bad59a462c` == the recorded round-33
+    value, chain parity, COMPOSITE_ENGAGED ×3 ranks.**
+  - **TOK=16 capstone: fp `7ef1ba9b71305857` == the recorded value on all
+    three ranks, greedy chain tok=112723 10992 198 21742 21742 2005
+    98771 828 == the recorded chain, COMPOSITE_ENGAGED ×3.** BENCH class:
+    composed prefill median 2.715 s/rank (5.9 tok/s) vs mono-GPU 5.975 s
+    (2.7 tok/s) = 2.2x — the recorded class held (2.698/5.99); VmHWM
+    62.86 GB mono vs 24.06-24.27 GB/rank.
+- **(2) THE PROBE (`tp-uv-ctx`, kept as the round's forensics):** legs
+  `primary` / `primary-active` / `primary-kernel` (the lazy-init
+  hypothesis — REFUTED, activation doesn't help the legacy symbols),
+  `created` / `created-then-primary` / `primary-then-created` (the
+  DriverError(2) attribution legs — all green under `_v2`), `optb`
+  (Option B's both halves). The legacy-unversioned `cuCtxCreate_v4`
+  dlsym trap is recorded in the probe (wrong-ABI symbol, rc=101).
+- **(3) THE BATTERY AT THE FIX TIP.** x86 fishtank: workspace build +
+  tests GREEN (0 failed across the battery incl. kernels 698, server
+  386), engine nixl 369/0, tp-ring nixl,uverbs 10/0, **R30-ANCHOR-X86
+  PASS — gemma nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 nll
+  13156.103714 bits 40c9b20d467fc76c BOTH BIT-EXACT**. aarch64 9b99:
+  workspace build GREEN, tp-ring nixl,uverbs battery 10/0 GREEN, engine
+  uverbs,cutile ep_gate build GREEN. Kani
+  diff-scoped bill EMPTY (verify-delta vs origin/tp-gpu2: no kani-bearing
+  file touched; the new probe binary carries no harnesses and owes no
+  manifest row until one lands — the round-32/33 precedent). No DeepSeek
+  anywhere. The round-33 tp-ring kani TIMEOUT class (see the 2026-12-22c
+  battery note) is pre-existing at the base and untouched by this diff.
+- **(4) HYGIENE.** The GB10s drained clean at close (TOK=4/16 gates
+  completed, no zombie ranks); X925 taskset on every CPU leg; models
+  never touched /tmp. The round-32 `tp-uv-gpu` probe binary keeps its
+  unversioned bindings deliberately (its recorded matrix ran under the
+  created ctx where the legacy symbols work; changing it would rewrite
+  recorded evidence).
+
+**STATUS 2026-12-22c (GPU PHASE ROUND 2 — ROUND 33, branch `tp-gpu2`: THE
+COMPOSITE IN THE WIRE + THE COMPOSED 35B ACROSS THREE GB10 GPUs. THE
+CAPSTONE GATE PASSES: `forward_qwen4_ep_tp_on_gpu` — the composed
+TP+EP forward with per-rank shards in DEVICE memory, every projection
+GEMM bridged to the node's GPU — ran Qwen4-35B-A3B (UD-Q4_K_M) at
+world 3 over the verbs fabric BIT-EXACT vs the SINGLE-GB10-GPU
+reference (mono-GPU is the reference now, NOT mono-CPU — the
+SASS-numerics class stays inside the arm) at TOK=4 and TOK=16 with
+greedy-chain parity, and the round-32 COH probes are WIRE-LEVEL gates:
+a real multi-process ring allreduce whose input an SM kernel writes
+into the wire's own composite pages (COH-R bit-exact vs
+ring_reference) and whose output the SM checksums (COH-F, SM sum ==
+CPU sum) — loopback AND cross-node PASS.)**
+
+- **(0) THE COMPOSITE WIRE (crates/tp-ring, `composite.rs` +
+  `uvwire.rs`'s Backing).** The round-32 protocol lifted into the
+  wire: `TEMPURA_WIRE_COMPOSITE=1` makes the ring data/stage and the
+  a2a stage/send pairs PAGE-ALIGNED allocations that, AFTER reg_mr,
+  get `cuMemHostRegister(0x2 DEVICEMAP)`'d — the peer's RDMA lands in
+  memory the SMs read coherently, ONE buffer, three accessors (NIC /
+  SM / CPU), the wire protocol UNCHANGED (the allocation is the
+  delta). `UvWire::composite_ptrs()` exposes the kernel-facing dev
+  VAs. THREE load-bearing finds on the way: (a)
+  `cuMemHostRegister` needs a CURRENT context (rc=201 without one —
+  the wire binds before any CUDA exists); (b) the handle must RETAIN
+  the PRIMARY context, not `cuCtxCreate` a second one — a second
+  context made cuda-core's own `Device::new` OOM on the GB10 unified
+  stack (DriverError(2), composite-ON only — the NO_COMPOSITE arm
+  sailed past it); (c) the composite is single-thread-v1 (the
+  register calls must come from the thread that first touched the
+  handle). Gate `tp-uv-coh` (scripts/tp-gpu2/run-wire-coh.sh):
+  ALLOC/SM-CPU/COH-R/COH-F legs, loopback N=2 on 9b99 AND fabric
+  9b99↔a772 (the 10.12.0.0/31 pair) — UV-COH-loopback + UV-COH-fabric
+  PASS.
+- **(1) THE COMPOSED GPU FORWARD (engine, stage-1 class).**
+  `forward_qwen4_ep_tp_on_gpu`: `forward_qwen4_ep_tp`'s exact
+  structure with `Q4Exec{gpu}` threaded through — every projection
+  GEMM on the device via `qwen4_gpu_qmm`, the per-rank shards
+  uploaded by `CutileGpuModel::from_quantized` (the memory split in
+  DEVICE memory), the collectives unchanged on host slices, the layer
+  loop / windowed attention / routing on the CPU reference.
+  `moe_ffn_ep`'s CPU-only assert relaxed (the per-expert bridge GEMM
+  class). BIT-EXACTNESS CONTRACT (the doc): both arms must share GEMM
+  classes — the mono reference runs under
+  `TEMPURA_NO_Q4_RES=1 TEMPURA_NO_Q4_QSA_PREFILL=1
+  TEMPURA_NO_Q4_MOE_PF_FULL_PREFILL=1 TEMPURA_NO_Q4_MOE_GROUPED=1`
+  (per-expert MoE, CPU QSA attention, bridged m=1 decode; the last
+  bisect was the find — the mono grouped-prefill MoE arm vs the
+  composed per-expert arm was the final fp delta, greedy chains
+  already matched).
+- **(2) THREE SHARD-GEOMETRY FIXES found by the gate (all in
+  `from_quantized`, all the same class: config-derived dims vs the
+  shard's stamped geometry): (a) lm_head read with the GLOBAL vocab
+  against the shard's vocab_loc rows (n now derives from the tensor);
+  (b) the quant jobs list uploaded the replicated FULL-WIDTH o_proj
+  with the window-local config q_dim — a TRANSPOSED device weight (k
+  now derives from the tensor: typed elems / h); (c)
+  `upload_hybrid_attn`'s o_proj — the same poison in the bridge's
+  f32 map (found LAST because the bridge hits the f32 map before the
+  quant maps; name-bearing asserts on both bridge branches +
+  `to_device_padded` were the diagnostic ladder — kept as contract
+  asserts). The x86 laptop CANNOT compile-check the cutile-gated
+  region (no CUDA toolkit): fishtank compile-check before every GB10
+  build cycle (the `bytes`-vs-slice round-trip lesson).**
+- **(3) THE GATE (scripts/tp-gpu2/run-fabric3-gpu.sh).** Mono-GPU
+  reference arm on 9b99 (the full model on ONE GB10 GPU, class-pinned)
+  vs the three composed ranks (9b99 + a772 + d33b, shards in device
+  memory, TEMPURA_WIRE_COMPOSITE=1, X925-pinned CPU legs,
+  one-instance GPU checks on every node).
+  - TOK=4: fp `9171b1bad59a462c` == mono, chain parity.
+  - TOK=16: fp `7ef1ba9b71305857` == mono on all three ranks, the
+    greedy chain EXACTLY the mono arm's (tok=112723 10992 198 21742
+    21742 2005 98771 828).
+  - TOK=64: **BLOCKED — the m>16 bridge pathology, honestly recorded.**
+    The class-pinned mono reference at m=64 burned 5.5 h on ONE core
+    (killed; forensics: the four CLASS_ENV pins were the gate's own
+    deliberate same-class design — the TOK=16 mono ran the identical
+    env and finished in seconds — the wedge is `gemm_any_d2d_slot`'s
+    per-call HOST-DEQUANT f32 fallback for m>16 per-expert GEMMs: the
+    TEMPURA_Q4_GEMM_STATS probe shows <10k bridge calls in 7 min vs
+    the 18k+ an m=64 prefill needs, ~40 ms+/call). The COMPOSED arm
+    pays the same class (3x fewer experts per rank — still hours),
+    so both legs are blocked, not just the reference. The fix — the
+    m>16 batch GEMM (mma128/mmq class) serving the per-expert bridge
+    calls — is a kernels-side follow-up. The gate now echoes each
+    arm's active TEMPURA_* env into its log (auditable contamination).
+    INCIDENT NOTE per convention: a wedged reference process held the
+    GPU for 5.5 h before the user spotted the single-core burn; the
+    env-audit echo + the pathological-shape record are the failsafes.
+- **(4) MEASURED (9b99/a772/d33b, class-pinned arms — the pins are
+  for bit-exactness, NOT throughput; the unpinned GPU ceiling is the
+  next round's lever):** composed prefill TOK=16 median 2.698
+  s/rank (5.9 tok/s) vs mono-GPU 5.99 s (2.7 tok/s) = **2.2x**;
+  composed decode 0.477-0.496 s/step vs mono 0.83 s = **1.7x** — the
+  parallel shape wins at BOTH ends under matched classes. VmHWM:
+  mono-GPU 62.9 GB vs 24.1-24.3 GB/rank = **0.385x the memory** (the
+  GPU-resident shard split; 28 GB device + host mirror per rank).
+  Wire: 35.2/21.7/21.7 MB posted per rank at TOK=16 (rank 0
+  double-posts: coord + rank), load skew 1706/1701/1713 items (±1%).
+  Vs the r30 CPU composed baseline (pinned prefill 2.20 s, decode
+  0.150 s): the class-pinned GPU composed is SLOWER at decode
+  (0.477 vs 0.150 s) — the bridge GEMV chain (upload→GEMV→download
+  per projection) pays ~74 µs/crossing and the NO_Q4_RES pin bars
+  the m=1 CUDA-graph res stack; the composed res-stack decode is the
+  recorded follow-up (the sharded `forward_qwen4_res`).
+- **(5) HONEST SCOPE.** (a) The TOK=64 gate leg is BLOCKED by the
+  m>16 per-call host-dequant bridge fallback (see the gate section —
+  both arms pay it; the kernels-side fix is the follow-up). (b) v1 is stage-1-class: the m=1 device-resident
+  decode stack (forward_qwen4_res/graph) is NOT composed — the
+  composed arm routes m=1 through the bridge; sharding it is the
+  next round. (c) The a2a send path still COPIES frames into the
+  wire's composite buffers (host memcpy at 31 GB/s); the zero-copy
+  post (kernels writing the wire's send buffer directly via
+  `borrow_raw_parts`) is designed but unbuilt. (d) The grouped MoE
+  blob machinery is mono-only (the composed arm's per-expert bridge
+  is the bit-exact class; a per-rank grouped blob would be the perf
+  lever). (e) The GB10 engine binaries went stale twice through
+  silent cargo no-ops (the `touch`-rebuild + `rm`-first discipline is
+  now in the runbook).
+- **(6) THE BATTERY AT THE TIP.** x86 fishtank: workspace build +
+  tests (643+50+82+8+3 passed, 0 failed), engine nixl 369/0, tp-ring
+  nixl 10/0, tp-ring uverbs 16/0(+2 ignored), **R30-ANCHOR-X86 PASS**
+  (gemma nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 nll
+  13156.103714 bits 40c9b20d467fc76c BOTH BIT-EXACT). Kani
+  diff-scoped 2/2 (ple_row_indices_in_bounds 0.80 s +
+  ple_ctx_cut_propagates 0.69 s — the qwen4.rs manifest rows seeded
+  at first touch per the contract). No DeepSeek anywhere.
+
 **STATUS 2026-12-22b (GPU PHASE ROUND 1 — THE tp-gpu MERGE ENTRY:
 `ad54293` landed on main, --no-ff over the 20-commit `tp-gpu` stack
 based at 93b3b2c — origin/main was UNMOVED at merge time, no

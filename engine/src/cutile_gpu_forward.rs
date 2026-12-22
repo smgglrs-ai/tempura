@@ -3800,7 +3800,18 @@ impl CutileGpuModel {
             Self::maybe_upload(matmul, dw, qw, &q_name, qc, h)?;
             Self::maybe_upload(matmul, dw, qw, &k_name, kv_dim, h)?;
             Self::maybe_upload(matmul, dw, qw, &v_name, kv_dim, h)?;
-            Self::maybe_upload(matmul, dw, qw, &o_name, h, q_dim)?;
+            // ROUND 33: a COMPOSED shard's o_proj is replicated
+            // FULL-WIDTH (the CPU composed engine runs it on the
+            // assembled q_global input) — derive k from the tensor, not
+            // the (window-local) config q_dim (the jobs-list fix's twin;
+            // a config-sized upload poisoned the bridge's f32 map).
+            let o_k = qw
+                .get_typed(&o_name)
+                .map(|(dt, bytes)| (bytes.len() / dt.type_size()) * dt.block_size())
+                .or_else(|| qw.get_f32(&o_name).map(|w| w.len()))
+                .map(|elems| elems / h)
+                .unwrap_or(q_dim);
+            Self::maybe_upload(matmul, dw, qw, &o_name, h, o_k)?;
             let ok = dw.contains_key(&q_name)
                 && dw.contains_key(&k_name)
                 && dw.contains_key(&v_name)
@@ -4355,7 +4366,16 @@ impl CutileGpuModel {
         // the packed form instead of 2.1GB of f32 every token (~21% of ITL,
         // nsys 2026-10-29) and saves ~1.6GB VRAM. Unquantized heads keep the
         // f32 dequant path.
-        try_proj("lm_head.weight".to_string(), vocab, h)?;
+        // ROUND 33: a COMPOSED shard carries only this rank's vocab ROW
+        // RANGE (vocab-parallel lm_head, round 30) — derive n from the
+        // tensor itself; the monolithic upload keeps the config's vocab.
+        // (A config-sized read of the sharded tensor was the stage-1
+        // bring-up's dequantize assert.)
+        let lm_n = qw
+            .typed_out_cols("lm_head.weight", h)
+            .or_else(|| qw.get_f32("lm_head.weight").map(|w| w.len() / h))
+            .unwrap_or(vocab);
+        try_proj("lm_head.weight".to_string(), lm_n, h)?;
 
         // TEMPURA_NO_MXFP4=1 skips MXFP4 tiling of the Q4K/BF16 projections so
         // the batch decode graph dispatches the original Q4K/Q6K GEMV kernels
@@ -5050,7 +5070,21 @@ impl CutileGpuModel {
                         jobs.push((qn, q_cols, h));
                         jobs.push((format!("{p}.self_attn.k_proj.weight"), kv_dim, h));
                         jobs.push((format!("{p}.self_attn.v_proj.weight"), kv_dim, h));
-                        jobs.push((format!("{p}.self_attn.o_proj.weight"), h, q_dim));
+                        // ROUND 33: o_proj is REPLICATED FULL-WIDTH in a
+                        // composed shard (the CPU composed engine runs it on
+                        // the assembled q_global input — qsa_sublayer_tp) —
+                        // derive k from the TENSOR, not the (window-local)
+                        // config q_dim. A config-sized upload of the
+                        // full-width weight transposed it (the stage-1
+                        // bring-up's to_device_padded panic).
+                        let on = format!("{p}.self_attn.o_proj.weight");
+                        let o_k = qw
+                            .get_typed(&on)
+                            .map(|(dt, bytes)| (bytes.len() / dt.type_size()) * dt.block_size())
+                            .or_else(|| qw.get_f32(&on).map(|w| w.len()))
+                            .map(|elems| elems / h)
+                            .unwrap_or(q_dim);
+                        jobs.push((on, h, o_k));
                         jobs.push((format!("{p}.self_attn.indexer_k_proj.weight"), idx_dim, h));
                         jobs.push((
                             format!("{p}.self_attn.indexer_q_proj.weight"),
@@ -7369,6 +7403,15 @@ impl CutileGpuModel {
     ) -> Arc<Tensor<f32>> {
         if padded_cols == real_cols {
             return self.to_device(data, rows, padded_cols);
+        }
+        // ROUND 33 diag: name the caller's exact geometry at the
+        // composed-shard bring-up (release line info is too coarse).
+        if real_cols > padded_cols || data.len() < rows * real_cols {
+            panic!(
+                "to_device_padded: rows={rows} real_cols={real_cols} \
+                 padded_cols={padded_cols} data.len()={}",
+                data.len()
+            );
         }
         let mut padded = vec![0.0f32; rows * padded_cols];
         for row in 0..rows {
@@ -11617,7 +11660,21 @@ impl CutileGpuModel {
                 );
             }
         }
+        // The bridge contract: x is EXACTLY m*k (to_device_padded indexes
+        // rows at k stride). A violation is a caller bug — name it.
+        assert_eq!(
+            x.len(),
+            m * k,
+            "qwen4_gpu_qmm: {weight_name} m={m} n={n} k={k} but x.len()={}",
+            x.len()
+        );
         if let Some(dw) = self.device_weights.get(weight_name) {
+            // ROUND 33 diag: same as the quant branch.
+            assert!(
+                k <= dw.k_pad,
+                "qwen4_gpu_qmm f32 branch: {weight_name} called with k={k} but stored k_pad={}",
+                dw.k_pad
+            );
             let a = self.to_device_padded(x, m, k, dw.k_pad);
             let out = self
                 .matmul
@@ -11640,6 +11697,12 @@ impl CutileGpuModel {
                     .map(|d| d.k_blocks * Q2_0_QK)
             })?;
         let pad = next_pow2(k_store.div_ceil(BK) * BK);
+        // ROUND 33 diag: the composed-shard geometry mismatch must name
+        // its weight (k vs the stored k_blocks).
+        assert_eq!(
+            k, k_store,
+            "qwen4_gpu_qmm quant branch: {weight_name} called with k={k} but stored k={k_store}"
+        );
         let a = self.to_device_padded(x, m, k, pad);
         let a: Arc<Tensor<f32>> = if m == 1 {
             Arc::clone(&a)

@@ -372,14 +372,108 @@ const A2A_HDR_BYTES: usize = 24;
 const A2A_HDR_MAGIC: u32 = 0xA2A2_0291;
 
 
+/// ROUND 33 — the wire buffer's memory. `Vec` is the classic (CPU-only)
+/// backing; `Pages` is the page-aligned allocation the COMPOSITE registers
+/// (reg_mr first, then cuMemHostRegister(DEVICEMAP) — the order-matters
+/// protocol, see `composite`). Both deref to `[T]`; the wire body is
+/// backing-agnostic.
+enum Backing<T: Copy> {
+    Vec(Vec<T>),
+    Pages {
+        ptr: *mut T,
+        len: usize,
+        layout: std::alloc::Layout,
+    },
+}
+
+impl<T: Copy> std::ops::Deref for Backing<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Backing::Vec(v) => v,
+            Backing::Pages { ptr, len, .. } => unsafe {
+                std::slice::from_raw_parts(*ptr, *len)
+            },
+        }
+    }
+}
+
+impl<T: Copy> std::ops::DerefMut for Backing<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Backing::Vec(v) => v,
+            Backing::Pages { ptr, len, .. } => unsafe {
+                std::slice::from_raw_parts_mut(*ptr, *len)
+            },
+        }
+    }
+}
+
+impl<T: Copy> Backing<T> {
+    fn addr(&self) -> u64 {
+        match self {
+            Backing::Vec(v) => v.as_ptr() as u64,
+            Backing::Pages { ptr, .. } => *ptr as u64,
+        }
+    }
+    fn to_vec(&self) -> Vec<T> {
+        <Self as std::ops::Deref>::deref(self).to_vec()
+    }
+}
+
+impl<T: Copy> Drop for Backing<T> {
+    fn drop(&mut self) {
+        if let Backing::Pages { ptr, layout, .. } = self {
+            // unregister BEFORE free — CUDA keeps a VMA mapping alive
+            // otherwise (and a freed-then-reused range would be stale-
+            // mapped into the device VA space).
+            crate::composite::host_unregister(*ptr as *mut u8);
+            unsafe { std::alloc::dealloc(*ptr as *mut u8, *layout) };
+        }
+    }
+}
+
+/// ROUND 33 — page-aligned allocation for the composite backing
+/// (cuMemHostRegister requires page-aligned base pointers). The classic
+/// (CPU-only) path keeps the plain Vec.
+fn page_backing<T: Copy>(len: usize, composite: bool) -> Backing<T> {
+    if !composite {
+        return Backing::Vec(vec![unsafe { std::mem::zeroed::<T>() }; len]);
+    }
+    let total = len * std::mem::size_of::<T>();
+    let padded = total.max(1).next_multiple_of(4096);
+    let layout = std::alloc::Layout::from_size_align(padded, 4096)
+        .expect("wire buffer layout");
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!ptr.is_null(), "composite wire buffer alloc failed ({padded} B)");
+    Backing::Pages { ptr: ptr as *mut T, len, layout }
+}
+
 struct Buf<T: Copy> {
-    v: Vec<T>,
+    v: Backing<T>,
     lkey: u32,
+    /// composite dev ptr (0 = CPU-only backing — kernels must NOT touch).
+    dev: u64,
 }
 
 impl<T: Copy> Buf<T> {
     fn addr(&self) -> u64 {
-        self.v.as_ptr() as u64
+        self.v.addr()
+    }
+}
+
+/// ROUND 33 — the composite late registration (reg_mr already ran at the
+/// call site): make the buffer's pages device-accessible and record the
+/// kernel-facing device pointer. Errors degrade to CPU-only, never fatal.
+fn composite_late<T: Copy>(buf: &mut Buf<T>, composite: bool) {
+    if !composite {
+        return;
+    }
+    match crate::composite::host_register_late(buf.addr() as *mut u8, buf.v.len() * std::mem::size_of::<T>()) {
+        Ok(dp) => buf.dev = dp,
+        Err(e) => eprintln!(
+            "uverbs wire: composite registration failed ({e}) — CPU-only buffer"
+        ),
     }
 }
 
@@ -512,7 +606,58 @@ impl crate::alltoall::A2aWire for UvWire {
     }
 }
 
+/// ROUND 33 — the wire buffers' kernel-facing device pointers (all zero
+/// when the composite is off/failed). Kernels must use THESE, never the
+/// host VAs. `a2a_*` are the a2a I/O pairs; `ring_bytes` is each a2a
+/// buffer's byte length (0 when the bind is ring-only).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompositePtrs {
+    pub data: u64,
+    pub stage: u64,
+    pub stage_bytes: usize,
+    pub a2a_stage_fwd: u64,
+    pub a2a_stage_rev: u64,
+    pub a2a_send_fwd: u64,
+    pub a2a_send_rev: u64,
+    pub ring_bytes: usize,
+    /// true iff every requested buffer carries a live dev ptr.
+    pub enabled: bool,
+}
+
 impl UvWire {
+    /// The composite map — SM-facing access to the SAME pages the NIC
+    /// DMAs into (COH-F) and reads from (COH-R). `None` when the
+    /// composite is off or any collective I/O buffer failed to register.
+    pub fn composite_ptrs(&self) -> Option<CompositePtrs> {
+        let enabled = self.data.dev != 0 && self.stage.dev != 0;
+        if !enabled {
+            return None;
+        }
+        let mut p = CompositePtrs {
+            data: self.data.dev,
+            stage: self.stage.dev,
+            stage_bytes: self.stage.v.len() * 4,
+            enabled: true,
+            ..Default::default()
+        };
+        if let Some(st) = &self.a2a {
+            // The a2a pairs only composite when the whole bind did.
+            let ok = st.stage_fwd.dev != 0
+                && st.stage_rev.dev != 0
+                && st.send_fwd.dev != 0
+                && st.send_rev.dev != 0;
+            if !ok {
+                return None;
+            }
+            p.a2a_stage_fwd = st.stage_fwd.dev;
+            p.a2a_stage_rev = st.stage_rev.dev;
+            p.a2a_send_fwd = st.send_fwd.dev;
+            p.a2a_send_rev = st.send_rev.dev;
+            p.ring_bytes = st.stage_fwd.v.len();
+        }
+        Some(p)
+    }
+
     /// Build the contexts/QPs/MRs, bootstrap, wire the QPs. Mirrors
     /// [`crate::nixl::NixlWire::bind`] over the uverbs primitives.
     pub fn bind(cfg: &RingConfig, coord: &str) -> Result<UvWire, RingError> {
@@ -637,11 +782,19 @@ impl UvWire {
             Ok((l, r))
         };
         // All buffers are allocated at their FINAL addresses before any
-        // registration (a registered Vec must never move).
-        let mut data = Buf { v: vec![0f32; cfg.elems], lkey: 0 };
-        let mut stage = Buf { v: vec![0f32; cfg.slots * slot_elems], lkey: 0 };
-        let mut ack_word = Buf { v: vec![0u64; 1], lkey: 0 };
-        let mut ack_pool = Buf { v: vec![0u64; ACK_SLOTS], lkey: 0 };
+        // registration (a registered Vec must never move). ROUND 33: when
+        // TEMPURA_WIRE_COMPOSITE=1 the collective I/O buffers (ring
+        // data/stage + the a2a stage/send pairs) are page-aligned and —
+        // AFTER reg_mr below — cuMemHostRegister(DEVICEMAP)'d: the wire
+        // protocol is UNCHANGED, the allocation is the delta; the peer's
+        // RDMA lands in memory the SMs read coherently (the round-32
+        // composite protocol; `composite` module).
+        let composite = std::env::var("TEMPURA_WIRE_COMPOSITE").as_deref() == Ok("1")
+            && crate::composite::cuda_available();
+        let mut data = Buf { v: page_backing(cfg.elems, composite), lkey: 0, dev: 0 };
+        let mut stage = Buf { v: page_backing(cfg.slots * slot_elems, composite), lkey: 0, dev: 0 };
+        let mut ack_word = Buf { v: Backing::Vec(vec![0u64; 1]), lkey: 0, dev: 0 };
+        let mut ack_pool = Buf { v: Backing::Vec(vec![0u64; ACK_SLOTS]), lkey: 0, dev: 0 };
         let rkey_data_p;
         let rkey_stage;
         let rkey_ack;
@@ -677,22 +830,30 @@ impl UvWire {
                 let (l, _r) = rr(ack_pool.v.as_ptr() as *mut u8, ACK_SLOTS * 8, ctx)?;
                 ack_pool.lkey = l;
             }
+            // ROUND 33: the composite late registration — reg_mr has run
+            // on every collective I/O buffer above; now make the SAME
+            // pages device-accessible (the order-matters protocol).
+            composite_late(&mut data, composite);
+            composite_late(&mut stage, composite);
         }
 
         // ---- a2a buffers (round 29; ring-only binds skip the block) ----
         let mut a2a_state: Option<A2aState> = None;
         if let Some(ac) = a2a {
             let ring_bytes = ac.slots * ac.seg_bytes;
-            // single-link wires register everything on cs
-            let mk = |n: usize| Buf { v: vec![0u8; n], lkey: 0 };
+            // single-link wires register everything on cs; ROUND 33: the
+            // stage/send pairs ride the composite (kernels touch them —
+            // the peer's RDMA lands in SM-readable memory), the tiny
+            // control cells stay plain.
+            let mk = |n: usize| Buf { v: page_backing(n, composite), lkey: 0, dev: 0 };
             let mut stage_fwd = mk(ring_bytes);
             let mut stage_rev = mk(ring_bytes);
-            let mut csm_fwd = Buf { v: vec![0u64; 1], lkey: 0 };
-            let mut csm_rev = Buf { v: vec![0u64; 1], lkey: 0 };
+            let mut csm_fwd = Buf { v: Backing::Vec(vec![0u64; 1]), lkey: 0, dev: 0 };
+            let mut csm_rev = Buf { v: Backing::Vec(vec![0u64; 1]), lkey: 0, dev: 0 };
             let mut send_fwd = mk(ring_bytes);
             let mut send_rev = mk(ring_bytes);
-            let mut rep_pool_sq = Buf { v: vec![0u64; ACK_SLOTS], lkey: 0 };
-            let mut rep_pool_pq = Buf { v: vec![0u64; ACK_SLOTS], lkey: 0 };
+            let mut rep_pool_sq = Buf { v: Backing::Vec(vec![0u64; ACK_SLOTS]), lkey: 0, dev: 0 };
+            let mut rep_pool_pq = Buf { v: Backing::Vec(vec![0u64; ACK_SLOTS]), lkey: 0, dev: 0 };
             // register: per the endpoint map in A2aState's doc —
             // stage_fwd/csm_rev/rep_pool_pq/send_rev on cp; stage_rev/
             // csm_fwd/rep_pool_sq/send_fwd on cs.
@@ -721,6 +882,11 @@ impl UvWire {
                 let (l, _r) = rr(send_fwd.v.as_ptr() as *mut u8, ring_bytes, &cs)?;
                 send_fwd.lkey = l;
             }
+            // ROUND 33: composite late registration on the a2a I/O pairs.
+            composite_late(&mut stage_fwd, composite);
+            composite_late(&mut stage_rev, composite);
+            composite_late(&mut send_fwd, composite);
+            composite_late(&mut send_rev, composite);
             a2a_state = Some(A2aState {
                 seg_bytes: ac.seg_bytes,
                 slots: ac.slots,
@@ -1668,7 +1834,7 @@ impl RingWire for UvWire {
     }
 
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
-        Ok(self.data.v.clone())
+        Ok(self.data.v.to_vec())
     }
 
     fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError> {

@@ -86,3 +86,8 @@ kani_own_roundtrip	crates/tp-ring/src/alltoall.rs	own
 kani_frame_roundtrip_bounded	crates/tp-ring/src/alltoall.rs	frame_bytes,frame_parse,frame_len
 kani_dispatch_targets_bounds_fixed	crates/tp-ring/src/alltoall.rs	dispatch_targets,expert_owner
 kani_arrival_classify	crates/tp-ring/src/alltoall.rs	classify_arrival
+
+# ---- engine/src/qwen4.rs (round 33 first-touch seeding; pre-contract
+# harnesses, rows owed by the growth rule) ----
+ple_row_indices_in_bounds	engine/src/qwen4.rs	ple_row_indices
+ple_ctx_cut_propagates	engine/src/qwen4.rs	ple_ctx
