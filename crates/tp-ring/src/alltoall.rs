@@ -1395,60 +1395,83 @@ mod kani_proofs {
     }
 
     /// SUB-HARNESS (round 34): the zero-copy frame writer — `fill_frame`
-    /// through a [`FrameWriter`] slot stream must land BYTE-IDENTICAL
-    /// bytes to `frame_bytes` (the copy arm) with exact `written`
-    /// accounting, for CONCRETE frame shapes and a symbolic meta word
-    /// (the same concrete-dims discipline as kani_frame_roundtrip_bounded;
-    /// segment-boundary scatter is exhaustively unit-gated in
-    /// zcp_fill_frame_matches_frame_bytes).
+    /// through a [`FrameWriter`] slot stream must land the frame layout
+    /// EXACTLY (header words at their offsets, ids, the GATHERED rows)
+    /// with exact `written` accounting, for a concrete shape and a
+    /// symbolic meta word. VEC-FREE BY DESIGN: the byte-parity pin vs
+    /// `frame_bytes` lives in the unit gate (zcp_fill_frame_matches_
+    /// frame_bytes, exhaustive over segment-boundary shapes); the
+    /// frame_bytes/frame_parse Vec machinery is the documented CBMC
+    /// timeout class (kani_frame_roundtrip_bounded, r33) — this harness
+    /// proves the fill path itself: no panic, no overrun, exact bytes.
     #[kani::proof]
     fn kani_fill_frame_layout() {
-        for (n_id, row_elems, gather) in
-            [(0usize, 4usize, false), (1usize, 2usize, false), (3usize, 1usize, true)]
-        {
-            const CAP: usize = 256;
-            let mut buf = [0u8; CAP];
-            struct One {
-                buf: *mut u8,
-                len: usize,
+        const N: usize = 2;
+        const RE: usize = 3;
+        let flen = frame_len(N, RE); // 28 + N*4 + N*RE*4 = 60
+        const CAP: usize = 64;
+        assert!(flen <= CAP);
+        let mut buf = [0u8; CAP];
+        struct One {
+            buf: *mut u8,
+            len: usize,
+        }
+        impl SendSlotStream for One {
+            fn current(&mut self) -> Result<SendSeg, A2aError> {
+                Ok(SendSeg { host: self.buf, dev: 0, len: self.len })
             }
-            impl SendSlotStream for One {
-                fn current(&mut self) -> Result<SendSeg, A2aError> {
-                    Ok(SendSeg { host: self.buf, dev: 0, len: self.len })
-                }
-                fn advance(&mut self, _written: usize) -> Result<(), A2aError> {
-                    unreachable!("One is a single full-frame segment")
-                }
-                fn finish(&mut self, _pending: usize) -> Result<(), A2aError> {
-                    Ok(())
-                }
+            fn advance(&mut self, _written: usize) -> Result<(), A2aError> {
+                unreachable!("One is a single full-frame segment")
             }
-            let ids: Vec<u32> = (0..n_id as u32).collect();
-            let rows: Vec<f32> = (0..n_id * row_elems)
-                .map(|i| crate::schedule::prng_f32(7, 3, i))
-                .collect();
-            let meta: u64 = kani::any();
-            let flen = frame_len(n_id, row_elems);
-            assert!(flen <= CAP, "CAP covers the concrete shapes");
-            let src = if gather {
-                RowsSource::Gather { input: &rows, row_elems }
-            } else {
-                RowsSource::Contig(&rows)
-            };
-            let mut stream = One { buf: buf.as_mut_ptr(), len: flen };
-            let written = {
-                let mut fw = FrameWriter::new(&mut stream).unwrap();
-                fill_frame(&mut fw, meta, &ids, &src).unwrap();
-                fw.written()
-            };
-            assert_eq!(written, flen, "fill must write exactly the frame");
-            let want = frame_bytes(meta, &ids, &rows, row_elems);
-            assert_eq!(&buf[..flen], &want[..], "direct-fill == frame_bytes");
-            let (m2, ids2, rows2, re) = frame_parse(&buf[..flen]);
-            assert_eq!(m2, meta);
-            assert_eq!(ids2, ids);
-            assert_eq!(rows2, rows);
-            assert_eq!(re, if n_id == 0 { 0 } else { row_elems });
+            fn finish(&mut self, _pending: usize) -> Result<(), A2aError> {
+                Ok(())
+            }
+        }
+        let ids: [u32; N] = [1, 0]; // gather order != row order on purpose
+        let rows: [f32; N * RE] = [
+            crate::schedule::prng_f32(7, 3, 0),
+            crate::schedule::prng_f32(7, 3, 1),
+            crate::schedule::prng_f32(7, 3, 2),
+            crate::schedule::prng_f32(7, 3, 3),
+            crate::schedule::prng_f32(7, 3, 4),
+            crate::schedule::prng_f32(7, 3, 5),
+        ];
+        let meta: u64 = kani::any();
+        // the GATHER source: row i = input[ids[i]*RE .. ][..RE] — the
+        // engine's dispatch shape (straight from the activation slice)
+        let src = RowsSource::Gather { input: &rows, row_elems: RE };
+        let mut stream = One { buf: buf.as_mut_ptr(), len: flen };
+        let (written, pending) = {
+            let mut fw = FrameWriter::new(&mut stream).unwrap();
+            fill_frame(&mut fw, meta, &ids, &src).unwrap();
+            (fw.written(), fw.pending())
+        };
+        assert_eq!(written, flen, "fill must write exactly the frame");
+        assert_eq!(pending, flen, "single-seg stream: nothing posted yet");
+        // header words at their fixed offsets
+        assert_eq!(u64::from_le_bytes(buf[0..8].try_into().unwrap()), A2A_MAGIC);
+        assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), meta);
+        assert_eq!(
+            u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            (N * RE * 4) as u64,
+            "payload_bytes"
+        );
+        assert_eq!(u32::from_le_bytes(buf[24..28].try_into().unwrap()), N as u32);
+        // ids
+        assert_eq!(u32::from_le_bytes(buf[28..32].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[32..36].try_into().unwrap()), 0);
+        // gathered rows: ids[0]=1 -> input[RE..2*RE]; ids[1]=0 -> input[..RE]
+        for i in 0..RE {
+            assert_eq!(
+                u32::from_le_bytes(buf[36 + i * 4..40 + i * 4].try_into().unwrap()),
+                rows[RE + i].to_bits(),
+                "gathered row 0 element {i}"
+            );
+            assert_eq!(
+                u32::from_le_bytes(buf[48 + i * 4..52 + i * 4].try_into().unwrap()),
+                rows[i].to_bits(),
+                "gathered row 1 element {i}"
+            );
         }
     }
 
