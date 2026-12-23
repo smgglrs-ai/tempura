@@ -758,9 +758,9 @@ mod kani_proofs {
         const NG: usize = SUBBLK / 4;
 
         let j0: usize = kani::any();
-        kani::assume(j0 % MICRO == 0 && j0 + MICRO <= 256);
+        kani::assume(j0 % MICRO == 0 && j0 <= 256 - MICRO);
         let i0: usize = kani::any();
-        kani::assume(i0 + 8 <= 256);
+        kani::assume(i0 <= 256 - 8);
         let s: usize = kani::any();
         kani::assume(s < NB);
         let g: usize = kani::any();
@@ -773,7 +773,7 @@ mod kani_proofs {
         assert!(bs_off + 16 <= 16 * 256);
 
         // interleave codes load: band_base + (kg%16)*256 + (kg/16)*64
-        let kg = s * ng + g;
+        let kg = s * NG + g;
         assert!(kg < 64);
         let band_base = j0 * TILE_K;
         let codes_off = band_base + (kg % MICRO) * TILE_K + (kg / MICRO) * (MICRO * 4);
@@ -799,9 +799,9 @@ mod kani_proofs {
         const NG: usize = SUBBLK / 4;
 
         let j0: usize = kani::any();
-        kani::assume(j0 % MICRO == 0 && j0 + MICRO <= 256);
+        kani::assume(j0 % MICRO == 0 && j0 <= 256 - MICRO);
         let i0: usize = kani::any();
-        kani::assume(i0 + 8 <= 256);
+        kani::assume(i0 <= 256 - 8);
         let s: usize = kani::any();
         kani::assume(s < NB);
         let g: usize = kani::any();
@@ -812,7 +812,7 @@ mod kani_proofs {
         let bs_off = (s * NS) * 256 + j0;
         assert!(bs_off + 16 <= 16 * 256);
 
-        let kg = s * ng + g;
+        let kg = s * NG + g;
         assert!(kg < 64);
         let band_base = j0 * TILE_K;
         let codes_off = band_base + (kg % MICRO) * TILE_K + (kg / MICRO) * (MICRO * 4);
