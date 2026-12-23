@@ -20004,3 +20004,24 @@ e62f3d9 (the qwen4fin merge — both feature sets present).
   both ALL FOUR arms BIT-EXACT, 0 NaN — exactly the anchors. The
   branch-tip Kani/Verus results carry over (no Verus-covered source
   changed in the merge).
+
+**MERGE-BATTERY RESULTS (2026-12-23e, the merge entry's queued legs):**
+(1) THE GB10 AARCH64 CHECK **PASS** — the merged tree (ba1c810) compiles
+tempura-kernels AND tempura-engine clean on gx10-a772; the merge
+blocker (the tiled driver's ungated SIMD arms) plus one MORE gap the
+check itself found (attention.rs's ungated Avx512 dot reference in
+the R1 prefill twin) are both stub-fixed; THE FLEET BUILD IS RESTORED
+(it had been broken on aarch64 since IQ-1). (2) THE MERGED-TREE PPL
+GATE on fishtank: **the qwen3 anchor HELD BIT-EXACT — nll
+13160.893604 / bits 40c9b47261a060f3** (Q8_0, untouched by every
+class change; the two-line integration is clean), and the gemma
+class-change record: **nll 14540.645888 / bits 40cc6652ac764aeb**
+(the anchor moved from 14536.398604 as the recorded Q5_0/Q4K/Q6K
+prefill fold dictates; all four arms bit-exact vs mono, 0 NaN — the
+NEW anchor for the re-baseline). (3) The laptop battery: workspace
+1251/0, crossval STRICT 74/74, kernel-verify 64/64. THE FULL KANI
+SUITE rides CI on the main push. THE FOLLOW-UPS: the gemma + 8B
+bench-gate fingerprint re-baselines (BENCH_GATE_SEED, the recorded
+class moves), the Q4_K_M composite x8 shadow (cornered to
+quantized.rs ~5290), the gemma Q5_0 tiled arm, the grid AVX2 decode
+dots.
