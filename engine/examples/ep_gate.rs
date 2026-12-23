@@ -623,6 +623,19 @@ fn main() {
                 a.rank,
                 ep.rank_items()
             );
+            // ROUND 34 — the send-path copy inventory (the measurement):
+            // zcp = frames written straight into the composite send
+            // slots (ONE payload write); copy = frames materialized +
+            // memcpy'd (the copy chain re-wrote the payload 3x past the
+            // gather — frame Vec, chunk Vec, slot memcpy).
+            {
+                let ((zp, zb), (cp, cb)) = ep.wire.a2a_zcp_stats();
+                println!(
+                    "A2A_ZCP rank={} zcp_posts={zp} zcp_bytes={zb} copy_posts={cp} copy_bytes={cb} payload_copies_eliminated={}",
+                    a.rank,
+                    3 * zb
+                );
+            }
             println!("EP-GATE VmHWM rank{} {} KiB", a.rank, vm_hwm_kib());
             let mut last = argmax;
             for _ in 0..a.decode {
@@ -647,6 +660,14 @@ fn main() {
                 a.rank,
                 ep.rank_items()
             );
+            {
+                let ((zp, zb), (cp, cb)) = ep.wire.a2a_zcp_stats();
+                println!(
+                    "A2A_ZCP-FINAL rank={} zcp_posts={zp} zcp_bytes={zb} copy_posts={cp} copy_bytes={cb} payload_copies_eliminated={}",
+                    a.rank,
+                    3 * zb
+                );
+            }
             if a.bench > 0 {
                 let mut times = Vec::with_capacity(a.bench);
                 for _ in 0..a.bench {

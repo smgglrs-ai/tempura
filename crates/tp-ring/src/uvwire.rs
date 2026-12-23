@@ -460,6 +460,15 @@ impl<T: Copy> Buf<T> {
     fn addr(&self) -> u64 {
         self.v.addr()
     }
+    /// ROUND 34 — the kernel-facing dev VA `off` bytes into the buffer
+    /// (0 when CPU-only backing; host-registered memory maps linearly).
+    fn dev_at(&self, off: usize) -> u64 {
+        if self.dev == 0 {
+            0
+        } else {
+            self.dev + off as u64
+        }
+    }
 }
 
 /// ROUND 33 — the composite late registration (reg_mr already ran at the
@@ -519,6 +528,14 @@ pub struct UvWire {
     arrivals: std::collections::VecDeque<u64>,
     /// round 29: the all-to-all machinery (None on ring-only binds).
     a2a: Option<A2aState>,
+    /// ROUND 34 — the send-path copy inventory: (posts, bytes) per arm
+    /// (zcp = frames written straight into the send slots; copy = frames
+    /// materialized + memcpy'd, the pre-round-34 path / the
+    /// TEMPURA_NO_ZCP_A2A bisect arm).
+    zcp_posts: u64,
+    zcp_bytes: u64,
+    copy_posts: u64,
+    copy_bytes: u64,
 }
 
 unsafe impl Send for UvWire {}
@@ -526,6 +543,17 @@ unsafe impl Send for UvWire {}
 impl crate::alltoall::A2aWire for UvWire {
     fn post(&mut self, dst: u32, frame: &[u8], _meta: u64) -> Result<(), A2aError> {
         self.a2a_post_frame(dst, frame).map_err(|e| A2aError(e.to_string()))
+    }
+    fn post_direct(
+        &mut self,
+        dst: u32,
+        meta: u64,
+        frame_len: usize,
+        fill: &mut dyn FnMut(&mut crate::alltoall::FrameWriter) -> Result<(), A2aError>,
+    ) -> Result<bool, A2aError> {
+        let _ = meta; // the tag space is per-flow counters, not round metas
+        self.a2a_post_direct(dst, frame_len, fill)
+            .map_err(|e| A2aError(e.to_string()))
     }
     fn poll(&mut self) -> Result<Option<crate::alltoall::A2aMsg>, A2aError> {
         self.harvest().map_err(|e| A2aError(e.to_string()))?;
@@ -606,6 +634,82 @@ impl crate::alltoall::A2aWire for UvWire {
     }
 }
 
+/// ROUND 34 — the streaming slot supplier for the zero-copy direct
+/// post: ONE slot at a time, gated before exposure, posted as it fills —
+/// the copy arm's exact backpressure discipline, with the caller's
+/// writes landing straight in the send-slot pages.
+struct A2aDirectStream<'w> {
+    wire: &'w mut UvWire,
+    fwd: bool,
+    target_addr: u64,
+    target_rkey: u32,
+    /// the frame's first segment index (seg 0 = the wire header).
+    base: u64,
+    /// the payload seg currently exposed (1-based).
+    k: u64,
+    total: u64,
+}
+
+impl<'w> A2aDirectStream<'w> {
+    /// Gate slot k for writing (see UvWire::a2a_gate). Only called while
+    /// the slot exists (FrameWriter pulls lazily, mid-frame).
+    fn gate(&mut self) -> Result<(), crate::alltoall::A2aError> {
+        self.wire
+            .a2a_gate(self.fwd, self.base + self.k + 1)
+            .map_err(|e| crate::alltoall::A2aError(e.to_string()))
+    }
+}
+
+impl crate::alltoall::SendSlotStream for A2aDirectStream<'_> {
+    fn current(&mut self) -> Result<crate::alltoall::SendSeg, crate::alltoall::A2aError> {
+        self.gate()?;
+        let st = self.wire.a2a.as_ref().unwrap();
+        let slot = ((self.base + self.k) % st.slots as u64) as usize * st.seg_bytes;
+        let buf = if self.fwd { &st.send_fwd } else { &st.send_rev };
+        Ok(crate::alltoall::SendSeg {
+            host: (buf.addr() + slot as u64) as *mut u8,
+            dev: buf.dev_at(slot),
+            len: st.seg_bytes,
+        })
+    }
+    fn advance(&mut self, written: usize) -> Result<(), crate::alltoall::A2aError> {
+        self.wire
+            .a2a_post_slot(self.fwd, self.base + self.k, written as u32, self.target_addr, self.target_rkey)
+            .map_err(|e| crate::alltoall::A2aError(e.to_string()))?;
+        self.k += 1;
+        debug_assert!(self.k < self.total, "advance past the frame's last seg");
+        Ok(())
+    }
+    fn finish(&mut self, pending: usize) -> Result<(), crate::alltoall::A2aError> {
+        if pending > 0 {
+            self.wire
+                .a2a_post_slot(self.fwd, self.base + self.k, pending as u32, self.target_addr, self.target_rkey)
+                .map_err(|e| crate::alltoall::A2aError(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// ROUND 34 — a SMALL frame's send-slot reservation (the kernel-writer
+/// surface): all of the frame's payload slots gated upfront and exposed
+/// with BOTH accessors (host VA + composite dev VA — an SM kernel can
+/// be the writer, fenced by `cuStreamSynchronize` before
+/// [`UvWire::a2a_post_reserved`], the COH-R protocol). Constraints
+/// (larger frames must stream via the [`crate::alltoall::A2aWire::post_direct`]
+/// cursor, which posts each slot as it fills): total segments <= the
+/// slot ring, and outstanding + total <= MAX_OUTSTANDING at reserve
+/// time (single-threaded wire v1: no intervening posts between reserve
+/// and post).
+pub struct A2aReserved {
+    fwd: bool,
+    base: u64,
+    total: u64,
+    seg_bytes: usize,
+    frame_len: usize,
+    target_addr: u64,
+    target_rkey: u32,
+}
+
 /// ROUND 33 — the wire buffers' kernel-facing device pointers (all zero
 /// when the composite is off/failed). Kernels must use THESE, never the
 /// host VAs. `a2a_*` are the a2a I/O pairs; `ring_bytes` is each a2a
@@ -656,6 +760,141 @@ impl UvWire {
             p.ring_bytes = st.stage_fwd.v.len();
         }
         Some(p)
+    }
+
+    /// ROUND 34 — the a2a send-path copy inventory: ((zcp_posts,
+    /// zcp_bytes), (copy_posts, copy_bytes)) — the crossings-eliminated
+    /// measurement (ep_gate prints it).
+    pub fn a2a_zcp_stats(&self) -> ((u64, u64), (u64, u64)) {
+        ((self.zcp_posts, self.zcp_bytes), (self.copy_posts, self.copy_bytes))
+    }
+
+    /// ROUND 34 — reserve a SMALL frame's send slots upfront (see
+    /// [`A2aReserved`]): gates the WHOLE frame's slots (the strictest
+    /// gate — the last segment's), checks outstanding headroom, and
+    /// returns the reservation. The caller then writes the frame bytes
+    /// ([FRAME_HEAD header][ids][rows], `frame_len` total) into
+    /// [`a2a_reserved_segs`]' views — CPU via `host`, or an SM kernel
+    /// via `dev` (fence with `cuStreamSynchronize` before posting) —
+    /// and calls [`a2a_post_reserved`]. No wire traffic happens between
+    /// reserve and post (single-threaded wire v1).
+    pub fn a2a_reserve_send(&mut self, dst: u32, frame_len: usize) -> Result<A2aReserved, RingError> {
+        if std::env::var_os("TEMPURA_NO_ZCP_A2A").is_some() {
+            return Err(RingError("a2a_reserve_send: TEMPURA_NO_ZCP_A2A=1 (the bisect)".into()));
+        }
+        let st = self.a2a.as_ref().ok_or(RingError("a2a_reserve_send: ring-only bind".into()))?;
+        let (world, rank) = (st.world, self.rank);
+        let succ = crate::schedule::successor(rank, world);
+        let pred = crate::schedule::predecessor(rank, world);
+        if dst >= world || dst == rank {
+            return Err(RingError(format!(
+                "a2a reserve: invalid dst {dst} (rank {rank}, world {world})"
+            )));
+        }
+        if dst != succ && dst != pred {
+            return Err(RingError(format!(
+                "a2a reserve: dst {dst} is not a ring neighbor (world {world})"
+            )));
+        }
+        let single = self.single_link();
+        let fwd = single || dst == succ;
+        let (target_addr, target_rkey) = {
+            let st = self.a2a.as_ref().unwrap();
+            if fwd {
+                (st.succ_stage_addr, st.succ_stage_rkey)
+            } else {
+                (st.pred_stage_addr, st.pred_stage_rkey)
+            }
+        };
+        let seg_bytes;
+        let slots;
+        let total;
+        let base;
+        {
+            let st = self.a2a.as_ref().unwrap();
+            seg_bytes = st.seg_bytes;
+            slots = st.slots as u64;
+            let payload_segs = frame_len.div_ceil(seg_bytes);
+            total = payload_segs as u64 + 1;
+            if total > slots {
+                return Err(RingError(format!(
+                    "a2a reserve: frame needs {total} slots > ring {slots} — stream it via post_direct"
+                )));
+            }
+            if self.outstanding + total as usize > MAX_OUTSTANDING {
+                return Err(RingError(
+                    "a2a reserve: MAX_OUTSTANDING headroom — stream it via post_direct".into(),
+                ));
+            }
+            let b = if fwd { st.next_seg_fwd } else { st.next_seg_rev };
+            if b + total >= 1 << 23 {
+                return Err(RingError(
+                    "a2a reserve: per-link tag space exhausted (2^23 segments) — the v0 limit".into(),
+                ));
+            }
+            base = b;
+        }
+        // gate ALL slots upfront (the strictest = the last)
+        self.a2a_gate(fwd, base + total)?;
+        Ok(A2aReserved { fwd, base, total, seg_bytes, frame_len, target_addr, target_rkey })
+    }
+
+    /// The reserved frame's PAYLOAD slot views (host VA + composite dev
+    /// VA each) — the write targets. Slot j (0-based over the payload)
+    /// covers frame bytes [j*seg_bytes .. min((j+1)*seg_bytes,
+    /// frame_len)); the 24-B wire header seg is written by
+    /// [`a2a_post_reserved`], not the caller.
+    pub fn a2a_reserved_segs(&self, r: &A2aReserved) -> Vec<crate::alltoall::SendSeg> {
+        let st = self.a2a.as_ref().expect("a2a bind");
+        let buf = if r.fwd { &st.send_fwd } else { &st.send_rev };
+        let slots = st.slots as u64;
+        (1..r.total)
+            .map(|k| {
+                let slot = ((r.base + k) % slots) as usize * st.seg_bytes;
+                crate::alltoall::SendSeg {
+                    host: (buf.addr() + slot as u64) as *mut u8,
+                    dev: buf.dev_at(slot),
+                    len: r.seg_bytes,
+                }
+            })
+            .collect()
+    }
+
+    /// Post a reserved frame: writes + posts the 24-B wire header seg,
+    /// then posts each payload slot AS WRITTEN by the caller (byte
+    /// lengths per the frame layout — identical wire protocol to the
+    /// copy arm).
+    pub fn a2a_post_reserved(&mut self, r: A2aReserved) -> Result<(), RingError> {
+        let payload_segs = r.frame_len.div_ceil(r.seg_bytes) as u64;
+        debug_assert_eq!(payload_segs + 1, r.total);
+        let mut hdr = [0u8; A2A_HDR_BYTES];
+        hdr[0..4].copy_from_slice(&(payload_segs as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&A2A_HDR_MAGIC.to_le_bytes());
+        hdr[8..16].copy_from_slice(&(r.frame_len as u64).to_le_bytes());
+        {
+            let st = self.a2a.as_mut().unwrap();
+            let slots = st.slots as u64;
+            let slot = (r.base % slots) as usize * st.seg_bytes;
+            let buf = if r.fwd { &mut st.send_fwd } else { &mut st.send_rev };
+            buf.v[slot..slot + A2A_HDR_BYTES].copy_from_slice(&hdr);
+        }
+        self.a2a_post_slot(r.fwd, r.base, A2A_HDR_BYTES as u32, r.target_addr, r.target_rkey)?;
+        for k in 1..r.total {
+            let off = (k as usize - 1) * r.seg_bytes;
+            let len = r.seg_bytes.min(r.frame_len - off);
+            self.a2a_post_slot(r.fwd, r.base + k, len as u32, r.target_addr, r.target_rkey)?;
+        }
+        {
+            let st = self.a2a.as_mut().unwrap();
+            if r.fwd {
+                st.next_seg_fwd += r.total;
+            } else {
+                st.next_seg_rev += r.total;
+            }
+        }
+        self.zcp_posts += 1;
+        self.zcp_bytes += r.frame_len as u64;
+        Ok(())
     }
 
     /// Build the contexts/QPs/MRs, bootstrap, wire the QPs. Mirrors
@@ -1090,6 +1329,10 @@ impl UvWire {
         Ok(UvWire {
             rank: cfg.rank,
             slot_elems,
+            zcp_posts: 0,
+            zcp_bytes: 0,
+            copy_posts: 0,
+            copy_bytes: 0,
             _ctx_s: cs,
             _ctx_p: cp,
             sq,
@@ -1148,37 +1391,28 @@ impl UvWire {
         unsafe { std::ptr::read_volatile(&p.v[0]) }
     }
 
-    /// Post one a2a segment: copy into the send-mirror slot, one
-    /// WRITE_WITH_IMM tagged A2A_TAG_BASE + idx.
-    #[allow(clippy::too_many_arguments)]
-    fn a2a_post_seg(
+    /// Post one a2a segment FROM its send slot AS WRITTEN (ROUND 34 —
+    /// the zero-copy core: `len` bytes already sit in the slot; the NIC
+    /// reads the same pages the caller (CPU or SM) wrote). One
+    /// WRITE_WITH_IMM tagged A2A_TAG_BASE + idx — byte-identical wire
+    /// protocol to the copy arm.
+    fn a2a_post_slot(
         &mut self,
         fwd: bool,
         idx: u64,
-        src: &[u8],
+        len: u32,
         target_addr: u64,
         target_rkey: u32,
     ) -> Result<(), RingError> {
-        let slots;
-        let seg_bytes;
-        let slot;
         let local_addr;
         let lkey;
+        let slot;
         {
             let st = self.a2a.as_ref().unwrap();
-            slots = st.slots as u64;
-            seg_bytes = st.seg_bytes;
-            slot = (idx % slots) as usize * seg_bytes;
+            slot = (idx % st.slots as u64) as usize * st.seg_bytes;
             let buf = if fwd { &st.send_fwd } else { &st.send_rev };
             local_addr = buf.addr() + slot as u64;
             lkey = buf.lkey;
-        }
-        debug_assert!(src.len() <= seg_bytes);
-        {
-            let st = self.a2a.as_mut().unwrap();
-            let buf = if fwd { &mut st.send_fwd } else { &mut st.send_rev };
-            buf.v[slot..slot + seg_bytes].fill(0);
-            buf.v[slot..slot + src.len()].copy_from_slice(src);
         }
         let tag = A2A_TAG_BASE + idx;
         let imm = imm_encode(tag, 1)?;
@@ -1188,7 +1422,7 @@ impl UvWire {
                 Some(imm),
                 local_addr,
                 lkey,
-                src.len() as u32,
+                len,
                 target_addr + slot as u64,
                 target_rkey,
                 tag,
@@ -1202,7 +1436,7 @@ impl UvWire {
                     Some(imm),
                     local_addr,
                     lkey,
-                    src.len() as u32,
+                    len,
                     target_addr + slot as u64,
                     target_rkey,
                     tag,
@@ -1212,6 +1446,59 @@ impl UvWire {
         crate::prof::max(crate::prof::MAX_INFLIGHT_POSTS, self.outstanding as u64);
         crate::prof::tag_posted(tag);
         Ok(())
+    }
+
+    /// Post one a2a segment: copy into the send-mirror slot, then
+    /// [`a2a_post_slot`] (the copy arm — the TEMPURA_NO_ZCP_A2A bisect
+    /// and the unsupported-shape fallback).
+    #[allow(clippy::too_many_arguments)]
+    fn a2a_post_seg(
+        &mut self,
+        fwd: bool,
+        idx: u64,
+        src: &[u8],
+        target_addr: u64,
+        target_rkey: u32,
+    ) -> Result<(), RingError> {
+        {
+            let st = self.a2a.as_ref().unwrap();
+            debug_assert!(src.len() <= st.seg_bytes);
+        }
+        {
+            let st = self.a2a.as_mut().unwrap();
+            let slot = (idx % st.slots as u64) as usize * st.seg_bytes;
+            let seg_bytes = st.seg_bytes;
+            let buf = if fwd { &mut st.send_fwd } else { &mut st.send_rev };
+            buf.v[slot..slot + seg_bytes].fill(0);
+            buf.v[slot..slot + src.len()].copy_from_slice(src);
+        }
+        self.a2a_post_slot(fwd, idx, src.len() as u32, target_addr, target_rkey)
+    }
+
+    /// ROUND 34 — the slot-availability gate: wait until the peer
+    /// reports the slot's PREVIOUS occupant consumed (`csm + slots >=
+    /// base + k + 1` — writing earlier would race the NIC still reading
+    /// the old frame) AND there is MAX_OUTSTANDING headroom. Harvests
+    /// and posts consumed-reports while waiting (the copy arm's exact
+    /// discipline).
+    fn a2a_gate(&mut self, fwd: bool, need: u64) -> Result<(), RingError> {
+        let mut stalls = 0u64;
+        loop {
+            let slots = self.a2a.as_ref().unwrap().slots as u64;
+            let csm = self.a2a_csm(fwd);
+            if csm + slots >= need && self.outstanding < MAX_OUTSTANDING {
+                return Ok(());
+            }
+            self.harvest()?;
+            self.a2a_post_reports()?;
+            crate::alltoall::A2aWire::stall_hint(self, 0);
+            stalls += 1;
+            if stalls & 0xFFF == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
     }
 
     /// Whole-frame post with slot-ring backpressure (NO-DROP: waits on the
@@ -1300,7 +1587,128 @@ impl UvWire {
         } else {
             st.next_seg_rev += total as u64;
         }
+        self.copy_posts += 1;
+        self.copy_bytes += frame.len() as u64;
         Ok(())
+    }
+
+    /// ROUND 34 — THE ZERO-COPY FRAME POST. The frame bytes are written
+    /// by `fill` DIRECTLY into the wire's send slots (the composite
+    /// pages the NIC DMAs) via the [`FrameWriter`] slot stream — no
+    /// intermediate frame Vec, no per-segment chunk, no slot memcpy
+    /// (the copy arm's three payload crossings). The WIRE protocol is
+    /// UNCHANGED: same segmentation, same 24-B header seg, same tags —
+    /// this is where the bytes come FROM, not how they move. Returns
+    /// Ok(false) on the bisect (TEMPURA_NO_ZCP_A2A=1) or a ring-only
+    /// bind — the caller falls back to the copy arm, byte-identical.
+    fn a2a_post_direct(
+        &mut self,
+        dst: u32,
+        frame_len: usize,
+        fill: &mut dyn FnMut(&mut crate::alltoall::FrameWriter) -> Result<(), crate::alltoall::A2aError>,
+    ) -> Result<bool, RingError> {
+        use crate::alltoall::{FrameWriter, SendSlotStream};
+        if std::env::var_os("TEMPURA_NO_ZCP_A2A").is_some() {
+            return Ok(false);
+        }
+        if self.a2a.is_none() {
+            return Ok(false);
+        }
+        // preamble: a2a_post_frame's checks verbatim
+        let single = self.single_link();
+        let (world, rank) = {
+            let st = self.a2a.as_ref().unwrap();
+            (st.world, self.rank)
+        };
+        let succ = crate::schedule::successor(rank, world);
+        let pred = crate::schedule::predecessor(rank, world);
+        if dst >= world || dst == rank {
+            return Err(RingError(format!(
+                "a2a direct: invalid dst {dst} (rank {rank}, world {world})"
+            )));
+        }
+        if dst != succ && dst != pred {
+            return Err(RingError(format!(
+                "a2a direct: dst {dst} is not a ring neighbor (world {world} — the v1 full-mesh limit,                  recorded follow-up)"
+            )));
+        }
+        let fwd = single || dst == succ;
+        let (target_addr, target_rkey) = {
+            let st = self.a2a.as_ref().unwrap();
+            if fwd {
+                (st.succ_stage_addr, st.succ_stage_rkey)
+            } else {
+                (st.pred_stage_addr, st.pred_stage_rkey)
+            }
+        };
+        let payload_segs;
+        let total;
+        let base;
+        let seg_bytes;
+        let slots;
+        {
+            let st = self.a2a.as_ref().unwrap();
+            seg_bytes = st.seg_bytes;
+            slots = st.slots as u64;
+            payload_segs = frame_len.div_ceil(seg_bytes);
+            total = payload_segs + 1;
+            let b = if fwd { st.next_seg_fwd } else { st.next_seg_rev };
+            if b + total as u64 >= 1 << 23 {
+                return Err(RingError(
+                    "a2a direct: per-link tag space exhausted (2^23 segments) — the v0 limit".into(),
+                ));
+            }
+            base = b;
+        }
+        // seg 0: the wire's own 24-B header — gated, written, posted
+        // (identical bytes to the copy arm's k==0 chunk).
+        self.a2a_gate(fwd, base + 1)?;
+        {
+            let mut hdr = [0u8; A2A_HDR_BYTES];
+            hdr[0..4].copy_from_slice(&(payload_segs as u32).to_le_bytes());
+            hdr[4..8].copy_from_slice(&A2A_HDR_MAGIC.to_le_bytes());
+            hdr[8..16].copy_from_slice(&(frame_len as u64).to_le_bytes());
+            let st = self.a2a.as_mut().unwrap();
+            let slot = (base % slots) as usize * seg_bytes;
+            let buf = if fwd { &mut st.send_fwd } else { &mut st.send_rev };
+            buf.v[slot..slot + A2A_HDR_BYTES].copy_from_slice(&hdr);
+        }
+        self.a2a_post_slot(fwd, base, A2A_HDR_BYTES as u32, target_addr, target_rkey)?;
+        // payload segs: the caller's writes land straight in the slots,
+        // each posted as it fills (the copy arm's streaming gate order).
+        let mut stream = A2aDirectStream {
+            wire: self,
+            fwd,
+            target_addr,
+            target_rkey,
+            base,
+            k: 1,
+            total: total as u64,
+        };
+        let (written, pending) = {
+            let mut fw = FrameWriter::new(&mut stream).map_err(|e| RingError(e.to_string()))?;
+            fill(&mut fw).map_err(|e| RingError(e.to_string()))?;
+            (fw.written(), fw.pending())
+        };
+        if written != frame_len {
+            return Err(RingError(format!(
+                "a2a direct: fill wrote {written} B, expected {frame_len} B — a framing bug"
+            )));
+        }
+        stream
+            .finish(pending)
+            .map_err(|e| RingError(e.to_string()))?;
+        {
+            let st = self.a2a.as_mut().unwrap();
+            if fwd {
+                st.next_seg_fwd += total as u64;
+            } else {
+                st.next_seg_rev += total as u64;
+            }
+        }
+        self.zcp_posts += 1;
+        self.zcp_bytes += frame_len as u64;
+        Ok(true)
     }
 
     /// Post (or defer) my consumed-count reports. One 8-B write per changed
@@ -2154,7 +2562,11 @@ mod tests {
                             }
                         }
                         let dst = 1 - r as u32;
-                        let groups = [DispatchGroup { dst, ids: &ids, rows: &rows }];
+                        let groups = [DispatchGroup {
+                            dst,
+                            ids: &ids,
+                            rows: crate::alltoall::RowsSource::Contig(&rows),
+                        }];
                         let arrived = run_dispatch(w, &ac, &mut ctx, &groups).unwrap();
                         let _ = arrived;
                         let fold_items = items_r;

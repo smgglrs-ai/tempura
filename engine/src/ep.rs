@@ -180,34 +180,32 @@ impl<W: A2aWire> EpExchange for EpRun<W> {
         rows_out[..m * h].copy_from_slice(&input[..m * h]);
         let sel_refs: Vec<&[usize]> = selected.iter().map(|s| s.as_slice()).collect();
         let targets = a2a::dispatch_targets(n_experts, self.world, self.rank, &sel_refs);
-        // one group per peer (zero-row groups ride — the uniform barrier)
-        let mut owned: Vec<(u32, Vec<u32>, Vec<f32>)> = Vec::new();
+        // ROUND 34: the group rows are a GATHER spec over `input` — the
+        // zero-copy post writes each shipped row straight into the wire's
+        // send slots (and the copy arm regathers the identical bytes in
+        // the driver); the per-peer rows Vec is gone.
+        let mut owned: Vec<(u32, Vec<u32>)> = Vec::new();
         for (dst, toks) in targets.iter().enumerate() {
             if dst == self.rank as usize {
                 continue;
             }
-            let mut ids = Vec::with_capacity(toks.len());
-            let mut rows = Vec::with_capacity(toks.len() * h);
-            for &t in toks {
-                ids.push(t as u32);
-                rows.extend_from_slice(&input[t * h..(t + 1) * h]);
-            }
-            owned.push((dst as u32, ids, rows));
+            let ids: Vec<u32> = toks.iter().map(|&t| t as u32).collect();
+            owned.push((dst as u32, ids));
         }
         for dst in 0..self.world {
             if dst == self.rank {
                 continue;
             }
-            if !owned.iter().any(|(d, _, _)| *d == dst) {
-                owned.push((dst, Vec::new(), Vec::new()));
+            if !owned.iter().any(|(d, _)| *d == dst) {
+                owned.push((dst, Vec::new()));
             }
         }
         let groups: Vec<DispatchGroup> = owned
             .iter()
-            .map(|(dst, ids, rows)| DispatchGroup {
+            .map(|(dst, ids)| DispatchGroup {
                 dst: *dst,
                 ids,
-                rows,
+                rows: a2a::RowsSource::Gather { input, row_elems: h },
             })
             .collect();
         let arrived =
@@ -303,7 +301,7 @@ impl<W: A2aWire> EpExchange for EpRun<W> {
             groups.push(DispatchGroup {
                 dst,
                 ids: &[0],
-                rows: segment,
+                rows: a2a::RowsSource::Contig(segment),
             });
         }
         let arrived =

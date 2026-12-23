@@ -104,8 +104,9 @@ default-affinity — re-measure pinned before comparing.
   (no toolkit) — fishtank compile-check before every GB10 build; GB10
   cargo builds went STALE silently twice (touch + rm-first, verify a
   marker string in the binary). The composed m=1 res-stack decode,
-  the zero-copy a2a send, and the per-rank grouped MoE blobs are the
+  and the per-rank grouped MoE blobs are the
   recorded follow-ups.
+<<<<<<< HEAD
   **m>16 BRIDGE FIX (round 34, 2026-12-23, branch tp-m16):** round
   33's "TOK=64 blocked by the m>16 bridge pathology (kernels-side)"
   was a MISATTRIBUTION, closed by three fixes: (1) the gate build
@@ -131,6 +132,38 @@ default-affinity — re-measure pinned before comparing.
   STALL at m>=32 (GPU hw verified healthy on the wedging node;
   a772 27-75 s, 9b99/d33b indefinite) — routed to the kernels owner
   (TEMPURA_Q4_GEMM_TRACE=1 is the per-call trace for the hunt).
+=======
+  **GB10 GPU ZERO-COPY A2A (round 34, 2026-12-22, branch tp-zcp): the
+  round-33 "zero-copy a2a send" follow-up CLOSED at the WIRE level.
+  The a2a dispatch/combine/gather send paths no longer materialize
+  frames: `A2aWire::post_direct` (alltoall.rs) hands the driver a
+  `FrameWriter` over the wire's OWN send slots — one slot exposed at a
+  time, gated before exposure (the peer's consumed-count: writing a
+  slot before its previous occupant is reported consumed races the
+  NIC), posted as it fills; `fill_frame` writes the frame layout
+  straight into the composite pages, and `RowsSource::Gather` writes
+  the engine's dispatched rows DIRECTLY from the activation slice (the
+  copy chain's FOUR payload crossings — ep.rs's per-peer gather Vec,
+  the frame Vec, the per-seg chunk Vec, the slot memcpy — collapse to
+  ONE gather write into NIC-readable memory). UvWire: `a2a_post_slot`
+  posts slots AS WRITTEN (the no-copy core; a2a_post_seg = copy +
+  post_slot, the fallback), `a2a_reserve_send`/`a2a_reserved_segs`/
+  `a2a_post_reserved` = the UPFRONT kernel-writer surface (a small
+  frame's payload slots gated upfront, host VA + composite dev VA —
+  an SM kernel can be the writer, cuStreamSynchronize before post),
+  `TEMPURA_NO_ZCP_A2A=1` bisects to the copy arm, `a2a_zcp_stats()` =
+  the copy inventory (ep_gate prints A2A_ZCP lines; the fabric3 gate
+  surfaces them, ZCPOFF=1 = the A/B arm). WIRE PROTOCOL UNCHANGED —
+  same segmentation, 24-B header, tags; only WHERE the bytes come
+  from. The tp-uv-coh ZCP-A2A leg: the SM writes an a2a frame's
+  payload into the send slot's dev VA, the peer parses those pages
+  bit-exact (loopback + fabric gates assert it). The combine-chain
+  frame carries ZERO ids — flen is FRAME_HEAD + payload, NOT
+  frame_len(m,..) (the 52-vs-56 unit-gate find). The receive-side
+  fold (frame_parse's Vec assembly + the stage-to-pending copy), the
+  ring's own buffers, and the res-stack decode's zero-copy are the
+  recorded follow-ups.**
+>>>>>>> ae568c6120e496698ae8f7bfa52db04c7f701800
   d33b WAS off-limits through rounds 21-26
 (a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes

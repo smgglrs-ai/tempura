@@ -22,8 +22,15 @@
 //!           (the third accessor of the composite, checked for free by
 //!           the fill verification).
 //!
+//!   ZCP-A2A — ROUND 34: an SM kernel writes an a2a frame's payload
+//!           straight into the wire's SEND slot (the composite dev VA);
+//!           the wire ships those pages and the PEER's frame_parse
+//!           must see the SM-written bytes bit-exact (the zero-copy
+//!           send path's kernel-written coherence, at the wire level).
+//!
 //! Prints `COH_RANK_OK ...` / exits nonzero on any leg failing.
 
+use tp_ring::alltoall::{A2A_MAGIC, FRAME_HEAD};
 use tp_ring::bootstrap;
 use tp_ring::driver::{run_allreduce, RingCtx, RingWire};
 use tp_ring::reference::ring_reference;
@@ -292,8 +299,21 @@ fn main() {
     let slots = 4usize;
     let cfg = RingConfig { rank, world, elems, seg_elems, slots };
     cfg.validate();
+    // ROUND 34: bind the A2A machinery too — the ZCP-A2A leg exercises
+    // the a2a send path (the ring legs below are unchanged code paths;
+    // the two protocols share the QPs with disjoint tag spaces).
+    let a2a_row_elems = 8usize;
+    let a2a = tp_ring::alltoall::A2aConfig {
+        rank,
+        world,
+        max_rows: 1,
+        row_elems: a2a_row_elems,
+        seg_bytes: 1024,
+        slots: 4,
+    };
+    a2a.validate();
 
-    let mut wire = UvWire::bind(&cfg, &coord).expect("bind");
+    let mut wire = UvWire::bind_a2a(&cfg, &a2a, &coord).expect("bind_a2a");
     let ptrs = wire
         .composite_ptrs()
         .expect("ALLOC leg FAILED: wire buffers carry no composite dev ptrs");
@@ -379,6 +399,83 @@ fn main() {
     );
     println!("COH_F rank={rank} PASS — SM sum {sm_sum:#x} == CPU sum of the peer-written pages");
 
+    // ---- ZCP-A2A (round 34): the SM writes an a2a frame's payload
+    // rows straight into the wire's SEND slot (the composite dev VA),
+    // the wire ships those pages, the peer's frame_parse must see the
+    // SM-written bytes bit-exact — the production send-path's
+    // kernel-written coherence, at the wire level. Frame: ids=[rank],
+    // rows = 8 f32s = 4 u64 pattern cells.
+    let other = (rank + 1) % world;
+    let zcp_seed = seed ^ 0x2A2A;
+    let zcp_rows = |r: u32| -> Vec<f32> {
+        (0..a2a_row_elems)
+            .map(|e| {
+                let cell = e / 2;
+                let v = zcp_seed + 8 * cell as u64 + ((r as u64) << 24);
+                let b = if e % 2 == 0 {
+                    (v & 0xFFFF_FFFF) as u32
+                } else {
+                    (v >> 32) as u32
+                };
+                f32::from_bits(b)
+            })
+            .collect::<Vec<f32>>()
+    };
+    let flen = FRAME_HEAD + 4 + a2a_row_elems * 4;
+    let reserved = wire
+        .a2a_reserve_send(other, flen)
+        .expect("ZCP-A2A reserve");
+    let segs = wire.a2a_reserved_segs(&reserved);
+    assert_eq!(segs.len(), 1, "the 64-B frame is one payload slot");
+    let seg = segs[0];
+    assert_ne!(seg.dev, 0, "ZCP-A2A requires the composite send slot dev VA");
+    {
+        // frame header + ids (the CPU accessor of the same pages)
+        let meta: u64 = 0x7A2A;
+        let b = unsafe { std::slice::from_raw_parts_mut(seg.host, seg.len) };
+        b[0..8].copy_from_slice(&A2A_MAGIC.to_le_bytes());
+        b[8..16].copy_from_slice(&meta.to_le_bytes());
+        b[16..24].copy_from_slice(&((a2a_row_elems as u64) * 4).to_le_bytes());
+        b[24..28].copy_from_slice(&1u32.to_le_bytes());
+        b[28..32].copy_from_slice(&rank.to_le_bytes());
+        // rows: the SM writes bytes [32..64) via the dev VA
+        gpu.fill_pattern(seg.dev + 32, a2a_row_elems * 4, zcp_seed, rank);
+        // SM-CPU coherence of the send slot itself (the third accessor)
+        let want = zcp_rows(rank);
+        for e in 0..a2a_row_elems {
+            let got = f32::from_le_bytes(b[32 + e * 4..36 + e * 4].try_into().unwrap());
+            assert_eq!(
+                got.to_bits(),
+                want[e].to_bits(),
+                "ZCP-A2A SM-CPU leg FAILED at row element {e}"
+            );
+        }
+    }
+    wire.a2a_post_reserved(reserved).expect("ZCP-A2A post");
+    // receive the peer's SM-written frame (A2aWire::poll, fully
+    // qualified — RingWire::flush_grace below must stay unambiguous)
+    let got = loop {
+        match tp_ring::alltoall::A2aWire::poll(&mut wire).expect("ZCP-A2A poll") {
+            Some(m) => break m,
+            None => std::hint::spin_loop(),
+        }
+    };
+    assert_eq!(got.src, other, "the peer's a2a frame");
+    assert_eq!(got.meta, 0x7A2A);
+    assert_eq!(got.ids, vec![other]);
+    let want_peer = zcp_rows(other);
+    for e in 0..a2a_row_elems {
+        assert_eq!(
+            got.rows[e].to_bits(),
+            want_peer[e].to_bits(),
+            "ZCP-A2A leg FAILED: the SM-written send-slot bytes diverged on the peer side (element {e})"
+        );
+    }
+    println!(
+        "ZCP_A2A rank={rank} PASS — the SM-written a2a send slot crossed the fabric bit-exact (send_fwd dev={:#x})",
+        seg.dev
+    );
+
     let _ = wire.flush_grace(2000);
-    println!("COH_RANK_OK rank={rank} world={world} elems={elems} legs=alloc,smcpu,coh-r,coh-f");
+    println!("COH_RANK_OK rank={rank} world={world} elems={elems} legs=alloc,smcpu,coh-r,coh-f,zcp-a2a");
 }

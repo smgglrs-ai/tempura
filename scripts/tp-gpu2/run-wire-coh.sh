@@ -10,6 +10,10 @@
 #   COH-R  — the NIC ships SM-written pages; the collective is BIT-EXACT
 #            vs ring_reference
 #   COH-F  — the SM checksums the peer-NIC-written bytes == CPU checksum
+#   ZCP-A2A (round 34) — the SM writes an a2a frame's payload straight
+#            into the wire's SEND slot (composite dev VA); the peer
+#            parses those pages bit-exact (the zero-copy send path's
+#            kernel-written coherence)
 #
 # Modes: LOOPBACK=1 (default) runs both ranks on 9b99 (one GPU, two
 # processes); FABRIC=1 runs rank 1 on a772 over the 10.12.0.0/31 pair
@@ -81,6 +85,7 @@ done
 ok=1
 for r in 0 1; do
     grep -q "COH_RANK_OK" "$WORK/rank-$r.log" || { echo "RANK $r COH GATE FAILED"; ok=0; }
+    grep -q "ZCP_A2A rank=$r PASS" "$WORK/rank-$r.log" || { echo "RANK $r ZCP-A2A LEG FAILED"; ok=0; }
 done
 [ "$fail" = 0 ] || { echo "a rank process FAILED"; ok=0; }
 if [ "$ok" = 1 ]; then

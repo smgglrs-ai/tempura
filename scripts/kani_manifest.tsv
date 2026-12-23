@@ -100,3 +100,4 @@ gguf_dequant_q4_0_block_size	engine/src/gguf_loader.rs	dequant_q4_0
 gguf_dequant_q8_0_block_size	engine/src/gguf_loader.rs	dequant_q8_0
 gguf_dequant_q6k_covers_all_256	engine/src/gguf_loader.rs	dequant_q6k,dequant_q6k_row
 gguf_dequant_q6k_value_in_range	engine/src/gguf_loader.rs	dequant_q6k,dequant_q6k_row
+kani_fill_frame_layout	crates/tp-ring/src/alltoall.rs	fill_frame,FrameWriter::write,RowsSource,frame_bytes,frame_len
