@@ -33,7 +33,7 @@
 //! is the same exact i32 in every arm. Only the f32 epilogue folds
 //! differ (see the driver docs for the band table).
 
-use super::tile::{MICRO, TILE_K, TileAcc, TileSrc0, TileSrc1};
+use super::tile::{MICRO, NB_MAX, TILE_K, TileAcc, TileSrc0, TileSrc1};
 use super::unpack::NB_IQ4_XS;
 
 /// The MAC body atom (component 1 of the shard split, 2026-12-10l): the
@@ -190,6 +190,98 @@ pub fn run_microtile_scalar<const R0: usize, const R1: usize, const AW: usize, c
             let ar = i0 + i;
             acc.v[ar][br] +=
                 microtile_cell_generic::<NB>(&t0.q[ar][0], &t0.scales[ar][0], t0.d[0][ar], q1, d1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IQ-3b: the K-QUANT scalar reference microtile (BIAS/HAS_MIN-generic)
+// ---------------------------------------------------------------------------
+
+/// The K-quant per-(i,j) cell: per subblock, `corr = Σ (code - BIAS)*q`
+/// (exact i32) and the min term `bsum = Σ q` over the subblock (the
+/// per-16 bsums summed), folded as upstream's tiled_run_microtile_scalar
+/// (tiled-kernel.cpp:49-77): `macc += d0*(scale*corr) - dmin0*(min*bsum)`
+/// per subblock in s order. At <NB=8, BIAS=0, HAS_MIN=true> this is
+/// Q4_K/Q5_K; at <NB=16, BIAS=32, HAS_MIN=false> it is Q6_K (the debias
+/// inside corr).
+#[inline]
+fn microtile_cell_kq<const NB: usize, const BIAS: i32, const HAS_MIN: bool>(
+    q0: &[u8; TILE_K],
+    scales: &[i32; NB],
+    mins: &[i32; NB],
+    d0: f32,
+    dmin0: f32,
+    q1: &[i8; TILE_K],
+    d1: f32,
+    bsums_row: &[i32; NB_MAX],
+) -> f32 {
+    const { assert!(NB == 8 || NB == 16, "the landed K-quant classes are SUBBLK=32/16") };
+    let subblk = subblk_of_nb(NB);
+    let ns = subblk / 16;
+    let mut macc = 0.0f32;
+    for s in 0..NB {
+        let mut corr = 0i32;
+        for e in 0..subblk {
+            corr += (q0[s * subblk + e] as i32 - BIAS) * q1[s * subblk + e] as i32;
+        }
+        macc += d0 * (scales[s] * corr) as f32;
+        if HAS_MIN {
+            let mut bsum = 0i32;
+            for u in 0..ns {
+                bsum += bsums_row[s * ns + u];
+            }
+            macc -= dmin0 * (mins[s] * bsum) as f32;
+        }
+    }
+    d1 * macc
+}
+
+/// The K-quant scalar-tiled microtile (IQ-3b): the reference arm. The
+/// bsums are GATHERED per activation row (group-major tile -> a stack
+/// row) -- the scalar reference's cost shape; the SIMD arms read the
+/// group-major layout directly. The avx2/vnni arms gate against this
+/// (avx2-vs-scalar: the standing reassociation band; vnni-vs-avx2:
+/// BIT-IDENTICAL, the round-2 claim extended to the mins chain).
+#[inline]
+pub fn run_microtile_scalar_kq<
+    const R0: usize,
+    const R1: usize,
+    const AW: usize,
+    const NB: usize,
+    const BIAS: i32,
+    const HAS_MIN: bool,
+>(
+    t0: &TileSrc0<R0, 1, NB>,
+    t1: &TileSrc1<R1, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<AW>,
+) {
+    debug_assert!(i0 + MICRO <= R0);
+    debug_assert!(j0 + MICRO <= R1);
+    debug_assert!(i0 + MICRO <= AW && j0 + MICRO <= AW);
+    for j in 0..MICRO {
+        let br = j0 + j;
+        let q1 = &t1.q[br][0];
+        let d1 = t1.d[0][br];
+        // gather the row's per-16 bsums (group-major [slab][group][row])
+        let mut bsums_row = [0i32; NB_MAX];
+        for (g, b) in bsums_row.iter_mut().enumerate() {
+            *b = t1.bsums[0][g][br];
+        }
+        for i in 0..MICRO {
+            let ar = i0 + i;
+            acc.v[ar][br] += microtile_cell_kq::<NB, BIAS, HAS_MIN>(
+                &t0.q[ar][0],
+                &t0.scales[ar][0],
+                &t0.mins[ar][0],
+                t0.d[0][ar],
+                t0.dmin[0][ar],
+                q1,
+                d1,
+                &bsums_row,
+            );
         }
     }
 }

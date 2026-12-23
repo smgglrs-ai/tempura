@@ -57,12 +57,12 @@
 //! arm), the sign-trick maddubs/madd chain (AVX2 arm), or the scalar
 //! vec_dot generic's per-group sums.
 
-use super::microtile::{run_microtile_scalar, run_microtile_scalar_iq4xs};
+use super::microtile::{run_microtile_scalar, run_microtile_scalar_iq4xs, run_microtile_scalar_kq};
 use super::tile::{MICRO, TILE_K, TILE_ROWS, TileAcc, TileSrc0, TileSrc1};
 use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig, NB_IQ4_XS};
 use crate::ggml::blocks::{
     cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS,
-    BlockQ8K,
+    BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K,
 };
 use crate::ggml::GgmlType;
 
@@ -126,6 +126,9 @@ pub enum TiledFormat {
     Iq2S,
     Iq3Xxs,
     Iq3S,
+    Q4K,
+    Q5K,
+    Q6K,
 }
 
 impl TiledFormat {
@@ -137,6 +140,9 @@ impl TiledFormat {
             GgmlType::IQ2S => Some(Self::Iq2S),
             GgmlType::IQ3XXS => Some(Self::Iq3Xxs),
             GgmlType::IQ3S => Some(Self::Iq3S),
+            GgmlType::Q4K => Some(Self::Q4K),
+            GgmlType::Q5K => Some(Self::Q5K),
+            GgmlType::Q6K => Some(Self::Q6K),
             _ => None,
         }
     }
@@ -145,9 +151,16 @@ impl TiledFormat {
     /// const-generic parameter).
     pub fn nb(&self) -> usize {
         match self {
-            Self::Iq2Xs | Self::Iq2S => 16,
+            Self::Iq2Xs | Self::Iq2S | Self::Q6K => 16,
             _ => 8,
         }
+    }
+
+    /// The K-quant class pin (the microtile arms' BIAS/HAS_MIN const
+    /// params): Q4_K/Q5_K are <32, true, 0> (raw codes, mins live),
+    /// Q6_K is <16, false, 32> (the 6-bit field IS v+32).
+    pub fn is_kq(&self) -> bool {
+        matches!(self, Self::Q4K | Self::Q5K | Self::Q6K)
     }
 
     /// Raw block size in bytes (the driver's cast/stride unit).
@@ -159,6 +172,9 @@ impl TiledFormat {
             Self::Iq2S => std::mem::size_of::<BlockIQ2S>(),
             Self::Iq3Xxs => std::mem::size_of::<BlockIQ3XXS>(),
             Self::Iq3S => std::mem::size_of::<BlockIQ3S>(),
+            Self::Q4K => std::mem::size_of::<BlockQ4K>(),
+            Self::Q5K => std::mem::size_of::<BlockQ5K>(),
+            Self::Q6K => std::mem::size_of::<BlockQ6K>(),
         }
     }
 }
@@ -348,6 +364,14 @@ fn unpack_win_nb8(
             let wb: &[BlockIQ3S] = cast_blocks(w_win, std::mem::size_of::<BlockIQ3S>());
             super::unpack::unpack_iq3_s(wb, kblocks, n_win, t0);
         }
+        TiledFormat::Q4K => {
+            let wb: &[BlockQ4K] = cast_blocks(w_win, std::mem::size_of::<BlockQ4K>());
+            super::unpack::unpack_q4_k(wb, kblocks, n_win, t0);
+        }
+        TiledFormat::Q5K => {
+            let wb: &[BlockQ5K] = cast_blocks(w_win, std::mem::size_of::<BlockQ5K>());
+            super::unpack::unpack_q5_k(wb, kblocks, n_win, t0);
+        }
         // IQ4_XS (the default/forced case): the round-2 SIMD selector.
         _ => unpack_iq4_xs_best(
             cast_blocks(w_win, std::mem::size_of::<BlockIQ4XS>()),
@@ -371,6 +395,10 @@ fn unpack_win_nb16(
         TiledFormat::Iq2S => {
             let wb: &[BlockIQ2S] = cast_blocks(w_win, std::mem::size_of::<BlockIQ2S>());
             super::unpack::unpack_iq2_s(wb, kblocks, n_win, t0);
+        }
+        TiledFormat::Q6K => {
+            let wb: &[BlockQ6K] = cast_blocks(w_win, std::mem::size_of::<BlockQ6K>());
+            super::unpack::unpack_q6_k(wb, kblocks, n_win, t0);
         }
         _ => {
             let wb: &[BlockIQ2XS] = cast_blocks(w_win, std::mem::size_of::<BlockIQ2XS>());
@@ -516,18 +544,59 @@ fn macrotile_range<const NB: usize>(
                     unsafe { super::microtile_avx512::repack_src1_band_avx512(&mut ws.t1, j0) };
                 }
                 for i0 in (0..n_win).step_by(MICRO) {
-                    match arm {
-                        TiledArm::ScalarTiled => {
-                            run_microtile_scalar::<TILE_ROWS, TILE_ROWS, TILE_ROWS, NB>(
-                                &ws.t0, &ws.t1, i0, j0, &mut ws.acc,
-                            );
+                    // K-quant formats route through the KQ kernels (the
+                    // BIAS/HAS_MIN const-param arms); the IQ family keeps
+                    // the round-2/3 generic arms. Every call site
+                    // typechecks at both NB instantiations (the kernels
+                    // accept NB in {8,16}); the runtime format dispatch
+                    // guarantees the geometry (Q4K/Q5K only ever reach
+                    // the NB=8 core, Q6K the NB=16 core).
+                    match fmt {
+                        TiledFormat::Q4K | TiledFormat::Q5K => {
+                            // <32, true, 0>: raw codes, mins live
+                            match arm {
+                                TiledArm::ScalarTiled => {
+                                    run_microtile_scalar_kq::<
+                                        TILE_ROWS, TILE_ROWS, TILE_ROWS, NB, 0, true,
+                                    >(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                }
+                                TiledArm::Avx2 => {
+                                    run_avx2_kq::<NB, 0, true>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                }
+                                TiledArm::Avx512Vnni => {
+                                    run_vnni_kq::<NB, 0, true>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                }
+                            }
                         }
-                        TiledArm::Avx2 => {
-                            run_avx2_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                        TiledFormat::Q6K => {
+                            // <16, false, 32>: the 6-bit field IS v+32
+                            match arm {
+                                TiledArm::ScalarTiled => {
+                                    run_microtile_scalar_kq::<
+                                        TILE_ROWS, TILE_ROWS, TILE_ROWS, NB, 32, false,
+                                    >(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                }
+                                TiledArm::Avx2 => {
+                                    run_avx2_kq::<NB, 32, false>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                }
+                                TiledArm::Avx512Vnni => {
+                                    run_vnni_kq::<NB, 32, false>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                }
+                            }
                         }
-                        TiledArm::Avx512Vnni => {
-                            run_vnni_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
-                        }
+                        _ => match arm {
+                            TiledArm::ScalarTiled => {
+                                run_microtile_scalar::<TILE_ROWS, TILE_ROWS, TILE_ROWS, NB>(
+                                    &ws.t0, &ws.t1, i0, j0, &mut ws.acc,
+                                );
+                            }
+                            TiledArm::Avx2 => {
+                                run_avx2_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                            }
+                            TiledArm::Avx512Vnni => {
+                                run_vnni_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                            }
+                        },
                     }
                 }
             }
@@ -578,6 +647,42 @@ fn run_vnni_nb<const NB: usize>(
     // themselves); ws.t1 carries the repacked band at j0 (the driver
     // repacks just-in-time before this call).
     unsafe { super::microtile_avx512::run_microtile_vnni::<NB, TILE_ROWS>(t0, t1, i0, j0, acc) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn run_avx2_kq<const NB: usize, const BIAS: i32, const HAS_MIN: bool>(
+    t0: &TileSrc0<TILE_ROWS, 1, NB>,
+    t1: &TileSrc1<TILE_ROWS, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<TILE_ROWS>,
+) {
+    // SAFETY: the same runtime gates as run_avx2_nb (the KQ kernel is a
+    // const-param superset of the same body).
+    unsafe {
+        super::microtile_avx2::run_microtile_avx2_kq::<NB, TILE_ROWS, BIAS, HAS_MIN>(
+            t0, t1, i0, j0, acc,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn run_vnni_kq<const NB: usize, const BIAS: i32, const HAS_MIN: bool>(
+    t0: &TileSrc0<TILE_ROWS, 1, NB>,
+    t1: &TileSrc1<TILE_ROWS, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<TILE_ROWS>,
+) {
+    // SAFETY: the same runtime gates as run_vnni_nb; ws.t1 carries the
+    // repacked band at j0 (the JIT repack is format-agnostic).
+    unsafe {
+        super::microtile_avx512::run_microtile_vnni_kq::<NB, TILE_ROWS, BIAS, HAS_MIN>(
+            t0, t1, i0, j0, acc,
+        )
+    }
 }
 
 /// Zero the weight tile's ragged tail rows (upstream leaves them stale
@@ -1518,6 +1623,12 @@ mod tests {
         grid_arm!(BlockIQ2XXS, IQ2XXS, 0x6320, "iq2_xxs");
         grid_arm!(BlockIQ3XXS, IQ3XXS, 0x6330, "iq3_xxs");
         grid_arm!(BlockIQ3S, IQ3S, 0x6340, "iq3_s");
+        // IQ-3b: the K-quants (the dmin-bearing class -- the band table's
+        // first min-chain rows; the tile-vs-stock fold-shape comparison
+        // exercises the FULL min chain on random payloads)
+        grid_arm!(BlockQ4K, Q4K, 0x6400, "q4_k");
+        grid_arm!(BlockQ5K, Q5K, 0x6410, "q5_k");
+        grid_arm!(BlockQ6K, Q6K, 0x6420, "q6_k");
     }
 
     #[test]

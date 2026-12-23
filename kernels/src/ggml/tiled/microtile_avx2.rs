@@ -174,6 +174,172 @@ pub unsafe fn run_microtile_avx2<const NB: usize, const AW: usize>(
     }
 }
 
+/// The K-QUANT AVX2 microtile (IQ-3b): the BIAS/HAS_MIN-generic arm.
+/// Three BIAS paths (upstream tiled-kernel.cpp:269-345 verbatim):
+///   - BIAS == 0 (Q4_K/Q5_K): a PLAIN `_mm256_maddubs_epi16(q0, q1)` --
+///     PMADDUBSW's first operand is UNSIGNED and the second SIGNED, so
+///     the raw-code dot needs no bias machinery at all;
+///   - BIAS != 0 (Q6_K: 32): the sign trick (w = q0 - BIAS fits i8 for
+///     Wmax+BIAS <= 127; maddubs(|w|, sign(q1, w))) -- the same body the
+///     IQ4_XS arm runs at BIAS=128.
+/// The HAS_MIN chain (upstream :297-310): `s2` accumulates
+/// `mins[s] * bsums` per subblock in exact i32 (the per-16 bsums loaded
+/// as i32 vectors and summed for SUBBLK=32), and the epilogue folds
+/// `result = d0*cvt(s1) - dmin0*cvt(s2)` (fnmadd) before the d1 FMA --
+/// ONE cvt per chain per slab, the same fold shape as the VNNI arm
+/// (BIT-IDENTICAL, the round-2 claim extended to the mins chain).
+///
+/// # Safety
+/// AVX2+FMA must be available at runtime (the caller gates on
+/// [`tiled_avx2_supported`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub unsafe fn run_microtile_avx2_kq<
+    const NB: usize,
+    const AW: usize,
+    const BIAS: i32,
+    const HAS_MIN: bool,
+>(
+    t0: &TileSrc0<256, 1, NB>,
+    t1: &TileSrc1<256, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<AW>,
+) {
+    const { assert!(NB == 8 || NB == 16, "the landed K-quant classes are SUBBLK=32/16") };
+    let subblk = TILE_K / NB;
+    const GROUP: usize = 8;
+    debug_assert!(i0 + MICRO <= AW && j0 + MICRO <= AW);
+
+    let mut q1_row: [*const i8; MICRO] = [std::ptr::null(); MICRO];
+    for t in 0..MICRO {
+        q1_row[t] = t1.q[j0 + t][0].as_ptr();
+    }
+
+    for i in 0..MICRO {
+        let ar = i0 + i;
+        let d0 = t0.d[0][ar];
+        let dmin0 = if HAS_MIN { t0.dmin[0][ar] } else { 0.0 };
+        let q0 = t0.q[ar][0].as_ptr();
+        let scales = &t0.scales[ar][0];
+        let mins = &t0.mins[ar][0];
+        let acc_row = acc.v[ar].as_mut_ptr();
+
+        for g in (0..MICRO).step_by(GROUP) {
+            let mut accv = [_mm256_setzero_si256(); GROUP];
+            let mut s2 = _mm256_setzero_si256();
+            if subblk == 32 {
+                for s in 0..NB {
+                    let q0_32 = _mm256_loadu_si256(q0.add(s * subblk) as *const __m256i);
+                    let (ax, w) = if BIAS == 0 {
+                        // BIAS == 0: the raw unsigned codes dot the SIGNED
+                        // q8 directly (PMADDUBSW u8 x i8) -- no bias chain
+                        (q0_32, _mm256_setzero_si256())
+                    } else {
+                        let w = _mm256_sub_epi8(q0_32, _mm256_set1_epi8(BIAS as i8));
+                        (_mm256_sign_epi8(w, w), w)
+                    };
+                    let scales16 = _mm256_set1_epi16(scales[s] as i16);
+                    for t in 0..GROUP {
+                        let q1_32 = _mm256_loadu_si256(q1_row[g + t].add(s * subblk) as *const __m256i);
+                        let product = if BIAS == 0 {
+                            _mm256_maddubs_epi16(q0_32, q1_32)
+                        } else {
+                            _mm256_maddubs_epi16(ax, _mm256_sign_epi8(q1_32, w))
+                        };
+                        accv[t] = _mm256_add_epi32(accv[t], _mm256_madd_epi16(scales16, product));
+                    }
+                    if HAS_MIN {
+                        // s2 += mins[s] * (bsums[2s] + bsums[2s+1]) over the
+                        // column group's 8 columns (group-major rows; the
+                        // + g offsets to THIS group's rows -- upstream's
+                        // `... + j0 + g`, missed on first port and caught
+                        // by the band table's row-8 divergence)
+                        let mut bsums_v = _mm256_loadu_si256(
+                            t1.bsums[0][s * 2].as_ptr().add(j0 + g) as *const __m256i
+                        );
+                        bsums_v = _mm256_add_epi32(
+                            bsums_v,
+                            _mm256_loadu_si256(
+                                t1.bsums[0][s * 2 + 1].as_ptr().add(j0 + g) as *const __m256i
+                            ),
+                        );
+                        s2 = _mm256_add_epi32(
+                            s2,
+                            _mm256_mullo_epi32(bsums_v, _mm256_set1_epi32(mins[s])),
+                        );
+                    }
+                }
+            } else {
+                // SUBBLK == 16 (Q6_K): the packed-scales branch + the
+                // sign trick at BIAS=32
+                for sp in (0..NB).step_by(2) {
+                    let q0_32 = _mm256_loadu_si256(q0.add(sp * subblk) as *const __m256i);
+                    let w = _mm256_sub_epi8(q0_32, _mm256_set1_epi8(BIAS as i8));
+                    let ax = _mm256_sign_epi8(w, w);
+                    let scalesv = _mm256_set_m128i(
+                        _mm_set1_epi16(scales[sp + 1] as i16),
+                        _mm_set1_epi16(scales[sp] as i16),
+                    );
+                    for t in 0..GROUP {
+                        let q1_32 = _mm256_loadu_si256(q1_row[g + t].add(sp * subblk) as *const __m256i);
+                        let product = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(q1_32, w));
+                        accv[t] = _mm256_add_epi32(accv[t], _mm256_madd_epi16(scalesv, product));
+                    }
+                    if HAS_MIN {
+                        let bsums_v = _mm256_loadu_si256(
+                            t1.bsums[0][sp].as_ptr().add(j0 + g) as *const __m256i
+                        );
+                        s2 = _mm256_add_epi32(
+                            s2,
+                            _mm256_mullo_epi32(
+                                bsums_v,
+                                _mm256_set1_epi32(mins[sp]),
+                            ),
+                        );
+                        let bsums_v2 = _mm256_loadu_si256(
+                            t1.bsums[0][sp + 1].as_ptr().add(j0 + g) as *const __m256i
+                        );
+                        s2 = _mm256_add_epi32(
+                            s2,
+                            _mm256_mullo_epi32(
+                                bsums_v2,
+                                _mm256_set1_epi32(mins[sp + 1]),
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // the hadd tree (upstream verbatim)
+            let ab = _mm256_hadd_epi32(accv[0], accv[1]);
+            let cd = _mm256_hadd_epi32(accv[2], accv[3]);
+            let ef = _mm256_hadd_epi32(accv[4], accv[5]);
+            let gh = _mm256_hadd_epi32(accv[6], accv[7]);
+            let abcd = _mm256_hadd_epi32(ab, cd);
+            let efgh = _mm256_hadd_epi32(ef, gh);
+            let lo = _mm256_permute2x128_si256::<0x20>(abcd, efgh);
+            let hi = _mm256_permute2x128_si256::<0x31>(abcd, efgh);
+            let s1_vec = _mm256_add_epi32(lo, hi);
+
+            // epilogue: one cvt per chain, the min fold, the d1 FMA
+            let src1_d_vec = _mm256_loadu_ps(t1.d[0][j0 + g..].as_ptr());
+            let mut res_vec = _mm256_mul_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(s1_vec));
+            if HAS_MIN {
+                res_vec = _mm256_fnmadd_ps(
+                    _mm256_set1_ps(dmin0),
+                    _mm256_cvtepi32_ps(s2),
+                    res_vec,
+                );
+            }
+            let buf_ptr = acc_row.add(j0 + g);
+            let current = _mm256_loadu_ps(buf_ptr);
+            let updated = _mm256_fmadd_ps(res_vec, src1_d_vec, current);
+            _mm256_storeu_ps(buf_ptr, updated);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::microtile::run_microtile_scalar;
@@ -370,6 +536,166 @@ mod tests {
         }
         assert!(acc_scalar.v[0][0] != 0.0);
     }
+
+    /// IQ-3b: the K-QUANT microtile admission (born-split, one test per
+    /// format -- the debug-build stack slots of a three-case macro made
+    /// the monolith overflow the 2 MiB test stack). Each format:
+    /// (a) the scalar-tiled reference vs the element-by-element
+    /// doc-formula mirror (BIT-EXACT, the fold pin), (b) the avx2 KQ arm
+    /// vs the scalar reference (the standing reassociation band),
+    /// (c) a value-liveness guard. The vnni-vs-avx2 bit-identity pin is
+    /// fishtank-hosted (the KQ vnni test in microtile_avx512).
+    macro_rules! kq_admission {
+        ($test_name:ident, $name:expr, $blkty:ty, $unpack:path, $nb:expr,
+         $bias:expr, $has_min:expr, $mkblk:expr) => {
+            #[test]
+            #[cfg(target_arch = "x86_64")]
+            fn $test_name() {
+                use rand::{Rng, SeedableRng};
+                use super::super::microtile::run_microtile_scalar_kq;
+                use super::super::tile::{TileAcc, TileSrc0, TileSrc1, NB_MAX};
+                use super::super::unpack::{unpack_src1_q8_k, $unpack};
+                use crate::ggml::blocks::{BlockQ8K, $blkty};
+                if !tiled_avx2_supported() {
+                    eprintln!("SKIP: host lacks AVX2+FMA");
+                    return;
+                }
+                let mut rng = rand::rngs::StdRng::seed_from_u64(0x6B1D);
+                let acts: Vec<f32> = (0..16 * 256)
+                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                    .collect();
+                let mut q8rows: Vec<Vec<BlockQ8K>> = Vec::new();
+                for r in 0..16 {
+                    let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }];
+                    crate::ggml::quantize::quantize_row_q8_k(&acts[r * 256..(r + 1) * 256], &mut blocks);
+                    q8rows.push(blocks);
+                }
+                let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(|r| r.as_slice()).collect();
+
+                let w: Vec<$blkty> = (0..256).map(|_| $mkblk(&mut rng)).collect();
+                let mut t0 = TileSrc0::<256, 1, $nb>::zeroed();
+                $unpack(&w, 1, 256, &mut t0);
+                let mut t1 = TileSrc1::<256, 1>::zeroed();
+                unpack_src1_q8_k(&row_refs, 0, 16, &mut t1);
+
+                let mut acc_scalar = TileAcc::<256>::zeroed();
+                run_microtile_scalar_kq::<256, 256, 256, $nb, $bias, $has_min>(
+                    &t0, &t1, 0, 0, &mut acc_scalar,
+                );
+
+                // (a) the doc-formula mirror, element by element
+                let subblk = 256 / $nb;
+                let ns = subblk / 16;
+                for j in 0..16 {
+                    let d1 = t1.d[0][j];
+                    let mut bsums_row = [0i32; NB_MAX];
+                    for (g, b) in bsums_row.iter_mut().enumerate() {
+                        *b = t1.bsums[0][g][j];
+                    }
+                    for i in 0..16 {
+                        let d0 = t0.d[0][i];
+                        let dmin0 = t0.dmin[0][i];
+                        let mut macc = 0.0f32;
+                        for sb in 0..$nb {
+                            let mut corr = 0i32;
+                            for e in 0..subblk {
+                                corr += (t0.q[i][0][sb * subblk + e] as i32 - $bias)
+                                    * t1.q[j][0][sb * subblk + e] as i32;
+                            }
+                            macc += d0 * (t0.scales[i][0][sb] * corr) as f32;
+                            if $has_min {
+                                let mut bsum = 0i32;
+                                for u in 0..ns {
+                                    bsum += bsums_row[sb * ns + u];
+                                }
+                                macc -= dmin0 * (t0.mins[i][0][sb] * bsum) as f32;
+                            }
+                        }
+                        let want = d1 * macc;
+                        assert_eq!(
+                            acc_scalar.v[i][j].to_bits(),
+                            want.to_bits(),
+                            "{} fold mismatch at ({i},{j})",
+                            $name
+                        );
+                    }
+                }
+                assert!(acc_scalar.v[0][0] != 0.0, "{}: vacuous", $name);
+
+                // (b) the avx2 band vs the scalar reference
+                let mut acc_avx2 = TileAcc::<256>::zeroed();
+                // SAFETY: gated on the runtime AVX2 probe above
+                unsafe {
+                    run_microtile_avx2_kq::<$nb, 256, $bias, $has_min>(
+                        &t0, &t1, 0, 0, &mut acc_avx2,
+                    )
+                };
+                let mut worst = 0.0f32;
+                for i in 0..16 {
+                    for j in 0..16 {
+                        let dd = (acc_avx2.v[i][j] - acc_scalar.v[i][j]).abs();
+                        let rel = dd / acc_scalar.v[i][j].abs().max(1e-3);
+                        worst = worst.max(rel);
+                        assert!(
+                            rel <= 1e-3,
+                            "{} band exceeded at ({i},{j}): avx2={} scalar={}",
+                            $name,
+                            acc_avx2.v[i][j],
+                            acc_scalar.v[i][j]
+                        );
+                    }
+                }
+                eprintln!("{}: worst avx2-vs-scalar rel {worst:.3e}", $name);
+            }
+        };
+    }
+
+    kq_admission!(
+        microtile_kq_q4k,
+        "q4_k",
+        BlockQ4K,
+        unpack_q4_k,
+        { crate::ggml::tiled::unpack::NB_Q4_K },
+        0,
+        true,
+        |rng: &mut rand::rngs::StdRng| BlockQ4K {
+            d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
+            dmin: f32_to_f16(0.02 + rng.random::<f32>() * 0.3),
+            scales: std::array::from_fn(|_| rng.random::<u8>()),
+            qs: std::array::from_fn(|_| rng.random::<u8>()),
+        }
+    );
+    kq_admission!(
+        microtile_kq_q5k,
+        "q5_k",
+        BlockQ5K,
+        unpack_q5_k,
+        { crate::ggml::tiled::unpack::NB_Q4_K },
+        0,
+        true,
+        |rng: &mut rand::rngs::StdRng| BlockQ5K {
+            d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
+            dmin: f32_to_f16(0.02 + rng.random::<f32>() * 0.3),
+            scales: std::array::from_fn(|_| rng.random::<u8>()),
+            qh: std::array::from_fn(|_| rng.random::<u8>()),
+            qs: std::array::from_fn(|_| rng.random::<u8>()),
+        }
+    );
+    kq_admission!(
+        microtile_kq_q6k,
+        "q6_k",
+        BlockQ6K,
+        unpack_q6_k,
+        { crate::ggml::tiled::unpack::NB_Q6_K },
+        32,
+        false,
+        |rng: &mut rand::rngs::StdRng| BlockQ6K {
+            d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
+            ql: std::array::from_fn(|_| rng.random::<u8>()),
+            qh: std::array::from_fn(|_| rng.random::<u8>()),
+            scales: std::array::from_fn(|_| rng.random::<u8>() as i8),
+        }
+    );
 
     #[test]
     #[cfg(target_arch = "x86_64")]

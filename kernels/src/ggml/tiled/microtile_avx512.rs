@@ -339,6 +339,150 @@ pub unsafe fn run_microtile_vnni<const NB: usize, const AW: usize>(
     run_microtile_vnni_8x16::<NB, AW>(t0, t1, i0 + 8, j0, acc);
 }
 
+/// The K-QUANT VNNI band pass (IQ-3b): the <BIAS, HAS_MIN>-generic twin
+/// of [`run_microtile_vnni_8x16`] (upstream tiled-kernel.cpp:95-204 -- the
+/// ONE generic kernel serves every format; ours splits only because the
+/// grid arm's pinned signature predates the K-quants). The differences:
+///   - BIAS is a const param (Q4K/Q5K: 0 -> bias32 stays zero; Q6K: 32);
+///   - HAS_MIN carries the `s2_acc += mins[b]*bsums` chain (upstream
+///     :170-183 -- computed AFTER the band pass, no dpbusd dependency,
+///     no register pressure) and the epilogue's
+///     `result = d0*cvt(s1) - dmin0*cvt(s2)` (fnmadd, :191-199).
+/// The src1 interleave repack is UNCHANGED (format-agnostic) -- the KQ
+/// caller repacks at the j0 head exactly like the grid arm.
+///
+/// # Safety
+/// AVX512F+VL+DQ+VNNI (+FMA) must be available at runtime; `t1` must
+/// carry the repacked band at j0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
+pub unsafe fn run_microtile_vnni_8x16_kq<
+    const NB: usize,
+    const AW: usize,
+    const BIAS: i32,
+    const HAS_MIN: bool,
+>(
+    t0: &TileSrc0<256, 1, NB>,
+    t1: &TileSrc1<256, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<AW>,
+) {
+    const { assert!(NB == 8 || NB == 16, "the landed K-quant classes are SUBBLK=32/16") };
+    let subblk = TILE_K / NB;
+    let ns = subblk / MICRO;
+    let ng = subblk / 4;
+    const NUM_ROWS: usize = 8;
+    debug_assert!(i0 + NUM_ROWS <= 256 && j0 + MICRO <= 256);
+    debug_assert!(i0 + NUM_ROWS <= AW && j0 + MICRO <= AW);
+
+    let d1_vec = _mm512_loadu_ps(t1.d[0].as_ptr().add(j0));
+
+    let mut s1_acc = [_mm512_setzero_si512(); NUM_ROWS];
+    let mut s2_acc = [_mm512_setzero_si512(); NUM_ROWS];
+
+    let q_base = t1.q.as_ptr() as *const u8;
+    let band_base = j0 * TILE_K;
+
+    for s in 0..NB {
+        let mut bsums32 = _mm512_loadu_si512(t1.bsums[0][s * ns].as_ptr().add(j0) as *const __m512i);
+        for u in 1..ns {
+            bsums32 = _mm512_add_epi32(
+                bsums32,
+                _mm512_loadu_si512(t1.bsums[0][s * ns + u].as_ptr().add(j0) as *const __m512i),
+            );
+        }
+        let bias32 = if BIAS == 0 {
+            _mm512_setzero_si512()
+        } else {
+            _mm512_mullo_epi32(bsums32, _mm512_set1_epi32(BIAS))
+        };
+
+        let mut acc16 = [_mm512_setzero_si512(); NUM_ROWS];
+        for g in 0..ng {
+            let kg = s * ng + g;
+            let codes = _mm512_loadu_si512(
+                q_base.add(band_base + (kg % MICRO) * TILE_K + (kg / MICRO) * (MICRO * 4))
+                    as *const __m512i,
+            );
+            for t in 0..NUM_ROWS {
+                let ar = i0 + t;
+                // SAFETY: the u32 load is 4-aligned (q rows are
+                // 256-byte multiples off the 64-aligned struct base)
+                let u4 = std::ptr::read(t0.q[ar][0].as_ptr().add(kg * 4) as *const u32);
+                let u4b = _mm512_set1_epi32(u4 as i32);
+                acc16[t] = _mm512_dpbusd_epi32(acc16[t], u4b, codes);
+            }
+        }
+        for t in 0..NUM_ROWS {
+            let ar = i0 + t;
+            let rawi = _mm512_sub_epi32(acc16[t], bias32);
+            s1_acc[t] = _mm512_add_epi32(
+                s1_acc[t],
+                _mm512_mullo_epi32(rawi, _mm512_set1_epi32(t0.scales[ar][0][s])),
+            );
+        }
+    }
+
+    // the min chain (upstream :170-183): independent of the dpbusd
+    // results, computed after the band pass
+    if HAS_MIN {
+        for s in 0..NB {
+            let mut bsums32 = _mm512_loadu_si512(t1.bsums[0][s * ns].as_ptr().add(j0) as *const __m512i);
+            for u in 1..ns {
+                bsums32 = _mm512_add_epi32(
+                    bsums32,
+                    _mm512_loadu_si512(t1.bsums[0][s * ns + u].as_ptr().add(j0) as *const __m512i),
+                );
+            }
+            for t in 0..NUM_ROWS {
+                let ar = i0 + t;
+                s2_acc[t] = _mm512_add_epi32(
+                    s2_acc[t],
+                    _mm512_mullo_epi32(bsums32, _mm512_set1_epi32(t0.mins[ar][0][s])),
+                );
+            }
+        }
+    }
+
+    // epilogue: one cvt per chain, the min fold, the d1 FMA
+    for t in 0..NUM_ROWS {
+        let ar = i0 + t;
+        let f1 = _mm512_cvtepi32_ps(s1_acc[t]);
+        let mut result = _mm512_mul_ps(f1, _mm512_set1_ps(t0.d[0][ar]));
+        if HAS_MIN {
+            let f2 = _mm512_cvtepi32_ps(s2_acc[t]);
+            result = _mm512_fnmadd_ps(_mm512_set1_ps(t0.dmin[0][ar]), f2, result);
+        }
+        let p = acc.v[ar].as_mut_ptr().add(j0);
+        let current = _mm512_loadu_ps(p);
+        let updated = _mm512_fmadd_ps(result, d1_vec, current);
+        _mm512_storeu_ps(p, updated);
+    }
+}
+
+/// The 16x16 KQ VNNI microtile: two band passes (upstream :201-204).
+///
+/// # Safety
+/// See [`run_microtile_vnni_8x16_kq`]; `t1` must be repacked at j0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
+pub unsafe fn run_microtile_vnni_kq<
+    const NB: usize,
+    const AW: usize,
+    const BIAS: i32,
+    const HAS_MIN: bool,
+>(
+    t0: &TileSrc0<256, 1, NB>,
+    t1: &TileSrc1<256, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc<AW>,
+) {
+    run_microtile_vnni_8x16_kq::<NB, AW, BIAS, HAS_MIN>(t0, t1, i0, j0, acc);
+    run_microtile_vnni_8x16_kq::<NB, AW, BIAS, HAS_MIN>(t0, t1, i0 + 8, j0, acc);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tile::{TileAcc, TILE_K};

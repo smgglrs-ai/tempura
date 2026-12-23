@@ -575,8 +575,16 @@ mod tests {
             n,
             k,
         );
-        // The m>1 orchestration must agree exactly with the m==1 path on
-        // the same rows (per-row quantization, no cross-row state).
+        // The m>1 orchestration must agree with the m==1 path on the same
+        // rows (per-row quantization, no cross-row state). IQ-3b: at
+        // m=512/k=1536 the batched arm runs the TILED driver while the
+        // m=1 probe stays on the per-row vec_dot -- a documented
+        // reassociation class (per-256-slab fold vs per-subblock fold,
+        // the driver band table's q6_k rows measure max_rel ~2.7e-5) --
+        // so the pin is the standing band, not bit-equality. A cross-row
+        // or placement bug moves values by orders of magnitude; only the
+        // fold ORDER differs here.
+        let mut worst_rel = 0.0f32;
         for probe in [0usize, 1, 29, m / 2, m - 1] {
             let mut out_row = vec![0.0f32; n];
             crate::ggml::mul_mat::mul_mat_q(
@@ -589,13 +597,18 @@ mod tests {
                 k,
             );
             for c in 0..n {
-                assert_eq!(
+                let d = (out_batch[probe * n + c] - out_row[c]).abs();
+                let rel = d / out_row[c].abs().max(1e-3);
+                worst_rel = worst_rel.max(rel);
+                assert!(
+                    rel <= 1e-4,
+                    "row {probe} col {c}: batched m>1 outside the reassociation band:                      batch={} row={}",
                     out_batch[probe * n + c],
-                    out_row[c],
-                    "row {probe} col {c}: batched m>1 must match the m=1 path"
+                    out_row[c]
                 );
             }
         }
+        eprintln!("q6k batch-vs-m1 worst rel {worst_rel:.3e}");
     }
 
     use super::super::blocks::*;
