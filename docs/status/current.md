@@ -21176,3 +21176,16 @@ e62f3d9 (the qwen4fin merge — both feature sets present).
   both ALL FOUR arms BIT-EXACT, 0 NaN — exactly the anchors. The
   branch-tip Kani/Verus results carry over (no Verus-covered source
   changed in the merge).
+**EOD ADDENDUM (2026-12-23d, the x8 lead sharpened post-entry):** the
+unfound x8 caller is CORNERED -- kernels/src/quantized.rs ~line 5290
+hosts a batched fast path (m%4==0 && n%8==0 on AVX2 hosts) that packs
+activations via quantize_mat_q8k_4x8 and runs ggml_gemm_q4_k_8x8_q8_k
+over the x8-REPACKED weights; the same file holds the q4k_prefill_gemm
+_range / preq family and THREE forward_b_transposed_q4k impls (4093/
+5345/6899). The serving prefill reaches this machinery through a call
+site NEITHER wiring edit covers (both edited sites gate
+forward_b_transposed_q4k to m==1; the x8 kernels still ran at 88%).
+Next session: grep the preq/prefill call chain from the engine's
+serving prefill into quantized.rs, gate the batched-x8 family to lose
+to the tiled arms (or route m>1 through mul_mat_q at THAT site), then
+re-measure on a QUIET box.
