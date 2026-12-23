@@ -1,3 +1,80 @@
+**STATUS 2026-12-23a (branch `scaffold-iq2b-r3` — IQ-3 CLOSED: THE
+GRID-FAMILY MICROTILE ARMS — the tiled path ERASES THE FORMAT COST: all
+five grid formats + IQ4_XS run within ~15% of each other through the
+VNNI band while the stock per-element path makes IQ3_xxs 26x slower
+than IQ4_XS; the slice A/B measures vnni/stock = 32-106x on the grid
+family; a REAL pre-existing registry bug found+fixed on the way (the
+iq2_xxs aux8 misread, silent since the translation) and the oracle gap
+that hid it closed with five new C-vector dot rows, all ulps=0.
+Commits cf0d51f..78c5572 + this entry.)**
+
+- **(1) THE DESIGN GOVERNANCE (upstream at the pin 279ba5e9):** the
+  VNNI path is format-agnostic above the unpack (ACTBIAS dropped,
+  GGML_UNUSED(bias)) — one generic band kernel serves every
+  BIAS=128/HAS_MIN=false format; the grids differ only in the tile
+  unpack, which the IQ-0 layer already provides (proptest-pinned).
+  The sign trick covers the family (grids' Wmax 43/62/15 < 127).
+- **(2) THE IMPLEMENTATION (the NB-generic ladder):** the NB-generic
+  scalar microtile (SUBBLK=256/NB; the verified IQ4_XS body untouched,
+  pinned by delegation), the NB-generic VNNI band + AVX2 arms
+  (SUBBLK=16 packed-scales branch ported from upstream :321-338), the
+  driver's TiledFormat six-format eligibility + per-NB thread_local
+  slots + two concrete forced cores, per-NB unpack fn pointers, the
+  uniform vnni->avx2->scalar chain, the gemm_slice_bench example
+  driving the production seam.
+- **(3) THE REAL BUG (3165702): vec_dot_iq2_xxs_q8_k mis-read aux8[2..4]
+  from aux32_1's low bytes where llama.cpp reads aux32_0's bytes 2-3 —
+  every stock IQ2_XXS dot silently corrupted since the translation.**
+  Never caught because no model carried the format AND no C-vector
+  gated the dot. Found by the round's driver band test on its first
+  run (the tiled arm was the correct side — the IQ-0 tile proptest had
+  pinned the TILE against the _generic).
+- **(4) THE ORACLE GAP CLOSED (3d541ae): five grid-dot C-vector arms in
+  gen_test_vectors.c (iq2_xxs/xs/s, iq3_xxs/s x Q8_K, both ggml dot
+  forms), regenerated against the pin with ZERO drift on tracked
+  vectors; five Rust crossval rows, ALL ulps=0 against the pin's
+  scalar generics (the pre-fix iq2_xxs row would have failed ~686x).
+  Honest note: the pin's quantize_iq2_xxs/xs grid-search ABORTS on
+  generator data (GGML_ABORT ggml-quants.c:3737) — the vectors use the
+  deterministic hand-built payloads (the dot oracle is byte-driven).
+- **(5) THE MEASUREMENT (fishtank, record-ambient, the synthetic slice
+  at the 8B's projection shapes, 3 reps; ambient loadavg ~19.8, the
+  foreign synthos sweep the tenant):** at (512,14336,4096) vnni vs
+  avx2 vs stock (ms): iq4_xs 11.2/29.2/77.2; iq2_xxs 13.3/29.7/534.8;
+  iq2_xs 14.6/28.8/536.7; iq2_s 15.2/29.9/493.0; iq3_xxs
+  13.5/29.5/1435.5; iq3_s 14.3/29.2/1340.2 — **vnni/avx2 = 2.0-2.6x,
+  vnni/stock = 32-106x on the grids, and the FORMAT COST VANISHES
+  through the tiled path** (all six formats within ~15% at both
+  shapes). THE BIT-IDENTITY HELD AT SCALE: every format's dst checksum
+  is IDENTICAL between the vnni and avx2 arms through the production
+  seam (fourth independent confirmation: unit pins, the rel_tol-0.0
+  comparator, the end-to-end pd_eval, the slice checksums).
+- **(6) THE GATES:** LOCAL: kernels --lib 689/0, kernel-verify 56/56,
+  crossval 74/0 (69 + 5 new), workspace --exclude bench-gpu 27 suites,
+  Verus ggml_tiled_unpack 170/0 (the NB16 bias-correction lemma).
+  FISHTANK: crossval 74/74, kernel-verify 56/56, kernels --lib **690/0**
+  after the 78c5572 re-verify (the first run's 2 failures were the
+  bisect children's exact-count vnni counter pins written from the
+  laptop's AVX2-only class -- a 16x16 microtile is TWO 8x16 band calls
+  on vnni hosts; fixed to engaged-vs-not semantics, TEST-ONLY), THE
+  21-HARNESS KANI BILL **21/21 SUCCESS** -- with the honest story: the
+  first pass's 7 failures were ALL a cfg(kani) COMPILE error (kg = s*ng
+  where the harness scope holds NG -- invisible to the regular
+  toolchain, so no laptop battery could see it) plus the r2
+  assume-overflow twins re-carried across the branch fork point; fixed
+  at 57457f2, and the corrected MEMORY-ONLY gate drained the whole
+  bill in 14 MINUTES (the amended protocol as written -- the
+  foreign-CBMC yield was an over-application that starved the bill all
+  night behind a 486-MB tenant; THE PROTOCOL LESSON: solver legs gate
+  on memory alone, one-of-ours at a time, concurrent with any foreign
+  solver -- recorded for all future drivers).
+- **(7) ROUTED:** the grid compare_gemm arms in kernel-verify (the
+  IQ4_XS comparator's builders are format-coupled); a grid-mix model
+  conversion if a real-model A/B is wanted (no model on the box
+  carries grid tensors); the K-quants HAS_MIN arms + IQ1_S/IQ1_M stay
+  out per the design's format-coverage decision; the aarch64
+  tiled-driver latent gap (r2's finding) still open for the IQ-5 owner.
+
 **STATUS 2026-12-22e (branch `scaffold-iq2b` — IQ-2b ROUND 1 CLOSED: THE
 Q5K DISPATCH ARM + THE ALLOC KILL, the scoping audit's two cheap levers =
 1.69x composite at the 8B IQ4_XS pp512, MEASURED 117.4-118.0 vs the
