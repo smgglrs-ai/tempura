@@ -1,3 +1,84 @@
+**STATUS 2026-12-23b (branch `scaffold-iq2b-r3` — IQ-3b CLOSED: THE
+K-QUANT TILED ROWS — Q4_K/Q5_K/Q6_K ride the tiled band, the format
+class of every standard Q4_K_M/Q6_K deployment; the slice A/B measures
+3.8x/4.3x/16.5x over the stock per-row path at the FFN shape; the
+HAS_MIN band class (dmin*mins*bsums) landed across the full
+scalar/avx2/vnni chain with the bit-identity argument extended to the
+mins chain; three real bugs caught by the discipline on the way (one
+mine, one a test contract that the pre-tiled world pinned bit-exact).
+Commits cc48429..bf2eadc + this entry.)**
+
+- **(1) THE ELIGIBILITY VERDICT (the design doc's INCLUDED-gated rule,
+  measured on gemm_slice_bench driving the production seam):** m=512
+  n=14336 k=4096 — q4_k 245 vs 922 ms = **3.8x**, q5_k 225 vs 968 =
+  **4.3x**, q6_k 262 vs 4324 = **16.5x** (the stock Q6_K per-row path is
+  pathologically slow — 4.7x slower than Q4_K per-row on this host); at
+  n=4096 1.8x/3.2x/11x. ALL THREE INCLUDED — `tiled_eligible` engages
+  them (format-agnostic since from_type covers the family).
+- **(2) THE CLASSES (upstream tiled.cpp:1177-1180):** Q4_K/Q5_K =
+  `<32, true, 0, false>` (NB=8, raw nibble/5-bit codes, scales+mins
+  from the 12-byte kmask decode, d+dmin); Q6_K = `<16, false, 32,
+  true>` (NB=16, the 6-bit field IS v+32, sign-extended int8 scales,
+  single d). The landed arms are NEW const-generic fns `<NB, BIAS,
+  HAS_MIN>` (microtile_cell_kq + run_microtile_scalar_kq /
+  run_microtile_avx2_kq / run_microtile_vnni_8x16_kq) — the IQ grid
+  kernels untouched; BIAS==0 is a PLAIN maddubs (PMADDUBSW's u8-x-i8
+  pairing matches dpbusd, no sign trick), BIAS!=0 keeps the IQ4_XS
+  sign-trick body; the s2 mins chain per subblock, the epilogue
+  `d0*cvt(s1) - dmin0*cvt(s2)` (one cvt per chain — the round-2
+  bit-identity argument extends to the mins chain: s1/s2 are exact-i32
+  with identical content on avx2 and vnni).
+- **(3) THE BUGS THE DISCIPLINE CAUGHT:** (a) the avx2 s2 chain loaded
+  bsums at j0 missing the +g column-group offset — row-8 divergence at
+  k=512 ONLY (m=8/k=256 accidentally matched: the corrupt group reused
+  the first group's sums); found by driver_grid_band_table on its first
+  K-quant run, fixed to upstream's `... + j0 + g` verbatim. (b) The
+  Q5_K qh pairing written wrong on first pass (interleaved 2-bit reads
+  — the reference dequant's 64-chunk j reads qh[l] bit 2j/2j+1, byte
+  index always l) — caught by re-reading the reference before the
+  proptest, the IQ-0 lesson live. (c) The proptest identities were
+  VACUOUS on the min chain (the shared q8_block helper zeroes bsums) —
+  the q8_block_bsums twin fixed it. Plus the qs chunk-count OOB (8x4
+  chunks into a 128-byte field) and the raw-sum-vs-quantizer-bsums
+  recon mismatch — five total, all pre-commit.
+- **(4) THE REGRESSION I OWNED:** test_mul_mat_q_q6k_matches_dequant_reference
+  pins batched-m>1 == m==1 BIT-EXACTLY; the tiled arm now runs batched
+  m>=8 while m==1 stays per-row — a documented reassociation class.
+  Graded at the standing band (worst measured rel 1.8e-5 on the test's
+  outlier-heavy data; the band table measures 2.7e-5 across shapes).
+- **(5) THE GATES:** the three proptest identities (attribute pins +
+  tile-vs-registry-vec_dot band reconstruction, mins NON-vacuous);
+  three born-split admission tests (bit-exact scalar-vs-doc-mirror fold
+  pins + avx2-vs-scalar bands 5.2e-5/1.5e-5/6.5e-6 + liveness — the
+  three-case macro monolith OVERFLOWED the 2 MiB debug test stack,
+  born-split fixed it); driver band table +9 rows (all <=2.7e-4);
+  kernel-verify gemm_grid_q{4,5,6}k_comparators (avx2-vs-scalar <=
+  1.9e-7 at the cancellation-aware absum; the mins denominator term
+  joins the absum; the vnni-vs-avx2 bit-identity arms SKIP loudly
+  off-VNNI — fishtank-hosted); 6 born-split Kani shards + manifest
+  rows (verify-delta HEAD~1: 8-harness bill, lint clean, the fishtank
+  probe/solve recipe printed — PARENT LAUNCHES); Verus: the dpbusd
+  correction generalized to ANY bias + the Q6K/Q45K instances + the
+  mins-chain bound — full battery **1641 verified, 0 errors**.
+- **(6) THE VERUS LESSON (this build, in-line in ggml_tiled_unpack.rs):**
+  nonlinear_arith does NOT see the ambient context for product
+  INEQUALITIES — hypotheses must be passed via the tactic's `requires`
+  clause (the activations_moe.rs pattern); ring identities
+  (distributivity) do see context. Bare asserts failed on even
+  `63*bs <= 63*4096`.
+- **(7) Q2_K/Q3_K ASSESSED (DEFERRED):** upstream serves them as
+  `<16, true, 0, false>` (Q2_K: 2-bit codes, nibble-packed 4-bit
+  scales+mins) and `<16, false, 4, true>` (Q3_K: raw 3-bit code with
+  hmask as bit 2, value = code-4, kmask scales, sign-trick class).
+  Both classes are ALREADY covered by the landed `<NB, BIAS, HAS_MIN>`
+  arms — only unpackers + tile specs + proptests needed (~the Q5K
+  shape of work each). Deferred: neither appears in the standard
+  Q4_K_M/Q6_K deployment composites that motivated the round.
+- **(8) LOCAL BATTERY:** kernels lib 695/695, kernel-verify 64/64,
+  tiled:: 53/53, Verus 1641/0. NOT yet run: the fishtank Kani bill
+  (the 8-harness recipe), the VNNI bit-identity arms, real-model
+  anchors — the parent launches fishtank.
+
 **STATUS 2026-12-23a (branch `scaffold-iq2b-r3` — IQ-3 CLOSED: THE
 GRID-FAMILY MICROTILE ARMS — the tiled path ERASES THE FORMAT COST: all
 five grid formats + IQ4_XS run within ~15% of each other through the
