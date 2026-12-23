@@ -10838,6 +10838,12 @@ impl CutileGpuModel {
         // one launch at 16 rows and it rejects m < 2.
         let mut row = 0usize;
         for &rows in &crate::pipeline::capped_batch_chunks(m, 2, 16) {
+            if std::env::var("TEMPURA_Q4_GEMM_TRACE").is_ok() {
+                eprintln!(
+                    "[q4-gemm-trace] q6k sm120_batch chunk row={row} rows={rows} n={n} k_blocks={} {weight_name}",
+                    dw.k_blocks
+                );
+            }
             oxide
                 .forward_sm120_batch_rows(
                     a,
@@ -11621,6 +11627,9 @@ impl CutileGpuModel {
                 return out;
             }
             if let Some(out) = self.gemm_q6k_prefill_batch(a, weight_name, m, slot) {
+                if std::env::var("TEMPURA_Q4_GEMM_TRACE").is_ok() {
+                    eprintln!("[q4-gemm-trace] q6k batch path m={m} {weight_name}");
+                }
                 return out;
             }
             // TEMPURA_PREFILL_PRECISION=exact: Q4K projections keep the
@@ -11923,8 +11932,9 @@ impl CutileGpuModel {
         // before the first Q4K fill with no per-call visibility, and the
         // last printed line names the call that hangs. Heavy; diagnostic
         // only.
-        if std::env::var("TEMPURA_Q4_GEMM_TRACE").is_ok() {
-            eprintln!("[q4-gemm-trace] m={m} n={n} k={k} {weight_name}");
+        let gemm_trace = std::env::var("TEMPURA_Q4_GEMM_TRACE").is_ok();
+        if gemm_trace {
+            eprintln!("[q4-gemm-trace] enter m={m} n={n} k={k} {weight_name}");
         }
         // TEMPURA_Q4_GEMM_STATS=1: dispatch counters (hit by dtype /
         // fallback), printed every 10k calls -- the bridge's CPU-fallback
@@ -11978,11 +11988,17 @@ impl CutileGpuModel {
                 "qwen4_gpu_qmm f32 branch: {weight_name} called with k={k} but stored k_pad={}",
                 dw.k_pad
             );
+            if gemm_trace {
+                eprintln!("[q4-gemm-trace] f32 branch m={m} n={} k_pad={}", dw.n, dw.k_pad);
+            }
             let a = self.to_device_padded(x, m, k, dw.k_pad);
             let out = self
                 .matmul
                 .forward_bt_device_to_device(&a, &dw.tensor, m, dw.n, dw.k_pad)
                 .expect("qwen4_gpu_qmm: f32 GEMM failed");
+            if gemm_trace {
+                eprintln!("[q4-gemm-trace] f32 GEMM done, downloading");
+            }
             return Some(self.download_rows_compact(&out, m, dw.n));
         }
         let k_store = self
@@ -12067,6 +12083,9 @@ impl CutileGpuModel {
             }
         }
         let out = self.gemm_any_d2d_slot(&a, weight_name, m, SLOT_Q4_BRIDGE);
+        if gemm_trace {
+            eprintln!("[q4-gemm-trace] quant dispatch done, downloading");
+        }
         let host = self.download_device_tensor(&out);
         // The pooled prefill outputs can be LARGER than m*n (grown by an
         // earlier bigger call); the GEMM writes the m rows PACKED at the
