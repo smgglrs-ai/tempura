@@ -4220,7 +4220,16 @@ where
             // CPU prefill silently took this known-broken path (found via the
             // llama.cpp logit-probe length bisect: corr vs llama.cpp collapses
             // at every seq_len divisible by 4, the Q8Kx4 tile granularity).
-            let can_use_graph_prefill = std::env::var("TEMPURA_GRAPH_PREFILL").is_ok()
+            // 2026-12-23d: `.is_ok()` treated an EMPTY-but-present var as
+            // set -- the fishtank login env carries TEMPURA_GRAPH_PREFILL=""
+            // and every serve silently ran the graph-prefill x8 path,
+            // shadowing BOTH registry-routing fixes (the flat Q4_K_M A/Bs
+            // were this path's numbers, found via perf: 57% q6_k_8x4 +
+            // 33% q4_k_8x8). Empty = unset now; set to any NON-EMPTY value
+            // to re-enable the graph prefill.
+            let can_use_graph_prefill = std::env::var("TEMPURA_GRAPH_PREFILL")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
                 && seq_len > 1
                 && !cfg.parallel_attn_ffn
                 && !cfg.use_layernorm
