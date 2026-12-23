@@ -1,3 +1,66 @@
+**STATUS 2026-12-23d (branch `scaffold-iq2b-r3` — THE WIRING DAY: THE
+FORMAT-COVERAGE AUDIT + THE K-QUANT PREFILL WIRING + THE ENV LANDMINE +
+the honest OPEN composite. Six commits past the IQ-3b tip; every fix
+individually gated; the Q4_K_M composite retains ONE unexplained shadow
+-- recorded with all evidence, the next session's first item.)**
+
+- **(1) THE FORMAT-COVERAGE AUDIT (9abc12e):** the grid-mix A/B came
+  back FLAT because IQ2XXS/IQ2XS/IQ3XXS were missing from
+  gguf_loader.rs's has_typed_path -- 188 IQ2XS tensors of a real
+  converted model force-dequantized to f32 in RAM while the registry
+  AND the tiled driver covered them. Fixed (3fc05f3) and MEASURED: the
+  grid-mix pp512 composite **11.7x tiled-vs-stock (98.4-99.9 vs
+  8.3-8.5 tok/s)**. The audit then routed THREE more translated-but-
+  unwired AVX2 bodies (Q2K/Q3K/Q5_0 into vec_dot_best, the round-1
+  pattern) and the legacy pair Q4_0/Q5_0 into the typed path; Q4_1/
+  Q5_1/Q1_0 stay dequant with recorded reasoning. THE GEMMA FINDING:
+  gemma-3-1b is 117/262 Q5_0 tensors -- the majority format was
+  dequant-f32 all along; the typed move is a ~9-10% prefill REGRESSION
+  on gemma (the matched x3 re-check: new 98-101 vs old 110-111 tok/s;
+  per-row AVX2 Q5_0 dots lose to the f32-GEMM at prefill shapes) --
+  the Q5_0 tiled arm (32-block geometry, needs its own tile class) is
+  the designed resolution; correctness held (the ppl PASS, all arms
+  bit-exact vs mono).
+- **(2) THE K-QUANT PREFILL WIRING, TWO ROUNDS (1c7b24e + 5478d30):**
+  the dedicated b_transposed kernels served Q4K/Q6K at EVERY m in both
+  the get_typed block AND the PreIndexedWeight::Typed match (the
+  actual pre-indexed prefill site); both now gate to m==1 (decode
+  keeps the dedicated path; m>1 falls to the registry -> the tiled
+  seam). Class change: Q4K/Q6K PREFILL moves to the registry fold on
+  both sites; decode unchanged.
+- **(3) THE ENV LANDMINE (467f9fa):** TEMPURA_GRAPH_PREFILL exists as
+  an EMPTY STRING in the fishtank login environment and the gate's
+  .is_ok() treated empty as SET -- found via perf (56.9% q6_k_8x4 +
+  33.1% q4_k_8x8 symbols); fixed to empty=unset. The env-var SOURCE
+  on fishtank is routed to the owner (not in .bashrc/.profile).
+- **(4) THE HONEST OPEN ITEM -- THE Q4_K_M COMPOSITE'S REMAINING
+  SHADOW:** after ALL the fixes, at 467f9fa with the env explicitly
+  unset, the Q4_K_M pp512 composite still measures ~9-13 tok/s with
+  the arms barely differentiating, and a fresh perf profile STILL
+  shows the x8 repack kernels at 88% -- yet the graph-prefill gate is
+  provably FALSE for this model (it requires ALL layers' projections
+  Q4K; the 8B Q4_K_M mixes Q5_K/Q6_K attention). THERE IS A CALLER OF
+  THE X8 GEMMs OUTSIDE EVERY SITE FIXED TODAY -- unfound. The
+  discriminating probes (TEMPURA_CPU_SIMD=1: 12.4-16.6; TEMPURA_QMM_F32
+  =1: 12.5 -- a per-call-dequant debug path, uninformative) ran under
+  heavy ambient all day (loadavg 5-37). NEXT SESSION'S FIRST ITEM:
+  instrumented dispatch counters (a serve telemetry line per arm) +
+  a quiet-box window; the full evidence is in /data/iqbench/{after4,
+  diag3,diag4,probe-dispatch,chain-final,final2,final3}.log.
+- **(5) THE GATES THAT STAND:** the 33/33 Kani bill (the IQ-3b delta
+  at 9abc12e) + the 2-harness supplementary bill; kernel-verify with
+  the VNNI arms live; crossval 74/74 (the five grid-dot C-vectors,
+  ulps=0); the gemma + grid-mix ppl records (all four arms bit-exact
+  vs mono, 0 NaN -- the class changes are internally coherent);
+  kernels 696/0 + engine 373/0 local. THE SLICE-LEVEL TRUTH: the
+  K-quant tiled arms measurably win per-GEMM (3.8/4.3/16.5x) -- the
+  composite wiring is the open gap, NOT the arms.
+- **(6) ROUTED:** the fishtank TEMPURA_GRAPH_PREFILL="" env source;
+  the gemma Q5_0 tiled-arm round; the grid AVX2 decode dots (the
+  parallel-decode leg); the Q4_K_M composite shadow (the day's open
+  item, with evidence); the anchor re-baselines at the merge (gemma
+  + every Q4K/Q6K/Q5_0-prefill model moves class).
+
 **STATUS 2026-12-23b (branch `scaffold-iq2b-r3` — IQ-3b CLOSED: THE
 K-QUANT TILED ROWS — Q4_K/Q5_K/Q6_K ride the tiled band, the format
 class of every standard Q4_K_M/Q6_K deployment; the slice A/B measures
