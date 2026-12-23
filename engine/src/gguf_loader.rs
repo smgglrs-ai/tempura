@@ -2595,6 +2595,15 @@ impl GgufLoader {
                     | GgmlType::IQ4XS
                     | GgmlType::IQ1S
                     | GgmlType::IQ1M
+                    // the grid-majority formats (the 2026-12-23b grid-mix
+                    // A/B finding: these were LEFT OFF the typed path, so
+                    // a converted iq2_xs model force-dequantized all 188
+                    // IQ2XS tensors to f32 in RAM and BOTH A/B arms ran
+                    // identical f32 GEMMs -- the tiled seam never engaged;
+                    // the registry + the tiled driver cover all five)
+                    | GgmlType::IQ2XXS
+                    | GgmlType::IQ2XS
+                    | GgmlType::IQ3XXS
             );
             // I2S/TL1 keep their special dequant routes below.
             let force_dequant = !has_typed_path
