@@ -137,6 +137,53 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-23b (GPU PHASE ROUND 34 — THE MERGE ENTRY: `0801e88`
+landed on main, --no-ff over the 9-commit `tp-m16` chain + the two
+close-out commits (the gguf_loader.rs kani-manifest first-touch
+seeding b3463d1 + the round-34 docs 5a44b17; worktree
+`network-disagg`, driven as the tp-m16 close-out subagent of the
+GPU-phase parent session). SYNC DELTA: origin/main MOVED during the
+battery run — d9dc45e, a DOCS-ONLY commit (the parallel IQ/scaffold
+line's merge-battery results; its merge `ba1c810` rides
+origin/merge-iq-stack and was NOT on main at this merge — that
+line's own redo cycle), so the sync delta is zero-code and the
+branch-tip battery carries to the merge tree verbatim (the merge
+tree vs the branch tip differs by exactly d9dc45e's 21-line
+docs/status append; no conflicts — my entries insert at the top of
+the file, theirs at the bottom). MERGE-SIDE BATTERY, all green
+(fishtank x86): workspace tests (--exclude tempura-bench-gpu, the
+r33-mergecheck invocation) 1175/0/27 — the r33 per-crate counts
+reproduced exactly (kernels 643, engine 364, server 82,
+kernel-verify 50, tp_ring 8+10, model 3, staticpar 13); engine nixl
+369/0 (7 ignored) — the recorded count; tp-ring nixl,uverbs 10/0 —
+the recorded count; R30-ANCHOR-X86 PASS — gemma nll 14548.260667
+bits 40cc6a215d8c1ec1 AND qwen3 nll 13156.103714 bits
+40c9b20d467fc76c BOTH BIT-EXACT at THIS tree (all four arms, 0 NaN;
+the first run's gemma leg was externally SIGKILLed mid-run under
+the co-resident foreign iqbench load — no kernel OOM record — and
+the clean re-run passes both; NOTE the IQ/scaffold line records
+re-baselined anchors on ITS merged tree — qwen3
+13160.893604/40c9b47261a060f3, gemma 14540.645888/40cc6652ac764aeb
+— so r30-anchor-x86.sh's hardcoded greps will need their
+re-baseline when that merge lands; that line's recorded follow-up).
+Kani diff bill 5/5 VERIFICATION:- SUCCESSFUL under the ulimit -v cap
+(gguf_header_parse_in_bounds, gguf_dequant_q4_0_block_size [0 of 41
+failed], gguf_dequant_q8_0_block_size [0 of 41 failed],
+gguf_dequant_q6k_covers_all_256, gguf_dequant_q6k_value_in_range —
+tempura-ENGINE). MERGE-WORKTREE HYGIENE: the worktree's local main
+held a stray never-pushed duplicate of the branch tip (ecd1183,
+patch-id IDENTICAL to a7d53be) plus a stale cherry-pick residue
+pointing at HEAD itself — both cleared; the sync reset to
+origin/main discarded only the duplicate (its content arrives with
+the merge). OPEN AT MERGE: the GEMM stall at m>=32 (kernel/
+shape-specific, GPU hw exonerated, a772 27-75 s / 9b99+d33b
+indefinite) is ROUTED TO THE KERNELS OWNER with
+TEMPURA_Q4_GEMM_TRACE=1 as the hunt instrument; the oxide
+batch-kernel enablement for the gate build (the Q4K upload-format
+flip) stays the recorded follow-up. All three GB10s verified
+drained clean at close (no compute processes). No DeepSeek
+anywhere; models never touched /tmp.)**
+
 **STATUS 2026-12-23 (GPU PHASE ROUND 34 — branch `tp-m16` off the r33
 merge `a43551a`: THE m>16 BRIDGE PATHOLOGY ROOT-CAUSED AND FIXED —
 the F32 dequant cache, the eviction retire list, and the GB10
