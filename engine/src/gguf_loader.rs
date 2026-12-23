@@ -2604,6 +2604,14 @@ impl GgufLoader {
                     | GgmlType::IQ2XXS
                     | GgmlType::IQ2XS
                     | GgmlType::IQ3XXS
+                    // the format-coverage audit (2026-12-23c): the
+                    // legacy-quant pair with WIRED AVX2 bodies joins the
+                    // typed path (the registry covers both; Q4_1/Q5_1
+                    // stay dequant -- their registry arms are scalar-only
+                    // and the f32-gemm dequant path beats them at prefill;
+                    // Q1_0 stays dequant -- rare, unused by Bonsai 2)
+                    | GgmlType::Q4_0
+                    | GgmlType::Q5_0
             );
             // I2S/TL1 keep their special dequant routes below.
             let force_dequant = !has_typed_path

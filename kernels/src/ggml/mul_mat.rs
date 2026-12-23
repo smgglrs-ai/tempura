@@ -115,6 +115,60 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                         return;
                     }
                 }
+                GgmlType::Q2K => {
+                    // the format-coverage audit fix (2026-12-23c): the
+                    // AVX2 body existed translated but unwired -- same
+                    // class as the Q5K round-1 gap. TEMPURA_NO_AVX2_Q2K
+                    // bisects; OnceLock for the per-row call rate.
+                    static NO_AVX2_Q2K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let no_avx2_q2k = *NO_AVX2_Q2K.get_or_init(|| {
+                        std::env::var("TEMPURA_NO_AVX2_Q2K")
+                            .map(|v| v != "0")
+                            .unwrap_or(false)
+                    });
+                    if !no_avx2_q2k {
+                        let x = cast_blocks::<BlockQ2K>(vx, n / 256);
+                        let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                        *result = unsafe { super::quants_llama::ggml_vec_dot_q2_k_q8_k(n, x, y) };
+                        return;
+                    }
+                }
+                GgmlType::Q3K => {
+                    // the format-coverage audit fix (2026-12-23c):
+                    // translated-but-unwired, the Q5K round-1 class.
+                    // TEMPURA_NO_AVX2_Q3K bisects.
+                    static NO_AVX2_Q3K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let no_avx2_q3k = *NO_AVX2_Q3K.get_or_init(|| {
+                        std::env::var("TEMPURA_NO_AVX2_Q3K")
+                            .map(|v| v != "0")
+                            .unwrap_or(false)
+                    });
+                    if !no_avx2_q3k {
+                        let x = cast_blocks::<BlockQ3K>(vx, n / 256);
+                        let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                        *result = unsafe { super::quants_llama::ggml_vec_dot_q3_k_q8_k(n, x, y) };
+                        return;
+                    }
+                }
+                GgmlType::Q5_0 => {
+                    // the format-coverage audit fix (2026-12-23c): the
+                    // legacy-quant pair's AVX2 body, translated but
+                    // unwired; gemma-3-1b's Q5_0 mix rides this once the
+                    // typed path carries it (same commit family).
+                    // TEMPURA_NO_AVX2_Q5_0 bisects.
+                    static NO_AVX2_Q5_0: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let no_avx2_q5_0 = *NO_AVX2_Q5_0.get_or_init(|| {
+                        std::env::var("TEMPURA_NO_AVX2_Q5_0")
+                            .map(|v| v != "0")
+                            .unwrap_or(false)
+                    });
+                    if !no_avx2_q5_0 {
+                        let x = cast_blocks::<BlockQ5_0>(vx, n / 32);
+                        let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
+                        *result = unsafe { super::quants_llama::ggml_vec_dot_q5_0_q8_0(n, x, y) };
+                        return;
+                    }
+                }
                 _ => {}
             }
         }
@@ -537,6 +591,100 @@ mod tests {
         }
         let d = (r_best - r_ref).abs() / r_ref.abs().max(1.0);
         assert!(d < 0.03, "best {r_best} vs ref {r_ref}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_vec_dot_best_routes_audit_trio_to_avx2() {
+        // the format-coverage audit arms (2026-12-23c): Q2K/Q3K/Q5_0 --
+        // each must return its AVX2 body's EXACT bits through the
+        // production seam (the round-1 q5k wiring-pin pattern, compacted)
+        use rand::{Rng, SeedableRng};
+        use crate::ggml::blocks::*;
+        let f16 = |v: f32| half::f16::from_f32(v).to_bits();
+        let cases: &[(&str, crate::ggml::GgmlType, usize, usize, bool)] = &[
+            ("q2k", crate::ggml::GgmlType::Q2K, 84, 80, true),
+            ("q3k", crate::ggml::GgmlType::Q3K, 110, 108, false),
+            ("q5_0", crate::ggml::GgmlType::Q5_0, 22, 0, false),
+        ];
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        for &(tag, gt, bsize, d_off, has_dmin) in cases {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0xC0FFEE);
+            let n = match gt {
+                crate::ggml::GgmlType::Q5_0 => 1024usize,
+                _ => 1536usize,
+            };
+            let nb = n / match gt {
+                crate::ggml::GgmlType::Q5_0 => 32,
+                _ => 256,
+            };
+            let mut wbytes: Vec<u8> = vec![0u8; nb * bsize];
+            rng.fill(&mut wbytes[..]);
+            for b in 0..nb {
+                let dmin_off = if has_dmin { d_off + 2 } else { d_off };
+                wbytes[b * bsize + d_off] = 0x00;
+                wbytes[b * bsize + d_off + 1] = 0x3c;
+                if has_dmin {
+                    wbytes[b * bsize + dmin_off] = 0x00;
+                    wbytes[b * bsize + dmin_off + 1] = 0x3c;
+                }
+            }
+            let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() - 0.5).collect();
+            // quantize the activation row to the weight format's vec_dot
+            // pairing (Q8_K for the K-quants, Q8_0 for the legacy pair)
+            let mut act_bytes: Vec<u8>;
+            match gt {
+                crate::ggml::GgmlType::Q5_0 => {
+                    let mut act = vec![unsafe { std::mem::zeroed::<BlockQ8_0>() }; nb];
+                    crate::ggml::quantize::quantize_row_q8_0(&src, &mut act);
+                    act_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            act.as_ptr() as *const u8,
+                            nb * std::mem::size_of::<BlockQ8_0>(),
+                        )
+                        .to_vec()
+                    };
+                }
+                _ => {
+                    let mut act = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; nb];
+                    crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
+                    act_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            act.as_ptr() as *const u8,
+                            nb * std::mem::size_of::<BlockQ8K>(),
+                        )
+                        .to_vec()
+                    };
+                }
+            }
+            let mut r_best: f32 = 0.0;
+            super::vec_dot_best(n, &mut r_best, &wbytes, &act_bytes, gt);
+            let r_direct: f32 = match gt {
+                crate::ggml::GgmlType::Q2K => {
+                    let x = crate::ggml::vec_dot::cast_blocks::<BlockQ2K>(&wbytes, nb);
+                    let y = crate::ggml::vec_dot::cast_blocks::<BlockQ8K>(&act_bytes, nb);
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q2_k_q8_k(n, x, y) }
+                }
+                crate::ggml::GgmlType::Q3K => {
+                    let x = crate::ggml::vec_dot::cast_blocks::<BlockQ3K>(&wbytes, nb);
+                    let y = crate::ggml::vec_dot::cast_blocks::<BlockQ8K>(&act_bytes, nb);
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q3_k_q8_k(n, x, y) }
+                }
+                _ => {
+                    let x = crate::ggml::vec_dot::cast_blocks::<BlockQ5_0>(&wbytes, nb);
+                    let y = crate::ggml::vec_dot::cast_blocks::<BlockQ8_0>(&act_bytes, nb);
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q5_0_q8_0(n, x, y) }
+                }
+            };
+            assert_eq!(
+                r_best.to_bits(),
+                r_direct.to_bits(),
+                "{tag}: vec_dot_best must return the AVX2 body's exact bits"
+            );
+        }
     }
 
     #[test]
