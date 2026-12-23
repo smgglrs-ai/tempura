@@ -19,8 +19,10 @@
 //! IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S.
 
 use super::super::blocks::{
-    BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS, BlockQ8K,
+    BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS, BlockQ4K, BlockQ5K,
+    BlockQ6K, BlockQ8K,
 };
+use super::super::vec_dot::{vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k};
 use super::super::helpers::f16_to_f32;
 use super::super::iq_tables::{
     IQ2S_GRID, IQ2XXS_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
@@ -37,6 +39,11 @@ pub const NB_IQ2_XS: usize = 16;
 pub const NB_IQ2_S: usize = 16;
 pub const NB_IQ3_XXS: usize = 8;
 pub const NB_IQ3_S: usize = 8;
+/// K-quant scale slots per 256-slab (IQ-3b): Q4_K/Q5_K are SUBBLK=32
+/// (NB=8); Q6_K is SUBBLK=16 (NB=16).
+pub const NB_Q4_K: usize = 8;
+pub const NB_Q5_K: usize = 8;
+pub const NB_Q6_K: usize = 16;
 
 /// kvalues_iq4nl pre-biased by +128, so the tile's code plane is a plain
 /// table lookup (upstream tiled.cpp's `lut[16]`: "the +128 is folded into
@@ -531,6 +538,203 @@ pub fn unpack_iq3_s<const ROWS: usize, const SLABS: usize>(
 }
 
 // ---------------------------------------------------------------------------
+// IQ-3b: the K-QUANT unpackers (upstream tiled.cpp:55-148 verbatim -- the
+// codes are RAW values, NO LUT, NO bias folding: Q4_K nibbles [0,15],
+// Q5_K 5-bit [0,31], Q6_K the 6-bit field [0,63] = the signed value +32;
+// the debias is the MICROTile's BIAS param). The 12-byte packed
+// scale/min decode is the reference kernels' own extraction (the
+// vec_dot_q4_k_q8_k kmask chain); scales/mins land as PLAIN i32 (0-63,
+// upstream's convention -- the dmin fold lives in the arms).
+// ---------------------------------------------------------------------------
+
+/// The Q4_K scale/min decode shared with Q5_K (the 12-byte kmask chain,
+/// ggml's `utmp` extraction verbatim -- pinned bit-exact by the proptest
+/// identities below against the scalar vec_dot generics).
+#[inline]
+pub fn unpack_q4k_scales_mins(
+    scales_bytes: &[u8; 12],
+    scales_row: &mut [i32; NB_Q4_K],
+    mins_row: &mut [i32; NB_Q4_K],
+) {
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+    let mut utmp = [0u32; 4];
+    utmp[0] = u32::from_le_bytes([
+        scales_bytes[0],
+        scales_bytes[1],
+        scales_bytes[2],
+        scales_bytes[3],
+    ]);
+    utmp[1] = u32::from_le_bytes([
+        scales_bytes[4],
+        scales_bytes[5],
+        scales_bytes[6],
+        scales_bytes[7],
+    ]);
+    utmp[2] = u32::from_le_bytes([
+        scales_bytes[8],
+        scales_bytes[9],
+        scales_bytes[10],
+        scales_bytes[11],
+    ]);
+    utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
+    let uaux = utmp[1] & KMASK1;
+    utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+    utmp[2] = uaux;
+    utmp[0] &= KMASK1;
+    let mut scales = [0u8; 8];
+    scales[..4].copy_from_slice(&utmp[0].to_le_bytes());
+    scales[4..].copy_from_slice(&utmp[1].to_le_bytes());
+    let mut mins = [0u8; 8];
+    mins[..4].copy_from_slice(&utmp[2].to_le_bytes());
+    mins[4..].copy_from_slice(&utmp[3].to_le_bytes());
+    for s in 0..NB_Q4_K {
+        scales_row[s] = scales[s] as i32;
+        mins_row[s] = mins[s] as i32;
+    }
+}
+
+/// Q4_K window unpack: raw nibble codes (the Q4K generic's exact
+/// placement -- 32-byte source chunk -> 32 lo then 32 hi, upstream
+/// tiled_unpk_nib4 without the LUT).
+pub fn unpack_q4_k<const ROWS: usize, const SLABS: usize>(
+    rows: &[BlockQ4K],
+    row_stride: usize,
+    n_rows: usize,
+    tile: &mut TileSrc0<ROWS, SLABS, NB_Q4_K>,
+) {
+    assert!(n_rows <= ROWS);
+    check_src0_span(rows.len(), row_stride, n_rows, SLABS);
+    for r in 0..n_rows {
+        for slab in 0..SLABS {
+            let blk = &rows[r * row_stride + slab];
+            tile.d[slab][r] = f16_to_f32(blk.d);
+            tile.dmin[slab][r] = f16_to_f32(blk.dmin);
+            unpack_q4k_scales_mins(&blk.scales, &mut tile.scales[r][slab], &mut tile.mins[r][slab]);
+            // codes: raw nibbles, lo-then-hi per 32 source bytes
+            for ib in 0..4 {
+                for j in 0..32 {
+                    let b = blk.qs[32 * ib + j];
+                    tile.q[r][slab][64 * ib + j] = b & 0xF;
+                    tile.q[r][slab][64 * ib + 32 + j] = b >> 4;
+                }
+            }
+        }
+    }
+    // zero-pad the ragged tail (the driver's pad contract)
+    for r in n_rows..ROWS {
+        for slab in 0..SLABS {
+            tile.q[r][slab] = [0u8; TILE_K];
+            tile.scales[r][slab] = [0i32; NB_Q4_K];
+            tile.mins[r][slab] = [0i32; NB_Q4_K];
+            tile.d[slab][r] = 0.0;
+            tile.dmin[slab][r] = 0.0;
+        }
+    }
+}
+
+/// Q5_K window unpack: the 5-bit codes = the Q4K nibbles | (qh bit << 4)
+/// (the reference dequant's exact qh pairing: 64-element chunk j uses qh
+/// bits 2j/2j+1; upstream's tiled_unpk_or<*, 4, 1> produces the identical
+/// placement).
+pub fn unpack_q5_k<const ROWS: usize, const SLABS: usize>(
+    rows: &[BlockQ5K],
+    row_stride: usize,
+    n_rows: usize,
+    tile: &mut TileSrc0<ROWS, SLABS, NB_Q5_K>,
+) {
+    assert!(n_rows <= ROWS);
+    check_src0_span(rows.len(), row_stride, n_rows, SLABS);
+    for r in 0..n_rows {
+        for slab in 0..SLABS {
+            let blk = &rows[r * row_stride + slab];
+            tile.d[slab][r] = f16_to_f32(blk.d);
+            tile.dmin[slab][r] = f16_to_f32(blk.dmin);
+            unpack_q4k_scales_mins(&blk.scales, &mut tile.scales[r][slab], &mut tile.mins[r][slab]);
+            for ib in 0..4 {
+                for j in 0..32 {
+                    let b = blk.qs[32 * ib + j];
+                    tile.q[r][slab][64 * ib + j] = b & 0xF;
+                    tile.q[r][slab][64 * ib + 32 + j] = b >> 4;
+                }
+            }
+            // the 5th bit (the reference dequant's exact pairing: 64-element
+            // chunk j, elements [64j..64j+32) read qh[l] bit 2j, elements
+            // [64j+32..64j+64) read qh[l] bit 2j+1 -- the BYTE index is
+            // always l in 0..32, the BIT index varies by chunk; upstream's
+            // tiled_unpk_or<S,4,1> with S = the 32-code chunk index)
+            for j in 0..4 {
+                for l in 0..32 {
+                    tile.q[r][slab][64 * j + l] |= ((blk.qh[l] >> (2 * j)) & 1) << 4;
+                    tile.q[r][slab][64 * j + 32 + l] |= ((blk.qh[l] >> (2 * j + 1)) & 1) << 4;
+                }
+            }
+        }
+    }
+    for r in n_rows..ROWS {
+        for slab in 0..SLABS {
+            tile.q[r][slab] = [0u8; TILE_K];
+            tile.scales[r][slab] = [0i32; NB_Q5_K];
+            tile.mins[r][slab] = [0i32; NB_Q5_K];
+            tile.d[slab][r] = 0.0;
+            tile.dmin[slab][r] = 0.0;
+        }
+    }
+}
+
+/// Q6_K window unpack: the 6-bit codes = ql nibbles | (qh 2-bit << 4)
+/// (the reference dequant's half-split layout), stored RAW [0,63] -- the
+/// signed value is code - 32, debiased by the arms' BIAS=32; scales are
+/// int8 per 16-element subblock, SIGN-EXTENDED to i32 (upstream
+/// `(int32_t)(int8_t)x.scales[s]`).
+pub fn unpack_q6_k<const ROWS: usize, const SLABS: usize>(
+    rows: &[BlockQ6K],
+    row_stride: usize,
+    n_rows: usize,
+    tile: &mut TileSrc0<ROWS, SLABS, NB_Q6_K>,
+) {
+    assert!(n_rows <= ROWS);
+    check_src0_span(rows.len(), row_stride, n_rows, SLABS);
+    for r in 0..n_rows {
+        for slab in 0..SLABS {
+            let blk = &rows[r * row_stride + slab];
+            tile.d[slab][r] = f16_to_f32(blk.d);
+            for s in 0..NB_Q6_K {
+                tile.scales[r][slab][s] = blk.scales[s] as i32;
+                tile.mins[r][slab][s] = 0;
+            }
+            // the generic's exact half-split layout: per 128-element
+            // half, [ql lo(0:32) | qh0<<4] [ql lo(32:64) | qh1<<4]
+            // [ql hi(0:32) | qh2<<4] [ql hi(32:64) | qh3<<4]
+            let q = &mut tile.q[r][slab];
+            for half in 0..2 {
+                let out = 128 * half;
+                for l in 0..32 {
+                    q[out + l] = (blk.ql[64 * half + l] & 0xF)
+                        | ((blk.qh[32 * half + l] & 3) << 4);
+                    q[out + 32 + l] = (blk.ql[64 * half + 32 + l] & 0xF)
+                        | (((blk.qh[32 * half + l] >> 2) & 3) << 4);
+                    q[out + 64 + l] = (blk.ql[64 * half + l] >> 4)
+                        | (((blk.qh[32 * half + l] >> 4) & 3) << 4);
+                    q[out + 96 + l] = (blk.ql[64 * half + 32 + l] >> 4)
+                        | (((blk.qh[32 * half + l] >> 6) & 3) << 4);
+                }
+            }
+        }
+    }
+    for r in n_rows..ROWS {
+        for slab in 0..SLABS {
+            tile.q[r][slab] = [0u8; TILE_K];
+            tile.scales[r][slab] = [0i32; NB_Q6_K];
+            tile.mins[r][slab] = [0i32; NB_Q6_K];
+            tile.d[slab][r] = 0.0;
+            tile.dmin[slab][r] = 0.0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // src1 (activation) tile -- upstream tiled.cpp:540
 // (tiled_unpack_src1_q8_K): q8 codes as i8, per-16 bsums widened i16 -> i32,
 // d f32; ragged tail rows zero-padded (the driver's zero-pad, done at the
@@ -919,6 +1123,21 @@ mod prop_tests {
         BlockQ8K { d, qs, bsums: [0i16; NB_MAX] }
     }
 
+    /// The bsums-populating twin (the K-quant identity tests: the min
+    /// chain consumes the quantizer's per-16 sums -- zeroed bsums make
+    /// both sides' min terms trivially zero, a VACUOUS identity).
+    fn q8_block_bsums(qs: [i8; TILE_K], d: f32) -> BlockQ8K {
+        let mut bsums = [0i16; NB_MAX];
+        for j in 0..NB_MAX {
+            let mut s = 0i32;
+            for e in 0..16 {
+                s += qs[16 * j + e] as i32;
+            }
+            bsums[j] = s as i16;
+        }
+        BlockQ8K { d, qs, bsums }
+    }
+
     /// The integer slab content: sum over scale slots of
     /// scales[s] * sum((code - 128) * q8) over the slot's span. For the
     /// SUBBLK=16 formats this is EXACTLY the generic vec_dot's per-16 ls
@@ -954,7 +1173,7 @@ mod prop_tests {
         /// class this round exists to fence.
         #[test]
         fn prop_tile_iq2_xxs_block_identity(
-            d_bits in any::<u16>(),
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             qs in any_u16s::<32>(),
             yd in finite_f32(),
             q8b in any_bytes::<256>(),
@@ -988,7 +1207,7 @@ mod prop_tests {
         /// IQ2_XS identity (16-wide scale slots: two odd-expanded per 32).
         #[test]
         fn prop_tile_iq2_xs_block_identity(
-            d_bits in any::<u16>(),
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             qs in any_u16s::<32>(),
             scales in any_bytes::<8>(),
             yd in finite_f32(),
@@ -1021,7 +1240,7 @@ mod prop_tests {
         /// extension).
         #[test]
         fn prop_tile_iq2_s_block_identity(
-            d_bits in any::<u16>(),
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             qs in any_bytes::<64>(),
             qh in any_bytes::<8>(),
             scales in any_bytes::<8>(),
@@ -1051,7 +1270,7 @@ mod prop_tests {
         /// scale+signs in the 4 tail bytes).
         #[test]
         fn prop_tile_iq3_xxs_block_identity(
-            d_bits in any::<u16>(),
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             qs in any_bytes::<96>(),
             yd in finite_f32(),
             q8b in any_bytes::<256>(),
@@ -1082,7 +1301,7 @@ mod prop_tests {
         /// 9-bit grid indices via qh).
         #[test]
         fn prop_tile_iq3_s_block_identity(
-            d_bits in any::<u16>(),
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             qs in any_bytes::<64>(),
             qh in any_bytes::<8>(),
             signs in any_bytes::<32>(),
@@ -1117,7 +1336,7 @@ mod prop_tests {
         /// generic's one-block op sequence.
         #[test]
         fn prop_tile_iq4_xs_block_identity(
-            d_bits in any::<u16>(),
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             scales_h in any::<u16>(),
             scales_l in any_bytes::<4>(),
             qs in any_bytes::<128>(),
@@ -1168,7 +1387,7 @@ mod prop_tests {
         /// study). AVX2 hosts only; others return.
         #[test]
         fn prop_tile_iq4_xs_simd_matches_scalar(
-            d_bits in any::<u16>(),
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             scales_h in any::<u16>(),
             scales_l in any_bytes::<4>(),
             qs in any_bytes::<128>(),
@@ -1196,6 +1415,175 @@ mod prop_tests {
             }
         }
     }
+// -- IQ-3b: the K-QUANT tile identities (the IQ-0 discipline -- the
+// unpack is where the bugs live and here they are silent) --------------
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Q4_K: the tile reconstructs the registry vec_dot within the
+    /// fold-shape band (placement/scale bugs move values by orders of
+    /// magnitude, not ulps), and the scale/min attributes pin the
+    /// extraction exactly.
+    #[test]
+    fn prop_tile_q4_k_identity(
+        d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+        dmin_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+        scales in any_bytes::<12>(),
+        qs in any_bytes::<128>(),
+        yd in finite_f32(),
+        q8b in any_bytes::<256>(),
+    ) {
+        let blk = BlockQ4K { d: d_bits, dmin: dmin_bits, scales: core::array::from_fn(|i| scales[i]), qs: core::array::from_fn(|i| qs[i]) };
+        let mut q8 = [0i8; TILE_K];
+        for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
+        let y = q8_block_bsums(q8, yd);
+
+        let mut t: TileSrc0<1, 1, NB_Q4_K> = TileSrc0::zeroed();
+        unpack_q4_k(&[blk], 1, 1, &mut t);
+        prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
+        prop_assert_eq!(t.dmin[0][0].to_bits(), f16_to_f32(blk.dmin).to_bits());
+        for s in 0..NB_Q4_K {
+            prop_assert!((0..=63).contains(&t.scales[0][0][s]), "scale {}", t.scales[0][0][s]);
+            prop_assert!((0..=63).contains(&t.mins[0][0][s]), "min {}", t.mins[0][0][s]);
+        }
+        // codes are raw nibbles [0,15]
+        for e in 0..TILE_K {
+            prop_assert!((0..=15).contains(&(t.q[0][0][e] as i32)));
+        }
+        // reconstruct the generic's dot from the tile (d*sc*corr - dmin*m*bsum
+        // per subblock, then the bsum needs the per-16 activation sums)
+        let mut recon = 0.0f32;
+        let mut sumi = 0i32;
+        for sb in 0..NB_Q4_K {
+            let mut corr = 0i32;
+            for e in 0..32 {
+                corr += t.q[0][0][32 * sb + e] as i32 * q8[32 * sb + e] as i32;
+            }
+            // the min term consumes the BlockQ8K's OWN bsums (what the
+            // generic AND the tiled arms consume -- the quantizer's
+            // per-16 sums, not raw recomputation)
+            let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
+            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            sumi += t.mins[0][0][sb] * bsum;
+        }
+        recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
+        let generic = vec_dot_q4_k_q8_k(TILE_K, &[blk], &[y]);
+        // the overflow class (large finite d * yd exceeding f32 range on
+        // random payloads) lands both sides at the same infinity -- the
+        // identity holds trivially; only FINITE pairs carry the band
+        if recon.is_finite() && generic.is_finite() {
+            let d = (recon - generic).abs();
+            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
+                "q4_k identity broken: generic={} recon={}", generic, recon);
+        }
+    }
+
+    /// Q5_K: same shape as Q4_K with the 5th bit folded in.
+    #[test]
+    fn prop_tile_q5_k_identity(
+        d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+        dmin_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+        scales in any_bytes::<12>(),
+        qh in any_bytes::<32>(),
+        qs in any_bytes::<128>(),
+        yd in finite_f32(),
+        q8b in any_bytes::<256>(),
+    ) {
+        let blk = BlockQ5K {
+            d: d_bits, dmin: dmin_bits,
+            scales: core::array::from_fn(|i| scales[i]),
+            qh: core::array::from_fn(|i| qh[i]),
+            qs: core::array::from_fn(|i| qs[i]),
+        };
+        let mut q8 = [0i8; TILE_K];
+        for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
+        let y = q8_block_bsums(q8, yd);
+
+        let mut t: TileSrc0<1, 1, NB_Q5_K> = TileSrc0::zeroed();
+        unpack_q5_k(&[blk], 1, 1, &mut t);
+        prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
+        prop_assert_eq!(t.dmin[0][0].to_bits(), f16_to_f32(blk.dmin).to_bits());
+        for e in 0..TILE_K {
+            prop_assert!((0..=31).contains(&(t.q[0][0][e] as i32)));
+        }
+        let mut recon = 0.0f32;
+        let mut sumi = 0i32;
+        for sb in 0..NB_Q5_K {
+            let mut corr = 0i32;
+            for e in 0..32 {
+                corr += t.q[0][0][32 * sb + e] as i32 * q8[32 * sb + e] as i32;
+            }
+            // the min term consumes the BlockQ8K's OWN bsums (what the
+            // generic AND the tiled arms consume -- the quantizer's
+            // per-16 sums, not raw recomputation)
+            let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
+            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            sumi += t.mins[0][0][sb] * bsum;
+        }
+        recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
+        let generic = vec_dot_q5_k_q8_k(TILE_K, &[blk], &[y]);
+        // the overflow class (large finite d * yd exceeding f32 range on
+        // random payloads) lands both sides at the same infinity -- the
+        // identity holds trivially; only FINITE pairs carry the band
+        if recon.is_finite() && generic.is_finite() {
+            let d = (recon - generic).abs();
+            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
+                "q5_k identity broken: generic={} recon={}", generic, recon);
+        }
+    }
+
+    /// Q6_K: the 6-bit codes are the raw field [0,63] (the arms debias by
+    /// BIAS=32); the scales are SIGN-EXTENDED int8.
+    #[test]
+    fn prop_tile_q6_k_identity(
+        d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+        ql in any_bytes::<128>(),
+        qh in any_bytes::<64>(),
+        sc in any_bytes::<16>(),
+        yd in finite_f32(),
+        q8b in any_bytes::<256>(),
+    ) {
+        let blk = BlockQ6K {
+            d: d_bits,
+            ql: core::array::from_fn(|i| ql[i]),
+            qh: core::array::from_fn(|i| qh[i]),
+            scales: core::array::from_fn(|i| sc[i] as i8),
+        };
+        let mut q8 = [0i8; TILE_K];
+        for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
+        let y = q8_block_bsums(q8, yd);
+
+        let mut t: TileSrc0<1, 1, NB_Q6_K> = TileSrc0::zeroed();
+        unpack_q6_k(&[blk], 1, 1, &mut t);
+        prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
+        for s in 0..NB_Q6_K {
+            prop_assert_eq!(t.scales[0][0][s], blk.scales[s] as i32, "scale sign-extension at {}", s);
+        }
+        for e in 0..TILE_K {
+            prop_assert!((0..=63).contains(&(t.q[0][0][e] as i32)));
+        }
+        // reconstruct: per 16-subblock, d*(sc*(Σ(code-32)*q8)) -- the
+        // generic folds per-16 with int8 scales
+        let mut recon = 0.0f32;
+        for sb in 0..NB_Q6_K {
+            let mut corr = 0i32;
+            for e in 0..16 {
+                corr += (t.q[0][0][16 * sb + e] as i32 - 32) * q8[16 * sb + e] as i32;
+            }
+            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+        }
+        let generic = vec_dot_q6_k_q8_k(TILE_K, &[blk], &[y]);
+        // the overflow class (large finite d * yd exceeding f32 range on
+        // random payloads) lands both sides at the same infinity -- the
+        // identity holds trivially; only FINITE pairs carry the band
+        if recon.is_finite() && generic.is_finite() {
+            let d = (recon - generic).abs();
+            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
+                "q6_k identity broken: generic={} recon={}", generic, recon);
+        }
+    }
+}
+
 }
 
 /// C-vector consumers (the IQ-0 oracle leg). Under

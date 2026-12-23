@@ -169,10 +169,41 @@ impl<const ROWS: usize, const SLABS: usize, const NB: usize>
         assert!(TILE_K % spec.subblk == 0);
         assert!(NB == TILE_K / spec.subblk);
         assert!(spec.bias + spec.wmax <= 255);
-        assert!(spec.bias - spec.wmax >= 0);
-        assert!(!spec.has_min, "no landed IQ format uses mins (IQ-0)");
+        // the no-wrap pin applies to the DEBIAS formats (codes stored as
+        // value+BIAS with |value| <= wmax); BIAS=0 formats store the raw
+        // code in [0, wmax] with no negative offset
+        if spec.bias != 0 {
+            assert!(spec.bias - spec.wmax >= 0);
+        }
     }
 }
+
+/// The K-quant specs (IQ-3b): HAS_MIN lands with the BIAS=0 class
+/// (Q4_K/Q5_K -- raw nibble/5-bit codes, scales+mins from the 12-byte
+/// packed decode, d+dmin both live) and the BIAS=32 act-bias class
+/// (Q6_K -- the 6-bit field IS v+32, int8 scales per 16, single d).
+/// Upstream's dispatch table (tiled.cpp:1170-1180).
+pub const Q4_K_SPEC: TiledFormatSpec = TiledFormatSpec {
+    subblk: 32,
+    bias: 0,
+    has_min: true,
+    actbias: false,
+    wmax: 15,
+};
+pub const Q5_K_SPEC: TiledFormatSpec = TiledFormatSpec {
+    subblk: 32,
+    bias: 0,
+    has_min: true,
+    actbias: false,
+    wmax: 31,
+};
+pub const Q6_K_SPEC: TiledFormatSpec = TiledFormatSpec {
+    subblk: 16,
+    bias: 32,
+    has_min: false,
+    actbias: true,
+    wmax: 31,
+};
 
 /// The activation-side tile, built from pre-quantized q8_K rows
 /// (`PreQuantizedQ8` bytes -- the `quantize_activations` output that every
@@ -227,6 +258,10 @@ const _: () = {
     // IQ-2a storeback-shard windows (32-wide anchors for symbolic
     // (i0, j0) microtile placement)
     TileSrc0::<32, 1, 8>::spec_asserts(IQ4_XS_SPEC);
+    // IQ-3b: the K-quants (Q4_K/Q5_K at NB=8 with mins; Q6_K at NB=16)
+    TileSrc0::<256, 1, 8>::spec_asserts(Q4_K_SPEC);
+    TileSrc0::<256, 1, 8>::spec_asserts(Q5_K_SPEC);
+    TileSrc0::<256, 1, 16>::spec_asserts(Q6_K_SPEC);
 };
 
 /// The driver's macrotile accumulator: src0 (weight) row i, src1
@@ -296,5 +331,13 @@ mod tests {
         }
         assert!(!IQ4_XS_SPEC.actbias);
         assert!(IQ4_XS_SPEC.wmax > 64);
+        // IQ-3b: the K-quant classes (Q4K/Q5K BIAS=0 with mins; Q6K
+        // BIAS=32 act-bias at SUBBLK=16)
+        assert!(Q4_K_SPEC.has_min && Q5_K_SPEC.has_min);
+        assert_eq!(Q4_K_SPEC.bias, 0);
+        assert_eq!(Q5_K_SPEC.bias, 0);
+        assert!(!Q6_K_SPEC.has_min);
+        assert_eq!(Q6_K_SPEC.bias, 32);
+        assert_eq!(Q6_K_SPEC.subblk, 16);
     }
 }
