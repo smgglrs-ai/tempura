@@ -958,7 +958,27 @@ struct F32DequantCache {
     bytes: u64,
     tick: u64,
     budget: u64,
+    /// ROUND 34a (the TOK=64 eviction race): evicted-but-not-yet-dropped
+    /// weights. An evicted weight's device memory may still be read by
+    /// IN-FLIGHT async GEMMs enqueued before the eviction; cuda-core
+    /// frees run on its retirement thread (NOT ordered against our
+    /// stream), so dropping the last Arc at eviction time is a
+    /// use-after-free that poisons the context and spins the next stream
+    /// sync forever (the clean-run TOK>=32 wedge class: single-core
+    /// cuStreamQuery spin, GPU 0% util). HOLDING the Arc keeps the
+    /// allocation alive; the list drains after a full stream sync, which
+    /// orders the free after every in-flight reader. Bounded: drain when
+    /// the list holds >= RETIRE_CAP entries or RETIRE_BYTES, so the
+    /// worst-case transient over-retention is small and there is ONE
+    /// sync per ~cap evictions, not one per eviction.
+    retire: Vec<Arc<Tensor<f32>>>,
+    retire_bytes: u64,
 }
+
+/// Drain thresholds: 16 entries or 2 GiB held -- generous enough that a
+/// steady-state fill phase pays a sync once per 16 evictions.
+const F32_DEQUANT_RETIRE_CAP: usize = 16;
+const F32_DEQUANT_RETIRE_BYTES: u64 = 2 << 30;
 
 struct F32DequantEntry {
     w: Arc<Tensor<f32>>,
@@ -11418,15 +11438,28 @@ impl CutileGpuModel {
     /// Insert a freshly uploaded f32 weight into the dequant cache, evicting
     /// LRU entries to fit the budget. Weights larger than the budget are
     /// never cached (the per-call path serves them).
+    ///
+    /// ROUND 34a: evicted weights go to the RETIRE LIST, not the void -- the
+    /// stream-ordered-free contract (see F32DequantCache::retire). Draining
+    /// syncs the stream once per RETIRE_CAP evictions. TEMPURA_NO_DEQUANT_
+    /// RETIRE=1 bisects to the old immediate-drop behavior (the racy class,
+    /// for A/B reproduction).
     fn f32_dequant_put(&self, weight_name: &str, w: Arc<Tensor<f32>>, n: usize, k_pad: usize) {
         let bytes = (w.size() * 4) as u64;
         let mut cache = self.f32_dequant_cache.borrow_mut();
         if cache.budget == 0 || bytes > cache.budget {
             return;
         }
+        let no_retire = std::env::var("TEMPURA_NO_DEQUANT_RETIRE").as_deref() == Ok("1");
         // Re-insert of the same name: account for the old entry's bytes.
         if let Some(old) = cache.map.remove(weight_name) {
             cache.bytes = cache.bytes.saturating_sub(old.bytes);
+            if no_retire {
+                drop(old);
+            } else {
+                cache.retire_bytes += old.bytes;
+                cache.retire.push(old.w);
+            }
         }
         while cache.bytes + bytes > cache.budget {
             let victim = cache
@@ -11438,6 +11471,12 @@ impl CutileGpuModel {
                 Some(k) => {
                     if let Some(e) = cache.map.remove(&k) {
                         cache.bytes = cache.bytes.saturating_sub(e.bytes);
+                        if no_retire {
+                            drop(e);
+                        } else {
+                            cache.retire_bytes += e.bytes;
+                            cache.retire.push(e.w);
+                        }
                     }
                 }
                 None => break,
@@ -11450,6 +11489,17 @@ impl CutileGpuModel {
             weight_name.to_string(),
             F32DequantEntry { w, n, k_pad, bytes, last: tick },
         );
+        if !no_retire
+            && (cache.retire.len() >= F32_DEQUANT_RETIRE_CAP
+                || cache.retire_bytes >= F32_DEQUANT_RETIRE_BYTES)
+        {
+            // Sync BEFORE releasing the Arcs: every GEMM reading these
+            // tensors was enqueued on this stream before now, so the sync
+            // orders the frees after all in-flight readers.
+            let _ = unsafe { self.matmul.stream().synchronize() };
+            cache.retire.clear();
+            cache.retire_bytes = 0;
+        }
     }
 
     fn gemm_any_d2d_slot(
@@ -11868,6 +11918,14 @@ impl CutileGpuModel {
         n: usize,
         k: usize,
     ) -> Option<Vec<f32>> {
+        // ROUND 34a diagnostic (TEMPURA_Q4_GEMM_TRACE=1): one line per
+        // bridge call BEFORE dispatch -- the TOK>=32 clean-run wedge froze
+        // before the first Q4K fill with no per-call visibility, and the
+        // last printed line names the call that hangs. Heavy; diagnostic
+        // only.
+        if std::env::var("TEMPURA_Q4_GEMM_TRACE").is_ok() {
+            eprintln!("[q4-gemm-trace] m={m} n={n} k={k} {weight_name}");
+        }
         // TEMPURA_Q4_GEMM_STATS=1: dispatch counters (hit by dtype /
         // fallback), printed every 10k calls -- the bridge's CPU-fallback
         // share is the real wall signal (GPU ~1% busy, host-dominated
