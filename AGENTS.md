@@ -103,6 +103,31 @@ default-affinity — re-measure pinned before comparing.
   marker string in the binary). The composed m=1 res-stack decode,
   the zero-copy a2a send, and the per-rank grouped MoE blobs are the
   recorded follow-ups.
+  **m>16 BRIDGE FIX (round 34, 2026-12-23, branch tp-m16):** round
+  33's "TOK=64 blocked by the m>16 bridge pathology (kernels-side)"
+  was a MISATTRIBUTION, closed by three fixes: (1) the gate build
+  (`ep_gate --features uverbs,cutile`) carries NO oxide-gemv, so Q4K
+  m>1 GEMMs silently fell to the per-call host-dequant tail (~40
+  ms/call; 18k+ calls at m=64 = the wedge; Q6K unaffected — its
+  batch kernels are cutile PTX); fixed by the per-weight F32 DEQUANT
+  CACHE (engine cutile_gpu_forward.rs; LRU, TEMPURA_F32_DEQUANT_
+  CACHE_MAX_MB default 12288, TEMPURA_NO_F32_DEQUANT_CACHE bisects;
+  bit-identical to the per-call class — enabling the oxide batch
+  kernels would flip the Q4K upload format and stays the recorded
+  kernels-side follow-up), (2) the eviction RETIRE LIST (16 entries/
+  2 GiB, stream-sync drain before Arc release — the immediate drop
+  was a UAF: cuda-core frees are not stream-ordered vs in-flight
+  GEMMs, the clean-run TOK>=32 context-poison/spin class;
+  TEMPURA_NO_DEQUANT_RETIRE bisects), and (3) MADV_POPULATE_READ on
+  the model mmap (engine gguf_loader.rs): GB10 file-backed minor
+  faults cost ~458 us each under heavy CUDA engagement (8.5M pages
+  = ~65 min; the bulk prefault maps all PTEs in ~0.07 s; no-op on
+  ordinary hosts). TOK=32 (fp d3fa6faaa390abfb) and TOK=64 (fp
+  bb50f90d0aa46cdf) now complete on a772; TOK=4/16 held on all
+  three nodes. THE REMAINING OPEN ITEM: a kernel/shape-specific GEMM
+  STALL at m>=32 (GPU hw verified healthy on the wedging node;
+  a772 27-75 s, 9b99/d33b indefinite) — routed to the kernels owner
+  (TEMPURA_Q4_GEMM_TRACE=1 is the per-call trace for the hunt).
   d33b WAS off-limits through rounds 21-26
 (a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
