@@ -2785,11 +2785,20 @@ where
                 }
                 // Optimized legacy path for formats with dedicated kernels
                 match dtype {
-                    GgmlType::Q4K if !use_simd => {
+                    // the m>1 gate (2026-12-23c, the K-quant round's
+                    // engine wiring): the dedicated repack path is
+                    // DECODE-shaped (bitnet-class persistent threads) --
+                    // at prefill m it measured 7.5 tok/s on the 8B
+                    // Q4_K_M while the tiled K-quant arms run the same
+                    // tensors 3.8-16.5x faster than even the per-row
+                    // registry. m>1 falls through to the registry arm
+                    // below (mul_mat_q -> the tiled seam); m==1 decode
+                    // keeps the dedicated path.
+                    GgmlType::Q4K if !use_simd && m == 1 => {
                         q4k.forward_b_transposed_q4k(a_f32, w, out, m, n, k)
                             .unwrap();
                     }
-                    GgmlType::Q6K if !use_simd => {
+                    GgmlType::Q6K if !use_simd && m == 1 => {
                         q4k.forward_b_transposed_q6k(a_f32, w, out, m, n, k)
                             .unwrap();
                     }
