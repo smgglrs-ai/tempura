@@ -1,3 +1,31 @@
+**STATUS 2026-12-23c (branch reland-policy, off 3be61cd): THE RISK-TIER
+VERIFICATION POLICY RE-LANDS ON MAIN + the stranded audit-round commits.
+Written 2026-12-23 against the Dec-09-era AGENTS.md, the policy (the flat
+"strongest proof available" mandate replaced by Tier 0/1/2 + the tracked
+verification-debt backlog) sat stranded on the stale mainfix checkout
+through the whole r27-r34 arc; this re-landing hand-merges it onto the
+r34 tip PRESERVING the harness-shard contract (the kani_manifest.tsv +
+verify-delta machinery, standing from 2026-12-10l, embeds inside Tier-0
+item 1) — the stranded copy predating it would have deleted it. Also
+re-landed from the stranded set: the ABSOLUTE laptop Kani/cbmc ban
+(2026-12-09 user directive, twice-OOM'd) and the hybrid-line correction
+(0.8B 1.0001x / 4B 0.9996x — the recorded final gates). Count surfaces
+refreshed from direct grep at the tip (2,627 commits; 1,282 tests/15
+ignored; 326 Kani harnesses across kernels+engine+tp-ring+server). The
+DeepSeek-ban scope clarification (compilation + EP gates only; MLA
+inference validation exempt — owner decision, issue #17) lands in the
+standing-constraint block. THE SAME-DAY CONTEXT: r34 landed at 0801e88
+(tp-m16; the TOK=64 blocker closed as a three-effect misattribution —
+the F32 dequant cache, bit-identical, TOK=32/64 complete on a772 + the
+eviction retire-list + the MADV_POPULATE_READ GB10 platform finding) —
+see the 2026-12-23b entry; the GB10 TP/EP line PAUSES after r34 per the
+owner-endorsed red-team verdict (memory nobody needs on hardware that
+already has it), with the ZCPOFF A/B measure filed as backlog (#28) and
+tp-zcp merged for wire coherence. GATES: none due — docs/policy only,
+tree-diff-disjoint from code.**
+
+---
+
 **STATUS 2026-12-21 (ROUND 30 CLOSE-OUT, branch `r30close` off
 e80cbdb — THE TWO RECORDED FOLLOW-UPS CLOSED, PLUS TWO REAL
 FINDINGS AT THE MERGED TIP, both root-caused and fixed: the merged

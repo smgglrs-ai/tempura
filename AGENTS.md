@@ -12,7 +12,10 @@ BANNED — no DeepSeek models (V2-Lite or otherwise) in any gate, test,
 bench, or example of the expert-parallelism phase. Qwen4-35B-A3B is the EP
 flagship; the qwen4 MoE config class (softmax-topk, sigmoid-gated shared
 expert) is the target semantics. The MLA/DeepSeek code paths stand but are
-out of EP scope.**
+out of EP scope. SCOPE CLARIFICATION (owner, 2026-12-23): the regulatory
+ban covers COMPILATION and EP-GATE work; DeepSeek-MLA INFERENCE validation
+(the mla-gpu rounds onward) is exempt and its ppl gates keep running —
+recorded on issue #17.**
 
 
 **STATUS lives in `docs/status/current.md` (the `status` reference) — read it
@@ -941,7 +944,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
 Scale: 174 first-party Rust files, ~142k lines (workspace crates + tools;
 excludes all `target/` dirs with their generated cuda-bindings, and
 `.claude/worktrees/` copies), plus 80 Verus proof modules (~13.6k lines).
-853 commits on main. CI: `kani.yml` (Kani 0.67.0 on
+2,627 commits on main. CI: `kani.yml` (Kani 0.67.0 on
 every PR/push), `pages.yml`. HISTORY (2026-11-10/11): kani.yml had
 NEVER passed before -- 0/210 green. Two root causes, both fixed:
 (1) absolute /home/... path deps on cuda-oxide made every CI cargo
@@ -997,8 +1000,12 @@ locally.
    fallback. A third path: hand-written **sm_120a PTX** modules for Blackwell
    (dp4a/mma.sync/cp.async mbar kernels, stream-K batch GEMM).
 
-3. **Verification-first architecture — every property gets the strongest proof
-   available.** New code without verification is incomplete code.
+3. **Verification-first architecture — proof load is risk-tiered (2026-12-23):
+   the full battery only where proofs pay.** New code ships with the
+   verification its risk class requires (tiers defined in "Formal
+   Verification"); deferred proofs go to the tracked debt backlog
+   (docs/status/verification-debt.md) — tracked deliverables, never silent
+   skips.
    - **Kani** proves safety (no panics, no OOB) on Rust code — bounded instances
    - **Verus** proves properties for ALL inputs (deductive, unbounded) via SMT
    - **TLA+** model-checks state machines (scheduler, speculative decoding)
@@ -1107,9 +1114,13 @@ Ternary-Bonsai-2-4B/27B, ppl-gated vs llama.cpp, see docs/status):
 
 The hybrid attention+DeltaNet pipeline (Qwen3.6-style: in_proj → conv1d →
 SiLU → L2-norm → beta/alpha → recurrence → ssm_norm → z-gating → out_proj)
-**is validated against real Qwen3.5-0.8B (ppl 1.0017x llama.cpp) and
-Bonsai 2 4B (0.925x) weights** — 2026-11-28, after fixing four bugs incl.
-the GDN GQA ROUND-ROBIN head mapping (ggml `iq1 = iv1 % neq1`, NOT block).
+**is validated against real Qwen3.5-0.8B (ppl 1.0001x llama.cpp) and
+Bonsai 2 4B (0.9996x) weights** — 2026-11-28, after fixing five bugs incl.
+the GDN GQA ROUND-ROBIN head mapping (ggml `iq1 = iv1 % neq1`, NOT block)
+and a bench-perplexity BOS-substitution eval bug (the first 4B reading of
+0.925x was that eval bug, not model error — see docs/status 2026-11-28).
+Final gates: 0.8B 1.0001x, 4B 0.9996x, Bonsai 2 27B 1.0005x, Qwen3.8-27B
+1.0030x.
 Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
 IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
 fused Q+sigmoid-gate projection).
@@ -2309,13 +2320,13 @@ cargo build              # build all workspace crates
                          # never force +avx512* features: hosts without
                          # AVX-512 SIGILL, hosts with it get the full set
                          # from native anyway)
-cargo test               # 907 test functions (26 ignored)
+cargo test               # 1,282 test functions (15 ignored)
                          # NOTE: `cargo test --workspace` needs the CUDA
                          # toolkit on this host (bench-gpu, a workspace
                          # member, defaults to the cutile feature); on
                          # CPU-only hosts use --exclude tempura-bench-gpu
 cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
-                         # 254 Kani harnesses (kernels+engine). The flag is
+                         # 326 Kani harnesses (kernels+engine+tp-ring+server). The flag is
                          # REQUIRED: the gemm->pulp dep contains global ASM
                          # that Kani 0.67 cannot compile (without it the
                          # job fails -- CI was silently red on this from
@@ -2325,8 +2336,14 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # setup needs one (rustup default = 1.99.1 to match
                          # the system toolchain; the repo's
                          # rust-toolchain.toml nightly-2026-04-03 is for
-                         # cargo oxide only). Run Kani on FISHTANK only,
-                         # ALWAYS under a memory cap + timeout:
+                         # cargo oxide only). **ABSOLUTE BAN (USER DIRECTIVE,
+                         # 2026-12-09): cargo kani / cbmc NEVER runs on the
+                         # LAPTOP — not under a cap, not "just one harness",
+                         # not ever. A local cargo kani OOM-killed the user's
+                         # terminals twice on 2026-12-09; the user's words:
+                         # "NO FUCKING CBMC LOCALLY". Local verification =
+                         # cargo test + proptest ONLY. Kani/cbmc runs on
+                         # FISHTANK only, ALWAYS under a memory cap + timeout:
                          #   systemd-run --user -p MemoryMax=32G \
                          #     -p MemorySwapMax=0 cargo kani ...
                          # (ulimit -v fallback if systemd-run is unavailable).
@@ -2490,49 +2507,74 @@ usage: run the script with no arguments.
 
 ## Formal Verification
 
-**Every new feature, struct, or algorithm MUST be verified to the maximum
-extent each tool supports.** This is not optional — formal proof coverage is
-a first-class deliverable, not a follow-up task. When adding or modifying
-code:
+**Proof load is RISK-TIERED (policy 2026-12-23 — replaces the flat
+"every property gets the strongest proof available" mandate, which put the
+full battery on every item regardless of risk and starved feature
+velocity).** The change's risk tier decides the verification that ships
+WITH it; anything deferred goes to the VERIFICATION-DEBT BACKLOG
+(docs/status/verification-debt.md) — a tracked first-class deliverable
+that dedicated batch rounds burn down, never a silent skip.
 
-1. **Add Kani harnesses** for bounded safety (no panics, no OOB) — any function
-   with indexing arithmetic, buffer slicing, or integer overflow risk.
-   **THE HARNESS-SHARD CONTRACT (owner directive, standing from 2026-12-10l):
-   the unit of Kani verification is the SHARD — one component per harness
-   (e.g. unpack/iq4xs, window, src1, driver-macrotile, microtile-MAC,
-   microtile-epilogue, storeback). New harnesses are BORN split, and any
-   monolith harness gets retro-split at the first touch of its file, so
-   quick verifications run only on modified code. Every harness carries a
-   row in `scripts/kani_manifest.tsv` (harness -> the source fns/regions
-   it covers); `scripts/verify-delta.sh` derives a round's verification
-   bill from CHANGED SOURCE REGIONS through the manifest (a changed fn
-   pulls every harness whose row names it; a changed harness body pulls
-   itself; uncovered changed fns fall back to the conservative same-file
-   pull), and REFUSES fail-closed when a changed kani-bearing file holds
-   a harness without a manifest row. Harnesses predating the contract are
-   seeded row-by-row at first touch of their file.**
-2. **Add Verus proofs** for unbounded deductive properties — struct invariants,
-   loop termination, state machine transitions, resource conservation, and all
-   Kani harnesses that can be generalized (pure integer/bit, no f32/f64).
-3. **Add property tests** (proptest) for floating-point properties Kani/Verus
-   can't handle — round-trip error bounds, monotonicity, NaN/Inf avoidance.
-4. **Implement `Verified*` traits** for any new struct with a well-formedness
-   invariant — add `debug_assert!(well_formed())` in mutating methods.
-5. **Add inline `verus!{}` blocks** next to the real code when the proof mirrors
-   the implementation closely — serves as documentation + compile-time syntax check.
-6. **Add a `VerifiedEquivalent` impl** for any new optimized kernel and a row
-   in the `verified_equivalent_registry` test (kernel-verify).
-7. **Update `run-verus.sh`** with any new Verus module.
+- **TIER 0 — full battery.** Protocol state machines and wire formats,
+  allocators/schedulers, packing roundtrips, anything with a
+  well-formedness invariant that outlives one call, and new integer/bit
+  machinery that later proofs build on — the classes where proofs caught
+  the catastrophic bugs (SeqTracker epoch monotonicity, PageAssembler
+  conservation, TQ2/I2S packing). The full set:
+  1. **Add Kani harnesses** for bounded safety (no panics, no OOB) — any function
+     with indexing arithmetic, buffer slicing, or integer overflow risk.
+     **THE HARNESS-SHARD CONTRACT (owner directive, standing from 2026-12-10l):
+     the unit of Kani verification is the SHARD — one component per harness
+     (e.g. unpack/iq4xs, window, src1, driver-macrotile, microtile-MAC,
+     microtile-epilogue, storeback). New harnesses are BORN split, and any
+     monolith harness gets retro-split at the first touch of its file, so
+     quick verifications run only on modified code. Every harness carries a
+     row in `scripts/kani_manifest.tsv` (harness -> the source fns/regions
+     it covers); `scripts/verify-delta.sh` derives a round's verification
+     bill from CHANGED SOURCE REGIONS through the manifest (a changed fn
+     pulls every harness whose row names it; a changed harness body pulls
+     itself; uncovered changed fns fall back to the conservative same-file
+     pull), and REFUSES fail-closed when a changed kani-bearing file holds
+     a harness without a manifest row. Harnesses predating the contract are
+     seeded row-by-row at first touch of its file.**
+  2. **Add Verus proofs** for unbounded deductive properties — struct invariants,
+     loop termination, state machine transitions, resource conservation, and all
+     Kani harnesses that can be generalized (pure integer/bit, no f32/f64).
+  3. **Add property tests** (proptest) for floating-point properties Kani/Verus
+     can't handle — round-trip error bounds, monotonicity, NaN/Inf avoidance.
+  4. **Implement `Verified*` traits** for any new struct with a well-formedness
+     invariant — add `debug_assert!(well_formed())` in mutating methods.
+  5. **Add inline `verus!{}` blocks** next to the real code when the proof mirrors
+     the implementation closely — serves as documentation + compile-time syntax check.
+  6. **Add a `VerifiedEquivalent` impl** for any new optimized kernel and a row
+     in the `verified_equivalent_registry` test (kernel-verify).
+  7. **Update `run-verus.sh`** with any new Verus module.
+- **TIER 1 — reference-gated.** Model forwards, kernel numerics, loaders:
+  bit-exactness/tolerance vs the standing reference (llama.cpp, the mono
+  path, the CPU arm) + unit tests on the critical path; formal proofs
+  only for genuinely novel index arithmetic, otherwise a debt entry.
+  The empirical gates stay mandatory here — they, not the proofs, caught
+  the internally-consistent-garbage kernels and the vacuous-PASS ppl gate.
+- **TIER 2 — bisect + probe.** Perf work, wiring, plumbing, refactors
+  that preserve an existing gate: unit tests plus a TEMPURA_NO_* bisect
+  (or probe arm) so regressions localize; formal proofs to the backlog.
+
+**Cross-tier rule:** a Tier-1/2 change that touches a Tier-0 structure
+inherits Tier 0 for that structure. **Coverage rule:** `kani.yml` harness
+counts are recorded per landing; a drop goes to the debt file in the same
+commit so CI coverage never silently regresses. **Debt entry format:**
+WHAT / WHY deferred / HOLDING GATE (cheapest check keeping it safe) /
+TRIGGER (what upgrades it) / ADDED.
 
 ### Running Verification
 
 ```sh
-cargo test                            # unit + property tests (907 tests)
+cargo test                            # unit + property tests (1,282 tests)
 ./scripts/verify-delta.sh HEAD~1     # the round's Kani bill: changed regions
                                       # -> harnesses via scripts/kani_manifest.tsv
                                       # (prints the fishtank probe/solve recipe;
                                       # NEVER runs CBMC/Kani locally)
-cargo kani --package tempura-kernels  # Kani: bounded model checking (254 harnesses)
+cargo kani --package tempura-kernels  # Kani: bounded model checking (326 harnesses)
                                       # -- full suite at the MERGE boundary only
 ./scripts/run-verus.sh               # Verus: deductive unbounded proofs (640 proof fns, 84 modules)
 ```
@@ -2613,6 +2655,22 @@ add it to the main workspace.
 - `docs/status/current.md` — open work, verified gaps, latest session status
   (also advertised as the `status` reference). This is where session status
   updates go.
+- `docs/status/verification-debt.md` — the tracked backlog of deferred
+  proofs (risk-tiered policy, 2026-12-23). Batch proof rounds burn it down.
+- **GitHub tracking (2026-12-23):** discrete work items are GitHub issues
+  with initiative labels (tp-fabric, aarch64-port, qwen4-gpu, pd-disagg,
+  mla-gpu, bonsai, model-support, serving, verification-debt, infra) on the
+  org project **smgglrs-ai/projects/2 "Smgglrs AI Engineering"** (Initiative
+  single-select field; Roadmap / Verification debt / Cross-project views;
+  linked: tempura, dashi, zeolite, navra). STRICT DIVISION OF TRUTH to keep
+  one source per concern: AGENTS.md = policy/architecture (what tempura IS),
+  docs/status = session narrative with measurements (what happened),
+  issues = the queryable index of discrete work items (what's next / open /
+  deferred). Every issue cites its AGENTS.md/docs-status anchor; every
+  landed round closes/updates its issues from the status entry. Never
+  duplicate architecture or narrative content into issue bodies.
+  dashi-attention/-batch/-blocks/-corpus are plain directories, NOT git
+  repos (dashi + dashi-arms10 are worktrees of smgglrs-ai/dashi).
 - `docs/history/` — archived status entries for completed work.
 - `../zeolite` (SEPARATE repo, not a workspace crate; nothing in tempura
   depends on it) — Rust-native Intel NPU stack: 1:1 translation of the Intel
