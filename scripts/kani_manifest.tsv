@@ -91,3 +91,12 @@ kani_arrival_classify	crates/tp-ring/src/alltoall.rs	classify_arrival
 # harnesses, rows owed by the growth rule) ----
 ple_row_indices_in_bounds	engine/src/qwen4.rs	ple_row_indices
 ple_ctx_cut_propagates	engine/src/qwen4.rs	ple_ctx
+
+# ---- engine/src/gguf_loader.rs (round 34 first-touch seeding; pre-contract
+# harnesses, self-contained pure-integer restatements of the regions below;
+# rows owed by the growth rule) ----
+gguf_header_parse_in_bounds	engine/src/gguf_loader.rs	from_bytes
+gguf_dequant_q4_0_block_size	engine/src/gguf_loader.rs	dequant_q4_0
+gguf_dequant_q8_0_block_size	engine/src/gguf_loader.rs	dequant_q8_0
+gguf_dequant_q6k_covers_all_256	engine/src/gguf_loader.rs	dequant_q6k,dequant_q6k_row
+gguf_dequant_q6k_value_in_range	engine/src/gguf_loader.rs	dequant_q6k,dequant_q6k_row
