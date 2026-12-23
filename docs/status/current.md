@@ -137,6 +137,131 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-23 (GPU PHASE ROUND 34 — branch `tp-m16` off the r33
+merge `a43551a`: THE m>16 BRIDGE PATHOLOGY ROOT-CAUSED AND FIXED —
+the F32 dequant cache, the eviction retire list, and the GB10
+prefault. Round 33's "TOK=64 blocked by the m>16 bridge pathology,
+kernels-side follow-up" is CLOSED AS A MISATTRIBUTION: the wedge was
+never a kernels-class GEMM wall. It was three engine/platform
+effects stacked — a MISSING FEATURE in the gate build, an eviction
+use-after-free, and GB10's per-page fault cost — and after the
+fixes TOK=32 and TOK=64 COMPLETE on a772 with the fingerprints held.
+ONE genuine kernel/shape stall remains open at m>=32 and is routed
+to the kernels owner with the hardware EXONERATED.)**
+
+- **(0) THE ROOT CAUSE — the oxide-gemv hole (a6e0aa3's diagnosis).**
+  The fabric3-gpu gate builds `ep_gate` with `--features uverbs,cutile`
+  ONLY: no oxide-gemv, so `OxideQ4kGemv::try_load` silently returns
+  None and every m>1 GEMM against a Q4K device weight falls to
+  `gemm_any_d2d_slot`'s per-call HOST-DEQUANT tail (download + scalar
+  dequant + upload + cuTile f32 GEMM — ~40 ms/call at expert shapes,
+  seconds at lm_head shapes). TOK=4/16 dodge the class by call count;
+  an m=64 prefill needs 18k+ bridge calls in it and wedges (the
+  round-33 forensics: <10k calls in 7 min). Q6K is UNAFFECTED — its
+  m>1 batch kernels are hand-written PTX under cutile, no feature
+  hole. The obvious "fix the gate build" was REJECTED DELIBERATELY:
+  enabling the oxide batch kernels flips the Q4K upload format (raw
+  vs packed-42) and breaks the m=1 decode + m<=16 prefill numerics
+  classes the standing fingerprints pin — the oxide batch-kernel
+  enablement stays the recorded kernels-side follow-up. The engine
+  fix instead keeps the per-call class and makes it cheap.
+- **(1) THE F32 DEQUANT CACHE (a6e0aa3).** The m>1 Q4K host-dequant
+  tail now RETAINS the uploaded f32 weight per weight name (LRU byte
+  budget, `TEMPURA_F32_DEQUANT_CACHE_MAX_MB` default 12288;
+  `TEMPURA_NO_F32_DEQUANT_CACHE=1` restores the per-call class for
+  A/B): every call after the first is a pure device GEMM over
+  byte-identical operands — BIT-IDENTICAL to the per-call class by
+  construction (cached-vs-uncached fingerprints identical at TOK=32,
+  fp `d3fa6faaa390abfb`; the TOK=4/16 standing fingerprints
+  9171b1bad59a462c / 7ef1ba9b71305857 preserved). The one-time
+  dequant fill is ROW-PARALLEL (element-independent arithmetic,
+  bit-identical to the serial loop; ~40 ms serial -> ~1.1 ms parallel
+  over the pinned cores); unit tests pin serial==parallel
+  bit-exactness, the row-window contract, and the packed-42 layout
+  hand-vector. `TEMPURA_Q4_GEMM_STATS` counts host-dequant fills
+  (total/m>16/ms).
+- **(2) THE EVICTION RACE — the retire list (8f0e315).** First
+  clean-run of the cache at TOK>=32 wedged: evicted weights' device
+  memory was still being read by IN-FLIGHT async GEMMs enqueued
+  before the eviction, and cuda-core frees run on its retirement
+  thread — NOT ordered against our stream — so dropping the last Arc
+  at eviction time is a USE-AFTER-FREE that poisons the context and
+  spins the next stream sync forever (single-core cuStreamQuery spin,
+  GPU 0% util — the clean-run TOK>=32 wedge class). FIX: evicted
+  weights go to a bounded RETIRE LIST (16 entries / 2 GiB) drained
+  with a full stream sync BEFORE the Arcs release — stream-ordered
+  frees, one sync per ~cap evictions, not one per eviction.
+  `TEMPURA_NO_DEQUANT_RETIRE=1` bisects to the old immediate-drop
+  behavior for A/B reproduction.
+- **(3) THE GB10 PREFAULT (a7d53be).** The wedged-process forensics
+  found a PLATFORM effect on top: GB10's coherent-fault path makes
+  every file-backed minor fault cost ~458 µs in a process with heavy
+  CUDA engagement — measured 21,852 faults in 10 s
+  (ftrace: an xfs_filemap_fault storm; smaps: the 17.4 GB model VMA
+  cycling; fault-probe ladder: 44 GB/s faulting WITHOUT the engine's
+  full CUDA engagement vs ~458 µs/fault WITH it), so a cold 8.5M-page
+  model scan alone would take ~65 min. FIX: `MADV_POPULATE_READ` on
+  the model mmap in `from_file_quantized` — the bulk prefault maps
+  all PTEs in ~0.07 s (kernel probe validated at 480 GB/s with CUDA
+  active, on 9b99); a NO-OP on ordinary hosts (engine gains a `libc`
+  dep). This is a load-bearing GB10 platform finding for EVERY
+  large-model load on these nodes, independent of the bridge.
+- **(4) THE FORENSICS LEDGER (what remains open).** After the cache
+  + retire + prefault fixes, a GEMM STALL AT m>=32 PERSISTS — and it
+  is KERNEL/SHAPE-SPECIFIC, not memory/fault/driver: the GPU
+  hardware is healthy on the wedging node (memset 2 GB in 11 ms, d2d
+  in 18 ms, devmap touch at 145 GB/s — all verified while the engine
+  wedged), and all three GB10s exhibit it at different severity:
+  a772 COMPLETES TOK=64 in 27-75 s (still 4-10x slower than the
+  shape should be), 9b99/d33b stall indefinitely. Fingerprints where
+  runs complete: TOK=4 `9171b1bad59a462c` and TOK=16
+  `7ef1ba9b71305857` held EXACTLY on ALL THREE nodes (the standing
+  r33 values); TOK=32 completes on a772 (fp `d3fa6faaa390abfb`,
+  cached==uncached); TOK=64 completes on a772 (fp `bb50f90d0aa46cdf`).
+  The stall is ROUTED TO THE KERNELS OWNER (the GEMM kernel execution
+  path at m>=32 shapes); `TEMPURA_Q4_GEMM_TRACE=1` (70200bf) is the
+  fine-grained per-call trace built for the hunt (dtype branch,
+  dispatch path, q6k chunk rows — the last printed line names the
+  call that hangs).
+- **(5) GATE PLUMBING.** `run-fabric3-gpu.sh`'s `W` is now overridable
+  (6d7085b, 56adbc5) so the tp-m16 worktrees can drive the three-node
+  gate without disturbing the round-33 tp-gpu checkout (the default
+  stays the recorded round-33 tree).
+- **(6) THE BATTERY AT THE TIP (fishtank x86, code-identical to the
+  merge tree — origin/main unmoved at a43551a, the branch base, so
+  the merge-base IS main's tip).** Workspace build + tests
+  (`cargo test --workspace --exclude tempura-bench-gpu`, the
+  r33-mergecheck invocation): 1175 passed / 0 failed / 27 ignored,
+  rc=0 — per-crate kernels 643, engine 364, server 82, kernel-verify
+  50, tp_ring 8+10, model 3, staticpar 13 (the r33 per-crate counts
+  reproduced exactly; the 1175-vs-1298 headline delta is the
+  counting basis, not a test delta). Engine nixl: **369/0** (7
+  ignored) — the recorded count. tp-ring nixl,uverbs: **10/0** — the
+  recorded count. **R30-ANCHOR-X86 PASS** — gemma nll 14548.260667
+  bits 40cc6a215d8c1ec1 AND qwen3 nll 13156.103714 bits
+  40c9b20d467fc76c BOTH BIT-EXACT (CHUNKS=16, all four arms, 0 NaN).
+  INCIDENT NOTE: the first anchor run's gemma leg was Killed
+  (SIGKILL, no kernel OOM record) at chunk 4/16 under the co-resident
+  foreign iqbench load — the qwen3 leg on the SAME tree ran all arms
+  bit-exact immediately after, and the clean re-run on the quiet box
+  PASSES both anchors (the recorded verdict). Kani diff bill
+  (verify-delta a43551a..tip): **5/5 SUCCESSFUL** under the
+  ulimit -v cap — the gguf_loader.rs first-touch seeding (b3463d1;
+  the prefault touches the file, the growth rule pulls its 5
+  pre-contract harnesses via the same-file fallback):
+  gguf_header_parse_in_bounds, gguf_dequant_q4_0_block_size (0 of
+  41 failed), gguf_dequant_q8_0_block_size (0 of 41 failed),
+  gguf_dequant_q6k_covers_all_256, gguf_dequant_q6k_value_in_range —
+  each `VERIFICATION:- SUCCESSFUL` in tempura-ENGINE (NOTE as in
+  r33: verify-delta's emitted recipe still names the stale
+  kani-displace-w1 worktree + tempura-kernels; run `cargo kani -p
+  tempura-engine -Z unstable-options --ignore-global-asm --harness
+  <name>` on the tp-m16 checkout instead). No DeepSeek anywhere;
+  models never touched /tmp; the co-resident iqbench load on
+  fishtank is recorded (the shared-box standing condition); all
+  three GB10s verified drained clean at close (no compute
+  processes).
+
 **STATUS 2026-12-22e (GPU PHASE ROUND 2 — THE MERGE ENTRY: `3d5e372`
 landed on main, --no-ff over the 31-commit `tp-gpu2`+`tp-gpu3` chain
 (branch `tp-gpu-merge2`, worktree `tempura-tp-gpu-merge2`; the prior

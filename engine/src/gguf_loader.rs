@@ -2415,6 +2415,19 @@ impl GgufLoader {
     pub fn from_file_quantized(path: &Path) -> Result<Self, LoadError> {
         let file = std::fs::File::open(path)?;
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        // GB10 (Grace-Blackwell unified memory): every file-backed minor fault
+        // in a process with heavy CUDA engagement costs ~458us via the
+        // GPU-coherent PTE path — an 8.5M-page model scan becomes ~65 minutes.
+        // MADV_POPULATE_READ bulk-prefaults all PTEs in ~0.07s (measured,
+        // 2026-12-23); a no-op on ordinary hosts.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(
+                mmap.as_ptr() as *mut libc::c_void,
+                mmap.len(),
+                libc::MADV_POPULATE_READ,
+            );
+        }
         let mut loader = Self::from_bytes_quantized(&mmap, true, true)?;
         loader.mmap = Some(mmap);
         Ok(loader)

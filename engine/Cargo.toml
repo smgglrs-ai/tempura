@@ -35,6 +35,7 @@ cuda-core = { path = "../../../NVLabs/cuda-oxide/cuda-core", optional = true }
 minijinja = { version = "2", features = ["json"] }
 vstd = { workspace = true }
 hf-chat-template = "0.2.1"
+libc = "0.2"
 nixl-sys = { path = "../vendor/nixl-sys", optional = true }
 tp-ring = { path = "../crates/tp-ring" }
 
