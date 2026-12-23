@@ -794,4 +794,67 @@ mod kani_proofs {
     // Consolidation trigger: a Kani/CBMC soft-float constant-folding
     // change; the entry point would be a `#[kani::proof]` run at ONE
     // concrete anchor with a pruned fold — never a bigger cap.
+
+    // -- IQ-3b: the K-QUANT cell shards (born-split by geometry class;
+    // the soft-float discipline of the standing cell harnesses: d0/
+    // dmin0/d1 pinned to finite constants, the integer planes symbolic
+    // with range assumes matching the unpacker shards' pinned ranges) --
+
+    /// The SUBBLK=32 min-bearing class (<NB=8, BIAS=0, HAS_MIN=true> --
+    /// Q4_K/Q5_K): no overflow for ANY code payload. The composed
+    /// bounds: |corr| <= 32*255*128 = 1,044,480 (any-byte raw codes x
+    /// i8), scales/mins in the unpacker's pinned [0,63], bsums in the
+    /// quantizer's per-16 range [-2048,2032] -> |scale*corr| <=
+    /// 65,801,760 and |min*bsum| <= 129,024, both far under i32::MAX
+    /// with 8-subblock accumulation headroom.
+    #[kani::proof]
+    #[kani::unwind(280)]
+    fn microtile_kq_cell_subblk32_no_overflow() {
+        let mut q0 = [0u8; TILE_K];
+        let mut q1 = [0i8; TILE_K];
+        for e in 0..TILE_K {
+            q0[e] = kani::any();
+            q1[e] = kani::any();
+        }
+        let mut scales = [0i32; 8];
+        let mut mins = [0i32; 8];
+        for s in 0..8 {
+            scales[s] = kani::any();
+            kani::assume(scales[s] >= 0 && scales[s] <= 63);
+            mins[s] = kani::any();
+            kani::assume(mins[s] >= 0 && mins[s] <= 63);
+        }
+        let mut bsums = [0i32; NB_MAX];
+        for g in 0..NB_MAX {
+            bsums[g] = kani::any();
+            kani::assume(bsums[g] >= -2048 && bsums[g] <= 2032);
+        }
+        let d = crate::ggml::helpers::f16_to_f32(0x3C00);
+        let _r = microtile_cell_kq::<8, 0, true>(&q0, &scales, &mins, d, d, &q1, d, &bsums);
+    }
+
+    /// The SUBBLK=16 debiased class (<NB=16, BIAS=32, HAS_MIN=false> --
+    /// Q6_K): no overflow for ANY code payload. |w| = |code-32| <= 223
+    /// (any-byte) -> |corr| <= 16*223*128 = 456,704; scales in the
+    /// sign-extended [-128,127] -> |scale*corr| <= 58,003,712, and the
+    /// 16-subblock accumulation stays under i32::MAX.
+    #[kani::proof]
+    #[kani::unwind(280)]
+    fn microtile_kq_cell_subblk16_no_overflow() {
+        let mut q0 = [0u8; TILE_K];
+        let mut q1 = [0i8; TILE_K];
+        for e in 0..TILE_K {
+            q0[e] = kani::any();
+            q1[e] = kani::any();
+        }
+        let mut scales = [0i32; 16];
+        let mut mins = [0i32; 16];
+        for s in 0..16 {
+            scales[s] = kani::any();
+            kani::assume(scales[s] >= -128 && scales[s] <= 127);
+        }
+        let bsums = [0i32; NB_MAX];
+        let d = crate::ggml::helpers::f16_to_f32(0x3C00);
+        let _r = microtile_cell_kq::<16, 32, false>(&q0, &scales, &mins, d, d, &q1, d, &bsums);
+    }
 }

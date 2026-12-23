@@ -2116,4 +2116,111 @@ mod kani_proofs {
         kani::assume(rows_len <= 1 << 22);
         check_src0_span(rows_len, row_stride, n_rows, slabs);
     }
+    // -- IQ-3b: the K-QUANT shards (born-split, one property each;
+    // subtraction-form assumes only where INDEX bounds appear -- the
+    // element-index forms are the standing pattern) ---------------------
+
+    /// The 12-byte kmask scales/mins decode: ANY byte payload decodes
+    /// without panic, and both extracted planes land in [0, 63] (6-bit
+    /// fields; the mins chain's input range -- the HAS_MIN fold's
+    /// overflow story composes with the cell shard's assumed range).
+    #[kani::proof]
+    #[kani::unwind(30)]
+    fn q4k_scales_mins_decode_no_panic() {
+        let mut scales = [0u8; 12];
+        for i in 0..12 {
+            scales[i] = kani::any();
+        }
+        let mut sc = [0i32; NB_Q4_K];
+        let mut mn = [0i32; NB_Q4_K];
+        unpack_q4k_scales_mins(&scales, &mut sc, &mut mn);
+        for s in 0..NB_Q4_K {
+            assert!((0..=63).contains(&sc[s]), "scale range");
+            assert!((0..=63).contains(&mn[s]), "min range");
+        }
+    }
+
+    /// Q4_K block unpack: ANY payload bytes, no panic; codes are RAW
+    /// nibbles [0,15] (no LUT, no bias -- the arms' BIAS=0 class), and
+    /// the tile's d/dmin carry the block's exact f16 bits (finite here:
+    /// d/dmin pinned to 1.0 -- NaN payload weights are out of contract,
+    /// the iq4xs precedent).
+    #[kani::proof]
+    #[kani::unwind(160)]
+    fn q4k_unpack_block_no_panic() {
+        let mut blk = BlockQ4K { d: 0x3C00, dmin: 0x3C00, scales: [0; 12], qs: [0; 128] };
+        for i in 0..12 {
+            blk.scales[i] = kani::any();
+        }
+        for i in 0..128 {
+            blk.qs[i] = kani::any();
+        }
+        let mut t: TileSrc0<1, 1, NB_Q4_K> = TileSrc0::zeroed();
+        unpack_q4_k(&[blk], 1, 1, &mut t);
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((0..=15).contains(&(t.q[0][0][e] as i32)), "raw nibble range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_Q4_K);
+        assert!((0..=63).contains(&t.scales[0][0][g]), "tile scale range");
+        assert!((0..=63).contains(&t.mins[0][0][g]), "tile min range");
+    }
+
+    /// Q5_K block unpack: codes [0,31] (the 5th bit folded at unpack),
+    /// scales/mins [0,63], no panic for ANY payload.
+    #[kani::proof]
+    #[kani::unwind(160)]
+    fn q5k_unpack_block_no_panic() {
+        let mut blk = BlockQ5K {
+            d: 0x3C00,
+            dmin: 0x3C00,
+            scales: [0; 12],
+            qh: [0; 32],
+            qs: [0; 128],
+        };
+        for i in 0..12 {
+            blk.scales[i] = kani::any();
+        }
+        for i in 0..32 {
+            blk.qh[i] = kani::any();
+        }
+        for i in 0..128 {
+            blk.qs[i] = kani::any();
+        }
+        let mut t: TileSrc0<1, 1, NB_Q4_K> = TileSrc0::zeroed();
+        unpack_q5_k(&[blk], 1, 1, &mut t);
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((0..=31).contains(&(t.q[0][0][e] as i32)), "5-bit code range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_Q4_K);
+        assert!((0..=63).contains(&t.scales[0][0][g]), "tile scale range");
+        assert!((0..=63).contains(&t.mins[0][0][g]), "tile min range");
+    }
+
+    /// Q6_K block unpack: the 6-bit field is the RAW code [0,63] (the
+    /// arms debias by BIAS=32), scales are SIGN-EXTENDED int8
+    /// [-128,127], single d. No panic for ANY payload.
+    #[kani::proof]
+    #[kani::unwind(160)]
+    fn q6k_unpack_block_no_panic() {
+        let mut blk = BlockQ6K { d: 0x3C00, ql: [0; 128], qh: [0; 64], scales: [0; 16] };
+        for i in 0..128 {
+            blk.ql[i] = kani::any();
+        }
+        for i in 0..64 {
+            blk.qh[i] = kani::any();
+        }
+        for i in 0..16 {
+            blk.scales[i] = kani::any();
+        }
+        let mut t: TileSrc0<1, 1, NB_Q6_K> = TileSrc0::zeroed();
+        unpack_q6_k(&[blk], 1, 1, &mut t);
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((0..=63).contains(&(t.q[0][0][e] as i32)), "raw 6-bit range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_Q6_K);
+        assert!((-128..=127).contains(&t.scales[0][0][g]), "sign-extended scale range");
+    }
 }

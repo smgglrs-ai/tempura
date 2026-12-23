@@ -26,6 +26,10 @@ src1_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_src1_q8_k
 iq4xs_window_stride_index_safety	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs,cast_blocks
 src0_span_check_accepts_valid_windows	kernels/src/ggml/tiled/unpack.rs	check_src0_span
 unpack_iq4xs_simd_store_bounds	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_block_simd,unpack_iq4_xs_simd
+q4k_scales_mins_decode_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q4k_scales_mins
+q4k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q4_k
+q5k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q5_k
+q6k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q6_k
 # ---- kernels/src/ggml/tiled/microtile_avx512.rs (IQ-2b round 2, born-split:
 # pure-integer models of the new index math; the SIMD bodies are probe-gated
 # machine code -- the vec_llama.rs manifest precedent -- and the
@@ -47,6 +51,8 @@ microtile_corr_subblock_no_overflow	kernels/src/ggml/tiled/microtile.rs	corr_iq4
 microtile_epilogue_term_compose_no_overflow	kernels/src/ggml/tiled/microtile.rs	epilogue_term_iq4xs
 microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_iq4xs,corr_iq4xs_subblock,epilogue_term_iq4xs
 microtile_cell_generic_nb16_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_generic,run_microtile_scalar,subblk_of_nb
+microtile_kq_cell_subblk32_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_kq
+microtile_kq_cell_subblk16_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_kq
 # run_microtile_scalar_iq4xs (the storeback component) has NO kani row by
 # the recorded soft-float-volume boundary (the 12-10l microtile.rs NOTE):
 # its coverage rides the unit tests + driver_band_table + compare_gemm;
