@@ -541,7 +541,15 @@ fn macrotile_range<const NB: usize>(
                 // stay inside the band (the repack shard pins the
                 // address chain).
                 if matches!(arm, TiledArm::Avx512Vnni) {
-                    unsafe { super::microtile_avx512::repack_src1_band_avx512(&mut ws.t1, j0) };
+                    // cfg-gated: the AVX-512 repack is x86-only; the arm
+                    // selection below never yields Vnni on other arches
+                    // (tiled_arch_ok is x86-gated), but this call must
+                    // still COMPILE there (the aarch64 gap found by the
+                    // r2 round; the fast-track merge fix, 2026-12-23e)
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        super::microtile_avx512::repack_src1_band_avx512(&mut ws.t1, j0)
+                    }
                 }
                 for i0 in (0..n_win).step_by(MICRO) {
                     // K-quant formats route through the KQ kernels (the
@@ -560,12 +568,20 @@ fn macrotile_range<const NB: usize>(
                                         TILE_ROWS, TILE_ROWS, TILE_ROWS, NB, 0, true,
                                     >(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                                 }
+                                // the SIMD arms are x86-only fns: the arm
+                                // selection never yields them on other
+                                // arches, but the arms must compile there
+                                // (the fast-track merge aarch64 fix)
+                                #[cfg(target_arch = "x86_64")]
                                 TiledArm::Avx2 => {
                                     run_avx2_kq::<NB, 0, true>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                                 }
+                                #[cfg(target_arch = "x86_64")]
                                 TiledArm::Avx512Vnni => {
                                     run_vnni_kq::<NB, 0, true>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                                 }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                _ => unreachable!("the tiled arm selection is x86-only"),
                             }
                         }
                         TiledFormat::Q6K => {
@@ -576,12 +592,16 @@ fn macrotile_range<const NB: usize>(
                                         TILE_ROWS, TILE_ROWS, TILE_ROWS, NB, 32, false,
                                     >(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                                 }
+                                #[cfg(target_arch = "x86_64")]
                                 TiledArm::Avx2 => {
                                     run_avx2_kq::<NB, 32, false>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                                 }
+                                #[cfg(target_arch = "x86_64")]
                                 TiledArm::Avx512Vnni => {
                                     run_vnni_kq::<NB, 32, false>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                                 }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                _ => unreachable!("the tiled arm selection is x86-only"),
                             }
                         }
                         _ => match arm {
@@ -590,12 +610,16 @@ fn macrotile_range<const NB: usize>(
                                     &ws.t0, &ws.t1, i0, j0, &mut ws.acc,
                                 );
                             }
+                            #[cfg(target_arch = "x86_64")]
                             TiledArm::Avx2 => {
                                 run_avx2_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                             }
+                            #[cfg(target_arch = "x86_64")]
                             TiledArm::Avx512Vnni => {
                                 run_vnni_nb::<NB>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
                             }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            _ => unreachable!("the tiled arm selection is x86-only"),
                         },
                     }
                 }
