@@ -106,7 +106,6 @@ default-affinity — re-measure pinned before comparing.
   marker string in the binary). The composed m=1 res-stack decode,
   and the per-rank grouped MoE blobs are the
   recorded follow-ups.
-<<<<<<< HEAD
   **m>16 BRIDGE FIX (round 34, 2026-12-23, branch tp-m16):** round
   33's "TOK=64 blocked by the m>16 bridge pathology (kernels-side)"
   was a MISATTRIBUTION, closed by three fixes: (1) the gate build
@@ -132,7 +131,6 @@ default-affinity — re-measure pinned before comparing.
   STALL at m>=32 (GPU hw verified healthy on the wedging node;
   a772 27-75 s, 9b99/d33b indefinite) — routed to the kernels owner
   (TEMPURA_Q4_GEMM_TRACE=1 is the per-call trace for the hunt).
-=======
   **GB10 GPU ZERO-COPY A2A (round 34, 2026-12-22, branch tp-zcp): the
   round-33 "zero-copy a2a send" follow-up CLOSED at the WIRE level.
   The a2a dispatch/combine/gather send paths no longer materialize
@@ -163,7 +161,6 @@ default-affinity — re-measure pinned before comparing.
   fold (frame_parse's Vec assembly + the stage-to-pending copy), the
   ring's own buffers, and the res-stack decode's zero-copy are the
   recorded follow-ups.**
->>>>>>> ae568c6120e496698ae8f7bfa52db04c7f701800
   d33b WAS off-limits through rounds 21-26
 (a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes

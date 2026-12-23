@@ -165,7 +165,6 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
-<<<<<<< HEAD
 **STATUS 2026-12-23b (GPU PHASE ROUND 34 — THE MERGE ENTRY: `0801e88`
 landed on main, --no-ff over the 9-commit `tp-m16` chain + the two
 close-out commits (the gguf_loader.rs kani-manifest first-touch
@@ -337,7 +336,6 @@ to the kernels owner with the hardware EXONERATED.)**
   fishtank is recorded (the shared-box standing condition); all
   three GB10s verified drained clean at close (no compute
   processes).
-=======
 **STATUS 2026-12-23 (GPU PHASE ROUND 34 — branch `tp-zcp`, the
 zero-copy a2a send: THE ROUND-33 RECORDED FOLLOW-UP CLOSED AT THE
 WIRE LEVEL. The a2a dispatch/combine/gather send paths no longer
@@ -444,7 +442,6 @@ move, so the capstone fingerprints must hold bit-exactly.)**
   at the wire level (the ZCP-A2A leg) and its production wiring
   (bridge GEMM outputs targeting the composite dev VAs) is the
   follow-up that becomes real with the res-stack composition.
->>>>>>> ae568c6120e496698ae8f7bfa52db04c7f701800
 
 **STATUS 2026-12-22e (GPU PHASE ROUND 2 — THE MERGE ENTRY: `3d5e372`
 landed on main, --no-ff over the 31-commit `tp-gpu2`+`tp-gpu3` chain
