@@ -20334,3 +20334,37 @@ bench-gate fingerprint re-baselines (BENCH_GATE_SEED, the recorded
 class moves), the Q4_K_M composite x8 shadow (cornered to
 quantized.rs ~5290), the gemma Q5_0 tiled arm, the grid AVX2 decode
 dots.
+
+**THE QUIET-BOX RECORD (2026-12-23e, on the 3-line main 51afa78d+b6f9acb2
+-- measured during the empty-box window, ambient loadavg 0.92-1.58):**
+(1) THE Q4_K_M COMPOSITE: all six pp512 arms DEAD FLAT at 6.41-6.43
+tok/s across tiled/avx2/untiled -- the bisect envs do not
+differentiate AT ALL, confirming the x8 batched caller sits entirely
+outside mul_mat_q (the tiled K-quant arms never see the tensors).
+(2) THE PERF PROFILE -- TWO RE-RANKED COMPOSITE LEVERS:
+    46.9% naive_attention -- THE #1 SYMBOL: the Q4_K_M serving
+    prefill runs the SINGLE-THREADED SCALAR attention; the R1
+    parallel twin (par_attention_prefill, the 3.3x kernel) is NOT
+    on this path -- the same phantom-prize class as R1's rope
+    finding. Wiring the twin here is plausibly a near-2x composite
+    lever, BIGGER than the x8 fix.
+    46.8% the x8 repack GEMMs (24.8% q4_k_8x8_avxvnni + 22.0%
+    q6_k_8x4) -- the shadow confirmed at clean ambient; the fix
+    site stands cornered at quantized.rs ~5290 (the batched
+    prefill fast path over the x8-repacked store).
+(3) THE GEMMA QUIET RECORD: 59.78-59.88 tok/s pp512 on the current
+main (the Q5_0 class change's honest quiet number; strengthens the
+Q5_0 tiled-arm case).
+(4) THE GEMMA ANCHOR RE-BASELINE AT THE 3-LINE MAIN: **nll
+14548.260667 / bits 40cc6a215d8c1ec1** (16 chunks, count 4080, all
+arms bit-exact vs mono, 0 NaN) -- the composition of my line's
+class changes with the r34 rounds; NOTE the merge-battery value at
+my own tip (14540.645888 / 40cc6652ac764aeb) remains correct FOR
+THAT TREE -- the anchor is tree-scoped, and the standing main
+anchor is now the 14548.260667 value.
+(5) PROCESS RECORD: the pd_eval-kill incident (my unconditional
+pgrep -f pd_eval | xargs kill -9 at ~16:20 likely killed the
+sibling session's r30-anchor gemma leg mid-run; their battery
+re-ran and PASSED at 20:14) -- the standing fix: never
+name-pattern pkill on shared hosts; kill by explicit pid after
+printing the cmdline.
