@@ -450,6 +450,41 @@ impl DualPipelineRunner {
         }
     }
 
+    /// The grid-family gemm comparator (IQ-3 close-out): the
+    /// compare_gemm_iq4xs structure generalized over the format via the
+    /// production forced cores. `ref_gemm`/`opt_gemm` closures receive
+        /// RAW BLOCK BYTES (the same buffers forced_nb8/16 consume);
+    /// `rel_tol = 0.0` demands bit-identity per element, `rel_tol > 0`
+    /// is the cancellation-aware absum bound (the tile-extraction
+    /// denominator below).
+    pub fn compare_gemm_grid(
+        &self,
+        name: &str,
+        fmt: tempura_kernels::ggml::tiled::TiledFormat,
+        ref_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+        opt_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+        shapes: &[(usize, usize, usize)],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &(m, n, k) in shapes {
+            results.push(compare_gemm_grid_single(
+                name, fmt, ref_gemm, opt_gemm, m, n, k, rel_tol,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
     /// Compare two row-quantize implementations at the (format, n) level.
     ///
     /// Both implementations are raw-byte closures in the
@@ -1520,6 +1555,206 @@ fn gemm_iq4xs_absum(w: &[u8], aq: &[u8], m: usize, n: usize, k: usize) -> Vec<f3
         }
     }
     out
+}
+
+/// Seeded random GRID weight blocks for the gemm arms: the byte-level
+/// builder (the gemm_slice_bench pattern -- every landed grid block has
+/// d: u16 as its FIRST field per the C static asserts; any payload bit
+/// pattern inside a block is decodable per the IQ-0 no-panic harnesses).
+fn make_gemm_grid_weights(n: usize, k: usize, seed: u64, bs: usize) -> Vec<u8> {
+    use tempura_kernels::ggml::helpers::f32_to_f16;
+    let kblocks = k / 256;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut w: Vec<u8> = Vec::with_capacity(n * kblocks * bs);
+    for _ in 0..n * kblocks {
+        let mut blk = vec![0u8; bs];
+        let d = f32_to_f16(0.05 + rng.random::<f32>() * 0.5);
+        blk[0..2].copy_from_slice(&d.to_le_bytes());
+        for b in 2..bs {
+            blk[b] = rng.random::<u8>();
+        }
+        w.extend_from_slice(&blk);
+    }
+    w
+}
+
+/// Per-element cancellation-aware band denominator for the grid arms --
+/// computed THROUGH THE TILE (the format-agnostic route that decouples
+/// this comparator from the five per-format code extractions): each
+/// weight block unpacks via the production IQ-0 unpacker into a 1-row
+/// tile (biased codes + scales + the format-folded d -- the SAME values
+/// the tiled arms consume), then absum += |d1 * d0 * scale_s| * |corr_s|
+/// per subblock, mirroring the arms' fold terms.
+#[allow(clippy::too_many_arguments)]
+fn gemm_grid_absum(
+    fmt: tempura_kernels::ggml::tiled::TiledFormat,
+    w: &[u8],
+    aq: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    use tempura_kernels::ggml::blocks::{cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockQ8K};
+    use tempura_kernels::ggml::tiled::unpack::{
+        unpack_iq2_s, unpack_iq2_xs, unpack_iq2_xxs, unpack_iq3_s, unpack_iq3_xxs,
+    };
+    use tempura_kernels::ggml::tiled::tile::{TileSrc0, TILE_K};
+
+    let kblocks = k / 256;
+    let subblk = match fmt.nb() {
+        16 => 16usize,
+        _ => 32,
+    };
+    let nb = 256 / subblk;
+    let bs = fmt.block_size();
+    let a_blocks: &[BlockQ8K] = cast_blocks(aq, std::mem::size_of::<BlockQ8K>());
+    let mut out = vec![0.0f32; m * n];
+    // one-block tile, reused per column-block (the unpackers overwrite
+    // every field they read; zeroing is the pad contract for rows > n_rows)
+    let mut t0_8: TileSrc0<1, 1, 8> = TileSrc0::zeroed();
+    let mut t0_16: TileSrc0<1, 1, 16> = TileSrc0::zeroed();
+    for col in 0..n {
+        for b in 0..kblocks {
+            let wblk = &w[(col * kblocks + b) * bs..(col * kblocks + b + 1) * bs];
+            match fmt {
+                tempura_kernels::ggml::tiled::TiledFormat::Iq2Xxs => {
+                    let wb: &[BlockIQ2XXS] = cast_blocks(wblk, bs);
+                    unpack_iq2_xxs(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq3Xxs => {
+                    let wb: &[BlockIQ3XXS] = cast_blocks(wblk, bs);
+                    unpack_iq3_xxs(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq3S => {
+                    let wb: &[BlockIQ3S] = cast_blocks(wblk, bs);
+                    unpack_iq3_s(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq2Xs => {
+                    let wb: &[BlockIQ2XS] = cast_blocks(wblk, bs);
+                    unpack_iq2_xs(wb, 1, 1, &mut t0_16);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq2S => {
+                    let wb: &[BlockIQ2S] = cast_blocks(wblk, bs);
+                    unpack_iq2_s(wb, 1, 1, &mut t0_16);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq4Xs => unreachable!("iq4xs uses the iq4xs comparator"),
+            };
+            // the two tile instantiations differ only in the scales width;
+            // walk them separately (the arrays are different TYPES)
+            if nb == 8 {
+                let codes = &t0_8.q[0][0];
+                let scales = &t0_8.scales[0][0];
+                let d0 = t0_8.d[0][0];
+                for row in 0..m {
+                    let y = &a_blocks[row * kblocks + b];
+                    let mut absum = 0.0f32;
+                    for sb in 0..nb {
+                        let mut corr = 0i32;
+                        for e in 0..subblk {
+                            corr += (codes[sb * subblk + e] as i32 - 128)
+                                * y.qs[sb * subblk + e] as i32;
+                        }
+                        absum += (y.d * d0 * scales[sb] as f32).abs() * corr.abs() as f32;
+                    }
+                    out[row * n + col] += absum;
+                }
+            } else {
+                let codes = &t0_16.q[0][0];
+                let scales = &t0_16.scales[0][0];
+                let d0 = t0_16.d[0][0];
+                for row in 0..m {
+                    let y = &a_blocks[row * kblocks + b];
+                    let mut absum = 0.0f32;
+                    for sb in 0..nb {
+                        let mut corr = 0i32;
+                        for e in 0..subblk {
+                            corr += (codes[sb * subblk + e] as i32 - 128)
+                                * y.qs[sb * subblk + e] as i32;
+                        }
+                        absum += (y.d * d0 * scales[sb] as f32).abs() * corr.abs() as f32;
+                    }
+                    out[row * n + col] += absum;
+                }
+            }
+        }
+    }
+    let _ = TILE_K;
+    out
+}
+
+/// One shape of the grid gemm arms (the compare_gemm_iq4xs_single
+/// structure; the format-coupled pieces -- weight builder + absum
+/// extraction -- are the grid generics above).
+#[allow(clippy::too_many_arguments)]
+fn compare_gemm_grid_single(
+    name: &str,
+    fmt: tempura_kernels::ggml::tiled::TiledFormat,
+    ref_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+    opt_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+    m: usize,
+    n: usize,
+    k: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    let test_name = format!("gemm_grid[{name}] m={m} n={n} k={k}");
+    if m < 8 || k == 0 || k % 256 != 0 || n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!("shape ({m},{n},{k}) outside the tiled surface"),
+        };
+    }
+    let weights = make_gemm_grid_weights(n, k, 0xC0FFEE, fmt.block_size());
+    let acts_q8k = make_gemm_iq4xs_acts(m, k, 0xBADF00D);
+
+    let mut out_ref = vec![0.0f32; m * n];
+    let mut out_opt = vec![0.0f32; m * n];
+    ref_gemm(m, n, k, &weights, &acts_q8k, &mut out_ref);
+    opt_gemm(m, n, k, &weights, &acts_q8k, &mut out_opt);
+
+    let absum = gemm_grid_absum(fmt, &weights, &acts_q8k, m, n, k);
+    let mut max_abs = 0.0f32;
+    let mut max_ratio = 0.0f32;
+    let mut worst = usize::MAX;
+    let mut bad: Option<(usize, f32, f32, f32)> = None;
+    for i in 0..m * n {
+        let d = (out_ref[i] - out_opt[i]).abs();
+        if rel_tol == 0.0 {
+            if out_ref[i].to_bits() != out_opt[i].to_bits() && bad.is_none() {
+                bad = Some((i, out_ref[i], out_opt[i], absum[i]));
+            }
+        } else if d > rel_tol * absum[i] + 1e-6 && bad.is_none() {
+            bad = Some((i, out_ref[i], out_opt[i], absum[i]));
+        }
+        max_abs = max_abs.max(d);
+        let ratio = d / absum[i].max(1e-6);
+        if ratio > max_ratio {
+            max_ratio = ratio;
+            worst = i;
+        }
+    }
+    let pass = bad.is_none();
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: max_abs,
+        l2_distance: max_abs,
+        detail: if pass {
+            format!(
+                "max_|got-ref|/absum={max_ratio:.3e} (worst idx {worst}) within tol={rel_tol:.3e}"
+            )
+        } else {
+            format!(
+                "exceeds {rel_tol:.3e}*absum at idx {:?} (ref={:?} opt={:?} absum={:?})",
+                bad.map(|b| b.0),
+                bad.map(|b| b.1),
+                bad.map(|b| b.2),
+                bad.map(|b| b.3)
+            )
+        },
+    }
 }
 
 /// Shared tail of the single-output compare arms (the compare_vec_dot
@@ -3071,7 +3306,7 @@ mod tests {
 
     // -- IQ-1: the tiled-driver compare_gemm arms (docs/iq-tiled-design.md) --
 
-    use tempura_kernels::ggml::tiled::{mul_mat_q_tiled_forced, TiledArm};
+    use tempura_kernels::ggml::tiled::{mul_mat_q_tiled_forced, TiledArm, TiledFormat};
 
     fn tiled_scalar_gemm(m: usize, n: usize, k: usize, w: &[u8], aq: &[u8], dst: &mut [f32]) {
         mul_mat_q_tiled_forced(TiledArm::ScalarTiled, w, aq, dst, m, n, k);
@@ -3240,6 +3475,103 @@ mod tests {
             eprintln!("  {}: {}", r.test_name, r.detail);
         }
         assert!(report.pass, "{:?}", report.results);
+    }
+
+    /// IQ-3 close-out: the per-format grid gemm comparators. For each of
+    /// the five grid formats, TWO relations at the standing ragged
+    /// shape ladder:
+    ///   (a) avx2-tiled vs scalar-tiled at 1e-5 on the tile-extracted
+    ///       cancellation-aware absum (the reassociation class -- the
+    ///       laptop-runnable arm; SKIP only off-AVX2 hosts);
+    ///   (b) vnni vs avx2 at rel_tol 0.0 (the BIT-IDENTITY claim at the
+    ///       format's own SUBBLK geometry -- SKIP-loudly off-VNNI hosts,
+    ///       the gemm_iq4xs_vnni_vs_avx2_bitidentical pattern).
+    /// The registry rows (one per format, 0.0) cite arm (b).
+    /// The per-format grid suite body (IQ-3 close-out): (a) avx2-vs-scalar
+    /// banded (laptop-runnable), (b) vnni-vs-avx2 at rel_tol 0.0 (the
+    /// bit-identity; SKIP-loudly off-VNNI hosts).
+    fn grid_format_comparator_suite(name: &str, fmt: TiledFormat) {
+        use tempura_kernels::ggml::tiled::{forced_nb16, forced_nb8};
+        if !tempura_kernels::ggml::tiled::tiled_avx2_supported() {
+            eprintln!("SKIP {name}: host lacks AVX2+FMA");
+            return;
+        }
+        let nb = fmt.nb();
+        let mk = |arm: TiledArm| -> Box<dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32])> {
+            match nb {
+                8 => Box::new(move |m, n, k, w, aq, dst| {
+                    forced_nb8(arm, fmt, w, aq, dst, m, n, k)
+                }),
+                _ => Box::new(move |m, n, k, w, aq, dst| {
+                    forced_nb16(arm, fmt, w, aq, dst, m, n, k)
+                }),
+            }
+        };
+        let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
+        let runner = DualPipelineRunner::new(1e-5);
+
+        // (a) the reassociation class: avx2-tiled vs the scalar-tiled
+        // reference, cancellation-aware absum gate
+        let report = runner.compare_gemm_grid(
+            &format!("{name} avx2-tiled vs scalar-tiled (reassociation)"),
+            fmt,
+            &mk(TiledArm::ScalarTiled),
+            &mk(TiledArm::Avx2),
+            &shapes,
+            1e-5,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+
+        // (b) the bit-identity: vnni vs avx2 at rel_tol 0.0
+        if !tempura_kernels::ggml::tiled::tiled_vnni_supported() {
+            eprintln!("SKIP {name}: host lacks AVX512F+VNNI -- the bit-identity arm");
+            return;
+        }
+        let report = runner.compare_gemm_grid(
+            &format!("{name} vnni vs avx2 (bit-identity)"),
+            fmt,
+            &mk(TiledArm::Avx2),
+            &mk(TiledArm::Avx512Vnni),
+            &shapes,
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq2_xxs_comparators() {
+        grid_format_comparator_suite("iq2_xxs", TiledFormat::Iq2Xxs);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq2_xs_comparators() {
+        grid_format_comparator_suite("iq2_xs", TiledFormat::Iq2Xs);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq2_s_comparators() {
+        grid_format_comparator_suite("iq2_s", TiledFormat::Iq2S);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq3_xxs_comparators() {
+        grid_format_comparator_suite("iq3_xxs", TiledFormat::Iq3Xxs);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq3_s_comparators() {
+        grid_format_comparator_suite("iq3_s", TiledFormat::Iq3S);
     }
 
     /// Wave-1 step 7: the THREE reachable Q6_K AVX2-class bodies vs the
@@ -4212,6 +4544,47 @@ mod tests {
                 reference: "TiledAvx2GemmGrid",
                 error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmGrid>>::max_relative_error(),
                 proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmGrid>>::proof_name(),
+                tier: "tested",
+            },
+            // IQ-3 close-out (2026-12-23): the PER-FORMAT grid rows -- one
+            // vnni-vs-avx2 pair per format at 0.0 (the bit-identity at the
+            // format's own SUBBLK geometry), each citing its grid gemm
+            // comparator's rel_tol-0.0 arm + the avx2-vs-scalar
+            // reassociation leg (the same test, the laptop-runnable
+            // evidence). The ScalarVecDotRegistry 0.0 pattern.
+            Row {
+                kernel: "TiledAvx512VnniGemmIq2Xxs",
+                reference: "TiledAvx2GemmIq2Xxs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xxs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xxs>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq2Xs",
+                reference: "TiledAvx2GemmIq2Xs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xs>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq2S",
+                reference: "TiledAvx2GemmIq2S",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2S>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2S>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq3Xxs",
+                reference: "TiledAvx2GemmIq3Xxs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3Xxs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3Xxs>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq3S",
+                reference: "TiledAvx2GemmIq3S",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3S>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3S>>::proof_name(),
                 tier: "tested",
             },
             // Wave-1 step 7: the Q6_K row-wise family -- THREE reachable

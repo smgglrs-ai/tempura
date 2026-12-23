@@ -727,6 +727,44 @@ impl crate::VerifiedEquivalent<TiledAvx2GemmGrid> for TiledAvx512VnniGemmGrid {
     }
 }
 
+// -- IQ-3 close-out: per-format grid markers ---------------------------------
+// One vnni-vs-avx2 VerifiedEquivalent pair PER FORMAT (the registry rows
+// the kernel-verify grid comparators cite; the family-level Grid markers
+// above stay for the shared band rows). 0.0 = the bit-identity (the
+// round-2 claim at the format's own SUBBLK geometry), the
+// ScalarVecDotRegistry pattern.
+macro_rules! grid_format_markers {
+    ($fmt:ident, $avx2:ident, $vnni:ident, $test:literal, $name:literal) => {
+        pub struct $avx2;
+        pub struct $vnni;
+        impl crate::VerifiedEquivalent<$avx2> for $vnni {
+            fn max_relative_error() -> f64 {
+                0.0
+            }
+            fn proof_name() -> &'static str {
+                concat!(
+                    "test:kernel-verify::gemm_grid_",
+                    $test,
+                    "_comparators (the rel_tol 0.0 vnni-vs-avx2 arm at \
+                     the ragged shape ladder) + \
+                     test:driver::tests::driver_grid_band_table (",
+                    $name,
+                    " seam vs stock, the non-vacuity evidence) + \
+                     verus:ggml_tiled_unpack::dpbusd_bias_correction"
+                )
+            }
+            fn verification_tier() -> tempura_kernel_api::VerificationTier {
+                tempura_kernel_api::VerificationTier::Tested
+            }
+        }
+    };
+}
+grid_format_markers!(Iq2Xxs, TiledAvx2GemmIq2Xxs, TiledAvx512VnniGemmIq2Xxs, "iq2_xxs", "iq2_xxs");
+grid_format_markers!(Iq2Xs, TiledAvx2GemmIq2Xs, TiledAvx512VnniGemmIq2Xs, "iq2_xs", "iq2_xs");
+grid_format_markers!(Iq2S, TiledAvx2GemmIq2S, TiledAvx512VnniGemmIq2S, "iq2_s", "iq2_s");
+grid_format_markers!(Iq3Xxs, TiledAvx2GemmIq3Xxs, TiledAvx512VnniGemmIq3Xxs, "iq3_xxs", "iq3_xxs");
+grid_format_markers!(Iq3S, TiledAvx2GemmIq3S, TiledAvx512VnniGemmIq3S, "iq3_s", "iq3_s");
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;

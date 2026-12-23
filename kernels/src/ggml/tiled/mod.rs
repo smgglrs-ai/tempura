@@ -18,8 +18,11 @@ pub mod unpack;
 
 pub use driver::{
     mul_mat_q_tiled, mul_mat_q_tiled_forced, tiled_eligible, TiledArm, TiledAvx2GemmGrid,
-    TiledAvx2GemmIq4xs, TiledAvx512VnniGemmGrid, TiledAvx512VnniGemmIq4xs, TiledFormat,
-    TiledScalarGemmGrid, TiledScalarGemmIq4xs, forced_nb16, forced_nb8,
+    TiledAvx2GemmIq2S, TiledAvx2GemmIq2Xs, TiledAvx2GemmIq2Xxs, TiledAvx2GemmIq3S,
+    TiledAvx2GemmIq3Xxs, TiledAvx2GemmIq4xs, TiledAvx512VnniGemmGrid,
+    TiledAvx512VnniGemmIq2S, TiledAvx512VnniGemmIq2Xs, TiledAvx512VnniGemmIq2Xxs,
+    TiledAvx512VnniGemmIq3S, TiledAvx512VnniGemmIq3Xxs, TiledAvx512VnniGemmIq4xs,
+    TiledFormat, TiledScalarGemmGrid, TiledScalarGemmIq4xs, forced_nb16, forced_nb8,
 };
 pub use microtile::run_microtile_scalar_iq4xs;
 #[cfg(target_arch = "x86_64")]
