@@ -22,7 +22,6 @@ use super::super::blocks::{
     BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS, BlockQ4K, BlockQ5K,
     BlockQ6K, BlockQ8K,
 };
-use super::super::vec_dot::{vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k};
 use super::super::helpers::f16_to_f32;
 use super::super::iq_tables::{
     IQ2S_GRID, IQ2XXS_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
@@ -1097,6 +1096,7 @@ mod prop_tests {
         ggml_vec_dot_iq2_xxs_q8_k_generic, ggml_vec_dot_iq3_s_q8_k_generic,
         ggml_vec_dot_iq3_xxs_q8_k_generic, ggml_vec_dot_iq4_xs_q8_k_generic,
     };
+    use crate::ggml::vec_dot::{vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k};
     use proptest::prelude::*;
 
     fn any_bytes<const N: usize>() -> impl Strategy<Value = [u8; N]> {

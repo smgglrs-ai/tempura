@@ -1561,8 +1561,15 @@ fn gemm_iq4xs_absum(w: &[u8], aq: &[u8], m: usize, n: usize, k: usize) -> Vec<f3
 /// builder (the gemm_slice_bench pattern -- every landed grid block has
 /// d: u16 as its FIRST field per the C static asserts; any payload bit
 /// pattern inside a block is decodable per the IQ-0 no-panic harnesses).
-fn make_gemm_grid_weights(n: usize, k: usize, seed: u64, bs: usize) -> Vec<u8> {
+fn make_gemm_grid_weights(
+    n: usize,
+    k: usize,
+    seed: u64,
+    fmt: tempura_kernels::ggml::tiled::TiledFormat,
+) -> Vec<u8> {
     use tempura_kernels::ggml::helpers::f32_to_f16;
+    use tempura_kernels::ggml::tiled::TiledFormat;
+    let bs = fmt.block_size();
     let kblocks = k / 256;
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let mut w: Vec<u8> = Vec::with_capacity(n * kblocks * bs);
@@ -1570,7 +1577,20 @@ fn make_gemm_grid_weights(n: usize, k: usize, seed: u64, bs: usize) -> Vec<u8> {
         let mut blk = vec![0u8; bs];
         let d = f32_to_f16(0.05 + rng.random::<f32>() * 0.5);
         blk[0..2].copy_from_slice(&d.to_le_bytes());
-        for b in 2..bs {
+        // IQ-3b: the min-bearing K-quants carry dmin at offset 2 -- a
+        // random u16 there hits the f16 NaN/Inf classes and the absum
+        // arms grade garbage. Controlled finite f16 for Q4K/Q5K; for
+        // Q6K offset 2..4 is ql (any byte valid, so the write is
+        // harmless and keeps ONE builder for the family).
+        let kq = matches!(fmt, TiledFormat::Q4K | TiledFormat::Q5K | TiledFormat::Q6K);
+        if kq {
+            let dmin = f32_to_f16(0.02 + rng.random::<f32>() * 0.3);
+            blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+        } else {
+            blk[2] = rng.random::<u8>();
+            blk[3] = rng.random::<u8>();
+        }
+        for b in 4..bs {
             blk[b] = rng.random::<u8>();
         }
         w.extend_from_slice(&blk);
@@ -1594,9 +1614,10 @@ fn gemm_grid_absum(
     n: usize,
     k: usize,
 ) -> Vec<f32> {
-    use tempura_kernels::ggml::blocks::{cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockQ8K};
+    use tempura_kernels::ggml::blocks::{cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K};
     use tempura_kernels::ggml::tiled::unpack::{
-        unpack_iq2_s, unpack_iq2_xs, unpack_iq2_xxs, unpack_iq3_s, unpack_iq3_xxs,
+        unpack_iq2_s, unpack_iq2_xs, unpack_iq2_xxs, unpack_iq3_s, unpack_iq3_xxs, unpack_q4_k,
+        unpack_q5_k, unpack_q6_k,
     };
     use tempura_kernels::ggml::tiled::tile::{TileSrc0, TILE_K};
 
@@ -1607,6 +1628,15 @@ fn gemm_grid_absum(
     };
     let nb = 256 / subblk;
     let bs = fmt.block_size();
+    // IQ-3b: the K-quant class pins -- raw codes (BIAS=0) + the live
+    // mins chain for Q4K/Q5K; the debiased 6-bit field (BIAS=32) for
+    // Q6K. The grid family keeps BIAS=128/HAS_MIN=false.
+    let (bias, has_min) = match fmt {
+        tempura_kernels::ggml::tiled::TiledFormat::Q4K
+        | tempura_kernels::ggml::tiled::TiledFormat::Q5K => (0i32, true),
+        tempura_kernels::ggml::tiled::TiledFormat::Q6K => (32i32, false),
+        _ => (128i32, false),
+    };
     let a_blocks: &[BlockQ8K] = cast_blocks(aq, std::mem::size_of::<BlockQ8K>());
     let mut out = vec![0.0f32; m * n];
     // one-block tile, reused per column-block (the unpackers overwrite
@@ -1638,6 +1668,18 @@ fn gemm_grid_absum(
                     unpack_iq2_s(wb, 1, 1, &mut t0_16);
                 }
                 tempura_kernels::ggml::tiled::TiledFormat::Iq4Xs => unreachable!("iq4xs uses the iq4xs comparator"),
+                tempura_kernels::ggml::tiled::TiledFormat::Q4K => {
+                    let wb: &[BlockQ4K] = cast_blocks(wblk, bs);
+                    unpack_q4_k(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Q5K => {
+                    let wb: &[BlockQ5K] = cast_blocks(wblk, bs);
+                    unpack_q5_k(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Q6K => {
+                    let wb: &[BlockQ6K] = cast_blocks(wblk, bs);
+                    unpack_q6_k(wb, 1, 1, &mut t0_16);
+                }
             };
             // the two tile instantiations differ only in the scales width;
             // walk them separately (the arrays are different TYPES)
@@ -1645,16 +1687,25 @@ fn gemm_grid_absum(
                 let codes = &t0_8.q[0][0];
                 let scales = &t0_8.scales[0][0];
                 let d0 = t0_8.d[0][0];
+                let dmin0 = t0_8.dmin[0][0];
+                let mins = &t0_8.mins[0][0];
                 for row in 0..m {
                     let y = &a_blocks[row * kblocks + b];
                     let mut absum = 0.0f32;
                     for sb in 0..nb {
                         let mut corr = 0i32;
                         for e in 0..subblk {
-                            corr += (codes[sb * subblk + e] as i32 - 128)
+                            corr += (codes[sb * subblk + e] as i32 - bias)
                                 * y.qs[sb * subblk + e] as i32;
                         }
                         absum += (y.d * d0 * scales[sb] as f32).abs() * corr.abs() as f32;
+                        if has_min {
+                            // the mins fold's denominator term: the
+                            // subblock's per-16 bsums (the quantizer's
+                            // own sums, exactly what the arms consume)
+                            let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
+                            absum += (y.d * dmin0 * mins[sb] as f32).abs() * bsum.abs() as f32;
+                        }
                     }
                     out[row * n + col] += absum;
                 }
@@ -1668,10 +1719,17 @@ fn gemm_grid_absum(
                     for sb in 0..nb {
                         let mut corr = 0i32;
                         for e in 0..subblk {
-                            corr += (codes[sb * subblk + e] as i32 - 128)
+                            corr += (codes[sb * subblk + e] as i32 - bias)
                                 * y.qs[sb * subblk + e] as i32;
                         }
                         absum += (y.d * d0 * scales[sb] as f32).abs() * corr.abs() as f32;
+                        if has_min {
+                            // SUBBLK=16: one bsum per subblock
+                            let bsum = y.bsums[sb] as i32;
+                            let dmin0 = t0_16.dmin[0][0];
+                            let mins = &t0_16.mins[0][0];
+                            absum += (y.d * dmin0 * mins[sb] as f32).abs() * bsum.abs() as f32;
+                        }
                     }
                     out[row * n + col] += absum;
                 }
@@ -1706,7 +1764,7 @@ fn compare_gemm_grid_single(
             detail: format!("shape ({m},{n},{k}) outside the tiled surface"),
         };
     }
-    let weights = make_gemm_grid_weights(n, k, 0xC0FFEE, fmt.block_size());
+    let weights = make_gemm_grid_weights(n, k, 0xC0FFEE, fmt);
     let acts_q8k = make_gemm_iq4xs_acts(m, k, 0xBADF00D);
 
     let mut out_ref = vec![0.0f32; m * n];
@@ -3572,6 +3630,30 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn gemm_grid_iq3_s_comparators() {
         grid_format_comparator_suite("iq3_s", TiledFormat::Iq3S);
+    }
+
+    /// IQ-3b: the K-QUANT rows (the min-bearing class) -- the same
+    /// two-arm discipline: avx2-tiled vs the scalar-tiled reference at
+    /// the cancellation-aware absum band, then vnni-vs-avx2 at
+    /// rel_tol 0.0 (the bit-identity claim extended to the mins chain:
+    /// both arms' s1/s2 are exact-i32 with identical content and one
+    /// cvt per chain).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_q4k_comparators() {
+        grid_format_comparator_suite("q4_k", TiledFormat::Q4K);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_q5k_comparators() {
+        grid_format_comparator_suite("q5_k", TiledFormat::Q5K);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_q6k_comparators() {
+        grid_format_comparator_suite("q6_k", TiledFormat::Q6K);
     }
 
     /// Wave-1 step 7: the THREE reachable Q6_K AVX2-class bodies vs the
