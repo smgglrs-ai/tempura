@@ -3087,11 +3087,22 @@ where
                         }
                     }
                     match dtype {
-                        GgmlType::Q4K => {
+                        // the m>1 gate (2026-12-23d, the K-quant prefill
+                        // wiring ROUND TWO): this arm was the ACTUAL Q4_K_M
+                        // prefill path (resolve_weight -> Typed(Q4K) ->
+                        // here) and shadowed the registry at every m -- the
+                        // dedicated b_transposed kernels are decode-shaped
+                        // and measured 7.5-10 tok/s pp512 on the 8B
+                        // Q4_K_M while the tiled K-quant arms run the same
+                        // tensors 3.8-16.5x faster than even per-row.
+                        // m>1 falls to the registry arm below (mul_mat_q
+                        // -> the tiled seam); m==1 keeps the dedicated path
+                        // (the preq arms above handle the prequant case).
+                        GgmlType::Q4K if m == 1 => {
                             q4k.forward_b_transposed_q4k(a_f32, bytes, out, m, n, k)
                                 .unwrap();
                         }
-                        GgmlType::Q6K => {
+                        GgmlType::Q6K if m == 1 => {
                             q4k.forward_b_transposed_q6k(a_f32, bytes, out, m, n, k)
                                 .unwrap();
                         }
