@@ -590,6 +590,72 @@ pub fn vec_dot_f32(x: &[f32], y: &[f32]) -> f32 {
     sumf
 }
 
+/// ggml's scalar-GENERIC `ggml_vec_dot_f32` arm (ggml-cpu/vec.cpp `#else`
+/// branch at the pin): the f32 product is widened to f64 (`ggml_float` ==
+/// double, vec.h:15) and accumulated in f64, with ONE final rounding to
+/// f32 at the store. C-vector-gated BIT-EXACT (tests-ggml
+/// `f32dot_ggml_generic.bin`) -- the ggml semantics a scalar reference
+/// must match, distinct from the strict f32-sequential `dot_f32` the
+/// attention reference arm uses (per-element f32 rounding). The SIMD arms
+/// (`vec_dot_f32`, `vec_dot_f32_avx512`) are REASSOCIATION cousins of
+/// this form: same products, different accumulation order.
+pub fn vec_dot_f32_generic(x: &[f32], y: &[f32]) -> f32 {
+    let mut sumf = 0.0f64;
+    for i in 0..x.len() {
+        sumf += (x[i] * y[i]) as f64;
+    }
+    sumf as f32
+}
+
+/// The raw AVX-512 x16 arm: the faithful translation of the pin's
+/// GGML_F32x16 fold (simd-mappings.h:473-500 expanded) -- 4x16-unroll,
+/// STEP 64, the offset-halving REDUCE fold (x0+=x2, x1+=x3, x0+=x1) +
+/// _mm512_reduce_add_ps, f32 scalar leftovers. Call ONLY behind a
+/// verified `is_x86_feature_detected!("avx512f")` probe (the SIGILL
+/// discipline); the safe wrapper below asserts it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+pub unsafe fn vec_dot_f32_avx512_raw(x: &[f32], y: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    debug_assert_eq!(n, y.len());
+    let np = n & !63;
+    let mut sumf = 0.0_f32;
+    let mut s0 = _mm512_setzero_ps();
+    let mut s1 = _mm512_setzero_ps();
+    let mut s2 = _mm512_setzero_ps();
+    let mut s3 = _mm512_setzero_ps();
+    let mut i = 0;
+    while i < np {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i)), _mm512_loadu_ps(y.as_ptr().add(i)), s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 16)), _mm512_loadu_ps(y.as_ptr().add(i + 16)), s1);
+        s2 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 32)), _mm512_loadu_ps(y.as_ptr().add(i + 32)), s2);
+        s3 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 48)), _mm512_loadu_ps(y.as_ptr().add(i + 48)), s3);
+        i += 64;
+    }
+    // GGML_F32x16_REDUCE: the offset-halving fold, then the reduce tree.
+    s0 = _mm512_add_ps(s0, s2);
+    s1 = _mm512_add_ps(s1, s3);
+    s0 = _mm512_add_ps(s0, s1);
+    sumf = _mm512_reduce_add_ps(s0);
+    while i < n {
+        sumf += x[i] * y[i];
+        i += 1;
+    }
+    sumf
+}
+
+/// Safe entry for the x16 arm: asserts the host probe (fail-loud, no
+/// silent fallback -- a missing-capability call is a wiring bug).
+#[cfg(target_arch = "x86_64")]
+pub fn vec_dot_f32_avx512(x: &[f32], y: &[f32]) -> f32 {
+    assert!(
+        is_x86_feature_detected!("avx512f"),
+        "vec_dot_f32_avx512 called on a host without avx512f"
+    );
+    unsafe { vec_dot_f32_avx512_raw(x, y) }
+}
+
 /// Dot product of two f16 slices (scalar via f32 widening).
 pub fn vec_dot_f16(x: &[f16], y: &[f16]) -> f32 {
     let n = x.len();
@@ -1635,5 +1701,192 @@ mod tests {
         // sum = exp(-2) + exp(-1) + 1
         let expected_sum = (-2.0_f64).exp() + (-1.0_f64).exp() + 1.0;
         assert_relative_eq!(log_sum, expected_sum.ln(), epsilon = 1e-5);
+    }
+
+    // -- C-vector cross-validation: the f32 dot oracle (SCAFFOLD SIMD R1-②) --
+    //
+    // The oracle is ggml's own f32 dot at the pinned checkout, dumped by
+    // tests-ggml/gen_test_vectors.c on the SAME deterministic inputs
+    // (1024-f32 x/y buffers, k-ladder 1/100/128/256/1024):
+    //   f32dot_ggml_generic.bin -- the pin's scalar #else arm (f64
+    //       accumulation, one final rounding): our `vec_dot_f32_generic`
+    //       mirror is BIT-EXACT;
+    //   f32dot_ggml_arch.bin -- ggml's compiled GGML_SIMD arm (AVX2
+    //       4x8-unroll on this host class): our `vec_dot_f32` runs the
+    //       same op set but a DIFFERENT fold order -- ours folds
+    //       (s0+s1)+(s2+s3) with the movehl lane hsum, ggml's REDUCE
+    //       folds (s0+s2)+(s1+s3) with the hadd chain -- so the pair is
+    //       BANDED (reassociation class), never 0.0;
+    //   f32dot_ggml_avx512.bin -- the pin's x16 arm transcribed verbatim
+    //       (written only on avx512f hosts; our x16 translation pins
+    //       BIT-EXACT against it -- the consumer lands with the arm).
+    mod crossval_f32dot {
+        const KS: [usize; 5] = [1, 100, 128, 256, 1024];
+
+        fn strict() -> bool {
+            std::env::var("TEMPURA_CROSSVAL_STRICT")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+        }
+
+        fn load_bin(name: &str) -> Option<Vec<u8>> {
+            let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+            let workspace = std::path::Path::new(&manifest)
+                .parent()
+                .unwrap_or(std::path::Path::new("."));
+            std::fs::read(workspace.join("tests-ggml").join(name)).ok()
+        }
+
+        fn load_f32s(name: &str) -> Option<Vec<f32>> {
+            let b = load_bin(name)?;
+            Some(
+                b.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            )
+        }
+
+        fn skip_or_fail(what: &str) {
+            if strict() {
+                panic!("STRICT: missing test vector {what} (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: {what} not generated (run tests-ggml/run_crossval.sh)");
+        }
+
+        #[test]
+        fn ggml_crossval_dot_f32_generic() {
+            let (Some(x), Some(y), Some(g)) = (
+                load_f32s("f32dot_x.bin"),
+                load_f32s("f32dot_y.bin"),
+                load_f32s("f32dot_ggml_generic.bin"),
+            ) else {
+                skip_or_fail("f32 dot generic pair");
+                return;
+            };
+            assert_eq!(g.len(), KS.len(), "generic vector k-ladder shape");
+            for (i, &k) in KS.iter().enumerate() {
+                let got = super::super::vec_dot_f32_generic(&x[..k], &y[..k]);
+                // BIT-EXACT: the mirror replicates the pin's #else arm
+                // (f64 accumulation, one final rounding) -- any ulp is
+                // drift from ggml semantics, not rounding.
+                let exp = g[i];
+                assert_eq!(
+                    got.to_bits(),
+                    exp.to_bits(),
+                    "k={k}: generic mirror {got:.9} ({:#x}) vs ggml {exp:.9} ({:#x})",
+                    got.to_bits(),
+                    exp.to_bits()
+                );
+                eprintln!("f32dot generic k={k}: bit-exact ({got:.9})");
+            }
+        }
+
+        #[test]
+        fn ggml_crossval_dot_f32_arch() {
+            let (Some(x), Some(y), Some(a)) = (
+                load_f32s("f32dot_x.bin"),
+                load_f32s("f32dot_y.bin"),
+                load_f32s("f32dot_ggml_arch.bin"),
+            ) else {
+                skip_or_fail("f32 dot arch pair");
+                return;
+            };
+            assert_eq!(a.len(), KS.len(), "arch vector k-ladder shape");
+            #[cfg(target_arch = "x86_64")]
+            let simd_class = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+            {
+                "avx2"
+            } else {
+                "scalar-fallback"
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let simd_class = "non-x86";
+            let (mut max_ulps, mut max_rel) = (0u64, 0.0f32);
+            for (i, &k) in KS.iter().enumerate() {
+                let got = super::super::vec_dot_f32(&x[..k], &y[..k]);
+                let expected = a[i];
+                let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
+                let rel = if expected == 0.0 {
+                    (got - expected).abs()
+                } else {
+                    ((got - expected) / expected).abs()
+                };
+                eprintln!(
+                    "f32dot arch k={k}: got={got:.9} ggml={expected:.9} ulps={ulps} rel={rel:.3e}"
+                );
+                max_ulps = max_ulps.max(ulps);
+                max_rel = max_rel.max(rel);
+                // BANDED (REASSOCIATION, never 0.0-class): same products,
+                // different lane fold + hsum order vs ggml's compiled arm.
+                assert!(
+                    rel <= 1e-5,
+                    "k={k}: {got:.9} vs ggml {expected:.9} -- band 1e-5 exceeded"
+                );
+            }
+            eprintln!(
+                "f32dot arch band on this host ({simd_class}): max_ulps={max_ulps} max_rel={max_rel:.3e}"
+            );
+        }
+
+        #[test]
+        fn ggml_crossval_dot_f32_avx512() {
+            // Host-gated on both ends: the vector is generated only on
+            // avx512f hosts (the laptop is AVX2-only and SKIPS here), and
+            // the arm itself must not execute without the probe. Where
+            // both exist the pair is BIT-EXACT: the Rust x16 translation
+            // replicates the pin's fold verbatim.
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                eprintln!("SKIP: non-x86 host");
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if !is_x86_feature_detected!("avx512f") {
+                    eprintln!("SKIP: host lacks avx512f (the laptop-asserts-AVX2-only class)");
+                    return;
+                }
+                let (Some(x), Some(y), Some(a)) = (
+                    load_f32s("f32dot_x.bin"),
+                    load_f32s("f32dot_y.bin"),
+                    load_f32s("f32dot_ggml_avx512.bin"),
+                ) else {
+                    skip_or_fail("f32 dot avx512 transcription (generated only on avx512f hosts)");
+                    return;
+                };
+                assert_eq!(a.len(), KS.len(), "avx512 vector k-ladder shape");
+                for (i, &k) in KS.iter().enumerate() {
+                    let got = super::super::vec_dot_f32_avx512(&x[..k], &y[..k]);
+                    assert_eq!(
+                        got.to_bits(),
+                        a[i].to_bits(),
+                        "k={k}: x16 translation {got:.9} vs pin transcription {}",
+                        a[i]
+                    );
+                    eprintln!("f32dot avx512 k={k}: bit-exact ({got:.9})");
+                }
+            }
+        }
+    }
+}
+
+// The file's first kani shard (SCAFFOLD SIMD R1-②, born split per the
+// harness-shard contract): the f64-accumulation generic mirror is pure
+// sequential arithmetic over equal-length slices -- concrete n, bounded
+// symbolic contents, no-panic + finite result. The SIMD arms
+// (vec_dot_f32 / vec_dot_f32_avx512_raw) are probe-gated machine code
+// and stay OUT of kani scope (their evidence is the C-vector crossval +
+// the SIGILL-audit test).
+#[cfg(kani)]
+mod kani_proofs {
+    #[kani::proof]
+    fn vec_dot_f32_generic_no_panic() {
+        const N: usize = 8;
+        let x: [f32; N] = kani::any();
+        let y: [f32; N] = kani::any();
+        kani::assume(x.iter().all(|v| v.is_finite() && v.abs() <= 1e18));
+        kani::assume(y.iter().all(|v| v.is_finite() && v.abs() <= 1e18));
+        let r = super::vec_dot_f32_generic(&x, &y);
+        assert!(r.is_finite());
     }
 }

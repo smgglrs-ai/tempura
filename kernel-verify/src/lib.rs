@@ -364,6 +364,44 @@ impl DualPipelineRunner {
         }
     }
 
+    /// SCAFFOLD SIMD R1-②: compare two RAW f32-dot implementations at the
+    /// n level -- the strict f32-sequential chain vs the lever's SIMD
+    /// dispatch (the AVX2 4x8 arm, or the AVX-512 x16 arm on 512-capable
+    /// hosts). Sibling of `compare_f32_dot_q6k` without the quantized
+    /// weight side: both closures take plain `(&[f32], &[f32])` rows.
+    ///
+    /// CLASS: REASSOCIATION, banded (never 0.0 on SIMD hosts at n >= 32):
+    /// same products, lane-accumulated FMA fold + horizontal sum vs the
+    /// sequential chain. Grading is CANCELLATION-AWARE (the q6k-mmq
+    /// lesson): `|got - ref| <= rel_tol * absum + 1e-6` where `absum` is
+    /// the f64 sum of |x_i*y_i| -- rel-to-result false-positives on
+    /// cancellative sums. `rel_tol = 0.0` demands bit-identity (the
+    /// scalar-fallback / degenerate-lane case).
+    pub fn compare_f32_dot(
+        &self,
+        name: &str,
+        ref_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+        opt_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+        ns: &[usize],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &n in ns {
+            results.push(compare_f32_dot_single(ref_dot, opt_dot, n, rel_tol));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
     /// Compare two IQ4_XS GEMM implementations at DST-MATRIX granularity
     /// (the IQ-1 tiled driver's compare leg -- extends compare_vec_dot's
     /// shape to the mul_mat surface): sides are raw-byte closures
@@ -397,6 +435,41 @@ impl DualPipelineRunner {
         for &(m, n, k) in shapes {
             results.push(compare_gemm_iq4xs_single(
                 ref_gemm, opt_gemm, m, n, k, rel_tol,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
+    /// The grid-family gemm comparator (IQ-3 close-out): the
+    /// compare_gemm_iq4xs structure generalized over the format via the
+    /// production forced cores. `ref_gemm`/`opt_gemm` closures receive
+        /// RAW BLOCK BYTES (the same buffers forced_nb8/16 consume);
+    /// `rel_tol = 0.0` demands bit-identity per element, `rel_tol > 0`
+    /// is the cancellation-aware absum bound (the tile-extraction
+    /// denominator below).
+    pub fn compare_gemm_grid(
+        &self,
+        name: &str,
+        fmt: tempura_kernels::ggml::tiled::TiledFormat,
+        ref_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+        opt_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+        shapes: &[(usize, usize, usize)],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &(m, n, k) in shapes {
+            results.push(compare_gemm_grid_single(
+                name, fmt, ref_gemm, opt_gemm, m, n, k, rel_tol,
             ));
         }
         let pass = results.iter().all(|r| r.pass);
@@ -702,6 +775,11 @@ pub struct AttentionConfig {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// SCAFFOLD SIMD R1.5: `Some(w)` routes the comparison through
+    /// `Attention::forward_windowed` (the SWA arm) instead of `forward` —
+    /// the coverage a future twin (NEON window arms, the R5 hybrid share)
+    /// plugs its window class into. `None` = the plain arm.
+    pub window: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1282,6 +1360,52 @@ fn compare_f32_dot_q6k_single(
     grade_single_output(&test_name, out_ref, out_opt, rel_err, rel_tol)
 }
 
+/// SCAFFOLD SIMD R1-②: one shape of the `compare_f32_dot` arms -- raw
+/// f32 rows through both impls, graded CANCELLATION-AWARE against the
+/// f64 sum of |x_i*y_i| (see the method docs).
+fn compare_f32_dot_single(
+    ref_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+    opt_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+    n: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    let test_name = format!("f32_dot n={n}");
+    if n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: "n=0".to_string(),
+        };
+    }
+    let mut rng = StdRng::seed_from_u64(0x5CAFF01D);
+    let x: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+    let y: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+    let out_ref = ref_dot(&x, &y);
+    let out_opt = opt_dot(&x, &y);
+    let absum: f64 = x
+        .iter()
+        .zip(&y)
+        .map(|(a, b)| ((a * b) as f64).abs())
+        .sum();
+    let mad = (out_ref - out_opt).abs();
+    let rel_err = (mad as f64 / (absum + 1e-30)) as f32;
+    let detail = format!(
+        "ref={out_ref:.9} opt={out_opt:.9} |diff|={mad:.3e} absum={absum:.3e} rel-to-absum={rel_err:.3e}"
+    );
+    let pass = (mad as f64) <= rel_tol as f64 * absum + 1e-6;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: mad,
+        l2_distance: mad,
+        detail,
+    }
+}
+
 /// IQ-1 (tiled driver): one shape of the compare_gemm_iq4xs arms. The
 /// absum grader mirrors the generic integer stage's term magnitudes (the
 /// cancellation-aware denominator -- see the method docs).
@@ -1431,6 +1555,264 @@ fn gemm_iq4xs_absum(w: &[u8], aq: &[u8], m: usize, n: usize, k: usize) -> Vec<f3
         }
     }
     out
+}
+
+/// Seeded random GRID weight blocks for the gemm arms: the byte-level
+/// builder (the gemm_slice_bench pattern -- every landed grid block has
+/// d: u16 as its FIRST field per the C static asserts; any payload bit
+/// pattern inside a block is decodable per the IQ-0 no-panic harnesses).
+fn make_gemm_grid_weights(
+    n: usize,
+    k: usize,
+    seed: u64,
+    fmt: tempura_kernels::ggml::tiled::TiledFormat,
+) -> Vec<u8> {
+    use tempura_kernels::ggml::helpers::f32_to_f16;
+    use tempura_kernels::ggml::tiled::TiledFormat;
+    let bs = fmt.block_size();
+    let kblocks = k / 256;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut w: Vec<u8> = Vec::with_capacity(n * kblocks * bs);
+    for _ in 0..n * kblocks {
+        let mut blk = vec![0u8; bs];
+        let d = f32_to_f16(0.05 + rng.random::<f32>() * 0.5);
+        blk[0..2].copy_from_slice(&d.to_le_bytes());
+        // IQ-3b: the min-bearing K-quants carry dmin at offset 2 -- a
+        // random u16 there hits the f16 NaN/Inf classes and the absum
+        // arms grade garbage. Controlled finite f16 for Q4K/Q5K; for
+        // Q6K offset 2..4 is ql (any byte valid, so the write is
+        // harmless and keeps ONE builder for the family).
+        let kq = matches!(fmt, TiledFormat::Q4K | TiledFormat::Q5K | TiledFormat::Q6K);
+        if kq {
+            let dmin = f32_to_f16(0.02 + rng.random::<f32>() * 0.3);
+            blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+        } else {
+            blk[2] = rng.random::<u8>();
+            blk[3] = rng.random::<u8>();
+        }
+        for b in 4..bs {
+            blk[b] = rng.random::<u8>();
+        }
+        w.extend_from_slice(&blk);
+    }
+    w
+}
+
+/// Per-element cancellation-aware band denominator for the grid arms --
+/// computed THROUGH THE TILE (the format-agnostic route that decouples
+/// this comparator from the five per-format code extractions): each
+/// weight block unpacks via the production IQ-0 unpacker into a 1-row
+/// tile (biased codes + scales + the format-folded d -- the SAME values
+/// the tiled arms consume), then absum += |d1 * d0 * scale_s| * |corr_s|
+/// per subblock, mirroring the arms' fold terms.
+#[allow(clippy::too_many_arguments)]
+fn gemm_grid_absum(
+    fmt: tempura_kernels::ggml::tiled::TiledFormat,
+    w: &[u8],
+    aq: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    use tempura_kernels::ggml::blocks::{cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K};
+    use tempura_kernels::ggml::tiled::unpack::{
+        unpack_iq2_s, unpack_iq2_xs, unpack_iq2_xxs, unpack_iq3_s, unpack_iq3_xxs, unpack_q4_k,
+        unpack_q5_k, unpack_q6_k,
+    };
+    use tempura_kernels::ggml::tiled::tile::{TileSrc0, TILE_K};
+
+    let kblocks = k / 256;
+    let subblk = match fmt.nb() {
+        16 => 16usize,
+        _ => 32,
+    };
+    let nb = 256 / subblk;
+    let bs = fmt.block_size();
+    // IQ-3b: the K-quant class pins -- raw codes (BIAS=0) + the live
+    // mins chain for Q4K/Q5K; the debiased 6-bit field (BIAS=32) for
+    // Q6K. The grid family keeps BIAS=128/HAS_MIN=false.
+    let (bias, has_min) = match fmt {
+        tempura_kernels::ggml::tiled::TiledFormat::Q4K
+        | tempura_kernels::ggml::tiled::TiledFormat::Q5K => (0i32, true),
+        tempura_kernels::ggml::tiled::TiledFormat::Q6K => (32i32, false),
+        _ => (128i32, false),
+    };
+    let a_blocks: &[BlockQ8K] = cast_blocks(aq, std::mem::size_of::<BlockQ8K>());
+    let mut out = vec![0.0f32; m * n];
+    // one-block tile, reused per column-block (the unpackers overwrite
+    // every field they read; zeroing is the pad contract for rows > n_rows)
+    let mut t0_8: TileSrc0<1, 1, 8> = TileSrc0::zeroed();
+    let mut t0_16: TileSrc0<1, 1, 16> = TileSrc0::zeroed();
+    for col in 0..n {
+        for b in 0..kblocks {
+            let wblk = &w[(col * kblocks + b) * bs..(col * kblocks + b + 1) * bs];
+            match fmt {
+                tempura_kernels::ggml::tiled::TiledFormat::Iq2Xxs => {
+                    let wb: &[BlockIQ2XXS] = cast_blocks(wblk, bs);
+                    unpack_iq2_xxs(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq3Xxs => {
+                    let wb: &[BlockIQ3XXS] = cast_blocks(wblk, bs);
+                    unpack_iq3_xxs(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq3S => {
+                    let wb: &[BlockIQ3S] = cast_blocks(wblk, bs);
+                    unpack_iq3_s(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq2Xs => {
+                    let wb: &[BlockIQ2XS] = cast_blocks(wblk, bs);
+                    unpack_iq2_xs(wb, 1, 1, &mut t0_16);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq2S => {
+                    let wb: &[BlockIQ2S] = cast_blocks(wblk, bs);
+                    unpack_iq2_s(wb, 1, 1, &mut t0_16);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Iq4Xs => unreachable!("iq4xs uses the iq4xs comparator"),
+                tempura_kernels::ggml::tiled::TiledFormat::Q4K => {
+                    let wb: &[BlockQ4K] = cast_blocks(wblk, bs);
+                    unpack_q4_k(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Q5K => {
+                    let wb: &[BlockQ5K] = cast_blocks(wblk, bs);
+                    unpack_q5_k(wb, 1, 1, &mut t0_8);
+                }
+                tempura_kernels::ggml::tiled::TiledFormat::Q6K => {
+                    let wb: &[BlockQ6K] = cast_blocks(wblk, bs);
+                    unpack_q6_k(wb, 1, 1, &mut t0_16);
+                }
+            };
+            // the two tile instantiations differ only in the scales width;
+            // walk them separately (the arrays are different TYPES)
+            if nb == 8 {
+                let codes = &t0_8.q[0][0];
+                let scales = &t0_8.scales[0][0];
+                let d0 = t0_8.d[0][0];
+                let dmin0 = t0_8.dmin[0][0];
+                let mins = &t0_8.mins[0][0];
+                for row in 0..m {
+                    let y = &a_blocks[row * kblocks + b];
+                    let mut absum = 0.0f32;
+                    for sb in 0..nb {
+                        let mut corr = 0i32;
+                        for e in 0..subblk {
+                            corr += (codes[sb * subblk + e] as i32 - bias)
+                                * y.qs[sb * subblk + e] as i32;
+                        }
+                        absum += (y.d * d0 * scales[sb] as f32).abs() * corr.abs() as f32;
+                        if has_min {
+                            // the mins fold's denominator term: the
+                            // subblock's per-16 bsums (the quantizer's
+                            // own sums, exactly what the arms consume)
+                            let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
+                            absum += (y.d * dmin0 * mins[sb] as f32).abs() * bsum.abs() as f32;
+                        }
+                    }
+                    out[row * n + col] += absum;
+                }
+            } else {
+                let codes = &t0_16.q[0][0];
+                let scales = &t0_16.scales[0][0];
+                let d0 = t0_16.d[0][0];
+                for row in 0..m {
+                    let y = &a_blocks[row * kblocks + b];
+                    let mut absum = 0.0f32;
+                    for sb in 0..nb {
+                        let mut corr = 0i32;
+                        for e in 0..subblk {
+                            corr += (codes[sb * subblk + e] as i32 - bias)
+                                * y.qs[sb * subblk + e] as i32;
+                        }
+                        absum += (y.d * d0 * scales[sb] as f32).abs() * corr.abs() as f32;
+                        if has_min {
+                            // SUBBLK=16: one bsum per subblock
+                            let bsum = y.bsums[sb] as i32;
+                            let dmin0 = t0_16.dmin[0][0];
+                            let mins = &t0_16.mins[0][0];
+                            absum += (y.d * dmin0 * mins[sb] as f32).abs() * bsum.abs() as f32;
+                        }
+                    }
+                    out[row * n + col] += absum;
+                }
+            }
+        }
+    }
+    let _ = TILE_K;
+    out
+}
+
+/// One shape of the grid gemm arms (the compare_gemm_iq4xs_single
+/// structure; the format-coupled pieces -- weight builder + absum
+/// extraction -- are the grid generics above).
+#[allow(clippy::too_many_arguments)]
+fn compare_gemm_grid_single(
+    name: &str,
+    fmt: tempura_kernels::ggml::tiled::TiledFormat,
+    ref_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+    opt_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+    m: usize,
+    n: usize,
+    k: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    let test_name = format!("gemm_grid[{name}] m={m} n={n} k={k}");
+    if m < 8 || k == 0 || k % 256 != 0 || n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!("shape ({m},{n},{k}) outside the tiled surface"),
+        };
+    }
+    let weights = make_gemm_grid_weights(n, k, 0xC0FFEE, fmt);
+    let acts_q8k = make_gemm_iq4xs_acts(m, k, 0xBADF00D);
+
+    let mut out_ref = vec![0.0f32; m * n];
+    let mut out_opt = vec![0.0f32; m * n];
+    ref_gemm(m, n, k, &weights, &acts_q8k, &mut out_ref);
+    opt_gemm(m, n, k, &weights, &acts_q8k, &mut out_opt);
+
+    let absum = gemm_grid_absum(fmt, &weights, &acts_q8k, m, n, k);
+    let mut max_abs = 0.0f32;
+    let mut max_ratio = 0.0f32;
+    let mut worst = usize::MAX;
+    let mut bad: Option<(usize, f32, f32, f32)> = None;
+    for i in 0..m * n {
+        let d = (out_ref[i] - out_opt[i]).abs();
+        if rel_tol == 0.0 {
+            if out_ref[i].to_bits() != out_opt[i].to_bits() && bad.is_none() {
+                bad = Some((i, out_ref[i], out_opt[i], absum[i]));
+            }
+        } else if d > rel_tol * absum[i] + 1e-6 && bad.is_none() {
+            bad = Some((i, out_ref[i], out_opt[i], absum[i]));
+        }
+        max_abs = max_abs.max(d);
+        let ratio = d / absum[i].max(1e-6);
+        if ratio > max_ratio {
+            max_ratio = ratio;
+            worst = i;
+        }
+    }
+    let pass = bad.is_none();
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: max_abs,
+        l2_distance: max_abs,
+        detail: if pass {
+            format!(
+                "max_|got-ref|/absum={max_ratio:.3e} (worst idx {worst}) within tol={rel_tol:.3e}"
+            )
+        } else {
+            format!(
+                "exceeds {rel_tol:.3e}*absum at idx {:?} (ref={:?} opt={:?} absum={:?})",
+                bad.map(|b| b.0),
+                bad.map(|b| b.1),
+                bad.map(|b| b.2),
+                bad.map(|b| b.3)
+            )
+        },
+    }
 }
 
 /// Shared tail of the single-output compare arms (the compare_vec_dot
@@ -1918,32 +2300,70 @@ fn compare_attention_single(
     let mut out_a = vec![0.0f32; out_len];
     let mut out_b = vec![0.0f32; out_len];
 
-    let res_a = a.forward(
-        &q,
-        &k,
-        &v,
-        &mut out_a,
-        cfg.batch,
-        cfg.seq_len,
-        cfg.kv_len,
-        cfg.num_heads,
-        cfg.num_kv_heads,
-        cfg.head_dim,
-        scale,
-    );
-    let res_b = b.forward(
-        &q,
-        &k,
-        &v,
-        &mut out_b,
-        cfg.batch,
-        cfg.seq_len,
-        cfg.kv_len,
-        cfg.num_heads,
-        cfg.num_kv_heads,
-        cfg.head_dim,
-        scale,
-    );
+    // R1.5: windowed rows compare through forward_windowed; the buffers
+    // and shapes are identical to the plain arm (the window only changes
+    // which rows each query attends to).
+    let (res_a, res_b) = if let Some(w) = cfg.window {
+        (
+            a.forward_windowed(
+                &q,
+                &k,
+                &v,
+                &mut out_a,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+                w,
+            ),
+            b.forward_windowed(
+                &q,
+                &k,
+                &v,
+                &mut out_b,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+                w,
+            ),
+        )
+    } else {
+        (
+            a.forward(
+                &q,
+                &k,
+                &v,
+                &mut out_a,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+            ),
+            b.forward(
+                &q,
+                &k,
+                &v,
+                &mut out_b,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+            ),
+        )
+    };
 
     if let (Ok(()), Ok(())) = (res_a, res_b) {
         let mad = max_abs_diff(&out_a, &out_b);
@@ -1951,8 +2371,13 @@ fn compare_attention_single(
         let pass = mad <= epsilon;
         KernelTestResult {
             test_name: format!(
-                "attention b={} s={} kv={} h={} d={}",
-                cfg.batch, cfg.seq_len, cfg.kv_len, cfg.num_heads, cfg.head_dim
+                "attention b={} s={} kv={} h={} d={} w={}",
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.head_dim,
+                cfg.window.map(|w| w.to_string()).unwrap_or_else(|| "-".into())
             ),
             pass,
             max_abs_diff: mad,
@@ -2206,6 +2631,42 @@ mod tests {
     }
 
     #[test]
+    fn rope_theta_vs_powf_class_row() {
+        // SCAFFOLD SIMD R2: the VALUE-CLASS row. The armed
+        // theta-progression arm (the new DEFAULT -- pinned bit-exact vs
+        // ggml's own rope_cache_init through the C-transcription oracle)
+        // vs the historical per-pair powf arm. The classes are
+        // GENUINELY different values (never 0.0), banded at the class
+        // envelope; the roles are inverted vs the usual row -- the
+        // theta arm is the reference class now.
+        let runner = DualPipelineRunner::new(1e-5);
+        let theta_k = tempura_kernels::rope::CpuRoPETheta;
+        let powf_k = tempura_kernels::rope::CpuRoPEPowf;
+        let configs = test_generators::rope_configs();
+        let report = runner.compare_rope("CpuRoPETheta vs CpuRoPEPowf", &theta_k, &powf_k, &configs);
+        assert!(
+            report.pass,
+            "rope theta-vs-powf class band exceeded: {:?}",
+            report.results
+        );
+        // Non-vacuity: the classes differ in bits at these configs.
+        let any_diff = report
+            .results
+            .iter()
+            .any(|r| r.max_abs_diff > 0.0);
+        assert!(
+            any_diff,
+            "theta and powf classes produced identical bits -- vacuous class row"
+        );
+        let max = report
+            .results
+            .iter()
+            .map(|r| r.max_abs_diff)
+            .fold(0.0f32, f32::max);
+        eprintln!("rope class row: max_abs_diff={max:.6e} (band 1e-5)");
+    }
+
+    #[test]
     fn attention_ref_vs_flash() {
         let runner = DualPipelineRunner::new(1e-4);
         let ref_k = CpuAttention;
@@ -2213,6 +2674,246 @@ mod tests {
         let configs = test_generators::attention_configs();
         let report = runner.compare_attention("CpuAttention vs CpuFlashAttention", &ref_k, &opt_k, &configs);
         assert!(report.pass, "attention ref vs flash: {:?}", report.results);
+    }
+
+    /// SCAFFOLD SIMD R1-②: the DOT-LEVEL arm -- the strict f32-sequential
+    /// chain (the bisected reference arm) vs the lever's SIMD dispatch,
+    /// at the attention head-dim classes + tail cases. CLASS:
+    /// REASSOCIATION, BANDED (never 0.0 on SIMD hosts at n >= 32);
+    /// cancellation-aware grading (see compare_f32_dot).
+    #[test]
+    fn attn_prefill_dot_simd_vs_scalar_chain() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let chain = |x: &[f32], y: &[f32]| -> f32 {
+            x.iter().zip(y).map(|(a, b)| a * b).sum()
+        };
+        let simd = |x: &[f32], y: &[f32]| -> f32 {
+            tempura_kernels::ggml::vec_llama::vec_dot_f32(x, y)
+        };
+        let ns = [64usize, 100, 128, 256, 1024];
+        let report = runner.compare_f32_dot(
+            "f32-dot scalar-chain vs SIMD (R1-2)",
+            &chain,
+            &simd,
+            &ns,
+            1e-4,
+        );
+        assert!(report.pass, "dot-level ② arm: {:?}", report.results);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                assert!(
+                    report.results.iter().any(|r| r.max_abs_diff > 0.0),
+                    "the SIMD arm must differ from the chain somewhere (banded, never 0.0)"
+                );
+            }
+        }
+    }
+
+    /// SCAFFOLD SIMD R1-③/R1.5: the ATTENTION-TENSOR-LEVEL arm -- a dot-level
+    /// compare cannot express the per-output-element axpy accumulation,
+    /// so the ③ evidence rides the full attention tensors:
+    /// CpuAttention (the strict naive_attention + scalar dot_f32
+    /// reference marker) vs CpuAttentionPrefillTwin (the R1.5
+    /// construction-site Attention SELECTOR: its seq>1 plain arm is the
+    /// armed twin at the host's probed class in a clean-env process; the
+    /// TEMPURA_NO_* bisects collapse it onto the reference — the
+    /// fresh-process wiring children own that proof). Shapes past the
+    /// twin's pool gate (kv_len >= 64, items > 1) with head_dim >= 64 so
+    /// both levers are live on every SIMD host class, plus one below-gate
+    /// config where the arms must collapse to the reference bit-exactly.
+    /// Every later Attention impl (AVX-512 arms, NEON twins, the R5
+    /// hybrid share) plugs into this comparator + the VerifiedEquivalent
+    /// registry row with the same shape.
+    #[test]
+    fn attention_ref_vs_prefill_twin() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let ref_k = CpuAttention;
+        let opt_k = tempura_kernels::attention::CpuAttentionPrefillTwin;
+        let configs = vec![
+            AttentionConfig {
+                batch: 1,
+                seq_len: 80,
+                kv_len: 80,
+                num_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 128,
+                window: None,
+            },
+            AttentionConfig {
+                batch: 2,
+                seq_len: 64,
+                kv_len: 64,
+                num_heads: 2,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: None,
+            },
+            AttentionConfig {
+                batch: 1,
+                seq_len: 4,
+                kv_len: 4,
+                num_heads: 4,
+                num_kv_heads: 4,
+                head_dim: 8,
+                window: None,
+            },
+        ];
+        let report = runner.compare_attention(
+            "CpuAttention vs CpuAttentionPrefillTwin (R1-2/3)",
+            &ref_k,
+            &opt_k,
+            &configs,
+        );
+        assert!(report.pass, "tensor-level ③ arm: {:?}", report.results);
+        // Below the gate the twin collapses to the reference: bit-exact.
+        assert_eq!(report.results[2].max_abs_diff, 0.0, "below-gate config must be bit-identical");
+        // On a SIMD host the live-lever configs must differ SOMEWHERE
+        // (the arms are real; banded, never 0.0) — unless an ambient
+        // bisect env armed the reference class (the OnceLocks cache it;
+        // the fresh-process wiring children own that proof).
+        let env_bisected = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ATTN_AVX512",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| v != "0").unwrap_or(false));
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && !env_bisected {
+                assert!(
+                    report.results[0].max_abs_diff > 0.0 || report.results[1].max_abs_diff > 0.0,
+                    "armed twin is bit-identical to the reference on a SIMD host -- vacuous"
+                );
+            }
+        }
+    }
+
+    /// SCAFFOLD SIMD R1.5/R4: the DELEGATION pin — the selector's
+    /// still-delegated arms (windowed decode seq==1, batch>1 seq==1)
+    /// route to CpuAttention's bodies verbatim, so through the trait
+    /// they must be BIT-EXACT vs the reference on every host,
+    /// env-INDEPENDENTLY (the delegated arms never consult the bisect
+    /// OnceLocks). The windowed seq>1 row MOVED OUT in R4 (the gemma
+    /// windowed re-arm: it now routes through the twin's window path on
+    /// the armed arm) — its env-aware banded coverage is
+    /// `attention_windowed_twin_rearm_banded` below.
+    #[test]
+    fn attention_prefill_twin_delegation_bit_exact() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let ref_k = CpuAttention;
+        let opt_k = tempura_kernels::attention::CpuAttentionPrefillTwin;
+        let configs = vec![
+            // windowed decode shape (seq==1): the windowed decode kernel
+            // arm, still delegated.
+            AttentionConfig {
+                batch: 1,
+                seq_len: 1,
+                kv_len: 96,
+                num_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: Some(32),
+            },
+            // batch>1 seq==1: the reference's naive body, delegated
+            // (the twin's dispatch condition is seq>1 only).
+            AttentionConfig {
+                batch: 2,
+                seq_len: 1,
+                kv_len: 96,
+                num_heads: 4,
+                num_kv_heads: 4,
+                head_dim: 32,
+                window: None,
+            },
+        ];
+        let report = runner.compare_attention(
+            "CpuAttention vs CpuAttentionPrefillTwin delegation (R1.5/R4)",
+            &ref_k,
+            &opt_k,
+            &configs,
+        );
+        assert!(report.pass, "delegation arm: {:?}", report.results);
+        for r in &report.results {
+            assert_eq!(
+                r.max_abs_diff, 0.0,
+                "delegated arm must be bit-identical to the reference: {r:?}"
+            );
+        }
+    }
+
+    /// SCAFFOLD SIMD R4 (the gemma windowed re-arm): the WINDOWED seq>1
+    /// row through the selector. The BISECTED arm (TEMPURA_NO_PAR_PREFILL
+    /// set) delegates to CpuAttention's naive windowed body and must be
+    /// BIT-EXACT vs the reference; the ARMED arm on a SIMD host runs the
+    /// twin's window path — the ②③ reassociation band, and it MUST differ
+    /// from the reference somewhere (the re-arm is real). The shapes sit
+    /// above the twin's pool gate (kv_len >= 64, items > 1) with head_dim
+    /// 64 so every SIMD lane width is live; the window (32) BINDS below
+    /// kv_len 80, exercising the window slicing the armed path carries.
+    #[test]
+    fn attention_windowed_twin_rearm_banded() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let ref_k = CpuAttention;
+        let opt_k = tempura_kernels::attention::CpuAttentionPrefillTwin;
+        let configs = vec![
+            AttentionConfig {
+                batch: 1,
+                seq_len: 80,
+                kv_len: 80,
+                num_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: Some(32),
+            },
+            // window >= kv_len: the window never binds — the pp512
+            // gemma shape class (w=512, kv=512).
+            AttentionConfig {
+                batch: 2,
+                seq_len: 64,
+                kv_len: 64,
+                num_heads: 2,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: Some(512),
+            },
+        ];
+        let env_bisected = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ATTN_AVX512",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| v != "0").unwrap_or(false));
+        let report = runner.compare_attention(
+            "CpuAttention vs CpuAttentionPrefillTwin windowed (R4 re-arm)",
+            &ref_k,
+            &opt_k,
+            &configs,
+        );
+        assert!(report.pass, "windowed re-arm arm: {:?}", report.results);
+        if env_bisected {
+            // Delegation collapse: bit-exact on every host.
+            for r in &report.results {
+                assert_eq!(
+                    r.max_abs_diff, 0.0,
+                    "bisected windowed arm must be bit-identical: {r:?}"
+                );
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    assert!(
+                        report.results[0].max_abs_diff > 0.0,
+                        "armed windowed twin is bit-identical to the reference on a SIMD host -- vacuous"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2663,7 +3364,7 @@ mod tests {
 
     // -- IQ-1: the tiled-driver compare_gemm arms (docs/iq-tiled-design.md) --
 
-    use tempura_kernels::ggml::tiled::{mul_mat_q_tiled_forced, TiledArm};
+    use tempura_kernels::ggml::tiled::{mul_mat_q_tiled_forced, TiledArm, TiledFormat};
 
     fn tiled_scalar_gemm(m: usize, n: usize, k: usize, w: &[u8], aq: &[u8], dst: &mut [f32]) {
         mul_mat_q_tiled_forced(TiledArm::ScalarTiled, w, aq, dst, m, n, k);
@@ -2760,8 +3461,7 @@ mod tests {
     /// kernels (the ggml_crossval_iq4xs_tiled_dst consumer: real C
     /// data, both C dsts, plus the quantizer byte-pin).
     #[test]
-    fn gemm_iq4xs_tiled_vs_vec_dot_reference() {
-        let runner = DualPipelineRunner::new(1e-5);
+    fn gemm_iq4xs_tiled_vs_vec_dot_reference() {        let runner = DualPipelineRunner::new(1e-5);
         let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
         let report = runner.compare_gemm_iq4xs(
             "iq4xs scalar-tiled vs per-element vec_dot (fold shape)",
@@ -2796,6 +3496,164 @@ mod tests {
             eprintln!("  {}: {}", r.test_name, r.detail);
         }
         assert!(report.pass, "{:?}", report.results);
+    }
+
+    /// IQ-2b round 2: the AVX512VNNI tiled arm vs the AVX2 arm at
+    /// rel_tol = 0.0 -- the BIT-IDENTITY claim at the driver level
+    /// (dpbusd's biased dot minus BIAS*bsums = the AVX2 debiased corr;
+    /// the same f32 fold). SKIP-loudly on non-avx512 hosts (the laptop
+    /// bisects land on the AVX2 arm there); fishtank hosts pin it.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_iq4xs_vnni_vs_avx2_bitidentical() {
+        if !tempura_kernels::ggml::tiled::tiled_vnni_supported()
+            || !tempura_kernels::ggml::tiled::tiled_avx2_supported()
+        {
+            eprintln!("SKIP: host lacks AVX512F+VNNI or AVX2+FMA");
+            return;
+        }
+        fn tiled_vnni_gemm(m: usize, n: usize, k: usize, w: &[u8], aq: &[u8], dst: &mut [f32]) {
+            mul_mat_q_tiled_forced(TiledArm::Avx512Vnni, w, aq, dst, m, n, k);
+        }
+        let runner = DualPipelineRunner::new(0.0);
+        let shapes = [
+            (8usize, 48usize, 256usize),
+            (24, 40, 512),
+            (32, 64, 768),
+            (256, 72, 256),
+        ];
+        let report = runner.compare_gemm_iq4xs(
+            "iq4xs vnni-tiled vs avx2-tiled (bit-identity)",
+            &tiled_avx2_gemm,
+            &tiled_vnni_gemm,
+            &shapes,
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
+    /// IQ-3 close-out: the per-format grid gemm comparators. For each of
+    /// the five grid formats, TWO relations at the standing ragged
+    /// shape ladder:
+    ///   (a) avx2-tiled vs scalar-tiled at 1e-5 on the tile-extracted
+    ///       cancellation-aware absum (the reassociation class -- the
+    ///       laptop-runnable arm; SKIP only off-AVX2 hosts);
+    ///   (b) vnni vs avx2 at rel_tol 0.0 (the BIT-IDENTITY claim at the
+    ///       format's own SUBBLK geometry -- SKIP-loudly off-VNNI hosts,
+    ///       the gemm_iq4xs_vnni_vs_avx2_bitidentical pattern).
+    /// The registry rows (one per format, 0.0) cite arm (b).
+    /// The per-format grid suite body (IQ-3 close-out): (a) avx2-vs-scalar
+    /// banded (laptop-runnable), (b) vnni-vs-avx2 at rel_tol 0.0 (the
+    /// bit-identity; SKIP-loudly off-VNNI hosts).
+    fn grid_format_comparator_suite(name: &str, fmt: TiledFormat) {
+        use tempura_kernels::ggml::tiled::{forced_nb16, forced_nb8};
+        if !tempura_kernels::ggml::tiled::tiled_avx2_supported() {
+            eprintln!("SKIP {name}: host lacks AVX2+FMA");
+            return;
+        }
+        let nb = fmt.nb();
+        let mk = |arm: TiledArm| -> Box<dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32])> {
+            match nb {
+                8 => Box::new(move |m, n, k, w, aq, dst| {
+                    forced_nb8(arm, fmt, w, aq, dst, m, n, k)
+                }),
+                _ => Box::new(move |m, n, k, w, aq, dst| {
+                    forced_nb16(arm, fmt, w, aq, dst, m, n, k)
+                }),
+            }
+        };
+        let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
+        let runner = DualPipelineRunner::new(1e-5);
+
+        // (a) the reassociation class: avx2-tiled vs the scalar-tiled
+        // reference, cancellation-aware absum gate
+        let report = runner.compare_gemm_grid(
+            &format!("{name} avx2-tiled vs scalar-tiled (reassociation)"),
+            fmt,
+            &mk(TiledArm::ScalarTiled),
+            &mk(TiledArm::Avx2),
+            &shapes,
+            1e-5,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+
+        // (b) the bit-identity: vnni vs avx2 at rel_tol 0.0
+        if !tempura_kernels::ggml::tiled::tiled_vnni_supported() {
+            eprintln!("SKIP {name}: host lacks AVX512F+VNNI -- the bit-identity arm");
+            return;
+        }
+        let report = runner.compare_gemm_grid(
+            &format!("{name} vnni vs avx2 (bit-identity)"),
+            fmt,
+            &mk(TiledArm::Avx2),
+            &mk(TiledArm::Avx512Vnni),
+            &shapes,
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq2_xxs_comparators() {
+        grid_format_comparator_suite("iq2_xxs", TiledFormat::Iq2Xxs);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq2_xs_comparators() {
+        grid_format_comparator_suite("iq2_xs", TiledFormat::Iq2Xs);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq2_s_comparators() {
+        grid_format_comparator_suite("iq2_s", TiledFormat::Iq2S);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq3_xxs_comparators() {
+        grid_format_comparator_suite("iq3_xxs", TiledFormat::Iq3Xxs);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_iq3_s_comparators() {
+        grid_format_comparator_suite("iq3_s", TiledFormat::Iq3S);
+    }
+
+    /// IQ-3b: the K-QUANT rows (the min-bearing class) -- the same
+    /// two-arm discipline: avx2-tiled vs the scalar-tiled reference at
+    /// the cancellation-aware absum band, then vnni-vs-avx2 at
+    /// rel_tol 0.0 (the bit-identity claim extended to the mins chain:
+    /// both arms' s1/s2 are exact-i32 with identical content and one
+    /// cvt per chain).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_q4k_comparators() {
+        grid_format_comparator_suite("q4_k", TiledFormat::Q4K);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_q5k_comparators() {
+        grid_format_comparator_suite("q5_k", TiledFormat::Q5K);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_grid_q6k_comparators() {
+        grid_format_comparator_suite("q6_k", TiledFormat::Q6K);
     }
 
     /// Wave-1 step 7: the THREE reachable Q6_K AVX2-class bodies vs the
@@ -3562,6 +4420,15 @@ mod tests {
                 proof: <CpuFlashAttention as VerifiedEquivalent<CpuAttention>>::proof_name(),
                 tier: "tested",
             },
+            // SCAFFOLD SIMD R1-②③: the armed prefill twin -- BANDED
+            // (never 0.0: the SIMD arms are a reassociation class).
+            Row {
+                kernel: "CpuAttentionPrefillTwin",
+                reference: "CpuAttention",
+                error_bound: <tempura_kernels::attention::CpuAttentionPrefillTwin as VerifiedEquivalent<CpuAttention>>::max_relative_error(),
+                proof: <tempura_kernels::attention::CpuAttentionPrefillTwin as VerifiedEquivalent<CpuAttention>>::proof_name(),
+                tier: "tested",
+            },
             Row {
                 kernel: "CpuAttentionF16",
                 reference: "CpuAttention",
@@ -3582,6 +4449,20 @@ mod tests {
                 error_bound: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::max_relative_error(),
                 proof: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::proof_name(),
                 tier: "proven",
+            },
+            // SCAFFOLD SIMD R2: the rope VALUE-CLASS row -- roles
+            // inverted vs the usual direction: the theta-progression
+            // arm is pinned BIT-EXACT vs ggml's own rope_cache_init
+            // (the C-transcription oracle), so this band documents how
+            // far the historical powf class sits from upstream's own
+            // values. BANDED, never 0.0 (the classes differ in bits:
+            // 157/512 at the oracle positions).
+            Row {
+                kernel: "CpuRoPETheta",
+                reference: "CpuRoPEPowf",
+                error_bound: <tempura_kernels::rope::CpuRoPETheta as VerifiedEquivalent<tempura_kernels::rope::CpuRoPEPowf>>::max_relative_error(),
+                proof: <tempura_kernels::rope::CpuRoPETheta as VerifiedEquivalent<tempura_kernels::rope::CpuRoPEPowf>>::proof_name(),
+                tier: "tested",
             },
             // The first QUANTIZED bit-exact row (the CpuPagedAttention 0.0
             // pattern applied to a quantized kernel): the scalar registry
@@ -3694,6 +4575,98 @@ mod tests {
                 reference: "TiledScalarGemmIq4xs",
                 error_bound: <tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmIq4xs>>::max_relative_error(),
                 proof: <tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmIq4xs>>::proof_name(),
+                tier: "tested",
+            },
+            // IQ-2b round 2 (2026-12-22): the AVX512VNNI tiled driver vs
+            // the AVX2 arm -- BIT-IDENTICAL (0.0, the
+            // ScalarVecDotRegistry bit-exact-row pattern): dpbusd's
+            // biased dot minus BIAS*bsums is exactly the AVX2 arm's
+            // debiased corr (the dpbusd_bias_correction Verus lemma),
+            // every partial far from i32 overflow so the accumulation
+            // order cannot change the integer, and the f32 epilogue is
+            // the same op sequence. Pinned by the fishtank-hosted
+            // gemm_iq4xs_vnni_vs_avx2_bitidentical comparator (SKIPs
+            // elsewhere) + the kernels unit/child pairs; the
+            // TEMPURA_NO_TILED_AVX512 bisect wiring is gated by the
+            // counter-delta child (the bit-exact class cannot use a
+            // value discriminator).
+            Row {
+                kernel: "TiledAvx512VnniGemmIq4xs",
+                reference: "TiledAvx2GemmIq4xs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs>>::proof_name(),
+                tier: "tested",
+            },
+            // IQ-3 (2026-12-22): the grid family (iq2_xxs/xs/s,
+            // iq3_xxs/s) through the NB-generic arms -- ONE row set for
+            // the five formats (the arm kernels are shared; the
+            // per-format evidence is the kernels-side band table +
+            // the per-geometry microtile bands each row cites). The
+            // AVX2-vs-scalar pair is the standing REASSOCIATION class;
+            // the VNNI-vs-AVX2 pair is BIT-IDENTICAL at both grid
+            // geometries (the round-2 claim extended -- the same
+            // one-cvt-per-slab fold, the exact-i32 content proven by
+            // the dpbusd_bias_correction Verus lemma at both SUBBLKs).
+            // NOTE: the tiled-vs-stock fold-shape row is carried
+            // kernels-side (driver_grid_band_table) -- the grid
+            // compare_gemm arms are the recorded follow-up (the
+            // IQ4_XS comparator's payload builders are
+            // format-coupled); the band test's discovery of the
+            // registry's iq2_xxs aux8 bug is the evidence that row is
+            // non-vacuous.
+            Row {
+                kernel: "TiledAvx2GemmGrid",
+                reference: "TiledScalarGemmGrid",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx2GemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmGrid>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx2GemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmGrid>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmGrid",
+                reference: "TiledAvx2GemmGrid",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmGrid>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmGrid as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmGrid>>::proof_name(),
+                tier: "tested",
+            },
+            // IQ-3 close-out (2026-12-23): the PER-FORMAT grid rows -- one
+            // vnni-vs-avx2 pair per format at 0.0 (the bit-identity at the
+            // format's own SUBBLK geometry), each citing its grid gemm
+            // comparator's rel_tol-0.0 arm + the avx2-vs-scalar
+            // reassociation leg (the same test, the laptop-runnable
+            // evidence). The ScalarVecDotRegistry 0.0 pattern.
+            Row {
+                kernel: "TiledAvx512VnniGemmIq2Xxs",
+                reference: "TiledAvx2GemmIq2Xxs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xxs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xxs>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq2Xs",
+                reference: "TiledAvx2GemmIq2Xs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2Xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2Xs>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq2S",
+                reference: "TiledAvx2GemmIq2S",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2S>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq2S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq2S>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq3Xxs",
+                reference: "TiledAvx2GemmIq3Xxs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3Xxs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3Xxs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3Xxs>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "TiledAvx512VnniGemmIq3S",
+                reference: "TiledAvx2GemmIq3S",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3S>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx512VnniGemmIq3S as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledAvx2GemmIq3S>>::proof_name(),
                 tier: "tested",
             },
             // Wave-1 step 7: the Q6_K row-wise family -- THREE reachable

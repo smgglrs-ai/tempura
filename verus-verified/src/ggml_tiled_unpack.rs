@@ -35,7 +35,16 @@
 //!     r * row_stride + slab stays inside the rows window for ANY
 //!     (n_rows, row_stride) satisfying the checked-span contract (the
 //!     multi-block form of the mul_mat_dst_index lemma; generalizes the
-//!     Kani window-stride harness).
+//!     Kani window-stride harness);
+//!   - `dpbusd_bias_correction` (IQ-2b round 2, 2026-12-22): the VNNI
+//!     arm's load-bearing identity for ALL inputs -- dpbusd's biased
+//!     dot `sum (w+128)*q` minus `128 * (the two per-16 activation
+//!     sums)` equals exactly the debiased dot `sum w*q` the
+//!     scalar/AVX2 arms compute directly (distributivity by an
+//!     inductive suffix walk; with the standing bounds this makes every
+//!     dpbusd dword-lane accumulation exact and the VNNI arm's integer
+//!     IDENTICAL to the AVX2 arm's -- the bit-identity claim's
+//!     arithmetic core).
 //!
 //! Block layout constants live in ggml_quants.rs (BOUND to blocks.rs by
 //! the drift rows in scripts/run-verus.sh: BLOCK_IQ2XXS/IQ2XS/IQ2S/
@@ -716,6 +725,13 @@ proof fn joint_walk(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int)
         let j = e - 16;
         let byte = 16 * g + j;
         assert(32 * g + e < 256) by (nonlinear_arith) requires 0 <= g < 8, 16 <= e < 32;
+        // IQ-3 note: the explicit index equalities below pin the term
+        // unfold's argument equality (e == 16 + j) that the automation
+        // carried implicitly before the dpbusd NS=1 additions shifted the
+        // file's global trigger selection -- the banked authoring lesson
+        // (make the index chain local, don't lean on global automation).
+        assert(e == 16 + j);
+        assert(32 * g + e == 32 * g + 16 + j);
         iq4xs_tile_code_eq_kvalue_hi(qs, g, j);
         assert((iq4xs_tile_code(qs, 32 * g + 16 + j) as int - 128)
             == kvalues_iq4nl((qs[byte] >> 4) as int));
@@ -1093,6 +1109,378 @@ proof fn slab_bound_walk(qs: Seq<u8>, sl4: Seq<u8>, sh: u16, q8: Seq<i8>, g: int
     }
 }
 
+// ============================================================================
+// IQ-2b round 2 -- the VNNI arm's bias-correction identity (all inputs)
+// ============================================================================
+
+/// The dpbusd biased dot over a 32-element subblock, suffix-sum form:
+/// sum of b[e] * q[e] where b holds the BIASED u8 codes (w + 128) and q
+/// the i8 q8_K activations.
+spec fn dpbusd_biased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
+    recommends b.len() == q.len(), b.len() == 32 || b.len() == 16, 0 <= e <= b.len(),
+    decreases b.len() - e,
+{
+    if e >= b.len() {
+        0
+    } else {
+        b[e] as int * q[e] as int + dpbusd_biased_dot(b, q, e + 1)
+    }
+}
+
+/// The debiased dot (the scalar/AVX2 arms' corr): sum of
+/// (b[e] - 128) * q[e].
+spec fn dpbusd_debiased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
+    recommends b.len() == q.len(), b.len() == 32 || b.len() == 16, 0 <= e <= b.len(),
+    decreases b.len() - e,
+{
+    if e >= b.len() {
+        0
+    } else {
+        (b[e] as int - 128) * q[e] as int + dpbusd_debiased_dot(b, q, e + 1)
+    }
+}
+
+/// The activation code sum over [lo, hi).
+spec fn q8_sum_range(q: Seq<i8>, lo: int, hi: int) -> int
+    recommends q.len() == 32 || q.len() == 16, 0 <= lo <= hi <= q.len(),
+    decreases hi - lo,
+{
+    if lo >= hi {
+        0
+    } else {
+        q[lo] as int + q8_sum_range(q, lo + 1, hi)
+    }
+}
+
+/// Range additivity: the sum over [lo, hi) splits at mid.
+proof fn q8_sum_range_split(q: Seq<i8>, lo: int, mid: int, hi: int)
+    requires
+        0 <= lo <= mid <= hi <= q.len(),
+    ensures
+        q8_sum_range(q, lo, hi) == q8_sum_range(q, lo, mid) + q8_sum_range(q, mid, hi),
+    decreases mid - lo,
+{
+    if lo < mid {
+        q8_sum_range_split(q, lo + 1, mid, hi);
+        assert(q8_sum_range(q, lo, hi) == q[lo] as int + q8_sum_range(q, lo + 1, hi));
+        assert(q8_sum_range(q, lo, mid) == q[lo] as int + q8_sum_range(q, lo + 1, mid));
+    }
+}
+
+/// The induction step: the identity at suffix e implies it at e-1 (the
+/// debiased product's distributivity over the leading term).
+proof fn dpbusd_bias_correction_step(b: Seq<u8>, q: Seq<i8>, e: int, n: int)
+    requires
+        b.len() == n, q.len() == n, 1 <= e <= n,
+        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, n)
+            == dpbusd_debiased_dot(b, q, e),
+    ensures
+        dpbusd_biased_dot(b, q, e - 1) - 128 * q8_sum_range(q, e - 1, n)
+            == dpbusd_debiased_dot(b, q, e - 1),
+    decreases e,
+{
+    // name the leading terms so the distributivity instance is visible
+    // to the arithmetic solver as plain products (a let-bound product
+    // compound does not trigger nonlinear_arith's product probes)
+    let be = b[e - 1] as int;
+    let qe = q[e - 1] as int;
+    assert(dpbusd_biased_dot(b, q, e - 1) == be * qe + dpbusd_biased_dot(b, q, e));
+    assert(dpbusd_debiased_dot(b, q, e - 1) == (be - 128) * qe + dpbusd_debiased_dot(b, q, e));
+    assert(q8_sum_range(q, e - 1, n) == qe + q8_sum_range(q, e, n));
+    assert(be * qe - 128 * qe == (be - 128) * qe) by (nonlinear_arith);
+}
+
+/// The walk driver: the identity at suffix e propagates down to 0.
+proof fn dpbusd_bias_correction_walk(b: Seq<u8>, q: Seq<i8>, e: int, n: int)
+    requires
+        b.len() == n, q.len() == n, 0 <= e <= n,
+        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, n)
+            == dpbusd_debiased_dot(b, q, e),
+    ensures
+        dpbusd_biased_dot(b, q, 0) - 128 * q8_sum_range(q, 0, n)
+            == dpbusd_debiased_dot(b, q, 0),
+    decreases e,
+{
+    if e > 0 {
+        dpbusd_bias_correction_step(b, q, e, n);
+        dpbusd_bias_correction_walk(b, q, e - 1, n);
+    }
+}
+
+/// THE VNNI ARM'S LOAD-BEARING IDENTITY (IQ-2b round 2, all inputs):
+/// dpbusd computes the BIASED dot `sum (w+128)*q` over the subblock in
+/// exact i32, and the correction `raw - BIAS*bsums` -- BIAS = 128, bsums
+/// = the two per-16 activation sums the tile carries (by
+/// quantize_row_q8_k's construction) -- recovers exactly the DEBIASED
+/// dot the scalar/AVX2 arms compute directly:
+///
+///   sum_{e<32} b[e]*q[e] - 128 * (sum_{e<16} q[e] + sum_{16<=e<32} q[e])
+///     == sum_{e<32} (b[e] - 128) * q[e]
+///
+/// Since all partials are bounded (|b| <= 255, |q| <= 128 -> the
+/// subblock raw dot <= 32 * 255 * 128 = 1_044_480 << i32::MAX), dpbusd's
+/// dword-lane accumulation is EXACT for every input, and the integer the
+/// VNNI arm folds onward is the SAME exact i32 the AVX2 sign-trick arm
+/// produces -- the bit-identity claim's arithmetic core.
+proof fn dpbusd_bias_correction(b: Seq<u8>, q: Seq<i8>)
+    requires
+        b.len() == 32,
+        q.len() == 32,
+    ensures
+        dpbusd_biased_dot(b, q, 0)
+            - 128 * (q8_sum_range(q, 0, 16) + q8_sum_range(q, 16, 32))
+            == dpbusd_debiased_dot(b, q, 0),
+{
+    // the two per-16 halves partition the 32-element sum
+    q8_sum_range_split(q, 0, 16, 32);
+    // the identity at the empty suffix seeds the induction
+    assert(dpbusd_biased_dot(b, q, 32) == 0);
+    assert(dpbusd_debiased_dot(b, q, 32) == 0);
+    assert(q8_sum_range(q, 32, 32) == 0);
+    dpbusd_bias_correction_walk(b, q, 32, 32);
+}
+
+/// The SUBBLK=16 variant (IQ-3, the iq2_xs/iq2_s class): the identity
+/// over a 16-element subblock with ONE per-16 activation sum (NS=1 --
+/// the dpbusd band's bias32 loads a single group's bsums, not two).
+/// The same distributivity; the same exactness bounds (the raw dot
+/// <= 16 * 255 * 128 = 522_240 << i32::MAX).
+proof fn dpbusd_bias_correction_ns1(b: Seq<u8>, q: Seq<i8>)
+    requires
+        b.len() == 16,
+        q.len() == 16,
+    ensures
+        dpbusd_biased_dot(b, q, 0) - 128 * q8_sum_range(q, 0, 16)
+            == dpbusd_debiased_dot(b, q, 0),
+{
+    assert(dpbusd_biased_dot(b, q, 16) == 0);
+    assert(dpbusd_debiased_dot(b, q, 16) == 0);
+    assert(q8_sum_range(q, 16, 16) == 0);
+    dpbusd_bias_correction_walk(b, q, 16, 16);
+}
+
+
+// ============================================================================
+// IQ-3b -- the K-QUANT bias/mins identities (Q4_K/Q5_K/Q6_K)
+//
+// The K-quants move the tiled family to two NEW bias classes: BIAS=0
+// with a live mins chain (Q4_K/Q5_K: raw codes, dmin*mins*bsums folded
+// in the epilogue) and BIAS=32 at SUBBLK=16 (Q6_K: the 6-bit field IS
+// v+32). The dpbusd correction family above pins BIAS=128; these
+// lemmas generalize the constant and carry the mins chain's
+// exactness bound.
+// ============================================================================
+
+/// The debiased dot at an ARBITRARY bias: sum of (b[e] - bias)*q[e]
+/// over [e, n).
+spec fn kq_debiased_dot(b: Seq<u8>, q: Seq<i8>, e: int, bias: int) -> int
+    recommends
+        b.len() == q.len(),
+        b.len() == 32 || b.len() == 16,
+        0 <= e <= b.len(),
+        0 <= bias <= 255,
+    decreases b.len() - e,
+{
+    if e >= b.len() {
+        0
+    } else {
+        (b[e] as int - bias) * q[e] as int + kq_debiased_dot(b, q, e + 1, bias)
+    }
+}
+
+/// The generalized correction step: the identity at suffix e implies
+/// the identity at e-1, for ANY bias (the 128 constant of the standing
+/// step lemma is an instance).
+proof fn kq_bias_correction_step(b: Seq<u8>, q: Seq<i8>, e: int, n: int, bias: int)
+    requires
+        b.len() == n,
+        q.len() == n,
+        1 <= e <= n,
+        0 <= bias <= 255,
+        dpbusd_biased_dot(b, q, e) - bias * q8_sum_range(q, e, n)
+            == kq_debiased_dot(b, q, e, bias),
+    ensures
+        dpbusd_biased_dot(b, q, e - 1) - bias * q8_sum_range(q, e - 1, n)
+            == kq_debiased_dot(b, q, e - 1, bias),
+    decreases e,
+{
+    // name the leading terms so the distributivity instance is visible
+    // to the arithmetic solver (the standing step lemma's trick); the
+    // SYMBOLIC bias needs the distribution of bias*(qe + suffix-sum)
+    // spelled out too (the 128 twin folds constants in linear arith)
+    let be = b[e - 1] as int;
+    let qe = q[e - 1] as int;
+    assert(dpbusd_biased_dot(b, q, e - 1) == be * qe + dpbusd_biased_dot(b, q, e));
+    assert(kq_debiased_dot(b, q, e - 1, bias)
+        == (be - bias) * qe + kq_debiased_dot(b, q, e, bias));
+    let ssum = q8_sum_range(q, e, n);
+    assert(q8_sum_range(q, e - 1, n) == qe + ssum);
+    assert(bias * (qe + ssum) == bias * qe + bias * ssum) by (nonlinear_arith);
+    assert(be * qe - bias * qe == (be - bias) * qe) by (nonlinear_arith);
+}
+
+/// The walk driver at the generalized bias.
+proof fn kq_bias_correction_walk(b: Seq<u8>, q: Seq<i8>, e: int, n: int, bias: int)
+    requires
+        b.len() == n,
+        q.len() == n,
+        0 <= e <= n,
+        0 <= bias <= 255,
+        dpbusd_biased_dot(b, q, e) - bias * q8_sum_range(q, e, n)
+            == kq_debiased_dot(b, q, e, bias),
+    ensures
+        dpbusd_biased_dot(b, q, 0) - bias * q8_sum_range(q, 0, n)
+            == kq_debiased_dot(b, q, 0, bias),
+    decreases e,
+{
+    if e > 0 {
+        kq_bias_correction_step(b, q, e, n, bias);
+        kq_bias_correction_walk(b, q, e - 1, n, bias);
+    }
+}
+
+/// THE GENERALIZED CORRECTION IDENTITY (IQ-3b, all inputs, any bias in
+/// [0,255], any length): the raw dot minus `bias * (the activation
+/// sum)` equals exactly the debiased dot --
+///
+///   sum b[e]*q[e] - bias * sum q[e] == sum (b[e] - bias) * q[e]
+///
+/// The VNNI KQ arm's correction `raw - BIAS*bsums` (the bsums sum to
+/// the subblock's activation sum by q8_sum_range_split) recovers the
+/// exact i32 the scalar/AVX2 arms compute directly.
+proof fn kq_bias_correction_gen(b: Seq<u8>, q: Seq<i8>, bias: int)
+    requires
+        b.len() == q.len(),
+        b.len() == 32 || b.len() == 16,
+        0 <= bias <= 255,
+    ensures
+        dpbusd_biased_dot(b, q, 0) - bias * q8_sum_range(q, 0, b.len() as int)
+            == kq_debiased_dot(b, q, 0, bias),
+{
+    let n = b.len() as int;
+    assert(dpbusd_biased_dot(b, q, n) == 0);
+    assert(kq_debiased_dot(b, q, n, bias) == 0);
+    assert(q8_sum_range(q, n, n) == 0);
+    kq_bias_correction_walk(b, q, n, n, bias);
+}
+
+/// The Q6_K instance (SUBBLK=16, BIAS=32): the VNNI KQ arm's
+/// `raw - 32*bsum` recovers the debiased dot; the raw dot is bounded
+/// by 16*255*128 = 522_240 and the correction by 32*2048, both exact
+/// in i32 for every input.
+proof fn kq_bias_correction_q6k(b: Seq<u8>, q: Seq<i8>)
+    requires
+        b.len() == 16,
+        q.len() == 16,
+    ensures
+        dpbusd_biased_dot(b, q, 0) - 32 * q8_sum_range(q, 0, 16)
+            == kq_debiased_dot(b, q, 0, 32),
+{
+    kq_bias_correction_gen(b, q, 32);
+}
+
+/// The Q4_K/Q5_K instance (SUBBLK=32, BIAS=0): the correction
+/// VANISHES -- the raw dot IS the debiased dot (the AVX2 BIAS==0
+/// path's plain maddubs needs no correction term; the VNNI arm's
+/// bias32 stays the zero vector).
+proof fn kq_bias_correction_q45k(b: Seq<u8>, q: Seq<i8>)
+    requires
+        b.len() == 32,
+        q.len() == 32,
+    ensures
+        dpbusd_biased_dot(b, q, 0) == kq_debiased_dot(b, q, 0, 0),
+{
+    kq_bias_correction_gen(b, q, 0);
+}
+
+/// The mins chain (the HAS_MIN epilogue's s2): sum over subblocks of
+/// `mins[s] * (the subblock's activation sum)` -- the per-16 bsums
+/// paired per q8_sum_range_split.
+spec fn kq_mins_chain(mins: Seq<i32>, bsums: Seq<i32>, s: int) -> int
+    recommends
+        mins.len() == 8,
+        bsums.len() == 16,
+        0 <= s <= mins.len(),
+    decreases mins.len() - s,
+{
+    if s >= mins.len() {
+        0
+    } else {
+        mins[s] as int * (bsums[2 * s] as int + bsums[2 * s + 1] as int)
+            + kq_mins_chain(mins, bsums, s + 1)
+    }
+}
+
+/// THE MINS-CHAIN EXACTNESS BOUND (IQ-3b, all inputs): with mins in
+/// the kmask decode's pinned [0,63] and bsums in the quantizer's
+/// per-16 range (|i8 sums| <= 2048), the chain stays within
+/// 8 * 63 * 4096 = 2_064_384 -- exact in i32, so the epilogue's
+/// `d0*cvt(s1) - dmin0*cvt(s2)` folds the SAME exact integer on the
+/// scalar, AVX2, and VNNI arms (the bit-identity claim's mins-chain
+/// core).
+proof fn kq_mins_chain_bound_ind(mins: Seq<i32>, bsums: Seq<i32>, s: int)
+    requires
+        mins.len() == 8,
+        bsums.len() == 16,
+        0 <= s <= 8,
+        forall |i: int| 0 <= i < 8 ==> mins[i] >= 0 && mins[i] <= 63,
+        forall |g: int| 0 <= g < 16 ==> bsums[g] >= -2048 && bsums[g] <= 2048,
+    ensures
+        kq_mins_chain(mins, bsums, s) <= 63 * 4096 * (8 - s),
+        kq_mins_chain(mins, bsums, s) >= -(63 * 4096 * (8 - s)),
+    decreases 8 - s,
+{
+    if s < 8 {
+        let m = mins[s] as int;
+        let b1 = bsums[2 * s] as int;
+        let b2 = bsums[2 * s + 1] as int;
+        // the quantifier bounds, instantiated at THIS s (the explicit
+        // asserts put them in the ambient context)
+        assert(m >= 0 && m <= 63);
+        assert(b1 >= -2048 && b1 <= 2048);
+        assert(b2 >= -2048 && b2 <= 2048);
+        let bs = b1 + b2;
+        assert(bs <= 4096 && bs >= -4096);
+        // the bounded product by sign case split. THE NONLINEAR_ARITH
+        // LESSON (this Verus build): inequality facts about products
+        // need the hypotheses passed EXPLICITLY via the tactic's
+        // `requires` clause -- the tactic does NOT see the ambient
+        // context (ring identities like distributivity do; the
+        // activations_moe.rs proofs use the same requires pattern)
+        let p = m * bs;
+        if bs >= 0 {
+            assert(p <= 63 * 4096) by (nonlinear_arith)
+                requires p == m * bs, 0 <= m, m <= 63, 0 <= bs, bs <= 4096;
+            assert(p >= 0) by (nonlinear_arith)
+                requires p == m * bs, 0 <= m, 0 <= bs;
+        } else {
+            assert(p <= 0) by (nonlinear_arith)
+                requires p == m * bs, 0 <= m, bs < 0;
+            assert(p >= 63 * bs) by (nonlinear_arith)
+                requires p == m * bs, 0 <= m, m <= 63, bs < 0;
+            assert(63 * bs >= -(63 * 4096));
+        }
+        kq_mins_chain_bound_ind(mins, bsums, s + 1);
+        assert(kq_mins_chain(mins, bsums, s)
+            == m * (b1 + b2) + kq_mins_chain(mins, bsums, s + 1));
+        assert(63 * 4096 * (8 - s) == 63 * 4096 + 63 * 4096 * (8 - s - 1))
+            by (nonlinear_arith);
+    }
+}
+
+proof fn kq_mins_chain_no_overflow(mins: Seq<i32>, bsums: Seq<i32>)
+    requires
+        mins.len() == 8,
+        bsums.len() == 16,
+        forall |s: int| 0 <= s < 8 ==> mins[s] >= 0 && mins[s] <= 63,
+        forall |g: int| 0 <= g < 16 ==> bsums[g] >= -2048 && bsums[g] <= 2048,
+    ensures
+        kq_mins_chain(mins, bsums, 0) <= 2_064_384,
+        kq_mins_chain(mins, bsums, 0) >= -2_064_384,
+{
+    kq_mins_chain_bound_ind(mins, bsums, 0);
+    assert(63 * 4096 * (8 - 0) == 2_064_384) by (nonlinear_arith);
+}
 } // verus!
 
 fn main() {}

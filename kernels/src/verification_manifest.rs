@@ -60,6 +60,23 @@ pub fn manifest() -> VerificationManifest {
                 status: "proven",
             },
             KernelProof {
+                kernel: "CpuRoPE (theta-progression arm, SCAFFOLD SIMD R2)",
+                harness: "rope_theta_cache_index_bounds",
+                properties: vec![
+                    "Per-(pair,token) cache index within the half_dim buffer",
+                    "Paired x read offset within the token/head grid",
+                ],
+                status: "proven",
+            },
+            KernelProof {
+                kernel: "CpuRoPE (both arms)",
+                harness: "rope_theta_arm_no_panic + rope_powf_arm_no_panic",
+                properties: vec![
+                    "No panics at bounded shapes (per-arm no-panic shards)",
+                ],
+                status: "proven",
+            },
+            KernelProof {
                 kernel: "CpuMatMul",
                 harness: "matmul_indices_in_bounds",
                 properties: vec!["Triple-loop indexing within allocated bounds"],

@@ -157,7 +157,7 @@ mod tests {
     fn setup_model() -> (
         ModelConfig,
         crate::TransformerModel<
-            tempura_kernels::attention::CpuAttention,
+            tempura_kernels::attention::CpuAttentionPrefillTwin,
             tempura_kernels::rmsnorm::CpuRMSNorm,
             tempura_kernels::rope::CpuRoPE,
             tempura_kernels::matmul::CpuMatMul,

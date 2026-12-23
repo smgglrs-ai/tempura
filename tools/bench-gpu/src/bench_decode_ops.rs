@@ -1316,7 +1316,7 @@ fn main() {
                     cpu_paged
                         .forward_paged(
                             &q, &k_pool, &v_pool, &table_u32, BS, &mut cpu, seq_len, kv_len,
-                            N_HEADS, N_KV_HEADS, HEAD_DIM, scale, 0.0,
+                            N_HEADS, N_KV_HEADS, HEAD_DIM, scale, 0.0, None,
                         )
                         .expect("CPU paged reference failed");
 
@@ -3497,7 +3497,7 @@ fn main() {
             CpuPagedAttention
                 .forward_paged(
                     &q, &cpu_k, &cpu_v, &table, BS, &mut cpu, seq_len, kv_len, N_HEADS,
-                    N_KV_HEADS, HEAD_DIM, scale, 0.0,
+                    N_KV_HEADS, HEAD_DIM, scale, 0.0, None,
                 )
                 .expect("CPU paged reference failed");
 
@@ -3596,7 +3596,7 @@ fn main() {
         CpuPagedAttention
             .forward_paged(
                 &q, &cpu_k, &cpu_v, &table_b, BS, &mut ref_out, seq_len, kv_len, N_HEADS,
-                N_KV_HEADS, HEAD_DIM, scale, 0.0,
+                N_KV_HEADS, HEAD_DIM, scale, 0.0, None,
             )
             .expect("tiering CPU reference failed");
 
@@ -3669,7 +3669,7 @@ fn main() {
         CpuPagedAttention
             .forward_paged(
                 &q, &cpu_k2, &cpu_v2, &table_b2, BS, &mut ref_out, seq_len, kv_len, N_HEADS,
-                N_KV_HEADS, HEAD_DIM, scale, 0.0,
+                N_KV_HEADS, HEAD_DIM, scale, 0.0, None,
             )
             .expect("tiering CPU reference 2 failed");
         let ref_after = ref_out.clone();

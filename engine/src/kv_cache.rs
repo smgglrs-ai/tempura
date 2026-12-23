@@ -1459,6 +1459,18 @@ impl PagedKvCache {
         &self.v_pages[layer]
     }
 
+    /// Mutable page access (the SWA-window poison tests; no production
+    /// writer -- the append path is the only mutator).
+    pub fn k_pages_mut(&mut self, layer: usize) -> &mut [f32] {
+        &mut self.k_pages[layer]
+    }
+
+    /// Mutable page access (the SWA-window poison tests; no production
+    /// writer -- the append path is the only mutator).
+    pub fn v_pages_mut(&mut self, layer: usize) -> &mut [f32] {
+        &mut self.v_pages[layer]
+    }
+
     pub fn block_table(&self, layer: usize) -> &BlockTable {
         &self.block_tables[layer]
     }

@@ -264,7 +264,10 @@ ssh -o ConnectTimeout=10 fishtank.home.local 'cd ~/Code/github.com/smgglrs-ai/ka
        echo "   \$h: \$vccs  (wall-class if > ~50000 or absent — CUT before solving)"
      done'
 
-# For each probe survivor: the real solve (one at a time, re-check load between):
+# For each probe survivor: the real solve (one at a time, memory-gated only —
+# the 2026-12-22 amendment: solver legs gate on MEMORY (>=40 GB free, one
+# our-CBMC at a time), NO load bar; measurement legs record ambient instead
+# of gating on it):
 #   bash -c 'ulimit -v 33400000; timeout 2400 cargo kani --package tempura-kernels \
 #     -Z unstable-options --ignore-global-asm --harness <name>'
 #

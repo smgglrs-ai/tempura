@@ -8,11 +8,18 @@
 #   2. cargo test --workspace --excl bench-gpu
 #   3. tp-ring default + nixl + uverbs unit batteries
 #   4. engine nixl + server nixl test batteries
-#   5. pd-quality BOTH anchors — the bits must equal the standing
-#      x86-recorded values (gemma nll 14548.260667 bits 40cc6a215d8c1ec1;
-#      qwen3 CHUNKS=16 nll 13156.103714 bits 40c9b20d467fc76c): CPU f32
+#   5. pd-quality BOTH anchors — the x86 anchors are the ARMED rope class
+#      (re-recorded 2026-12-22b, SCAFFOLD SIMD R4: gemma nll 14536.398604
+#      bits 40cc64330577bdf9 — the gemma windowed re-arm APPLIES the SWA
+#      window on the quantized prefill (the standing arm dropped it, the
+#      recorded gap), a -10.76 nll class change at kv>window, gate
+#      PASS on all four arms; qwen3 CHUNKS=16 nll 13160.893604 bits
+#      40c9b47261a060f3 — UNCHANGED, no SWA layers, bit-exact at the R4
+#      tip): CPU f32
 #      math is deterministic cross-arch for these paths — a bit delta on
-#      aarch64 is a REAL FINDING, not noise.
+#      aarch64 is a REAL FINDING, not noise. (The GB10-side qwen3 step
+#      gates on internal four-arm consistency; the aarch64 ABSOLUTE pin
+#      returns after the GB10 armed-class re-record — ROUTED.)
 #   6. tp-server-equivalence (the composed round must not regress TP
 #      serving)
 #   7. Kani DIFF-SCOPED (the round's new validation sub-harnesses) —
@@ -67,11 +74,14 @@ $PIN cargo test -q -p tempura-server --features nixl; check $? "server nixl"
 # docs/status 2026-12-11b): the gemma mono PANICS on aarch64 (the
 # forward_q4k_preq k=1024 dispatch gap — pre-existing at main, routed
 # to the kernels/aarch64 owner) and the qwen3 absolute nll SHIFTS
-# (13156.1037 x86 -> 13154.0595 aarch64, a NEON-vs-AVX divergence,
+# (13160.8936 x86 -> 13154.0595-class aarch64, a NEON-vs-AVX divergence,
 # same owner). UNTIL THOSE LAND: gate on the qwen3 anchor's INTERNAL
-# four-arm bit-exactness at the aarch64-recorded bits 40c9b1079d96493f
-# (all arms equal); the gemma arm is SKIPPED here and its x86 anchor
-# (nll 14548.260667 bits 40cc6a215d8c1ec1) runs on FISHTANK
+# four-arm bit-exactness (all arms print ONE bits value, whatever it is --
+# the R2 rope class shift + the armed-tip re-record 2026-12-22 made the
+# recorded aarch64 bits 40c9b1079d96493f stale; the ABSOLUTE pin returns
+# after the GB10 re-record, ROUTED to the GB10 owner); the gemma arm is
+# SKIPPED here and its x86 anchor (nll 14536.398604 bits 40cc64330577bdf9,
+# the armed rope class, re-recorded 2026-12-22) runs on FISHTANK
 # (scripts/tp-compose/r30-anchor-x86.sh) as the compile-check host.
 step "5a: pd-quality gemma anchor — BLOCKED on aarch64 (the recorded pre-main mono panic)"
 echo "SKIP: gemma aarch64 anchor blocked per docs/status 2026-12-11b — run r30-anchor-x86.sh on fishtank"
@@ -79,12 +89,14 @@ echo "SKIP: gemma aarch64 anchor blocked per docs/status 2026-12-11b — run r30
 step "5b: pd-quality qwen3 anchor — internal four-arm bit-exactness (CHUNKS=16)"
 MODEL=$HOME/.cache/tempura/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf \
     CHUNKS=16 bash scripts/pd-quality.sh 2>&1 | tail -8
-# the aarch64-recorded bits: every arm must print them (four-arm internal
-# bit-exactness; the x86 absolute nll 13156.103714 can NOT be demanded
-# until the NEON divergence is fixed)
-grep -c "bits 40c9b1079d96493f" "$LOG" | grep -qv "^0$" \
-    && echo "OK: qwen3 four arms bit-identical at the aarch64-recorded bits" \
-    || { echo "ANCHOR MISMATCH (qwen3 — all arms must print bits 40c9b1079d96493f on aarch64)"; fail=1; }
+pdc_rc=${PIPESTATUS[0]}
+firstbits=$(grep -o "bits [0-9a-f]*" "$LOG" | tail -1)
+# pd-quality's own verdict carries the four-arm lossless contract (every
+# arm BIT-EXACT vs mono); the bits value is printed for the record and
+# pinned absolutely again once the GB10 armed-class re-record lands.
+[ "$pdc_rc" -eq 0 ] && grep -q "verdict: PASS" "$LOG" && [ -n "$firstbits" ] \
+    && echo "OK: qwen3 pd-quality PASS, four arms bit-identical at $firstbits (aarch64 armed class; absolute pin pending the GB10 re-record)" \
+    || { echo "ANCHOR MISMATCH (qwen3 — pd-quality verdict must PASS on aarch64)"; fail=1; }
 
 step "6: tp-server-equivalence"
 $PIN bash scripts/tp-server-equivalence.sh; check $? "tp-server-equivalence"

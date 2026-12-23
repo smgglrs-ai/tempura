@@ -9,6 +9,186 @@ use cuda_core::DeviceBuffer;
 #[cfg(feature = "cpu")]
 pub struct CpuRoPE;
 
+/// The two value classes `CpuRoPE` can serve (SCAFFOLD SIMD R2).
+#[cfg(feature = "cpu")]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CpuRopeArm {
+    /// ggml's `ggml_rope_cache_init` theta progression (the upstream
+    /// rope_cache_init shape): per token the thetas are built by repeated
+    /// multiplication (`theta *= theta_scale`,
+    /// `theta_scale = powf(base, -2/n_dims)`), ONE cos/sin per
+    /// (pair, token) computed once and reused across every head --
+    /// upstream computes the per-position cache once per seq index
+    /// (`last_i2 != i2`) and serves every head (`i1`) from it.
+    /// VALUE-CLASS change vs `Powf`: progressive-multiplied thetas round
+    /// differently from per-pair `powf` (different results in bits,
+    /// genuinely different values). Pinned BIT-EXACT vs the C
+    /// transcription of upstream's cache-init at the standard config
+    /// (rope_cache_init_{cos,sin}_ref.bin); `Powf` is the class every
+    /// standing fingerprint was computed with.
+    ThetaProgression,
+    /// The per-(token, head, pair) `pos / theta.powf(2d/head_dim)` chain:
+    /// a powf + cos + sin per (token, head, pair), 34x the trig of the
+    /// progression form at pp512 shapes. TEMPURA_NO_ROPE_CACHE=1 restores
+    /// this arm bit-exactly at every call site.
+    Powf,
+}
+
+// Reachability instrumentation: the armed arm is a VALUE-CLASS change,
+// so the bisect wiring tests assert these counters (not just outputs)
+// to prove the env reaches the dispatch. Bumped once per forward call,
+// never per token.
+#[cfg(feature = "cpu")]
+pub static ROPE_THETA_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "cpu")]
+pub static ROPE_POWF_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "cpu")]
+static ROPE_CACHE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(feature = "cpu")]
+fn rope_env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| v != "0").unwrap_or(false)
+}
+
+/// TEMPURA_NO_ROPE_CACHE=1: the `Powf` arm serves (the pre-R2 class,
+/// bit-exact -- every standing fingerprint reproduces).
+#[cfg(feature = "cpu")]
+fn rope_cache_enabled() -> bool {
+    *ROPE_CACHE_ENABLED.get_or_init(|| !rope_env_flag("TEMPURA_NO_ROPE_CACHE"))
+}
+
+/// The theta-progression body, generic over the cache buffers (the
+/// stack-inline and Vec fallback arms share this ONE body -- the
+/// kani/verus shards cover it once).
+#[cfg(feature = "cpu")]
+fn rope_theta_body(
+    x: &mut [f32],
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    positions: &[u32],
+    theta_scale: f32,
+    attn_factor: f32,
+    cos_cache: &mut [f32],
+    sin_cache: &mut [f32],
+) {
+    let half_dim = head_dim / 2;
+    for b in 0..batch {
+        for s in 0..seq_len {
+            let pos = positions[b * seq_len + s] as f32;
+            let mut th = pos;
+            for d in 0..half_dim {
+                cos_cache[d] = th.cos() * attn_factor;
+                sin_cache[d] = th.sin() * attn_factor;
+                th *= theta_scale;
+            }
+            for h in 0..num_heads {
+                let offset = ((b * seq_len + s) * num_heads + h) * head_dim;
+                for d in 0..half_dim {
+                    let cos_val = cos_cache[d];
+                    let sin_val = sin_cache[d];
+                    let x0 = x[offset + d];
+                    let x1 = x[offset + d + half_dim];
+                    x[offset + d] = x0 * cos_val - x1 * sin_val;
+                    x[offset + d + half_dim] = x0 * sin_val + x1 * cos_val;
+                }
+            }
+        }
+    }
+}
+
+/// The forced-arm twin carrying both bodies: cross-arm proofs and the
+/// crossval oracle call this directly, immune to the OnceLock bisect.
+#[cfg(feature = "cpu")]
+pub fn cpu_rope_forward_forced(
+    arm: CpuRopeArm,
+    x: &mut [f32],
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    positions: &[u32],
+    theta: f32,
+    attn_factor: f32,
+) -> Result<()> {
+    let half_dim = head_dim / 2;
+
+    match arm {
+        CpuRopeArm::ThetaProgression => {
+            // ggml rope_cache_init, standard config (freq_scale=1, no
+            // freq factors, ext_factor=0): theta starts at the position
+            // and multiplies by theta_scale per pair; mscale
+            // (attn_factor) multiplies the cos/sin MAGNITUDE, never the
+            // angle. One cos/sin per (pair, token) -- the per-token
+            // buffer is the reuse-across-heads cache. The buffer is
+            // stack-inline up to head_dim 256 (every live model family;
+            // decode calls this twice per layer, so a heap alloc would
+            // sit in the hot path); Vec fallback beyond.
+            let theta_scale: f32 = theta.powf(-2.0 / head_dim as f32);
+            const MAX_INLINE_PAIRS: usize = 128;
+            if half_dim <= MAX_INLINE_PAIRS {
+                let mut cos_cache = [0.0f32; MAX_INLINE_PAIRS];
+                let mut sin_cache = [0.0f32; MAX_INLINE_PAIRS];
+                rope_theta_body(
+                    x,
+                    batch,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    positions,
+                    theta_scale,
+                    attn_factor,
+                    &mut cos_cache[..half_dim],
+                    &mut sin_cache[..half_dim],
+                );
+            } else {
+                let mut cos_cache = vec![0.0f32; half_dim];
+                let mut sin_cache = vec![0.0f32; half_dim];
+                rope_theta_body(
+                    x,
+                    batch,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    positions,
+                    theta_scale,
+                    attn_factor,
+                    &mut cos_cache,
+                    &mut sin_cache,
+                );
+            }
+        }
+        CpuRopeArm::Powf => {
+            for b in 0..batch {
+                for s in 0..seq_len {
+                    let pos = positions[b * seq_len + s] as f32;
+                    for h in 0..num_heads {
+                        let offset = ((b * seq_len + s) * num_heads + h) * head_dim;
+                        for d in 0..half_dim {
+                            let freq = pos / theta.powf(2.0 * d as f32 / head_dim as f32);
+                            // attn_factor is the ggml mscale (Phi longrope,
+                            // YaRN): cos/sin magnitude, never the angle.
+                            let cos_val = freq.cos() * attn_factor;
+                            let sin_val = freq.sin() * attn_factor;
+
+                            let x0 = x[offset + d];
+                            let x1 = x[offset + d + half_dim];
+                            x[offset + d] = x0 * cos_val - x1 * sin_val;
+                            x[offset + d + half_dim] = x0 * sin_val + x1 * cos_val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "cpu")]
 impl RoPE for CpuRoPE {
     fn verification_tier(&self) -> crate::VerificationTier {
@@ -26,30 +206,133 @@ impl RoPE for CpuRoPE {
         theta: f32,
         attn_factor: f32,
     ) -> Result<()> {
-        let half_dim = head_dim / 2;
-
-        for b in 0..batch {
-            for s in 0..seq_len {
-                let pos = positions[b * seq_len + s] as f32;
-                for h in 0..num_heads {
-                    let offset = ((b * seq_len + s) * num_heads + h) * head_dim;
-                    for d in 0..half_dim {
-                        let freq = pos / theta.powf(2.0 * d as f32 / head_dim as f32);
-                        // attn_factor is the ggml mscale (Phi longrope,
-                        // YaRN): cos/sin magnitude, never the angle.
-                        let cos_val = freq.cos() * attn_factor;
-                        let sin_val = freq.sin() * attn_factor;
-
-                        let x0 = x[offset + d];
-                        let x1 = x[offset + d + half_dim];
-                        x[offset + d] = x0 * cos_val - x1 * sin_val;
-                        x[offset + d + half_dim] = x0 * sin_val + x1 * cos_val;
-                    }
-                }
+        // Resolve the arm ONCE per call (the OnceLock bisect caches the
+        // env), count the arm that served, then run the forced body.
+        let arm = if rope_cache_enabled() {
+            CpuRopeArm::ThetaProgression
+        } else {
+            CpuRopeArm::Powf
+        };
+        match arm {
+            CpuRopeArm::ThetaProgression => {
+                ROPE_THETA_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             }
-        }
+            CpuRopeArm::Powf => {
+                ROPE_POWF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        };
+        cpu_rope_forward_forced(
+            arm,
+            x,
+            batch,
+            seq_len,
+            num_heads,
+            head_dim,
+            positions,
+            theta,
+            attn_factor,
+        )
+    }
+}
 
-        Ok(())
+/// The theta-progression arm as its own kernel type (the R2 registry
+/// pair). NOTE the inverted roles: THIS arm is the reference class now
+/// -- bit-exact vs ggml's own rope_cache_init at the standard config
+/// (the rope_cache_init_{cos,sin}_ref.bin oracle) -- and the historical
+/// `Powf` arm documents the measured class band against it.
+#[cfg(feature = "cpu")]
+pub struct CpuRoPETheta;
+
+#[cfg(feature = "cpu")]
+impl RoPE for CpuRoPETheta {
+    fn verification_tier(&self) -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+
+    fn forward(
+        &self,
+        x: &mut [f32],
+        batch: usize,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        positions: &[u32],
+        theta: f32,
+        attn_factor: f32,
+    ) -> Result<()> {
+        cpu_rope_forward_forced(
+            CpuRopeArm::ThetaProgression,
+            x,
+            batch,
+            seq_len,
+            num_heads,
+            head_dim,
+            positions,
+            theta,
+            attn_factor,
+        )
+    }
+}
+
+/// The per-(token, head, pair) powf arm as its own kernel type: the
+/// pre-R2 class, the arm every standing fingerprint was computed with.
+#[cfg(feature = "cpu")]
+pub struct CpuRoPEPowf;
+
+#[cfg(feature = "cpu")]
+impl RoPE for CpuRoPEPowf {
+    fn verification_tier(&self) -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+
+    fn forward(
+        &self,
+        x: &mut [f32],
+        batch: usize,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        positions: &[u32],
+        theta: f32,
+        attn_factor: f32,
+    ) -> Result<()> {
+        cpu_rope_forward_forced(
+            CpuRopeArm::Powf,
+            x,
+            batch,
+            seq_len,
+            num_heads,
+            head_dim,
+            positions,
+            theta,
+            attn_factor,
+        )
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuRoPEPowf> for CpuRoPETheta {
+    /// The VALUE-CLASS band of the R2 swap (BANDED, never 0.0: the
+    /// classes differ in bits -- 157/512 values at the oracle positions,
+    /// first counterexample (pos=1, pair=9)). The reference direction is
+    /// INVERTED vs the usual row: CpuRoPETheta is pinned BIT-EXACT vs
+    /// ggml's rope_cache_init (the C-transcription oracle), so this
+    /// bound documents how far the historical powf class sits from
+    /// upstream's own values. It grows with the angle: ~1e-7 at
+    /// compare_rope's small positions, max_abs 1.7e-3 at pos 262144
+    /// (the kernels-side counterexample test records the full ladder).
+    fn max_relative_error() -> f64 {
+        1e-5
+    }
+
+    fn proof_name() -> &'static str {
+        "crossval:ggml_crossval_rope_cache_init_bitexact (bit-exact vs upstream rope_cache_init) + \
+         kani:tempura-kernels::rope_theta_cache_index_bounds + \
+         kani:tempura-kernels::rope_theta_arm_no_panic"
+    }
+
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
     }
 }
 
@@ -493,20 +776,62 @@ impl RoPE for CpuRoPEUnified {
         };
 
         if let Some(ref cache) = self.precomputed {
+            // Per-token cos/sin rows: the table's strided rows for
+            // in-bounds positions, computed on the fly past the table.
+            let mut cos_row: Vec<f32> = Vec::new();
+            let mut sin_row: Vec<f32> = Vec::new();
             for s in 0..seq_len {
                 let pos = positions[s] as usize;
-                debug_assert!(
-                    pos < cache.max_positions,
-                    "RoPE position {} exceeds cache size {}",
-                    pos,
-                    cache.max_positions
-                );
+                // Positions can legitimately REACH max_positions at the
+                // context boundary (a max_seq_len-token prompt decodes
+                // its second step at pos == max_seq_len; found by the
+                // R2 tg128 leg on the 8B serving path, 2026-12-21 --
+                // previously a PANIC here, release builds skip the
+                // debug_assert). The table has no slot there: compute
+                // the token on the fly, the SAME op sequence as
+                // RopeCache::new's row -- bit-exact with the table
+                // class (pinned by test).
+                let (cos_vals, sin_vals): (&[f32], &[f32]) = if pos < cache.max_positions {
+                    let base = pos * cache.half_dim;
+                    (
+                        &cache.cos[base..base + cache.half_dim],
+                        &cache.sin[base..base + cache.half_dim],
+                    )
+                } else {
+                    cos_row.resize(cache.half_dim, 0.0);
+                    sin_row.resize(cache.half_dim, 0.0);
+                    let mut theta = pos as f32;
+                    for i in 0..cache.half_dim {
+                        let ff = self.freq_factors.as_ref().map_or(1.0, |ff| ff[i]);
+                        let theta_extrap = theta / ff;
+                        let (cv, sv) = if self.ext_factor != 0.0 {
+                            rope_yarn(
+                                theta_extrap,
+                                self.freq_scale,
+                                &corr_dims,
+                                i * 2,
+                                self.ext_factor,
+                                self.attn_factor,
+                            )
+                        } else if self.freq_scale != 1.0 {
+                            let scaled = self.freq_scale * theta_extrap;
+                            (scaled.cos(), scaled.sin())
+                        } else {
+                            (theta_extrap.cos(), theta_extrap.sin())
+                        };
+                        cos_row[i] = cv;
+                        sin_row[i] = sv;
+                        theta *= theta_scale;
+                    }
+                    (&cos_row, &sin_row)
+                };
                 for h in 0..num_heads {
                     let offset = (s * num_heads + h) * head_dim;
                     match self.mode {
                         RoPEMode::Normal => {
                             for i in 0..half_n {
-                                let (cos_val, sin_val) = cache.get(pos, i);
+                                let cos_val = cos_vals[i];
+                                let sin_val = sin_vals[i];
                                 let i0 = i * 2;
                                 let x0 = x[offset + i0];
                                 let x1 = x[offset + i0 + 1];
@@ -516,7 +841,8 @@ impl RoPE for CpuRoPEUnified {
                         }
                         RoPEMode::NeoX => {
                             for i in 0..half_n {
-                                let (cos_val, sin_val) = cache.get(pos, i);
+                                let cos_val = cos_vals[i];
+                                let sin_val = sin_vals[i];
                                 let x0 = x[offset + i];
                                 let x1 = x[offset + i + half_n];
                                 x[offset + i] = x0 * cos_val - x1 * sin_val;
@@ -1079,6 +1405,118 @@ mod kani_proofs {
 
         let offset = (s * num_heads + h) * hd;
         assert!(offset + d_local < x_len);
+    }
+
+    // ---- SCAFFOLD SIMD R2 shards (born-split; the theta-progression
+    // arm's cache-index bounds + the forced-arm no-panic) ----
+
+    #[kani::proof]
+    fn rope_theta_cache_index_bounds() {
+        // The armed arm builds one cos/sin slot per (pair, token) into a
+        // half_dim-sized buffer and reads cache[d] for every head: the
+        // pure-integer shard proving every cache index lands in bounds
+        // and the x addressing stays inside the token/head grid.
+        let batch: usize = kani::any();
+        let seq_len: usize = kani::any();
+        let num_heads: usize = kani::any();
+        let head_dim: usize = kani::any();
+
+        kani::assume(batch >= 1 && batch <= 2);
+        kani::assume(seq_len >= 1 && seq_len <= 4);
+        kani::assume(num_heads >= 1 && num_heads <= 4);
+        kani::assume(head_dim >= 2 && head_dim <= 8);
+        kani::assume(head_dim % 2 == 0);
+
+        let half_dim = head_dim / 2;
+        let cache_len = half_dim; // cos_cache/sin_cache are sized half_dim
+        let x_len = batch * seq_len * num_heads * head_dim;
+        let pos_len = batch * seq_len;
+
+        let b: usize = kani::any();
+        let s: usize = kani::any();
+        let h: usize = kani::any();
+        let d: usize = kani::any();
+        kani::assume(b < batch);
+        kani::assume(s < seq_len);
+        kani::assume(h < num_heads);
+        kani::assume(d < half_dim);
+
+        // positions[b * seq_len + s] in bounds
+        assert!(b * seq_len + s < pos_len);
+        // cache[d] in bounds (both cos and sin buffers)
+        assert!(d < cache_len);
+        // x[offset + d] and x[offset + d + half_dim] in bounds
+        let offset = ((b * seq_len + s) * num_heads + h) * head_dim;
+        assert!(offset + d < x_len);
+        assert!(offset + d + half_dim < x_len);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn rope_theta_arm_no_panic() {
+        // The forced ThetaProgression body at bounded shapes with
+        // finite symbolic inputs: no panics, no OOB.
+        let head_dim: usize = kani::any();
+        kani::assume(head_dim >= 2 && head_dim <= 8);
+        kani::assume(head_dim % 2 == 0);
+        let seq_len = 1usize;
+        let num_heads = 1usize;
+        let n = seq_len * num_heads * head_dim;
+
+        let mut x = [0.0f32; 8];
+        for i in 0..n {
+            x[i] = kani::any();
+            kani::assume(x[i].is_finite() && x[i] > -100.0 && x[i] < 100.0);
+        }
+        let pos: u32 = kani::any();
+        kani::assume(pos <= 128);
+        let positions = [pos];
+
+        let _ = super::cpu_rope_forward_forced(
+            super::CpuRopeArm::ThetaProgression,
+            &mut x[..n],
+            1,
+            seq_len,
+            num_heads,
+            head_dim,
+            &positions,
+            10000.0,
+            1.0,
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn rope_powf_arm_no_panic() {
+        // The bisected Powf body: same bounded no-panic contract (the
+        // arm every standing fingerprint was computed with).
+        let head_dim: usize = kani::any();
+        kani::assume(head_dim >= 2 && head_dim <= 8);
+        kani::assume(head_dim % 2 == 0);
+        let seq_len = 1usize;
+        let num_heads = 1usize;
+        let n = seq_len * num_heads * head_dim;
+
+        let mut x = [0.0f32; 8];
+        for i in 0..n {
+            x[i] = kani::any();
+            kani::assume(x[i].is_finite() && x[i] > -100.0 && x[i] < 100.0);
+        }
+        let pos: u32 = kani::any();
+        kani::assume(pos <= 128);
+        let positions = [pos];
+
+        let _ = super::cpu_rope_forward_forced(
+            super::CpuRopeArm::Powf,
+            &mut x[..n],
+            1,
+            seq_len,
+            num_heads,
+            head_dim,
+            &positions,
+            10000.0,
+            1.0,
+        );
     }
 }
 
@@ -1694,6 +2132,483 @@ mod tests {
         );
     }
 
+    // ---- SCAFFOLD SIMD R2: the theta-progression oracle + class tests ----
+
+    /// The positions the cache-init reference vectors were generated at
+    /// (gen_test_vectors.c, the R2 section): tiny through 256K context.
+    const ROPE_R2_POSITIONS: [u32; 8] = [0, 1, 7, 63, 512, 4096, 32768, 262144];
+
+    fn rope_r2_identity_input() -> (Vec<f32>, usize) {
+        let n_pos = ROPE_R2_POSITIONS.len();
+        let head_dim = 64usize;
+        let half_dim = head_dim / 2;
+        let mut input: Vec<f32> = vec![0.0; n_pos * head_dim];
+        for pi in 0..n_pos {
+            for i in 0..half_dim {
+                input[pi * head_dim + i] = 1.0;
+            }
+        }
+        (input, head_dim)
+    }
+
+    #[test]
+    fn ggml_crossval_rope_cache_init_bitexact() {
+        // THE R2 ORACLE: ggml's own rope_cache_init theta progression,
+        // transcribed into gen_test_vectors.c at the pin, pinned
+        // BIT-EXACT against the armed CpuRoPE arm (same-libm comparison:
+        // run_crossval.sh regenerates the vectors on the test host).
+        // Missing vectors SKIP here; the STRICT crossval gate fails.
+        let Some(cos_ref) = load_rope_ref("rope_cache_init_cos_ref.bin") else {
+            eprintln!(
+                "SKIP: run tests-ggml/run_crossval.sh to generate the RoPE cache-init vectors"
+            );
+            return;
+        };
+        let sin_ref = load_rope_ref("rope_cache_init_sin_ref.bin").unwrap();
+
+        let (mut input, head_dim) = rope_r2_identity_input();
+        let n_pos = ROPE_R2_POSITIONS.len();
+        let half_dim = head_dim / 2;
+        cpu_rope_forward_forced(
+            CpuRopeArm::ThetaProgression,
+            &mut input,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &ROPE_R2_POSITIONS,
+            10000.0,
+            1.0,
+        )
+        .unwrap();
+
+        let mut n_mismatch = 0usize;
+        let mut first: Option<(usize, usize)> = None;
+        for pi in 0..n_pos {
+            for i in 0..half_dim {
+                let got_cos = input[pi * head_dim + i];
+                let got_sin = input[pi * head_dim + i + half_dim];
+                let ref_cos = cos_ref[pi * head_dim + i];
+                let ref_sin = sin_ref[pi * head_dim + i];
+                if got_cos.to_bits() != ref_cos.to_bits()
+                    || got_sin.to_bits() != ref_sin.to_bits()
+                {
+                    n_mismatch += 1;
+                    if first.is_none() {
+                        first = Some((pi, i));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            n_mismatch, 0,
+            "armed CpuRoPE arm is not bit-exact vs ggml rope_cache_init: \
+             {n_mismatch} mismatches, first at (pos#{:?}, pair) = {first:?}",
+            first.map(|(pi, _)| ROPE_R2_POSITIONS[pi])
+        );
+        eprintln!(
+            "RoPE cache-init crossval: BIT-EXACT on all {} positions x {} pairs",
+            n_pos, half_dim
+        );
+    }
+
+    #[test]
+    fn rope_class_counterexample_and_band() {
+        // THE CLASS DOCUMENTATION: the powf arm (the pre-R2 values, the
+        // class every standing fingerprint was computed with) vs the
+        // theta-progression arm. The NEW arm is the reference now: the
+        // old arm gets constructed counterexamples + a measured class
+        // band against it. The band GROWS with the angle (pos 262144 ->
+        // ~1-ulp-of-theta differences, ~1e-2 on cos/sin) -- the
+        // model-visible value-class change the ppl gates arbitrate.
+        let (mut x_theta, head_dim) = rope_r2_identity_input();
+        let mut x_powf = x_theta.clone();
+        let n_pos = ROPE_R2_POSITIONS.len();
+        let half_dim = head_dim / 2;
+        cpu_rope_forward_forced(
+            CpuRopeArm::ThetaProgression,
+            &mut x_theta,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &ROPE_R2_POSITIONS,
+            10000.0,
+            1.0,
+        )
+        .unwrap();
+        cpu_rope_forward_forced(
+            CpuRopeArm::Powf,
+            &mut x_powf,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &ROPE_R2_POSITIONS,
+            10000.0,
+            1.0,
+        )
+        .unwrap();
+
+        let mut n_diff = 0usize;
+        let mut first: Option<(u32, usize)> = None;
+        let mut max_abs = 0.0f32;
+        for pi in 0..n_pos {
+            for i in 0..half_dim {
+                let c_theta = x_theta[pi * head_dim + i];
+                let c_powf = x_powf[pi * head_dim + i];
+                let s_theta = x_theta[pi * head_dim + i + half_dim];
+                let s_powf = x_powf[pi * head_dim + i + half_dim];
+                if c_theta.to_bits() != c_powf.to_bits()
+                    || s_theta.to_bits() != s_powf.to_bits()
+                {
+                    n_diff += 1;
+                    if first.is_none() {
+                        first = Some((ROPE_R2_POSITIONS[pi], i));
+                    }
+                }
+                max_abs = max_abs.max((c_theta - c_powf).abs());
+                max_abs = max_abs.max((s_theta - s_powf).abs());
+            }
+        }
+        // Non-vacuity: the classes are GENUINELY different in bits.
+        assert!(
+            n_diff > 0,
+            "powf and theta-progression produced identical bits -- vacuous class test"
+        );
+        eprintln!(
+            "RoPE class band: {n_diff}/{} values differ in bits, first counterexample at (pos, pair)={first:?}, max_abs={max_abs:.6e}",
+            n_pos * half_dim * 2
+        );
+        // The measured class envelope: ~1e-2 at pos 262144 (angle-scale
+        // ulp effects), bounded with headroom; the ppl gates carry the
+        // model-quality arbitration.
+        assert!(
+            max_abs <= 0.05,
+            "class band exceeded the recorded envelope: {max_abs}"
+        );
+        // Position 0 is EXACT in both classes (theta=0, cos=1, sin=0):
+        // the identity property is class-independent.
+        assert_eq!(x_theta[..head_dim].to_vec(), x_powf[..head_dim].to_vec());
+    }
+
+    #[test]
+    fn rope_bisect_reproduces_powf_bitexact() {
+        // The bisect contract: TEMPURA_NO_ROPE_CACHE=1 must reproduce
+        // the OLD powf values BIT-EXACTLY (traces/fingerprints stay
+        // reproducible both ways). The forced Powf arm vs the verbatim
+        // pre-R2 formula recomputed inline.
+        let head_dim = 64usize;
+        let half_dim = head_dim / 2;
+        let mut x_forced = rope_r2_identity_input().0;
+        let mut x_inline = x_forced.clone();
+        let n_pos = ROPE_R2_POSITIONS.len();
+        let theta = 10000.0f32;
+
+        cpu_rope_forward_forced(
+            CpuRopeArm::Powf,
+            &mut x_forced,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &ROPE_R2_POSITIONS,
+            theta,
+            1.0,
+        )
+        .unwrap();
+
+        for pi in 0..n_pos {
+            let pos = ROPE_R2_POSITIONS[pi] as f32;
+            for d in 0..half_dim {
+                let freq = pos / theta.powf(2.0 * d as f32 / head_dim as f32);
+                let cos_val = freq.cos();
+                let sin_val = freq.sin();
+                let x0 = x_inline[pi * head_dim + d];
+                let x1 = x_inline[pi * head_dim + d + half_dim];
+                x_inline[pi * head_dim + d] = x0 * cos_val - x1 * sin_val;
+                x_inline[pi * head_dim + d + half_dim] = x0 * sin_val + x1 * cos_val;
+            }
+        }
+        assert_eq!(x_forced, x_inline, "bisected arm drifted from the pre-R2 powf values");
+    }
+
+    #[test]
+    fn rope_armed_matches_engine_cache_bitexact() {
+        // THE ENGINE-ROUTING AUDIT, made concrete: the precomputed
+        // RopeCache `TransformerModel::new` builds for det_rope and the
+        // armed CpuRoPE arm are the SAME class -- bit-exact cos/sin at
+        // the standard config. The residual routing win would be
+        // trig-elimination only (~0.2% composite); recorded in the R2
+        // status entry as audited-not-routed.
+        let (mut input, head_dim) = rope_r2_identity_input();
+        let n_pos = ROPE_R2_POSITIONS.len();
+        let half_dim = head_dim / 2;
+        let max_pos = ROPE_R2_POSITIONS[n_pos - 1] as usize + 1;
+        let cache = RopeCache::new(
+            half_dim,
+            max_pos,
+            10000.0,
+            1.0,
+            0.0,
+            1.0,
+            32.0,
+            1.0,
+            4096,
+            None,
+        );
+        cpu_rope_forward_forced(
+            CpuRopeArm::ThetaProgression,
+            &mut input,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &ROPE_R2_POSITIONS,
+            10000.0,
+            1.0,
+        )
+        .unwrap();
+        for pi in 0..n_pos {
+            let pos = ROPE_R2_POSITIONS[pi] as usize;
+            for i in 0..half_dim {
+                let (c_cache, s_cache) = cache.get(pos, i);
+                assert_eq!(
+                    input[pi * head_dim + i].to_bits(),
+                    c_cache.to_bits(),
+                    "armed arm vs RopeCache cos diverged at pos {} pair {i}",
+                    ROPE_R2_POSITIONS[pi]
+                );
+                assert_eq!(
+                    input[pi * head_dim + i + half_dim].to_bits(),
+                    s_cache.to_bits(),
+                    "armed arm vs RopeCache sin diverged at pos {} pair {i}",
+                    ROPE_R2_POSITIONS[pi]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rope_armed_matches_unified_bitexact() {
+        // The det_rope fallback (CpuRoPEUnified, non-precomputed) and
+        // the armed CpuRoPE arm are the same class -- bit-exact at the
+        // standard config, both arms of the Norm-family dispatch agree.
+        let (mut input, head_dim) = rope_r2_identity_input();
+        let mut x_unified = input.clone();
+        let n_pos = ROPE_R2_POSITIONS.len();
+        let half_dim = head_dim / 2;
+        cpu_rope_forward_forced(
+            CpuRopeArm::ThetaProgression,
+            &mut input,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &ROPE_R2_POSITIONS,
+            10000.0,
+            1.0,
+        )
+        .unwrap();
+        let unified = CpuRoPEUnified::new(RoPEMode::NeoX, head_dim);
+        unified
+            .forward(
+                &mut x_unified,
+                1,
+                n_pos,
+                1,
+                head_dim,
+                &ROPE_R2_POSITIONS,
+                10000.0,
+                1.0,
+            )
+            .unwrap();
+        for pi in 0..n_pos {
+            for i in 0..half_dim {
+                assert_eq!(
+                    input[pi * head_dim + i].to_bits(),
+                    x_unified[pi * head_dim + i].to_bits(),
+                    "armed arm vs CpuRoPEUnified cos diverged at pos {} pair {i}",
+                    ROPE_R2_POSITIONS[pi]
+                );
+            }
+        }
+    }
+
+    fn rope_bisect_child_body() {
+        // The stock CpuRoPE dispatch at a fixed deterministic shape:
+        // stock==forced bit-identity per arm, exact counter deltas, and
+        // the armed/bisected class relation. Positions deliberately
+        // span past 512 so the value classes separate unambiguously in
+        // bits (at tiny positions the gap can fall inside one ulp).
+        let head_dim = 64usize;
+        let n_pos = 8usize;
+        let positions: Vec<u32> = vec![0, 3, 17, 129, 515, 2049, 8193, 65537];
+        let n = n_pos * head_dim;
+        let make_input = || -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i as u32).wrapping_mul(2654435761) % 1000) as f32) / 1000.0 - 0.5)
+                .collect()
+        };
+
+        let t0 = ROPE_THETA_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let p0 = ROPE_POWF_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut stock = make_input();
+        CpuRoPE
+            .forward(&mut stock, 1, n_pos, 1, head_dim, &positions, 10000.0, 1.0)
+            .unwrap();
+        let td = ROPE_THETA_CALLS.load(std::sync::atomic::Ordering::Relaxed) - t0;
+        let pd = ROPE_POWF_CALLS.load(std::sync::atomic::Ordering::Relaxed) - p0;
+
+        let mut forced_theta = make_input();
+        cpu_rope_forward_forced(
+            CpuRopeArm::ThetaProgression,
+            &mut forced_theta,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &positions,
+            10000.0,
+            1.0,
+        )
+        .unwrap();
+        let mut forced_powf = make_input();
+        cpu_rope_forward_forced(
+            CpuRopeArm::Powf,
+            &mut forced_powf,
+            1,
+            n_pos,
+            1,
+            head_dim,
+            &positions,
+            10000.0,
+            1.0,
+        )
+        .unwrap();
+
+        let bisected = std::env::var("TEMPURA_NO_ROPE_CACHE")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if bisected {
+            assert_eq!(td, 0, "bisected child: the theta arm must not serve");
+            assert!(pd >= 1, "bisected child: the powf arm must serve");
+            assert_eq!(stock, forced_powf, "bisected stock != forced powf");
+        } else {
+            assert!(td >= 1, "armed child: the theta arm must serve");
+            assert_eq!(pd, 0, "armed child: the powf arm must not serve");
+            assert_eq!(stock, forced_theta, "armed stock != forced theta");
+        }
+        // The two classes differ in bits at this shape on EVERY host
+        // (no SIMD-lane degeneracy to fall back on).
+        assert_ne!(
+            forced_theta, forced_powf,
+            "value classes collapsed -- vacuous wiring test"
+        );
+
+        let fp: String = stock.iter().map(|x| format!("{:08x}", x.to_bits())).collect();
+        println!("ROPE_BISECT_FP {fp}");
+        println!("ROPE_BISECT_COUNTS {td} {pd}");
+    }
+
+    /// Child half of `rope_bisect_wiring`; also a live regression test
+    /// of the DEFAULT (armed) arm under a plain suite run.
+    #[test]
+    fn rope_bisect_child() {
+        rope_bisect_child_body();
+    }
+
+    #[test]
+    fn rope_bisect_wiring() {
+        // The OnceLock bisect caches the env on first call, so each arm
+        // needs its own process. Two children: armed (default) and
+        // bisected. Each child proves its own stock==forced identity +
+        // counter deltas; the PARENT's cross-child check is the
+        // NON-VACUITY of the value class: the armed and bisected
+        // fingerprints must DIFFER (host-independent -- unlike the R1
+        // SIMD levers, the theta-progression class has no lane-width
+        // degeneracy at any shape).
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "rope::tests::rope_bisect_child";
+        let envs: [Option<[(&str, &str); 1]>; 2] = [None, Some([("TEMPURA_NO_ROPE_CACHE", "1")])];
+        let mut fps = Vec::new();
+        for env in envs.iter() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            match env {
+                Some(pairs) => {
+                    for (k, v) in pairs {
+                        cmd.env(k, v);
+                    }
+                }
+                None => {
+                    cmd.env_remove("TEMPURA_NO_ROPE_CACHE");
+                }
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "child {:?} failed:\nstdout:\n{}\nstderr:\n{}",
+                env,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let fp = stdout
+                .split("ROPE_BISECT_FP ")
+                .nth(1)
+                .map(|s| s.trim().to_string())
+                .expect("child fingerprint line");
+            let fp = fp.split_whitespace().next().unwrap_or(&fp).to_string();
+            fps.push(fp);
+        }
+        eprintln!("rope bisect fps: armed[0] head={}.., bisected[1] head={}..",
+            &fps[0][..16.min(fps[0].len())], &fps[1][..16.min(fps[1].len())]);
+        assert_ne!(
+            fps[0], fps[1],
+            "armed and bisected fingerprints must differ (the value class is real)"
+        );
+    }
+
+    #[test]
+    fn unified_precomputed_boundary_row_matches_larger_table_bitexact() {
+        // THE BOUNDARY FIX'S CLASS PIN (R2, found by the tg128 leg on
+        // the 8B serving path): a position AT/BEYOND max_positions
+        // serves the on-the-fly theta progression, and it must equal --
+        // bit-exactly -- what a bigger table would have served (same op
+        // sequence as RopeCache::new's row).
+        let head_dim = 64usize;
+        let positions = [8u32]; // == max_positions of the small cache
+        let make = |max_pos: usize| {
+            let cache = RopeCache::new(32, max_pos, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0, 4096, None);
+            let mut rope = CpuRoPEUnified::new(RoPEMode::NeoX, head_dim);
+            rope.precomputed = Some(std::sync::Arc::new(cache));
+            let mut x: Vec<f32> = (0..head_dim)
+                .map(|i| ((i as u32).wrapping_mul(2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                .collect();
+            rope.forward(&mut x, 1, 1, 1, head_dim, &positions, 10000.0, 1.0)
+                .unwrap();
+            x
+        };
+        let small = make(8); // pos 8 >= max_positions 8 -> the fallback
+        let large = make(9); // pos 8 < 9 -> the table row
+        assert_eq!(small, large, "boundary fallback diverged from the table class");
+        // Two past the boundary as well (the fallback generalizes).
+        let positions = [9u32];
+        let make2 = |max_pos: usize| {
+            let cache = RopeCache::new(32, max_pos, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0, 4096, None);
+            let mut rope = CpuRoPEUnified::new(RoPEMode::NeoX, head_dim);
+            rope.precomputed = Some(std::sync::Arc::new(cache));
+            let mut x: Vec<f32> = (0..head_dim)
+                .map(|i| ((i as u32).wrapping_mul(2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                .collect();
+            rope.forward(&mut x, 1, 1, 1, head_dim, &positions, 10000.0, 1.0)
+                .unwrap();
+            x
+        };
+        assert_eq!(make2(8), make2(10), "fallback at pos 9 diverged from the table class");
+    }
+
     mod prop_tests {
         use super::*;
         use proptest::prelude::*;
@@ -1724,6 +2639,65 @@ mod tests {
                 for (i, (a, b)) in original.iter().zip(data.iter()).enumerate() {
                     prop_assert!((a - b).abs() < 1e-5,
                         "position 0 should be identity, diff at {i}: {a} vs {b}");
+                }
+            }
+
+            // ---- SCAFFOLD SIMD R2: theta-progression f32 properties ----
+
+            #[test]
+            fn prop_theta_progression_monotone_nonincreasing(
+                head_dim in (4usize..=128usize).prop_filter("must be even", |d| d % 2 == 0),
+                position in 0u32..4096u32,
+                freq_base in 10000.0f32..=1000000.0f32,
+            ) {
+                // Within its domain (theta_scale in (0,1), non-negative
+                // positions), the progressive theta sequence is
+                // non-increasing: multiplying a non-negative f32 by
+                // theta_scale <= 1 can only shrink or hold (the exact
+                // product is < the input, and round-to-nearest cannot
+                // round above it). Monotonicity is what makes the
+                // progression a well-formed frequency ladder.
+                let half_dim = head_dim / 2;
+                let theta_scale: f32 = freq_base.powf(-2.0 / head_dim as f32);
+                prop_assert!((0.0 < theta_scale) && (theta_scale < 1.0));
+                let mut theta = position as f32;
+                for _ in 0..half_dim {
+                    let next = theta * theta_scale;
+                    prop_assert!(next <= theta,
+                        "theta progression increased: {theta} -> {next}");
+                    theta = next;
+                }
+            }
+
+            #[test]
+            fn prop_armed_rope_cos_sin_bounded(
+                head_dim in (4usize..=64usize).prop_filter("must be even", |d| d % 2 == 0),
+                position in 0u32..4096u32,
+            ) {
+                // cos/sin magnitudes stay within [-attn_factor*(1+eps),
+                // +attn_factor*(1+eps)] on the armed arm: libm cosf/sinf
+                // are within 1 ulp of [-1,1] and the mscale multiply
+                // cannot exceed the next representable value.
+                let attn_factor = 1.0f32;
+                let (mut input, _) = {
+                    let n = head_dim; // one position, one head
+                    let mut v = vec![1.0f32; n / 2];
+                    v.extend(std::iter::repeat(0.0).take(n / 2));
+                    (v, n)
+                };
+                cpu_rope_forward_forced(
+                    CpuRopeArm::ThetaProgression,
+                    &mut input,
+                    1, 1, 1,
+                    head_dim,
+                    &[position],
+                    10000.0,
+                    attn_factor,
+                ).unwrap();
+                let bound = attn_factor * (1.0 + 1e-6);
+                for (i, &v) in input.iter().enumerate() {
+                    prop_assert!(v.abs() <= bound,
+                        "cos/sin magnitude {v} exceeded bound at dim {i} (pos {position})");
                 }
             }
         }

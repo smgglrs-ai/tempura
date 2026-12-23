@@ -26,7 +26,7 @@ use tower_http::cors::CorsLayer;
 use tracing_subscriber::EnvFilter;
 
 pub type CpuModel = TransformerModel<
-    tempura_kernels::attention::CpuAttention,
+    tempura_kernels::attention::CpuAttentionPrefillTwin,
     tempura_kernels::rmsnorm::CpuRMSNorm,
     tempura_kernels::rope::CpuRoPE,
     tempura_kernels::matmul::CpuMatMul,
