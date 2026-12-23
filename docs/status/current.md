@@ -137,6 +137,113 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   fishtank — featureless invocations die as cargo target errors,
   not kani failures.
 
+**STATUS 2026-12-23 (GPU PHASE ROUND 34 — branch `tp-zcp`, the
+zero-copy a2a send: THE ROUND-33 RECORDED FOLLOW-UP CLOSED AT THE
+WIRE LEVEL. The a2a dispatch/combine/gather send paths no longer
+materialize frames — the driver's `fill` writes the frame bytes
+straight into the wire's OWN send slots (the composite pages the NIC
+DMAs), and the SM-written arm is exercised end-to-end at the wire
+level: the tp-uv-coh ZCP-A2A leg's SM kernel writes an a2a frame's
+payload into `a2a_send_fwd`'s dev VA and the PEER's frame_parse sees
+those pages BIT-EXACT over the real fabric (a772↔d33b, the 10.23
+pair — a NEW fabric coverage point beyond the standing 9b99↔a772
+gate). Wire protocol UNCHANGED — same segmentation, 24-B header
+seg, tags; this changes WHERE the bytes come FROM, not how they
+move, so the capstone fingerprints must hold bit-exactly.)**
+
+- **(0) THE COPY INVENTORY (the before): every a2a payload crossed
+  FOUR buffers between the engine's activation slice and the NIC —
+  (1) ep.rs dispatch's per-peer `rows.extend_from_slice` gather Vec,
+  (2) `frame_bytes`'s frame Vec, (3) `a2a_post_frame`'s per-segment
+  `chunk.to_vec()`, (4) `a2a_post_seg`'s slot memcpy (the composite
+  page write). At the TOK=16 gate shape: ~21.7-35.2 MB posted per
+  rank per forward — three of the four crossings were pure overhead
+  (~65-105 MB of memcpy + alloc churn per rank per prefill).
+- **(1) THE DRIVER-SIDE MACHINERY (alltoall.rs).** `A2aWire::
+  post_direct` (optional trait method, default Ok(false) = the copy
+  arm): the wire exposes its send slots ONE at a time through the
+  `SendSlotStream`/`FrameWriter` cursor — gated before exposure (a
+  slot is never written before its previous occupant is reported
+  consumed by the peer; writing earlier races the NIC still reading
+  the old frame), posted as it fills. `fill_frame` writes the frame
+  layout (byte-identical twin of `frame_bytes` — pinned by the new
+  unit gate `zcp_fill_frame_matches_frame_bytes` over segment-
+  boundary shapes, both row sources). `RowsSource`: `Contig` (the
+  combine accumulator, the gather segment) or `Gather{input}` — the
+  dispatch home-row assembly straight from the activation slice,
+  killing copy (1); ep.rs's per-peer rows Vec is DELETED.
+  run_dispatch + run_ordered_combine take the direct arm first, the
+  copy arm as the byte-identical fallback. MemA2a implements
+  post_direct over a scratch segment, so the whole driver round runs
+  the direct path in-process: the ep_exchange bit-exact gate now
+  loops BOTH arms.
+- **(2) THE WIRE SIDE (uvwire.rs).** `a2a_post_slot` posts a slot AS
+  WRITTEN (the no-copy core; `a2a_post_seg` = copy + post_slot, the
+  fallback/bisect arm). `a2a_post_direct`: the wire's 24-B header
+  seg gated/written/posted first, then the fill streams the payload
+  slots — ANY frame size (a 21 MB dispatch group streams through
+  the 16-slot ring exactly like the copy path). `TEMPURA_NO_ZCP_A2A=1`
+  bisects to the copy arm. `a2a_zcp_stats()` = the per-arm
+  (posts,bytes) copy inventory; ep_gate prints A2A_ZCP lines and
+  run-fabric3-gpu.sh surfaces them (+ ZCPOFF=1 = the A/B arm). The
+  UPFRONT API (`a2a_reserve_send`/`a2a_reserved_segs`/
+  `a2a_post_reserved`): a SMALL frame's payload slots gated upfront
+  and exposed with BOTH accessors — host VA + composite dev VA —
+  the borrow_raw_parts-style KERNEL-WRITER surface (an SM kernel can
+  be the writer; cuStreamSynchronize before post, the COH-R
+  protocol). Constraints: total segs <= slots, outstanding headroom
+  — larger frames must stream via post_direct.
+- **(3) THE WIRE-LEVEL GATE (tp-uv-coh + run-wire-coh.sh).** New
+  ZCP-A2A leg: bind_a2a, reserve, the SM (fillpat) writes the
+  frame's payload rows straight into the send slot's dev VA, the
+  CPU writes header+ids in the same pages (the SM-CPU third-
+  accessor check), the wire ships them, the PEER's frame_parse must
+  see the SM-written bytes bit-exact. FABRIC PASS on
+  a772(mlx5_0)↔d33b(mlx5_1), the 10.23.0.0/31 pair — both ranks,
+  all legs (ALLOC/SM-CPU/COH-R/COH-F/ZCP-A2A), drained clean after.
+- **(4) FOUND BY THE GATES.** (a) the combine-chain frame carries
+  ZERO ids — its flen is FRAME_HEAD + payload, NOT
+  frame_len(m, row_elems) which budgets m id words (the 52-vs-56
+  direct-fill find, caught by the in-process MemA2a exchange gate
+  before any hardware); (b) the cfg(kani) code is invisible to
+  `cargo test` — the harness's slot-stream impl compiled stale until
+  the fishtank kani run; (c) a mid-collective error leaves peers
+  spinning at 100% CPU (the NO-DROP spin loops, pre-existing class
+  — the unit gate made it visible locally).
+- **(5) THE BATTERY at the tip (x86 fishtank).** Workspace build +
+  tests GREEN (643 kernels + 364 engine + 82 server + 50 + 9 tp-ring
+  + 3, 0 failed; --exclude tempura-bench-gpu), engine nixl GREEN,
+  tp-ring nixl,uverbs 10/0, **R30-ANCHOR-X86 PASS — gemma nll
+  14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 nll 13156.103714
+  bits 40c9b20d467fc76c BOTH BIT-EXACT** (all four pd-quality arms,
+  verdict PASS). Kani diff bill: kani_fill_frame_layout VERIFIED
+  under the ulimit -v cap (the round's only manifest-scoped tp-ring
+  harness; VEC-FREE BY DESIGN after the first form reproduced the
+  r33 frame_bytes/frame_parse CBMC timeout class — the byte-parity
+  pin lives in the unit gate, the kani harness proves the fill
+  path's layout/no-panic/written accounting for a symbolic meta).
+  verify-delta vs origin/main: EMPTY (kernels/engine scopes
+  untouched — the r33 precedent). No DeepSeek anywhere; models
+  never touched /tmp.
+- **(6) HONEST SCOPE.** (a) The 9b99-dependent gates (the coh
+  loopback + the standing 9b99↔a772 fabric pair, the TOK=4/16
+  fabric3 capstones, the ZCPOFF A/B measurement) were BLOCKED at
+  close by the parallel tp-m16 agent's TOK=64 mono leg holding the
+  9b99 GPU (parent-cmdline-attributed, never touched — the r33
+  m>16 bridge pathology class, 6h+ single-core burn); the a772↔d33b
+  fabric gate above is the round's real-fabric evidence. (b) The
+  RECEIVE side stays copy-path (a2a_on_seg's stage→pending Vec +
+  frame_parse's allocations) — the recorded follow-up with the
+  receive-side fold (the stage pages are composite too; the peer's
+  expert GEMMs could read them via dev VA, the COH-F direction).
+  (c) The ring's own buffers and the res-stack decode's zero-copy
+  remain recorded follow-ups. (d) In the composed ENGINE the send
+  slots are written by the CPU accessor (the dispatch input is host
+  data in the stage-1 class); the kernel-written arm is exercised
+  at the wire level (the ZCP-A2A leg) and its production wiring
+  (bridge GEMM outputs targeting the composite dev VAs) is the
+  follow-up that becomes real with the res-stack composition.
+
 **STATUS 2026-12-22e (GPU PHASE ROUND 2 — THE MERGE ENTRY: `3d5e372`
 landed on main, --no-ff over the 31-commit `tp-gpu2`+`tp-gpu3` chain
 (branch `tp-gpu-merge2`, worktree `tempura-tp-gpu-merge2`; the prior
