@@ -2832,6 +2832,158 @@ mod tests {
         assert!((cv - 1.0).abs() < 1e-6, "cos(0) should be 1.0, got {cv}");
         assert!(sv.abs() < 1e-6, "sin(0) should be 0.0, got {sv}");
     }
+
+    // ---- E3 long-context (issue #38): deep-position pins past 4k ----
+    //
+    // The C-vector oracle ladders pin {0,1,7,63,512,4096,32768,262144}
+    // bit-exact, and the proptest positions cap at 4096 EXCLUSIVE -- no
+    // Rust-level pin covers the BETWEEN-ladder deep positions. These
+    // three pins run unconditionally against the exact documented math
+    // (the theta progression: theta starts at the position and
+    // multiplies by theta_scale per pair; the class doc on CpuRopeArm::
+    // ThetaProgression), at the standard config (freq_scale 1, no freq
+    // factors, ext_factor 0).
+
+    /// f64 theta-progression reference: the documented rope class in
+    /// real arithmetic (progression == pos * base^(-2i/n_dims) exactly;
+    /// f64 accumulation error ~1e-13, negligible against the f32 band).
+    fn rope_f64_progression(pos: u32, head_dim: usize, base: f64) -> (Vec<f64>, Vec<f64>) {
+        let half = head_dim / 2;
+        let theta_scale = base.powf(-2.0 / head_dim as f64);
+        let mut cos_v = Vec::with_capacity(half);
+        let mut sin_v = Vec::with_capacity(half);
+        let mut th = pos as f64;
+        for _ in 0..half {
+            cos_v.push(th.cos());
+            sin_v.push(th.sin());
+            th *= theta_scale;
+        }
+        (cos_v, sin_v)
+    }
+
+    #[test]
+    fn rope_deep_positions_past_4096_match_exact_math() {
+        // The armed CpuRoPE arm (on-the-fly theta progression, the f32
+        // plain-forward path) at deep positions PAST the 4k ladder
+        // point. Identity input (the crossval convention): x[i]=1,
+        // x[i+half]=0 -> out[i]=cos_i, out[i+half]=sin_i.
+        let head_dim = 64usize;
+        let half = head_dim / 2;
+        let base = 10000.0f32;
+        let positions: [u32; 6] = [4095, 4096, 4097, 4200, 8192, 65536];
+        let n = positions.len();
+        let mut input: Vec<f32> = vec![0.0; n * head_dim];
+        for s in 0..n {
+            for i in 0..half {
+                input[s * head_dim + i] = 1.0;
+            }
+        }
+        CpuRoPE
+            .forward(&mut input, 1, n, 1, head_dim, &positions, base, 1.0)
+            .unwrap();
+
+        let mut max_band = 0.0f64;
+        for (s, &pos) in positions.iter().enumerate() {
+            let (cos_ref, sin_ref) = rope_f64_progression(pos, head_dim, base as f64);
+            for i in 0..half {
+                let got_c = input[s * head_dim + i] as f64;
+                let got_s = input[s * head_dim + i + half] as f64;
+                max_band = max_band.max((got_c - cos_ref[i]).abs());
+                max_band = max_band.max((got_s - sin_ref[i]).abs());
+            }
+        }
+        // The band GROWS with the position angle (the recorded class:
+        // f32 progression rounding is angle-scale; ulp(pos)/2 dominates
+        // the early pairs). Bound = ~8x the measured envelope (6.6e-4
+        // at pos 65536, head_dim 64) so the pin tolerates libm
+        // variation but catches any real class drift (a theta_scale
+        // error or a position off-by-one is an O(1) angle error).
+        eprintln!("rope deep-position band vs exact math: {max_band:.6e}");
+        assert!(
+            max_band < 5e-3,
+            "armed rope past 4k diverged from exact math: {max_band}"
+        );
+    }
+
+    #[test]
+    fn rope_cache_deep_rows_past_4096_match_exact_math() {
+        // The PREBUILT TABLE the serving path reads (RopeCache rows --
+        // CpuRoPEUnified::precomputed, the llama-arch Norm-rope route)
+        // at deep rows past 4096, against the same f64 progression.
+        let head_dim = 64usize;
+        let half = head_dim / 2;
+        let max_positions = 8192usize;
+        let cache = RopeCache::new(
+            half,
+            max_positions,
+            10000.0,
+            1.0,
+            0.0,
+            1.0,
+            32.0,
+            1.0,
+            max_positions,
+            None,
+        );
+        assert_eq!(cache.max_positions, max_positions);
+        assert_eq!(cache.cos.len(), max_positions * half);
+
+        let mut max_band = 0.0f64;
+        for pos in [4095usize, 4096, 4200, 8191] {
+            let (cos_ref, sin_ref) = rope_f64_progression(pos as u32, head_dim, 10000.0);
+            for i in 0..half {
+                let (c, s) = cache.get(pos, i);
+                max_band = max_band.max((c as f64 - cos_ref[i]).abs());
+                max_band = max_band.max((s as f64 - sin_ref[i]).abs());
+            }
+        }
+        eprintln!("rope-cache deep-row band vs exact math: {max_band:.6e}");
+        assert!(
+            max_band < 5e-3,
+            "rope table rows past 4k diverged from exact math: {max_band}"
+        );
+    }
+
+    #[test]
+    fn unified_precomputed_fallback_past_4096_boundary_bitexact() {
+        // The R2 boundary pin at the PRODUCTION 4096 scale (the found
+        // crash shape: RopeCache sized max_positions == max_seq_len ==
+        // 4096, the server default). Positions at/past the table serve
+        // the on-the-fly progression and must be BIT-EXACT with what a
+        // bigger table would have served. Normal mode = the llama-arch
+        // serving route; the existing small-scale pin covers NeoX.
+        let head_dim = 64usize;
+        let run = |max_positions: usize, pos: u32| -> Vec<f32> {
+            let cache = RopeCache::new(
+                head_dim / 2,
+                max_positions,
+                10000.0,
+                1.0,
+                0.0,
+                1.0,
+                32.0,
+                1.0,
+                max_positions,
+                None,
+            );
+            let mut rope = CpuRoPEUnified::new(RoPEMode::Normal, head_dim);
+            rope.precomputed = Some(std::sync::Arc::new(cache));
+            let mut x: Vec<f32> = (0..head_dim)
+                .map(|i| ((i as u32).wrapping_mul(2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                .collect();
+            rope.forward(&mut x, 1, 1, 1, head_dim, &[pos], 10000.0, 1.0)
+                .unwrap();
+            x
+        };
+        for pos in [4096u32, 4097, 4200] {
+            let fallback = run(4096, pos); // pos >= max_positions -> on-the-fly
+            let table_row = run(8192, pos); // pos < max_positions -> the table
+            assert_eq!(
+                fallback, table_row,
+                "fallback at pos {pos} diverged from the table class (4096-scale boundary)"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]

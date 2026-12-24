@@ -14503,6 +14503,205 @@ mod tests {
         );
     }
 
+    // ---- E3 long-context (issue #38): forwards PAST 4096 positions --
+    //
+    // The gap: no forward-path test drove past ~4k positions with
+    // assertions (the kernel-level C vectors pin the rope class at a
+    // position LADDER; the proptests cap at 4096 EXCLUSIVE; the ppl
+    // runs exercise ~8k contexts only implicitly, on real model files
+    // with no in-band assertions). Both tests below drive a tiny
+    // random-weight model through a 4200-token prefill (positions
+    // 4096..4199 exercised) plus a decode tail past 4200, on the two
+    // CPU rope routes:
+    //   - the plain-f32 path (pipeline CpuRoPE, the armed on-the-fly
+    //     theta-progression arm, no table), and
+    //   - the quantized serving shape (rope_type Norm -> det_rope +
+    //     the prebuilt RopeCache sized max_positions == max_seq_len,
+    //     the exact R2 boundary-crash route, docs/status 2026-12-21d).
+    // KV capacity is max_seq_len (KvCache::new sizes slots from it,
+    // kv_cache.rs:159), so max_seq_len 8192 keeps the run in-capacity:
+    // the position == max_seq_len append panic (the 4097th-row class,
+    // kv_cache.rs ~296) is the standing R2 follow-up routed to the
+    // serving owner and is NOT assertable green here; the rope half of
+    // that boundary is pinned at the 4096 scale in kernels/src/rope.rs
+    // (unified_precomputed_fallback_past_4096_boundary_bitexact).
+
+    fn longctx_config() -> ModelConfig {
+        let mut cfg = ModelConfig::tiny_test();
+        // 8192 keeps the 4200-token prefill + decode tail in-capacity
+        // while the default 128 would reject it.
+        cfg.max_seq_len = 8192;
+        cfg
+    }
+
+    fn longctx_prompt(n: usize, vocab: u32) -> Vec<u32> {
+        // Deterministic in-vocab tokens (LCG -- no rand dependency,
+        // stable across runs and hosts).
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) as u32) % vocab
+            })
+            .collect()
+    }
+
+    #[test]
+    fn forward_past_4096_positions_f32() {
+        let cfg = longctx_config();
+        let loader = RandomWeightLoader::from_config(&cfg, 42);
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.load_weights(&loader).unwrap();
+
+        let prompt = longctx_prompt(4200, cfg.vocab_size as u32);
+        let mut s1 = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l1 = model.forward(&mut s1, &prompt);
+
+        // position + KV occupancy track each other past 4k
+        assert_eq!(s1.position, 4200, "position advanced past 4096");
+        assert_eq!(s1.cache.seq_len, 4200, "KV occupancy == position");
+        assert!(!s1.cache.is_full(), "8192-slot cache not full at 4200");
+        assert_eq!(l1.len(), cfg.vocab_size);
+        assert!(
+            l1.iter().all(|v| v.is_finite()),
+            "logits finite at position 4199"
+        );
+        assert!(!l1.iter().all(|&v| v == 0.0), "non-degenerate logits");
+
+        // bit-determinism at >4k (fresh session, same input)
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l2 = model.forward(&mut s2, &prompt);
+        assert_eq!(
+            l1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            l2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "repeat 4200-token prefill must be bit-identical"
+        );
+
+        // chunked prefill consistency past 4k: the 9th 512-chunk runs
+        // at session.position == 4096 (the ladder boundary the single
+        // shot never sees as a chunk start). Same convention as
+        // test_chunked_forward_large_chunk_matches_unchunked, at depth.
+        let mut s3 = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l3 = model.chunked_forward(&mut s3, &prompt, 512);
+        assert_eq!(s3.position, 4200);
+        assert_eq!(
+            l1, l3,
+            "chunked prefill (last chunk starting at position 4096) must match the single shot"
+        );
+
+        // decode tail: every step lands PAST 4096
+        let mut changed = false;
+        let mut prev: Option<Vec<u32>> = None;
+        for k in 0..6u32 {
+            let tok = (11 + k * 37) % cfg.vocab_size as u32;
+            let l = model.forward(&mut s1, &[tok]);
+            assert_eq!(s1.position, 4200 + k as usize + 1, "decode position");
+            assert_eq!(s1.cache.seq_len, 4200 + k as usize + 1, "decode KV growth");
+            assert!(l.iter().all(|v| v.is_finite()), "finite decode logits");
+            let bits: Vec<u32> = l.iter().map(|x| x.to_bits()).collect();
+            if prev.as_ref().is_some_and(|p| *p != bits) {
+                changed = true;
+            }
+            prev = Some(bits);
+        }
+        assert!(changed, "decode logits must move across steps past 4k");
+
+        // long-range dependency: mutating ONE token at position 10 must
+        // change the position-4199 logits -- attention reads >4k of KV
+        // through the deep positions (catches a KV stride/growth bug
+        // that would orphan early rows).
+        let mut mutated = prompt.clone();
+        mutated[10] = (mutated[10] + 7) % cfg.vocab_size as u32;
+        let mut s4 = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l4 = model.forward(&mut s4, &mutated);
+        assert_ne!(
+            l1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            l4.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "token at position 10 must influence position-4199 logits through >4k of context"
+        );
+    }
+
+    #[test]
+    fn forward_past_4096_positions_prebuilt_rope_table() {
+        // The R2 serving shape: Norm-rope routes forward_quantized
+        // through det_rope (CpuRoPEUnified) + the model's PREBUILT
+        // RopeCache -- deep TABLE rows 4096..4199 serve the prefill and
+        // the decode tail lands past 4200.
+        let mut cfg = longctx_config();
+        cfg.rope_type = crate::config::RopeType::Norm;
+        let loader = RandomWeightLoader::from_config(&cfg, 42);
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        // typed-f32 quantized weights -> forward_quantized + det_rope
+        let mut qw = crate::weights::QuantizedWeights::empty();
+        for (name, data) in &loader.tensors {
+            qw.insert_f32(name.clone(), data.clone());
+        }
+        model.quantized_weights = Some(qw);
+
+        // Engine-level table pin: the model's OWN rope cache row 4200
+        // against the exact documented math (theta progression in f64;
+        // standard config: freq_scale 1, no freq factors, ext 0).
+        let cache = model.rope_cache.as_ref().expect("Norm rope builds the cache");
+        let head_dim = cfg.head_dim;
+        let half = head_dim / 2;
+        assert_eq!(cache.max_positions, cfg.max_seq_len);
+        assert_eq!(cache.half_dim, half);
+        let theta_scale = (cfg.rope_theta as f64).powf(-2.0 / head_dim as f64);
+        let mut th = 4200.0f64;
+        let mut max_band = 0.0f64;
+        for i in 0..half {
+            let (c, s) = cache.get(4200, i);
+            max_band = max_band.max((c as f64 - th.cos()).abs());
+            max_band = max_band.max((s as f64 - th.sin()).abs());
+            th *= theta_scale;
+        }
+        assert!(
+            max_band < 5e-3,
+            "engine rope-cache row 4200 vs exact math: {max_band}"
+        );
+
+        let prompt = longctx_prompt(4200, cfg.vocab_size as u32);
+        let mut s1 = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l1 = model.forward(&mut s1, &prompt);
+
+        assert_eq!(s1.position, 4200, "position advanced past 4096");
+        assert_eq!(s1.cache.seq_len, 4200, "KV occupancy == position");
+        assert_eq!(l1.len(), cfg.vocab_size);
+        assert!(l1.iter().all(|v| v.is_finite()), "logits finite past 4k");
+        assert!(!l1.iter().all(|&v| v == 0.0), "non-degenerate logits");
+
+        // bit-determinism on the serving path at >4k
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l2 = model.forward(&mut s2, &prompt);
+        assert_eq!(
+            l1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            l2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "repeat serving-path prefill past 4k must be bit-identical"
+        );
+
+        // decode tail past 4200 (deep table rows on every step)
+        for k in 0..6u32 {
+            let tok = (11 + k * 37) % cfg.vocab_size as u32;
+            let l = model.forward(&mut s1, &[tok]);
+            assert_eq!(s1.position, 4200 + k as usize + 1, "decode position");
+            assert_eq!(s1.cache.seq_len, 4200 + k as usize + 1, "decode KV growth");
+            assert!(l.iter().all(|v| v.is_finite()), "finite decode logits");
+        }
+
+        // long-range dependency through the deep table rows
+        let mut mutated = prompt.clone();
+        mutated[10] = (mutated[10] + 7) % cfg.vocab_size as u32;
+        let mut s3 = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l3 = model.forward(&mut s3, &mutated);
+        assert_ne!(
+            l1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            l3.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "token at position 10 must influence position-4199 logits through >4k of context"
+        );
+    }
+
     // -- TEMPURA_NO_PAR_PREFILL bisect wiring (SCAFFOLD SIMD R1) -------
     //
     // The parallel prefill twin is bit-identical to the scalar reference
