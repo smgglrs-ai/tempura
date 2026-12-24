@@ -50,6 +50,7 @@ uverbs = ["tempura-engine/uverbs", "tp-ring/uverbs"]
 
 [dev-dependencies]
 tower = "0.5"
+proptest = "1"
 
 [lints]
 workspace = true
