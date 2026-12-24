@@ -72,7 +72,7 @@ The key trick: softmax is computed *online* — you don't need to see all scores
 
 ## RMSNorm: two passes
 
-[RMS Normalization](normalization/) requires a reduction (sum of squares) followed by an elementwise operation (divide by RMS). These can't be fused into one kernel because the division needs the completed sum.
+[RMS Normalization](/docs/foundations/normalization/) requires a reduction (sum of squares) followed by an elementwise operation (divide by RMS). These can't be fused into one kernel because the division needs the completed sum.
 
 **Pass 1 — Sum of squares:**
 - Launch one warp (32 threads) per token (row of the hidden state)
@@ -88,7 +88,7 @@ The key trick: softmax is computed *online* — you don't need to see all scores
 
 ## RoPE: elementwise rotation
 
-[RoPE](positional-encoding/) applies a 2D rotation to pairs of dimensions. Each pair is independent — perfect for GPU parallelism.
+[RoPE](/docs/foundations/positional-encoding/) applies a 2D rotation to pairs of dimensions. Each pair is independent — perfect for GPU parallelism.
 
 **Mapping:** one thread per element. Thread $i$ computes its position in the tensor:
 

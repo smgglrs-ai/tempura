@@ -12,7 +12,7 @@ math = true
 
 ## Why go below 4 bits
 
-[Quantization](../quantization/) showed how to represent model weights with fewer bits. [Quantized matmul on GPUs](../quantized-matmul-gpu/) showed that even with Q4\_K compression, decode is memory-bandwidth bound — the GPU spends most of its time waiting for weight data to arrive from VRAM.
+[Quantization](/docs/foundations/quantization/) showed how to represent model weights with fewer bits. [Quantized matmul on GPUs](../quantized-matmul-gpu/) showed that even with Q4\_K compression, decode is memory-bandwidth bound — the GPU spends most of its time waiting for weight data to arrive from VRAM.
 
 The logical response: use fewer bits. Q4 gives 16 distinct values. Q3 gives 8. Q2 gives 4. But at some point, fewer bits means fewer distinct values — and the quantization error per value grows.
 
@@ -92,7 +92,7 @@ BitNet b1.58 (Ma et al., 2024) replaces every `nn.Linear` in the transformer wit
 
 ### Step 1: RMSNorm the input
 
-The input activation is normalized using [RMSNorm](../normalization/) — the same normalization used in standard LLaMA. This centers the values and controls their magnitude before quantization.
+The input activation is normalized using [RMSNorm](/docs/foundations/normalization/) — the same normalization used in standard LLaMA. This centers the values and controls their magnitude before quantization.
 
 ### Step 2: Quantize activations to INT8
 
@@ -165,7 +165,7 @@ Combined with add/sub instead of multiply, the effective compute per output elem
 
 ## Why verification loves ternary
 
-[Quantization](../quantization/) discussed proving properties of Q4\_K dequantization — bounded error, monotonicity, accumulator safety. Those proofs are complicated by the floating-point arithmetic in the dequantization formula: scales, minimums, and the conversion back to f32 all involve FP rounding.
+[Quantization](/docs/foundations/quantization/) discussed proving properties of Q4\_K dequantization — bounded error, monotonicity, accumulator safety. Those proofs are complicated by the floating-point arithmetic in the dequantization formula: scales, minimums, and the conversion back to f32 all involve FP rounding.
 
 Ternary weights eliminate that complexity. The entire weight path is integer:
 

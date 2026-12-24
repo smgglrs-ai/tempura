@@ -281,8 +281,8 @@ floating-point kernel can provide.
 
 For how Kani proves kernel correctness (including the integer-only invariants
 that make ternary verification simpler), see Part IV on
-[bounded model checking](../bounded-model-checking/) and
-[reading Kani harnesses](../reading-kani-harnesses/).
+[bounded model checking](https://smgglrs-ai.github.io/org/docs/method/bounded-model-checking/) and
+[reading Kani harnesses](https://smgglrs-ai.github.io/org/docs/method/reading-kani-harnesses/).
 
 For the full picture of how ternary models work in practice — training,
 quantization-aware fine-tuning, and deployment considerations — see the

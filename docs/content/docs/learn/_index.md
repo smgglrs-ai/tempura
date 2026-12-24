@@ -68,25 +68,35 @@ This section takes you from "I've heard of AI but I don't know how it works" all
 
 | # | Topic | What you'll understand |
 |---|-------|----------------------|
-| 15 | [Attention](attention/) | Scaled dot-product attention, softmax stability, GQA, Kani proofs |
-| 16 | [Normalization](normalization/) | RMS norm, the variance invariant, pre-norm vs post-norm |
-| 17 | [Positional Encoding](positional-encoding/) | RoPE rotation matrix, frequency bands, length extrapolation |
-| 18 | [Sampling](sampling/) | Temperature as Boltzmann, top-k/top-p, deterministic RNG |
-| 19 | [Quantization](quantization/) | Bounded error, group quantization, monotonicity, GPTQ/AWQ/GGUF |
+| 15 | [Attention](/docs/foundations/attention/) | Scaled dot-product attention, softmax stability, GQA, Kani proofs |
+| 16 | [Normalization](/docs/foundations/normalization/) | RMS norm, the variance invariant, pre-norm vs post-norm |
+| 17 | [Positional Encoding](/docs/foundations/positional-encoding/) | RoPE rotation matrix, frequency bands, length extrapolation |
+| 18 | [Sampling](/docs/foundations/sampling/) | Temperature as Boltzmann, top-k/top-p, deterministic RNG |
+| 19 | [Quantization](/docs/foundations/quantization/) | Bounded error, group quantization, monotonicity, GPTQ/AWQ/GGUF |
 | 20 | [Quantized MatMul on GPUs](quantized-matmul-gpu/) | Q4_K block layout, decode vs prefill parallelism, warp-cooperative kernels |
 | 21 | [Ternary Weights](ternary-weights/) | When weights are just -1, 0, or +1 — BitNet, BitLinear, and why verification loves ternary |
 | 22 | [Ternary Bit-Packing](ternary-packing/) | TQ2_0, TQ1_0, STQ1_0 — three ways to pack {-1,0,1} and why the choice shapes GPU kernels |
 | 23 | [Ternary GPU Kernels](ternary-gpu-kernels/) | dp4a integer paths, LUT approaches, and why ternary is even more memory-bound than Q4_K |
 
+Chapters 15–19 live in [Foundations](/docs/foundations/) — the kernel-math
+deep dives are maintained there, alongside the source-code links and the
+Kani proof inventory for each kernel family.
+
 ## Part IV: Verification Theory
+
+Part IV graduated to the org level: the verification method is taught once,
+org-wide, at
+[smgglrs-ai.github.io/org/docs/method/](https://smgglrs-ai.github.io/org/docs/method/)
+— with tempura as the worked instance.
 
 | # | Topic | What you'll understand |
 |---|-------|----------------------|
-| 24 | [Bounded Model Checking](bounded-model-checking/) | What Kani proves, SAT/SMT, what "all inputs" means within bounds |
-| 25 | [Reading Kani Harnesses](reading-kani-harnesses/) | Annotated walkthrough of a real proof from tempura |
-| 26 | [Compositionality](compositionality/) | Why proving individual operations proves the graph |
-| 27 | [DualPipeline](dual-pipeline/) | Empirical equivalence testing — what formal proofs miss |
-| 28 | [Verification Tiers](verification-tiers/) | Proven, Tested, Compiled — what each tier guarantees |
+| 24 | [Bounded Model Checking](https://smgglrs-ai.github.io/org/docs/method/bounded-model-checking/) | What Kani proves, SAT/SMT, what "all inputs" means within bounds |
+| 25 | [Reading Kani Harnesses](https://smgglrs-ai.github.io/org/docs/method/reading-kani-harnesses/) | Annotated walkthrough of a real proof from tempura |
+| 26 | [Compositionality](https://smgglrs-ai.github.io/org/docs/method/compositionality/) | Why proving individual operations proves the graph |
+| 27 | [DualPipeline](https://smgglrs-ai.github.io/org/docs/method/dual-pipeline/) | Empirical equivalence testing — what formal proofs miss |
+| 28 | [Verification Tiers](https://smgglrs-ai.github.io/org/docs/method/verification-tiers/) | Proven, Tested, Compiled — what each tier guarantees |
+
 
 ## Part V: Serving
 
@@ -119,7 +129,9 @@ This section takes you from "I've heard of AI but I don't know how it works" all
 
 **Part III** covers each kernel's math at implementation depth — equations, numerical stability, and links to the source code.
 
-**Part IV** covers the verification system — what Kani proves, how to read proofs, compositionality, DualPipeline.
+**Part IV** covers the verification system — what Kani proves, how to read
+proofs, compositionality, DualPipeline — now taught at the
+[org method curriculum](https://smgglrs-ai.github.io/org/docs/method/).
 
 **Part V** explains what makes an inference *server* — APIs, batching, memory management, tool calling. This is where PagedAttention, streaming, and speculative decoding live.
 

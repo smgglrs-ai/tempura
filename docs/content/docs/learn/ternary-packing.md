@@ -270,7 +270,7 @@ $$
 
 This means the quantization grid differs from what the model saw during training. A value at the boundary between blocks may be quantized differently than it would have been under per-tensor scaling.
 
-**Does it matter?** The bitnet.cpp paper (Wang et al., ACL 2025) reports measurable perplexity differences between per-block and per-tensor activation quantization. For a verified inference engine, "measurable" means "detectable" — and tempura's [DualPipeline](../dual-pipeline/) comparison can surface exactly this kind of divergence.
+**Does it matter?** The bitnet.cpp paper (Wang et al., ACL 2025) reports measurable perplexity differences between per-block and per-tensor activation quantization. For a verified inference engine, "measurable" means "detectable" — and tempura's [DualPipeline](https://smgglrs-ai.github.io/org/docs/method/dual-pipeline/) comparison can surface exactly this kind of divergence.
 
 The takeaway: if you're implementing ternary inference and care about matching training-time behavior, per-tensor activation quantization is the lossless choice. Per-block is an approximation that simplifies the code at the cost of fidelity.
 

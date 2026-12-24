@@ -11,88 +11,101 @@ math = true
 
 ## From logits to tokens
 
-The model's final layer produces a logit vector $z \in \mathbb{R}^V$ (one score per vocabulary token). Sampling converts this to a probability distribution and selects a token.
+The transformer's forward pass produces a vector of logits $z \in \mathbb{R}^V$ where $V$ is the vocabulary size (typically 32,000–128,000). Each logit $z_i$ represents the model's unnormalized preference for token $i$. Sampling converts these logits into a probability distribution and selects the next token.
 
-## Softmax
-
-Softmax maps logits to probabilities:
-
-$$
-p_i = \frac{e^{z_i}}{\sum_{j=1}^{V} e^{z_j}}
-$$
-
-Properties: $p_i > 0$ for all $i$, and $\sum p_i = 1$. Larger logits get exponentially more probability mass.
-
-**Numerical stability**: Computing $e^{z_i}$ directly overflows for large $z$. The standard trick: subtract $\max(z)$ before exponentiation. This doesn't change the probabilities (the constant cancels) but keeps values in $[0, 1]$.
+This is the only stochastic step in inference. Everything before it — embeddings, attention, normalization, FFN — is deterministic arithmetic. The sampling strategy controls the tradeoff between predictability and diversity in the generated text.
 
 ## Temperature
 
-Temperature $\tau$ scales logits before softmax:
+Temperature scales the logits before softmax, controlling the entropy of the distribution:
 
 $$
-p_i = \frac{e^{z_i / \tau}}{\sum_j e^{z_j / \tau}}
+p_i = \frac{e^{z_i / T}}{\sum_j e^{z_j / T}}
 $$
 
-- $\tau = 1$: standard softmax
-- $\tau \to 0$: concentrates all mass on the argmax (greedy/deterministic)
-- $\tau > 1$: flattens the distribution (more random)
+The connection to statistical mechanics is direct. In the Boltzmann distribution, $T$ is the physical temperature, $z_i$ is the energy of state $i$, and $p_i$ is the probability of the system being in state $i$. Higher temperature = more disorder = more uniform distribution.
 
-Temperature is energy scaling from statistical mechanics: lower temperature → lower entropy → more peaked distribution.
+| Temperature | Effect | Use case |
+|-------------|--------|----------|
+| $T \to 0$ | Approaches argmax — always picks the most likely token | Code generation, factual answers |
+| $T = 1$ | The model's native distribution as trained | General-purpose generation |
+| $T > 1$ | Flatter distribution — more diverse, more creative | Creative writing, brainstorming |
+
+**Greedy decoding** ($T = 0$) is the deterministic special case: always select $\arg\max_i z_i$. tempura implements this as a separate code path (no softmax needed — just find the maximum).
 
 ## Top-k sampling
 
-Keep only the $k$ highest-probability tokens, zero out the rest, renormalize:
+After applying temperature, top-k truncates the distribution to the $k$ most probable tokens and renormalizes:
 
 $$
-p_i' = \begin{cases} p_i / \sum_{j \in \text{top-}k} p_j & \text{if } i \in \text{top-}k \\ 0 & \text{otherwise} \end{cases}
+p_i' = \begin{cases} \frac{p_i}{\sum_{j \in \text{top-}k} p_j} & \text{if } i \in \text{top-}k \\\\ 0 & \text{otherwise} \end{cases}
 $$
 
-This prevents sampling rare, low-quality tokens while preserving diversity among the top candidates.
+**Why truncate?** Language models assign small but non-zero probability to every token in the vocabulary. Without truncation, sampling occasionally draws from the extreme tail — producing incoherent text. Top-k removes these implausible tokens entirely.
+
+**The tradeoff:** too small $k$ makes output repetitive (only a few tokens are ever sampled); too large $k$ approaches untruncated sampling. Typical values are $k \in [10, 100]$.
+
+**Implementation:** tempura sorts the logits, takes the top $k$, and samples from the truncated distribution. The sort is $O(V \log V)$ — for a typical vocabulary this is fast enough, but specialized partial-sort algorithms could reduce this to $O(V + k \log k)$.
 
 ## Top-p (nucleus) sampling
 
-Keep the smallest set of tokens whose cumulative probability exceeds $p$:
+Top-p (Holtzman et al., 2020) adapts the truncation to the model's confidence. Instead of a fixed number of tokens, it includes the smallest set whose cumulative probability exceeds $p$:
 
 $$
-\text{top-}p = \min \left\{ S \subseteq V : \sum_{i \in S} p_i \geq p \right\}
+\text{top-}p = \min \\{ S \subseteq V : \sum_{i \in S} p_i \geq p \\}
 $$
 
-where tokens are considered in decreasing probability order.
+where tokens are included in order of decreasing probability.
 
-Top-p adapts to the shape of the distribution: when the model is confident (peaked), fewer tokens are included. When uncertain (flat), more are kept.
+**Why adaptive?** When the model is confident (one token has 90% probability), top-p with $p = 0.9$ includes just that one token. When the model is uncertain (many tokens share probability), the same $p$ includes many tokens. Top-k always includes exactly $k$ regardless of confidence.
 
-## Worked example
-
-Logits $z = [2.0, 1.0, 0.5, 0.1]$, temperature $\tau = 1.0$:
+**The computation:** sort by probability, compute the cumulative sum, find the cutoff. The cumulative sum is:
 
 $$
-e^z = [7.389, 2.718, 1.649, 1.105], \quad \sum = 12.861
+C_i = \sum_{j=1}^{i} p_{\sigma(j)}
 $$
 
-$$
-p = [0.574, 0.211, 0.128, 0.086]
-$$
+where $\sigma$ orders tokens by decreasing probability. The nucleus is $\\{j : C_j \leq p\\}$ plus the first token that pushes the sum past $p$.
 
-With top-k=2: keep tokens 0 and 1, renormalize: $p' = [0.731, 0.269, 0, 0]$.
+## Combined sampling
 
-With top-p=0.8: cumulative $[0.574, 0.786, 0.914, ...]$ — need tokens 0, 1, 2 to exceed 0.8.
+In practice, all three techniques are applied together: temperature first (modifies the distribution shape), then top-k (hard cutoff), then top-p (adaptive cutoff within the top-k), then sample from the surviving distribution.
 
-## Greedy decoding
+tempura's `SamplingParams` struct configures all three:
 
-Temperature $\tau = 0$ (or equivalently, top-k=1) always selects the highest-probability token. Deterministic — same input always produces the same output. Used for benchmarking and reproducibility.
+```rust
+SamplingParams {
+    temperature: 0.7,
+    top_k: 50,
+    top_p: 0.9,
+    seed: Some(42),
+    // ...
+}
+```
+
+## Deterministic sampling in tempura
+
+Sampling requires a random number generator. tempura uses a seeded `StdRng` (Rust's standard PRNG) — given the same seed and the same logits, the same token is always selected.
+
+This is critical for verification:
+
+- **DualPipeline** uses identical seeds to compare implementations. If sampling were non-deterministic, you couldn't tell whether a token mismatch was caused by a kernel bug or random chance.
+- **InferenceTrace** records the seed per token, enabling exact replay.
+- **Reproducibility** is a user-facing guarantee: `seed: 42` in the API request produces the same output every time.
 
 ## What we prove
 
-- **`sampler_top_k_index_in_bounds`**: Top-k index access is within vocabulary bounds for any valid (vocab_size, top_k).
-- **`sample_token_cumsum_terminates`**: The cumulative probability scan in `sample_token` always finds a valid token — the fallback index is within bounds.
-- **`sampler_full_execution_no_panic`**: Complete `CpuSampler::apply` does not panic for bounded inputs.
+Kani verifies two properties of the sampling implementation:
+
+**Top-k index safety.** After sorting, the top-k selection indexes into the sorted array. The harness proves that for any valid `k` and vocabulary size, the index never exceeds the array length.
+
+**Cumulative sum fallback.** The top-p implementation has a fallback path: if floating-point imprecision causes the cumulative sum to never quite reach $p$, the last token is selected. The harness proves that this fallback always returns a valid token index — the sampler never fails to produce output.
 
 ## What we do NOT prove
 
-- **Probabilities sum to 1.0**: Validated by proptest (`prop_softmax_sums_to_one`), not formally proven.
-- **All probabilities non-negative**: Validated by proptest (`prop_all_probabilities_non_negative`).
-- **Greedy selects argmax**: Validated by proptest (`prop_greedy_selects_argmax`) — that temperature=0 always picks the highest-logit token.
-- **Top-p correctness**: That the nucleus set is minimal — tested but not proven.
+**Distribution correctness.** That the softmax output actually forms a valid probability distribution (sums to 1.0, all values non-negative) is verified by property-based tests, not Kani. Floating-point softmax can produce values that sum to 0.99999... or 1.00001..., which is acceptable but not formally provable.
+
+**Sampling quality.** Whether the generated text is "good" for a given temperature/top-k/top-p combination is an empirical question about the model and the task.
 
 ## Source code
 

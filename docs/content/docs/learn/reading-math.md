@@ -69,7 +69,7 @@ Mathematicians use Greek letters when they run out of Latin ones (or want to sig
 | $\gamma$ | gamma | Scale parameter in normalization |
 | $\epsilon$ | epsilon | A tiny number to prevent division by zero (like $0.00001$) |
 | $\eta$ | eta | Learning rate (how big a step to take during training) |
-| $\theta$ | theta | An angle (used in [RoPE](../positional-encoding/)), or model parameters in general |
+| $\theta$ | theta | An angle (used in [RoPE](/docs/foundations/positional-encoding/)), or model parameters in general |
 | $\sigma$ | sigma | The sigmoid function, or standard deviation |
 | $\mu$ | mu | Mean (average) |
 
@@ -128,7 +128,7 @@ When applied to a vector, it's applied to each element: $\text{ReLU}([3, -1, 0])
 | $\sqrt{x}$ | Square root | The number that, squared, gives $x$. $\sqrt{9} = 3$ |
 | $\log(x)$ | Logarithm | The inverse of $e^x$. $\log(e^3) = 3$ |
 | $e^x$ | Exponential | $e \approx 2.718$; $e^0 = 1$, $e^1 \approx 2.72$, $e^2 \approx 7.39$ |
-| $\cos(\theta)$, $\sin(\theta)$ | Cosine, sine | Trigonometric functions (used in [RoPE](../positional-encoding/)) |
+| $\cos(\theta)$, $\sin(\theta)$ | Cosine, sine | Trigonometric functions (used in [RoPE](/docs/foundations/positional-encoding/)) |
 
 ## Norms and absolute values
 

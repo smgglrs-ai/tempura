@@ -9,92 +9,129 @@ toc = true
 math = true
 +++
 
-## What quantization does
+## Why quantize
 
-Quantization maps f32 weights to lower-precision integers (4-bit, 8-bit) with scale factors. This reduces model size (7B params × 4 bytes = 28GB → 4-bit: ~4GB) and increases throughput (less memory bandwidth per weight).
+A 7B parameter model in float32 requires 28 GB of memory — more than most GPUs can hold. Quantization reduces precision, trading some accuracy for dramatic savings:
 
-## Symmetric int8
+| Precision | Bits per parameter | Memory (7B model) | Relative quality |
+|-----------|-------------------|-------------------|-----------------|
+| f32 | 32 | 28 GB | Baseline |
+| f16/bf16 | 16 | 14 GB | ~Equal |
+| int8 | 8 | 7 GB | Minimal loss |
+| int4 | 4 | 3.5 GB | Noticeable on benchmarks, often acceptable in practice |
 
-The simplest scheme. Given a weight vector $w$:
+The goal: find the lowest precision where the model's behavior is "close enough" to the full-precision version. "Close enough" is precisely what DualPipeline measures.
 
+## Symmetric quantization
+
+The simplest scheme maps a floating-point value to an integer level and back:
+
+**Quantize:**
 $$
-\text{scale} = \frac{\max |w_i|}{127}, \quad q_i = \text{round}\left(\frac{w_i}{\text{scale}}\right)
-$$
-
-Dequantization: $\hat{w}_i = q_i \times \text{scale}$.
-
-The maximum round-trip error per element is $\frac{\text{scale}}{2}$ — half the quantization step. This is proven by Kani (see `int8_dequant_bounded_error`).
-
-## Group quantization (Q4_K)
-
-GGUF's Q4_K format uses 4-bit quantization with per-group scale and minimum:
-
-$$
-\hat{w}_i = d \cdot \text{sc}_g \cdot q_i - d_\text{min} \cdot m_g
+q = \text{clamp}\left(\text{round}\left(\frac{x}{s}\right), -2^{b-1}, 2^{b-1} - 1\right)
 $$
 
-where $d$ is the block-level scale (f16), $\text{sc}_g$ and $m_g$ are per-group (6-bit each, 8 groups per block of 256 elements), and $q_i$ is a 4-bit nibble (0-15).
+**Dequantize:**
+$$
+\hat{x} = q \cdot s
+$$
 
-Each Q4_K block is 144 bytes for 256 elements = 4.5 bits/element.
+where $s$ is the scale factor and $b$ is the bit width. For a tensor with maximum absolute value $|x|_{\max}$:
+
+$$
+s = \frac{|x|_{\max}}{2^{b-1} - 1}
+$$
+
+## Bounded error
+
+The maximum quantization error for any single value is:
+
+$$
+|x - \hat{x}| \leq \frac{s}{2} = \frac{|x|_{\max}}{2(2^{b-1} - 1)}
+$$
+
+This is a hard bound — not a probabilistic estimate. For int8 ($b = 8$, $2^{b-1} - 1 = 127$) with $|x|_{\max} = 1.0$:
+
+$$
+|x - \hat{x}| \leq \frac{1.0}{254} \approx 0.0039
+$$
+
+For int4 ($b = 4$, $2^{b-1} - 1 = 7$):
+
+$$
+|x - \hat{x}| \leq \frac{1.0}{14} \approx 0.071
+$$
+
+The per-value error is bounded, but errors accumulate through matrix multiplication. A quantized matmul with hidden dimension $d$ accumulates $d$ quantization errors — this is where group quantization helps.
+
+## Group quantization
+
+Per-tensor quantization uses a single scale for the entire tensor. If the tensor has outliers (a few values much larger than the rest), the scale is dominated by the outliers and most values are quantized to a small range of integers — wasting precision.
+
+Group quantization splits the tensor into groups of $g$ consecutive elements (typically 32–128), each with its own scale:
+
+$$
+s_j = \frac{\max_{i \in \text{group}_j} |x_i|}{2^{b-1} - 1}
+$$
+
+This adapts the quantization range to local statistics, dramatically improving accuracy at the cost of storing one scale per group.
+
+**The group boundary invariant.** Index arithmetic must never read across groups — group $j$'s scale must only be applied to elements $[jg, (j+1)g)$. This is a safety property that Kani can prove.
 
 ## Monotonicity
 
-Within a group (fixed $d$, $\text{sc}_g$, $d_\text{min}$, $m_g$), the dequantized value is a linear function of the nibble:
+For symmetric quantization within a single group, the mapping preserves order:
 
 $$
-\hat{w}(q) = d \cdot \text{sc}_g \cdot q - d_\text{min} \cdot m_g
+x > y \implies \text{quant}(x) \geq \text{quant}(y)
 $$
 
-Since $d \cdot \text{sc}_g \geq 0$ (both non-negative), $q_1 > q_2 \implies \hat{w}(q_1) \geq \hat{w}(q_2)$. This is proven by Kani (see `q4k_monotonicity_within_group`).
+(with equality when $x$ and $y$ round to the same integer level).
 
-Monotonicity matters for softmax: if the float weight ordering is preserved through quantization, the attention pattern is preserved.
+**Why this matters:** softmax converts logits into a probability distribution, and the model's token preferences are encoded in the relative ordering of logits. If quantization reversed the order of two logits, the model would prefer the wrong token. Monotonicity guarantees that the largest logit remains the largest after quantization — greedy decoding produces the same token.
 
-## Accumulator safety
+For top-k and top-p sampling, monotonicity ensures the top-k set after quantization is a subset of the top-k set before quantization (with possible ties at the boundary). The sampling distribution may shift, but the set of "plausible" tokens is preserved.
 
-In quantized matmul, partial sums accumulate in i32 or f32. For Q4_K with group_size=32:
+## Accumulator overflow
+
+Quantized matrix multiplication replaces f32 multiply-accumulate with integer operations. For int4 × int4 with int32 accumulation and group size $g$:
 
 $$
-\text{max partial sum} = 127 \times 15 \times 128 = 243{,}840 \ll 2^{31} - 1
+\text{acc}_{\max} = g \cdot (2^{b-1} - 1)^2 = g \cdot 7^2 = 49g
 $$
 
-This is proven by Kani (see `i32_accumulator_no_overflow_quantized_matmul`).
+For $g = 128$: $\text{acc}_{\max} = 6272$, well within int32 range ($2^{31} - 1 \approx 2.1 \times 10^9$).
 
-## Group boundary safety
+For int8 × int8: $\text{acc}_{\max} = g \cdot 127^2 = 16129g$. At $g = 128$: $\text{acc}_{\max} = 2{,}064{,}512$ — still far from overflow.
 
-The dequant loop over (j, l) must not cross group boundaries — reading a scale from group $g$ while indexing elements from group $g'$ produces wrong values. Kani proves element indices stay in $[64j, 64(j+1))$ and qs byte indices stay in $[32j, 32(j+1))$ for each group $j$ (see `q4k_group_boundary_safety`).
+This is provable: for any group size up to the model's hidden dimension, the accumulator cannot overflow. Kani can verify this bound.
 
-## Worked example
+## GPTQ, AWQ, and GGUF
 
-Q4_K block with $d = 0.01$, $d_\text{min} = 0.005$, group 0 scale $\text{sc}_0 = 10$, min $m_0 = 5$:
+These are quantization *methods* — algorithms for choosing which values to round and how to minimize the impact:
 
-For nibble $q = 7$:
-$$
-\hat{w} = 0.01 \times 10 \times 7 - 0.005 \times 5 = 0.7 - 0.025 = 0.675
-$$
+**GPTQ** (Frantar et al., 2023): quantizes weights column-by-column, using second-order information (the Hessian) to adjust remaining weights after each column is quantized. Achieves near-lossless int4 on many models.
 
-For nibble $q = 15$ (max):
-$$
-\hat{w} = 0.01 \times 10 \times 15 - 0.005 \times 5 = 1.5 - 0.025 = 1.475
-$$
+**AWQ** (Lin et al., 2024): identifies "salient" weight channels (those that matter most for accuracy) and protects them by scaling before quantization. Simpler than GPTQ, competitive quality.
 
-The dequantized range for this group: $[-0.025, 1.475]$.
+**GGUF**: a file format for quantized models, used by llama.cpp and compatible tools. Supports multiple quantization types (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, etc.) with per-group scales and optional zero points.
+
+tempura can load and dequantize all three formats. The quantized kernel traits (Phase 15) will enable native quantized inference without dequantization.
 
 ## What we prove
 
-- **`int8_dequant_bounded_error`**: Symmetric int8 quantization round-trip error is at most step_size/2.
-- **`q4k_monotonicity_within_group`**: Larger nibble → larger dequantized value (for fixed scale/min within a group).
-- **`int8_monotonicity`**: Int8 dequant preserves ordering for fixed scale.
-- **`i32_accumulator_no_overflow_quantized_matmul`**: i32 accumulator cannot overflow for group_size ≤ 128.
-- **`q4k_group_boundary_safety`**: Element and qs byte indices stay within their group's range — no cross-group aliasing.
-- **`q6k_group_boundary_safety`**: Q6K element, ql, and qh indices within their respective ranges.
-- **`q4k_scale_unpack_matches_ggml`**: Our scale unpacking produces identical results to ggml's `get_scale_min_k4` for all 8 group indices and all possible 12-byte packed arrays.
-- **`q4k_dequant_element_mapping_matches_ggml`**: Element-to-qs mapping matches ggml's interleaved layout.
+Kani verifies (planned, Phase 15):
+
+- **Bounded error**: $|\hat{x} - x| \leq s/2$ for symmetric int8 dequantization
+- **Monotonicity**: $x > y \implies \text{quant}(x) \geq \text{quant}(y)$ within the same group
+- **Accumulator safety**: int32 accumulator does not overflow for group sizes up to 128
+- **Group boundary safety**: index arithmetic never reads across group boundaries
 
 ## What we do NOT prove
 
-- **Quantization quality**: That Q4K produces "good enough" approximations for inference — this is an empirical quality metric, not a safety property.
-- **Floating-point accumulation order**: The f32 accumulator proof bounds the magnitude but doesn't guarantee identical results across reduction orders (GPU vs CPU may sum in different order).
-- **Scale factor selection**: How d and dmin are chosen during quantization — tempura only dequantizes, it doesn't quantize.
+**Accuracy impact on model quality.** Whether int4 quantization maintains acceptable perplexity is a property of the model and the quantization method, not the dequantization kernel. This requires empirical evaluation.
+
+**Optimal group size.** The best group size balances accuracy (smaller groups = better) against overhead (more scales to store and process). This is a hyperparameter, not a verifiable property.
 
 ## Source code
 

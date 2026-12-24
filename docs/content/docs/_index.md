@@ -8,3 +8,8 @@ template = "docs/section.html"
 [extra]
 toc = true
 +++
+
+The verification method behind tempura — bounded model checking, Kani
+harnesses, compositionality, DualPipeline, verification tiers — is taught
+at the org level:
+[smgglrs-ai.github.io/org/docs/method/](https://smgglrs-ai.github.io/org/docs/method/).

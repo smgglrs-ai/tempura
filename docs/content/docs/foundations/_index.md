@@ -9,8 +9,18 @@ template = "docs/section.html"
 toc = false
 +++
 
-The mathematics that tempura kernels implement, connected to the Rust source and the Kani proofs that verify them.
+The mathematics that tempura kernels implement, connected to the Rust source
+and the Kani proofs that verify them.
 
-Each page covers one kernel family: the theory with proper notation, numerical considerations, a worked example, and links to the implementation in `kernels/src/`.
+Each page covers one kernel family: the theory with proper notation,
+numerical considerations, a worked example, and links to the implementation
+in `kernels/src/`. These are the deep-dive chapters (15–19) of the
+[Learn track](/docs/learn/) — the tutorial's progressive numbering continues
+there.
 
-For the progressive tutorial (starting from vectors and building up to full inference), see the [Learn track](/docs/learn/).
+The verification-method pages (bounded model checking, reading Kani
+harnesses, compositionality, DualPipeline, verification tiers) moved to the
+org-level method curriculum:
+[smgglrs-ai.github.io/org/docs/method/](https://smgglrs-ai.github.io/org/docs/method/)
+— the method is taught once, org-wide, with tempura as the worked instance.
+
