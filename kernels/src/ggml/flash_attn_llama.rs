@@ -128,8 +128,16 @@ pub fn flash_attn_ext_f16_one_chunk(
     let write_partials = partials.is_some();
     let rk2 = neq2 / nek2;
     let rk3 = neq3 / nek3;
-    let rv2 = neq2 / (neq2 / nek2).max(1); // nev2 == nek2 assumed
-    let rv3 = neq3 / nek3;
+    // rv2/rv3: the C is `rv2 = neq2/nev2` with nev2 == nek2 assumed (the
+    // v head count equals k's) -> rv2 == rk2. The first transcription of
+    // this line read `neq2 / (neq2/nek2).max(1)` -- the INVERTED ratio
+    // (== nek2), which mapped every MHA query head to V head 0 and read
+    // PAST the V buffer on GQA shapes (iv2 = h/nek2 > nek2-1); found by
+    // the kernel-verify flash_attn_ext_f16_vs_cpu_attention comparator
+    // (#34 A3: mad 0.171 vs the 1e-3 f16 band at neq2=nek2=4; the
+    // single-head smoke test is accidentally correct at neq2=1).
+    let rv2 = rk2;
+    let rv3 = rk3;
 
     let effective_scale = if logit_softcap != 0.0 {
         scale / logit_softcap
@@ -624,6 +632,54 @@ pub fn flash_attn_ext_f16(
             partials,
             partial_stride,
         );
+    }
+}
+
+// -- VerifiedEquivalent: the fused-attention row (#34 A3) --------------------
+//
+// The flash_attn family's optimized-vs-reference pair:
+// `flash_attn_ext_f16` (the fused llama.cpp ops.cpp translation -- the
+// TEMPURA_USE_FLASH_ATTN production path in engine/model.rs, gated on
+// the f16 KV cache) vs `CpuAttention` (the naive f32 reference path
+// that runs when the env opt-in is off -- the registry's standing
+// reference arm). The measured class stacks three numerics deltas on
+// the shared reassociation class:
+//  - f16 K/V storage (2^-11 relative rounding on every k/v element --
+//    the CpuAttentionF16 row's class, registered at 0.001);
+//  - the f16 causal mask (0 / -inf -- exact after decode, no class);
+//  - online-softmax rescaling (running max/scale renormalization vs
+//    the full-row softmax + f64 sum of the naive arm) -- a
+//    reassociation-band-class delta on top of the f16 rounding.
+// The bound follows the CpuAttentionF16 precedent (0.001): the output
+// is a convex combination of v rows, so the f16 K/V error propagates
+// at ~2^-11 of the value scale and the softmax rescaling stays inside
+// that envelope. NOT bit-exact, never 0.0. The kernel-verify
+// comparator exercises all three arms of the translated dispatch --
+// one_chunk decode, the tiled prefill path (neq1 >= 64), and the
+// chunked partials + reduce_partials composition (the long-context
+// arm; no engine call site today -- the parallel paths use the
+// attention.rs f16kv kernels -- so that arm is graded at unit level
+// only). Evidence: dual:kernel-verify flash_attn_ext_f16_vs_cpu_attention.
+
+/// Optimized-side marker: `flash_attn_ext_f16` (the fused translation,
+/// one_chunk + tiled + reduce_partials).
+pub struct FlashAttnExtF16;
+
+impl crate::VerifiedEquivalent<crate::attention::CpuAttention> for FlashAttnExtF16 {
+    /// The f16 K/V class envelope (the CpuAttentionF16 row's 0.001)
+    /// carrying the online-softmax reassociation band -- see the module
+    /// comment above.
+    fn max_relative_error() -> f64 {
+        0.001
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify flash_attn_ext_f16_vs_cpu_attention (one_chunk \
+         + tiled + chunked-reduce arms vs the naive reference; the \
+         per-config measured band is printed by the test) + unit:kernels \
+         ggml::flash_attn_llama flash_attn_one_chunk_smoke"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
     }
 }
 

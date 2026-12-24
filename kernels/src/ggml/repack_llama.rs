@@ -2108,6 +2108,78 @@ pub unsafe fn ggml_gemm_q6_k_8x4_q8_k(
     }
 }
 
+// -- VerifiedEquivalent: the Q6K repacked rows (#34 A3) ----------------------
+//
+// The repack family's optimized-vs-reference pairs: the repacked-layout
+// kernels vs the STRIDED scalar reference (mul_mat_q_scalar -> the
+// ScalarVecDotRegistry Q6K arm, bit-exact-anchored vs ggml's own scalar
+// generic by the ggml_crossval_dot_q6k[_mb] C-vectors). The repack
+// itself (make_block_q6_kx8 + repack_q6_k_to_q6_k_8_bl) is a lossless
+// byte permutation (pinned by the layout tests above), and the two
+// live arms differ from the reference only in the f32 accumulation
+// grouping:
+//  - the GEMV (m=1 decode, live via Q6kGemvX8Job in quantized.rs)
+//    consumes the SAME strided BlockQ8K rows the scalar reference
+//    quantizes (quantize_row_q8_k), so its class is pure f32
+//    reassociation: the scalar twin folds per sub-block
+//    (d_all*y_d)*(sum_q*sc) sequentially, the GEMV keeps eight
+//    per-column sumf[8] f32 chains across the k/nb block loop;
+//  - the 8x4 GEMM (m>=4 prefill, live via q6k_prefill_gemm_x8_range)
+//    consumes BlockQ8Kx4 activations from quantize_mat_q8k_4x4 (the
+//    scalar 4x4-interleave wrapper in repack.rs -- the same
+//    iscale/-127-per-max + nearest_int math as quantize_row_q8_k, a
+//    permutation of the same bytes modulo the degenerate clamp class),
+//    so its band additionally carries that tie-break class.
+// The bounds are measured REGRESSION bands (the kernel-verify
+// repack_q6k_gemv/gemm_vs_strided_scalar comparators), not worst-case
+// tolerances -- the standing reassociation-class discipline.
+
+/// Optimized-side marker: `ggml_gemv_q6_k_8x8_q8_k` (the m=1 decode
+/// GEMV over Q6Kx8 weights, interleave_block=8).
+pub struct GgmlGemvQ6Kx8;
+
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for GgmlGemvQ6Kx8 {
+    /// Regression band, NOT a worst-case tolerance -- see the module
+    /// comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify repack_q6k_gemv_vs_strided_scalar (vs \
+         mul_mat_q_scalar -> the ScalarVecDotRegistry Q6K arm) + \
+         crossval:ggml_crossval_dot_q6k + crossval:ggml_crossval_dot_q6k_mb \
+         (the reference arm's own bit-exact anchor) + unit:kernels \
+         ggml::repack_llama test_gemv_matches_scalar_sum"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `ggml_gemm_q6_k_8x4_q8_k` (the m>=4 prefill
+/// GEMM over Q6Kx8 weights, interleave_block=4).
+pub struct GgmlGemmQ6Kx8;
+
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for GgmlGemmQ6Kx8 {
+    /// Regression band (the reassociation class + the 4x4-interleave
+    /// quantizer's degenerate clamp class), NOT a worst-case tolerance
+    /// -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify repack_q6k_gemm_vs_strided_scalar (vs \
+         mul_mat_q_scalar -> the ScalarVecDotRegistry Q6K arm) + \
+         crossval:ggml_crossval_dot_q6k + crossval:ggml_crossval_dot_q6k_mb \
+         (the reference arm's own bit-exact anchor) + kani:kernels \
+         ggml::repack_llama2 q4kx8_tile_loop_index_in_bounds (the \
+         shared 8x4 tile index safety)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 // -- tests ---------------------------------------------------------------------
 
 #[cfg(test)]

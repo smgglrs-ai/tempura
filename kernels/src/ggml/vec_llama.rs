@@ -1410,6 +1410,162 @@ pub fn vec_silu_f16(y: &mut [f16], x: &[f16]) {
     }
 }
 
+// -- VerifiedEquivalent: the SIMD-arm rows (#34 A3) --------------------------
+//
+// The vec_llama family's optimized-vs-reference pairs: the live x86
+// SIMD arms vs their scalar tails. The scalar tails here are
+// ggml-anchored (not self-written): the f32-dot reference
+// `vec_dot_f32_generic` is the mirror of ggml's own scalar #else arm
+// (f64 accumulation, one final rounding) pinned BIT-EXACT against the
+// C-vector f32dot_ggml_generic.bin (the ggml_crossval_dot_f32_generic
+// test); the softmax tail is `portable_math::ggml_exp` -- the same
+// 0x1.8p23 polynomial as the vector arm, transcribed scalar; the silu
+// tail is `silu_f32` (libm expf -- a REAL approximation class vs the
+// polynomial arm, measured ~1e-5 relative).
+//
+// Rows (bounds are the standing reassociation/approximation REGRESSION
+// bands, NOT worst-case tolerances):
+//  - VecDotF32Avx2 (the 4x8-unroll FMA lane fold of `vec_dot_f32`,
+//    live in attention.rs QK dots) vs the ggml scalar mirror: BANDED
+//    1e-5 vs ggml's own compiled AVX2 arm on the C-vector ladder
+//    (ggml_crossval_dot_f32_arch -- ours folds (s0+s1)+(s2+s3) with the
+//    movehl hsum, ggml's REDUCE folds (s0+s2)+(s1+s3) with the hadd
+//    chain), measured vs the generic mirror by the kernel-verify
+//    cancellation-aware comparator.
+//  - VecDotF32Avx512 (`vec_dot_f32_avx512_raw`, the x16 offset-halving
+//    REDUCE transcription, live in attention.rs behind the runtime
+//    avx512f probe): BIT-EXACT vs the pin's own x16 arm on avx512f
+//    hosts (ggml_crossval_dot_f32_avx512 -- host-gated, SKIPS on this
+//    AVX2-only development laptop: PENDING HOST ARM); banded vs the
+//    generic mirror.
+//  - SoftMaxF32Avx2 (`vec_soft_max_f32_inplace`'s AVX2 arm -- the live
+//    softmax in attention.rs): the per-element exp values are the same
+//    POLYNOMIAL family as the scalar tail (expf_avx2 / ggml_exp) but
+//    NOT bit-identical -- the kernel-verify comparator measures
+//    8/8..916/1024 elements differing in bits over the [-30,0] domain,
+//    worst per-element abs 1.85e-6 -- plus the SUM grouping class
+//    (eight f32 lane sums accumulated into f64 vs sequential f64,
+//    measured rel <= 1e-6). Both bands are printed by the test.
+//  - SiluF32Avx2 (`silu_avx2`, the arm behind `vec_silu_f32` /
+//    `vec_silu_gate_inplace` (live in engine/model.rs, engine/tp.rs) /
+//    `vec_swiglu_f32` (live in fused.rs)): the expf_avx2 polynomial vs
+//    libm expf -- an approximation class (expf_avx2's documented
+//    1.45358 ulp + 0.5 ulp), measured worst rel 3.2e-6 by the
+//    kernel-verify comparator.
+
+/// Reference-side marker: `vec_dot_f32_generic` (ggml's scalar #else
+/// arm mirror, C-vector bit-exact).
+pub struct VecDotF32Generic;
+
+/// Optimized-side marker: `vec_dot_f32`'s AVX2 4x8-unroll arm (the
+/// live f32 dot on AVX2+FMA hosts).
+#[cfg(target_arch = "x86_64")]
+pub struct VecDotF32Avx2;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<VecDotF32Generic> for VecDotF32Avx2 {
+    /// Regression band above the measured 1e-5 C-vector arch band, NOT
+    /// a worst-case tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "crossval:ggml_crossval_dot_f32_arch (banded 1e-5 vs ggml's own \
+         compiled SIMD arm on the C-vector ladder) + crossval:\
+         ggml_crossval_dot_f32_generic (the reference mirror's bit-exact \
+         anchor) + dual:kernel-verify vec_dot_f32_avx2_vs_generic_mirror \
+         (the cancellation-aware band vs the generic mirror) + dual:\
+         kernel-verify attn_prefill_dot_simd_vs_scalar_chain (the \
+         strict-chain arm)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `vec_dot_f32_avx512_raw` (the x16 REDUCE-fold
+/// transcription, runtime-probed).
+#[cfg(target_arch = "x86_64")]
+pub struct VecDotF32Avx512;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<VecDotF32Generic> for VecDotF32Avx512 {
+    /// Regression band vs the generic mirror; BIT-EXACT vs the pin's
+    /// own x16 arm on avx512f hosts -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "crossval:ggml_crossval_dot_f32_avx512 (BIT-EXACT vs the pin's \
+         own x16 transcription; HOST-GATED -- generated only on avx512f \
+         hosts, the pending arm on this AVX2-only development host) + \
+         crossval:ggml_crossval_dot_f32_generic (the reference mirror's \
+         bit-exact anchor) + dual:kernel-verify \
+         vec_dot_f32_avx512_vs_generic_mirror (the cancellation-aware \
+         band vs the generic mirror, host-gated)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Reference-side marker: the scalar softmax tail (`ggml_exp` + f64
+/// accumulation).
+pub struct SoftMaxF32Scalar;
+
+/// Optimized-side marker: `vec_soft_max_f32_inplace`'s AVX2 arm (the
+/// live softmax in attention.rs / ops_llama.rs).
+#[cfg(target_arch = "x86_64")]
+pub struct SoftMaxF32Avx2;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<SoftMaxF32Scalar> for SoftMaxF32Avx2 {
+    /// Regression band for the exp-path ulp drift + sum-grouping class
+    /// (measured: worst per-element abs 1.85e-6, sum rel <= 1e-6 over
+    /// the [-30,0] softmax domain), NOT a worst-case tolerance -- see
+    /// the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify soft_max_avx2_vs_scalar_class (per-element \
+         bit-difference count + the sum band; the measured band is \
+         printed by the test) + unit:kernels ggml::vec_llama \
+         test_soft_max_avx2_matches_scalar"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Reference-side marker: the scalar silu tail (`silu_f32`, libm expf).
+pub struct SiluF32Scalar;
+
+/// Optimized-side marker: `silu_avx2` (the arm behind `vec_silu_f32`,
+/// `vec_silu_gate_inplace`, `vec_swiglu_f32`).
+#[cfg(target_arch = "x86_64")]
+pub struct SiluF32Avx2;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<SiluF32Scalar> for SiluF32Avx2 {
+    /// Regression band above the measured worst rel 3.2e-6 approximation
+    /// class (expf_avx2's documented 1.45358 ulp + 0.5 ulp propagated
+    /// through x/(1+e)), NOT a worst-case tolerance -- see the module
+    /// comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify silu_avx2_vs_scalar_class (the per-element \
+         band over the swiglu/silu shapes; the measured band is printed \
+         by the test) + unit:kernels ggml::vec_llama \
+         test_silu_f32_against_scalar + test_swiglu_f32_against_scalar"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 // ?????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
 //  Tests
 // ?????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
