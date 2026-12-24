@@ -1,3 +1,76 @@
+**STATUS 2026-12-24g (branch landing-39 -> main, the epic #39 landing
+session): THE TWO OVERNIGHT BRANCHES LANDED — ignition2 (the #23 qsa
+take-time zero-fill, merge 7124be7) + q4-retention (the #24
+engine-maps ladder, merge b59f049) — both --no-ff, the FULL MERGE
+BATTERY GREEN at the merged tip (fishtank, 16:04-17:11 CET), and the
+load-bearing finding: THE Q4-RETENTION TIP DID NOT MATCH ITS OWN
+RECORDED FINAL SCOPE — the RED-gated anchor pool was still in the
+tree.**
+
+- **(0) PREFLIGHT:** both tips matched the recorded hashes (ignition2
+  3b22a5ac, q4-retention 5945251); origin/main @ 2ee3254; merge bases
+  6fa1335 / c76a7b8 (both ancestors of main — no moved-tip leg).
+- **(1) THE POOL FINDING (b59f049's load-bearing resolution).** The
+  #24 FINAL STATE comment and the branch's own status entry (2) say the
+  three kernels-side LIFO pool rewrites (cutile_{qsa,qwen4,deltanet}.rs:
+  pow2 class keys + the in_use anchor/view protocol) were gated RED
+  (non-deterministic garbage-class divergence on buffer reuse, 8 engine
+  GPU-forward tests, the stale-in_use trace) and "restored to origin
+  main". **The git tip still carried them** — the recorded revert was
+  never committed (5945251's diff holds only the engine test-model
+  rewrite). Merging the tip verbatim would have re-landed the pool.
+  Per the recorded final scope + the #39 mandate ("do NOT re-land the
+  anchor pool"), the merge resolves those three files to the main side
+  (= main pools + the ignition2 zero-fill): the merged-tree delta vs
+  main for them is ZERO — exactly the configuration #24 gated green
+  (engine maps + main pools -> engine cutile 400/400). The stale-in_use
+  root cause stays open on #24; the #24 session's bookkeeping failure
+  (uncommitted revert) is recorded here so it is not repeated.
+- **(2) THE MERGES:** 7124be7 (ignition2) auto-merged clean — the
+  take_buf zero-fill (TEMPURA_NO_Q4_ZERO_TAKE=1 bisects) + the hunt
+  instruments (pool_poison size-class filter, the two stale-scratch
+  bit-probes, scripts/q4ppl/ignition2-hunt.sh); the branch's status
+  entry sits at its tail append position. b59f049 (q4-retention): the
+  engine-maps ladder (q4_prefill_m_key: m<=16 EXACT, m>16 -> pow2 rung
+  32..512; buffers at q4_prefill_buf_rows; kernels run at TRUE m) +
+  the retention probe; docs/status BOTH-KEEP (the branch's 24f entry
+  threaded newest-first above main's debt-audit 24f); marker sweep
+  clean everywhere (the tp-zcp lesson held).
+- **(3) THE MERGED-TIP BATTERY (b59f049, fishtank, niced 10 under the
+  konro fleet's fishtank-cpu claim per the 12-24e precedent; GPU under
+  this session's fishtank-gpu claim):** builds PASS (workspace-excl-
+  bench-gpu, server nixl, server nixl+cutile — fresh worktree
+  tempura-landing39 + the oxide PTX copy, the recorded env artifact);
+  **engine cutile 400/0 (+1 ignored) SERIAL (102.8s) AND parallel
+  (16.7s)**; **kernels cutile 754/0 (+3 ignored) + 5/0 in the second
+  binary** (752 = the #24 final-state count + the 2 ignition2
+  stale-scratch probes); kernels CPU 697/0 (+3 ignored), engine CPU
+  373/0, kernel-verify 64/0, server 82/0, tp-ring 10/0, integration
+  13/0; **engine nixl 378/0 (+7 ignored) + the real-UCX ignored set
+  7/7; server nixl 95/0** (the nixl152-ucx123 stack); tp-ring local
+  N=2/3/4 PASS; **qsa probe battery 10/10 + qwen4 tiny-config engine
+  GPU tests 27/27** (the ignition2 gates, re-run named at the tip);
+  **R30-ANCHOR-X86 PASS — gemma 16 chunks nll 14540.645888 / bits
+  40cc6652ac764aeb and qwen3 16 chunks nll 13160.893604 / bits
+  40c9b47261a060f3, all four arms BIT-EXACT vs mono, 0 NaN** (the
+  standing IQ-class anchors — the pre-IQ values in the epic brief were
+  superseded on main by 3208dcd before this landing); the network
+  battery 4/4 PASS (pd-network-equivalence token-identical,
+  pd-network-multiflush byte-exact, pd-server-equivalence chat+
+  streaming text-identical, pd-reconnect 3-concurrent-after-kill -9);
+  **Verus 1641 verified / 0 errors** (the standing count, drift
+  sections clean). Kani: the verify-delta-derived bill for BOTH merge
+  ranges is EMPTY (no manifest-covered or changed harnesses in scope —
+  no kani-bearing file touched, harness counts unchanged at kernels
+  272 / engine 68); the full suite rides CI on the main push.
+- **(4) THE RECORDS:** #39 closed with the battery table; #23
+  commented (fix landed; the churn-repro + per-replay-checksum
+  discriminator stay open); #24 commented (maps half on main; the
+  pool-half root cause + the 35B real-model re-measure stay open —
+  NOTE /data/qwen4/model.gguf IS present on fishtank with its sha.txt,
+  the #24 "not on fishtank anymore" note was wrong). Record paths:
+  fishtank /tmp/opencode/landing39/ (per-stage logs + battery.log).
+
 **STATUS 2026-12-24f (branch `q4-retention`, issue #24 — the overnight
 wave-3 retention fix): THE RAGGED-PREFILL-m LADDER LANDED FOR THE
 ENGINE MAPS (the structures literally keyed by m) — gated green on the
