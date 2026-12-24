@@ -980,6 +980,65 @@ mod tests {
     use tempura_kernels::rmsnorm::{CpuRMSNorm, CpuRMSNormDet, CpuRMSNormGgml};
     use tempura_kernels::rope::{CpuRoPE, CpuRoPETable};
 
+    /// Wave-1 idiomatic displacement dual: the idiomatic Q4_K/Q6_K vec_dots
+    /// are bit-exact vs the ggml generic scalar oracle on random blocks
+    /// (the same PRNG construction as the kernels' own unit tests, different
+    /// seeds; this is the kernel-verify-side gate required by the
+    /// displacement strategy, docs/status 2026-12-09b).
+    #[test]
+    fn idiomatic_vec_dots_bit_exact_vs_ggml_generic() {
+        use tempura_kernels::ggml::blocks::{BlockQ4K, BlockQ6K, BlockQ8K};
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let f16 = |r: &mut Rng| (0x1000 + (r.next() % 0x6700) as u16);
+
+        for nb in [1usize, 3, 8] {
+            let xs: Vec<BlockQ4K> = (0..nb)
+                .map(|_| BlockQ4K {
+                    d: f16(&mut rng),
+                    dmin: f16(&mut rng),
+                    scales: std::array::from_fn(|_| rng.next() as u8),
+                    qs: std::array::from_fn(|_| rng.next() as u8),
+                })
+                .collect();
+            let x6: Vec<BlockQ6K> = (0..nb)
+                .map(|_| BlockQ6K {
+                    d: f16(&mut rng),
+                    ql: std::array::from_fn(|_| rng.next() as u8),
+                    qh: std::array::from_fn(|_| rng.next() as u8),
+                    scales: std::array::from_fn(|_| (rng.next() as u8 & 0x7F) as i8),
+                })
+                .collect();
+            let ys: Vec<BlockQ8K> = (0..nb)
+                .map(|_| BlockQ8K {
+                    d: (rng.next() % 1000) as f32 / 1000.0 + 0.001,
+                    qs: std::array::from_fn(|_| rng.next() as u8 as i8),
+                    bsums: std::array::from_fn(|_| (rng.next() % 8000) as i16 - 4000),
+                })
+                .collect();
+
+            let n = nb * 256;
+            let g4 = tempura_kernels::ggml::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(n, &xs, &ys);
+            let i4 = tempura_kernels::idiomatic::vec_dot_q4_k_q8_k(n, &xs, &ys);
+            assert_eq!(g4.to_bits(), i4.to_bits(), "q4k nb={nb}: {g4} vs {i4}");
+
+            let g6 = tempura_kernels::ggml::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(n, &x6, &ys);
+            let i6 = tempura_kernels::idiomatic::vec_dot_q6_k_q8_k(n, &x6, &ys);
+            assert_eq!(g6.to_bits(), i6.to_bits(), "q6k nb={nb}: {g6} vs {i6}");
+        }
+    }
+
     #[test]
     fn attention_self_identical() {
         let runner = DualPipelineRunner::new(1e-6);
@@ -1223,6 +1282,20 @@ mod tests {
                 reference: "CpuAttention",
                 error_bound: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::max_relative_error(),
                 proof: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::proof_name(),
+                tier: "proven",
+            },
+            Row {
+                kernel: "IdiomaticVecDotQ4kQ8k",
+                reference: "GgmlGenericVecDotQ4kQ8k",
+                error_bound: <tempura_kernels::idiomatic::IdiomaticVecDotQ4kQ8k as VerifiedEquivalent<tempura_kernels::idiomatic::GgmlGenericVecDotQ4kQ8k>>::max_relative_error(),
+                proof: <tempura_kernels::idiomatic::IdiomaticVecDotQ4kQ8k as VerifiedEquivalent<tempura_kernels::idiomatic::GgmlGenericVecDotQ4kQ8k>>::proof_name(),
+                tier: "proven",
+            },
+            Row {
+                kernel: "IdiomaticVecDotQ6kQ8k",
+                reference: "GgmlGenericVecDotQ6kQ8k",
+                error_bound: <tempura_kernels::idiomatic::IdiomaticVecDotQ6kQ8k as VerifiedEquivalent<tempura_kernels::idiomatic::GgmlGenericVecDotQ6kQ8k>>::max_relative_error(),
+                proof: <tempura_kernels::idiomatic::IdiomaticVecDotQ6kQ8k as VerifiedEquivalent<tempura_kernels::idiomatic::GgmlGenericVecDotQ6kQ8k>>::proof_name(),
                 tier: "proven",
             },
         ];

@@ -20,6 +20,9 @@ void quantize_row_iq4_nl_ref(const float *x, void *y, int64_t k);
 void quantize_row_iq4_xs_ref(const float *x, void *y, int64_t k);
 void dequantize_row_iq4_nl(const void *x, float *y, int64_t k);
 void dequantize_row_iq4_xs(const void *x, float *y, int64_t k);
+// Current ggml-cpu vec_dot ABI (ggml-cpu/quants.h): strides in bytes, nrc=1.
+void ggml_vec_dot_q4_K_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q6_K_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 
 static void write_file(const char *name, const void *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -95,7 +98,11 @@ int main() {
         write_file("q4k_quantized.bin", q4k_data, q4k_bytes);
         write_file("q4k_dequantized.bin", deq, k * sizeof(float));
         write_file("q4k_q8k_activations.bin", q8k_data, q8k_bytes);
-        printf("  Q4_K written\n");
+
+        float dot = 0.0f;
+        ggml_vec_dot_q4_K_q8_K(k, &dot, sizeof(float), q4k_data, q4k_bytes, q8k_data, q8k_bytes, 1);
+        write_file("q4k_dot_result.bin", &dot, sizeof(float));
+        printf("  Q4_K written (dot = %.6f)\n", dot);
 
         free(q4k_data); free(q8k_data);
     }
@@ -121,7 +128,11 @@ int main() {
         write_file("q6k_quantized.bin", q6k_data, q6k_bytes);
         write_file("q6k_dequantized.bin", deq, k * sizeof(float));
         write_file("q6k_q8k_activations.bin", q8k_data, q8k_bytes);
-        printf("  Q6_K written\n");
+
+        float dot = 0.0f;
+        ggml_vec_dot_q6_K_q8_K(k, &dot, sizeof(float), q6k_data, q6k_bytes, q8k_data, q8k_bytes, 1);
+        write_file("q6k_dot_result.bin", &dot, sizeof(float));
+        printf("  Q6_K written (dot = %.6f)\n", dot);
 
         free(q6k_data); free(q8k_data);
     }
