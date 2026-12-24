@@ -32139,8 +32139,7 @@ impl CutileGpuModel {
             }
             let (file, line) = rec.site;
             let short = file.rsplit('/').next().unwrap_or(file);
-            let kind = if rec.raw { "raw" } else { "pop" };
-            let name = format!("take:seq{}:{}:{}:{}", rec.seq, short, line, kind);
+            let name = format!("take:seq{}:{}:{}:{}", rec.seq, short, line, rec.kind);
             Self::q4_cksum_raw_f32(rep, phase, &name, stream, rec.ptr, rec.n);
         }
         for (class, slot, ptr, elems) in rs.qsa.pool_cksum_entries() {

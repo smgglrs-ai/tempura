@@ -303,7 +303,9 @@ fn err(e: impl std::fmt::Display) -> KernelError {
 pub struct QsaTakeRec {
     pub seq: u64,
     pub capture: bool,
-    pub raw: bool,
+    /// "pop" (pooled checkout), "raw" (capture-legal raw alloc, the
+    /// S1 recycled-page class), or "fresh" (creation alloc).
+    pub kind: &'static str,
     pub n: usize,
     pub ptr: u64,
     pub site: (&'static str, u32),
@@ -328,7 +330,7 @@ pub fn qsa_take_log_snapshot() -> Vec<QsaTakeRec> {
     }
 }
 
-fn qsa_take_log_push(raw: bool, n: usize, ptr: u64, site: (&'static str, u32)) {
+fn qsa_take_log_push(kind: &'static str, n: usize, ptr: u64, site: (&'static str, u32)) {
     if !qsa_take_log_enabled() {
         return;
     }
@@ -337,7 +339,7 @@ fn qsa_take_log_push(raw: bool, n: usize, ptr: u64, site: (&'static str, u32)) {
         g.push(QsaTakeRec {
             seq: QSA_TAKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             capture: crate::q4_capture_active(),
-            raw,
+            kind,
             n,
             ptr,
             site,
@@ -372,7 +374,7 @@ impl CutileQsa {
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
             // ignition-loop (#23 follow-up, Arm 2): record the pop
-            qsa_take_log_push(false, n, t.device_pointer().cu_deviceptr(), {
+            qsa_take_log_push("pop", n, t.device_pointer().cu_deviceptr(), {
                 let l = std::panic::Location::caller();
                 (l.file(), l.line())
             });
@@ -429,7 +431,7 @@ impl CutileQsa {
             };
             // ignition-loop (#23 follow-up, Arm 2): record the raw
             // allocation (the S1 recycled-page class)
-            qsa_take_log_push(true, n, ptr, {
+            qsa_take_log_push("raw", n, ptr, {
                 let l = std::panic::Location::caller();
                 (l.file(), l.line())
             });
@@ -449,7 +451,7 @@ impl CutileQsa {
             );
             // ignition-loop (#23 follow-up, Arm 2): record the fresh
             // creation alloc (kind=fresh)
-            qsa_take_log_push(false, n, t.device_pointer().cu_deviceptr(), {
+            qsa_take_log_push("fresh", n, t.device_pointer().cu_deviceptr(), {
                 let l = std::panic::Location::caller();
                 (l.file(), l.line())
             });
