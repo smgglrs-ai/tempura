@@ -553,6 +553,107 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
     }
 }
 
+// -- ggml_vec_dot_q2_K_q8_K -- arm/quants.c ggml_vec_dot_q2_K_q8_K (NEON+DOTPROD) --
+
+/// NEON + dotprod kernel. Translated from llama.cpp
+/// ggml-cpu/arch/arm/quants.c, `#elif __ARM_NEON` branch of
+/// ggml_vec_dot_q2_K_q8_K. The C's SHIFT_MULTIPLY_ACCUM_WITH_SCALE macro is
+/// unrolled (vshrq_n_u8 needs a const immediate): byte b bitpair p covers
+/// element 32p+b, so each shift re-pairs the same q2 vectors with the next
+/// 32-byte q8 slice.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn ggml_vec_dot_q2_k_q8_k_neon(n: usize, x: &[BlockQ2K], y: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let nb = n / QK_K;
+
+    let m3 = vdupq_n_u8(0x3);
+    let m4 = vdupq_n_u8(0xF);
+    let vzero = vdupq_n_s32(0);
+
+    let mut sum = 0.0f32;
+    let mut aux = [0u8; 16];
+
+    for i in 0..nb {
+        let d = y[i].d * f16_to_f32(x[i].d);
+        let dmin = -y[i].d * f16_to_f32(x[i].dmin);
+
+        let q2 = x[i].qs.as_ptr();
+        let q8 = y[i].qs.as_ptr();
+        let sc = x[i].scales.as_ptr();
+
+        let mins_and_scales = vld1q_u8(sc);
+        let scales = vandq_u8(mins_and_scales, m4);
+        vst1q_u8(aux.as_mut_ptr(), scales);
+
+        let mins = vshrq_n_u8(mins_and_scales, 4);
+        let q8sums = vld1q_s16_x2(y[i].bsums.as_ptr());
+        let mins16_0 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mins)));
+        let mins16_1 = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(mins)));
+        let s0 = vaddq_s32(
+            vmull_s16(vget_low_s16(mins16_0), vget_low_s16(q8sums.0)),
+            vmull_s16(vget_high_s16(mins16_0), vget_high_s16(q8sums.0)),
+        );
+        let s1 = vaddq_s32(
+            vmull_s16(vget_low_s16(mins16_1), vget_low_s16(q8sums.1)),
+            vmull_s16(vget_high_s16(mins16_1), vget_high_s16(q8sums.1)),
+        );
+        sum += dmin * vaddvq_s32(vaddq_s32(s0, s1)) as f32;
+
+        let mut isum = 0i32;
+        let mut is = 0usize;
+
+        for j in 0..QK_K / 128 {
+            let q2bits = vld1q_u8_x2(q2.add(j * 32));
+            let q8b = q8.add(j * 128);
+
+            // shift 0 (elements 128j..128j+32)
+            let q8bytes = vld1q_s8_x2(q8b);
+            let q2b_0 = vreinterpretq_s8_u8(vandq_u8(q2bits.0, m3));
+            let q2b_1 = vreinterpretq_s8_u8(vandq_u8(q2bits.1, m3));
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_0, q8bytes.0)) * aux[is] as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_1, q8bytes.1)) * aux[is + 1] as i32;
+
+            // shift 2 (elements 128j+32..128j+64)
+            let q8bytes = vld1q_s8_x2(q8b.add(32));
+            let q2b_0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.0, 2), m3));
+            let q2b_1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.1, 2), m3));
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_0, q8bytes.0)) * aux[is + 2] as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_1, q8bytes.1)) * aux[is + 3] as i32;
+
+            // shift 4 (elements 128j+64..128j+96)
+            let q8bytes = vld1q_s8_x2(q8b.add(64));
+            let q2b_0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.0, 4), m3));
+            let q2b_1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.1, 4), m3));
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_0, q8bytes.0)) * aux[is + 4] as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_1, q8bytes.1)) * aux[is + 5] as i32;
+
+            // shift 6 (elements 128j+96..128j+128)
+            let q8bytes = vld1q_s8_x2(q8b.add(96));
+            let q2b_0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.0, 6), m3));
+            let q2b_1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.1, 6), m3));
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_0, q8bytes.0)) * aux[is + 6] as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q2b_1, q8bytes.1)) * aux[is + 7] as i32;
+
+            is += 8;
+        }
+
+        sum += d * isum as f32;
+    }
+
+    sum
+}
+
+/// Arch entry point: runtime dotprod detection, generic fallback.
+pub unsafe fn ggml_vec_dot_q2_k_q8_k(n: usize, x: &[BlockQ2K], y: &[BlockQ8K]) -> f32 {
+    assert_eq!(n % QK_K, 0);
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe { ggml_vec_dot_q2_k_q8_k_neon(n, x, y) }
+    } else {
+        super::quants_llama_generic::ggml_vec_dot_q2_k_q8_k_generic(n, x, y)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Correctness tests: NEON vs the scalar generic reference (the ground truth).
 // The vec_dots are integer-exact in the quantized domain; q8_0/q4_0 match
@@ -562,7 +663,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
 #[cfg(test)]
 mod tests {
     use super::tests_support::{
-        make_q3k, make_q4_0, make_q4k, make_q5k, make_q6k, make_q8_0, make_q8k, Rng,
+        make_q2k, make_q3k, make_q4_0, make_q4k, make_q5k, make_q6k, make_q8_0, make_q8k, Rng,
     };
     use super::*;
 
@@ -598,6 +699,23 @@ mod tests {
                 super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q6_k_q8_k(k, &x, &y) };
             check_close(got, want, 1e-5, &format!("q6_K_q8_K k={k}"));
+        }
+    }
+
+    #[test]
+    fn test_q2k_q8k_neon_matches_generic() {
+        let mut rng = Rng::new(0x2BAD);
+        for k in [256usize, 512, 4096, 11008] {
+            let x: Vec<BlockQ2K> = (0..k / 256).map(|_| make_q2k(&mut rng)).collect();
+            let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+            let want = super::super::quants_llama_generic::ggml_vec_dot_q2_k_q8_k_generic(k, &x, &y);
+            let got = unsafe { ggml_vec_dot_q2_k_q8_k(k, &x, &y) };
+            // 1e-4 for the same reason as q5_K: the dmin*summins term can
+            // nearly cancel d*isum, and rel-to-result inflates on small
+            // results (measured band <=3.5e-6 over 16 seed draws). Integer-
+            // exact in the quantized domain; a real decode bug is
+            // percent-level.
+            check_close(got, want, 1e-4, &format!("q2_K_q8_K k={k}"));
         }
     }
 
@@ -706,6 +824,15 @@ mod neon_bench {
             let (t_neon, got) = bench(|| unsafe { ggml_vec_dot_q6_k_q8_k(k, &x6, &y) }, 200);
             report("q6_K_q8_K", k, t_scalar, t_neon, want, got, 210.0 / 256.0);
 
+            // -- q2_K_q8_K --
+            let x2: Vec<BlockQ2K> = (0..nb).map(|_| make_q2k(&mut rng)).collect();
+            let (t_scalar, want) = bench(
+                || super::super::quants_llama_generic::ggml_vec_dot_q2_k_q8_k_generic(k, &x2, &y),
+                200,
+            );
+            let (t_neon, got) = bench(|| unsafe { ggml_vec_dot_q2_k_q8_k(k, &x2, &y) }, 200);
+            report("q2_K_q8_K", k, t_scalar, t_neon, want, got, 84.0 / 256.0);
+
             // -- q3_K_q8_K --
             let x3: Vec<BlockQ3K> = (0..nb).map(|_| make_q3k(&mut rng)).collect();
             let (t_scalar, want) = bench(
@@ -772,7 +899,7 @@ mod neon_bench {
 #[cfg(test)]
 mod tests_support {
     use super::super::blocks::{
-        BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0,
+        BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0,
     };
 
     pub struct Rng(pub u64);
@@ -812,6 +939,15 @@ mod tests_support {
         }
         let d = 0.5 + (rng.next_u64() % 1000) as f32 / 1000.0;
         BlockQ8K { d, qs, bsums }
+    }
+
+    pub fn make_q2k(rng: &mut Rng) -> BlockQ2K {
+        BlockQ2K {
+            scales: [(); 16].map(|_| rng.byte()),
+            qs: [(); 64].map(|_| rng.byte()),
+            d: rng.f16_scale(),
+            dmin: rng.f16_scale(),
+        }
     }
 
     pub fn make_q3k(rng: &mut Rng) -> BlockQ3K {
