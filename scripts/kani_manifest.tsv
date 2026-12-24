@@ -553,3 +553,11 @@ nvfp4_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_nvfp4,best_ind
 q8_0_row_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_q8_0
 q8_1_row_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_q8_1
 q8_k_row_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_q8_k
+# ---- crates/tp-ring/src/schedule.rs (seeded per #37 class D + the #35/B5
+# widening round: the file's 2 pre-contract harnesses retro-filled, plus the
+# born-with row for the symbolic-elems partition twin landed in the same
+# round; the fixed-dims family covers the allgather composition -
+# allgather_schedule and its chunk_range/send_chunk callees) ----
+chunk_range_bounds	crates/tp-ring/src/schedule.rs	chunk_range
+allgather_schedule_fixed_dims_partition	crates/tp-ring/src/schedule.rs	allgather_schedule,send_chunk,chunk_range
+chunk_range_partition_symbolic_elems	crates/tp-ring/src/schedule.rs	chunk_range,max_chunk_elems
