@@ -26,6 +26,7 @@ jobs:
     outputs:
       tempura-kernels: ${{ steps.filter.outputs.tempura-kernels }}
       tempura-engine: ${{ steps.filter.outputs.tempura-engine }}
+      tp-ring: ${{ steps.filter.outputs.tp-ring }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +48,15 @@ jobs:
               - 'kernels/**'
               - 'kernel-api/**'
               - 'tools/**/Cargo.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/kani.yml'
+            # tp-ring is engine-independent by design (its lib.rs contract):
+            # only its own tree, the shared workspace surface, and this
+            # workflow gate its job (#36/C2).
+            tp-ring:
+              - 'crates/tp-ring/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
@@ -250,3 +260,168 @@ jobs:
         # fixed-dims harnesses to stub std::fmt::write -- Kani models the
         # panic-print path and every assert failure branch would otherwise
         # drag fmt/memchr into each explored path).
+
+  # ==== tp-ring job (issue #36/C2; the #35/B5 round that widened the
+  # schedule.rs fixed-dims harnesses). Cheap by construction: the admitted
+  # set is fixed-dims/constant-divisor/pure-integer only. FAIL-CLOSED NOTE:
+  # wiring this job does NOT by itself make the tp-ring harnesses
+  # CI-covered -- the first run happens on merge to main (or a PR touching
+  # the filter paths); claim coverage only after a green run, per the org
+  # rule that an UNRUN harness is a vacuous pass. ====
+  #
+  # This job enumerates the #[kani::proof] fns in crates/tp-ring/src and
+  # emits singleton shards, self-maintaining exactly like plan-engine: a
+  # new tp-ring harness cannot be silently skipped -- it lands in its own
+  # shard unless explicitly listed in SKIP below with a recorded reason.
+  plan-tp-ring:
+    needs: changes
+    if: needs.changes.outputs.tp-ring == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enumerate and shard tp-ring harnesses
+        id: plan
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib, re, sys
+
+          # Harnesses that do NOT run in the cheap job, with the recorded
+          # reason (the plan-engine SKIP-table philosophy: loud, auditable,
+          # never deleted from the tree). The two alltoall entries are
+          # MEASURED timeouts; the schedule.rs entry is the documented
+          # symbolic-divisor wall class, never measured solo -- its
+          # property is held by the constant-divisor twin + the fixed-dims
+          # family + the exhaustive unit gates (tests/ring.rs).
+          SKIP = {
+              "chunk_range_bounds":
+                  "never measured solo; symbolic-WORLD div/mod form is the "
+                  "documented CBMC wall class (alltoall.rs "
+                  "kani_expert_block_partition: '30+ min SAT, 9 GB on the "
+                  "loaded shared box' for the same shape; measured-green "
+                  "kani_own_roundtrip shows the constant-divisor form is "
+                  "the cheap class). The partition property is held by "
+                  "chunk_range_partition_symbolic_elems (constant "
+                  "divisors) + allgather_schedule_fixed_dims_partition + "
+                  "the exhaustive unit gates (tests/ring.rs). Admit after "
+                  "a solo dedicated-arm measurement.",
+              "kani_frame_roundtrip_bounded":
+                  "MEASURED timeout class: rc=124 at the 1500 s cap on "
+                  "fishtank (2026-12-21 round), reproduced IDENTICALLY at "
+                  "the origin/main e80cbdb baseline -- pre-existing, "
+                  "routed to the tp-ring owner (docs/status 2026-12-21, "
+                  "item 2). The frame_bytes/frame_parse Vec machinery is "
+                  "the documented CBMC timeout class; the byte-parity "
+                  "property is held by the zcp_fill_frame_matches_"
+                  "frame_bytes unit gate + the vec-free "
+                  "kani_fill_frame_layout.",
+              "kani_dispatch_targets_bounds_fixed":
+                  "MEASURED timeout class: rc=124 at the 1500 s cap, same "
+                  "run and same e80cbdb baseline reproduction as "
+                  "kani_frame_roundtrip_bounded (docs/status 2026-12-21, "
+                  "item 2). dispatch_targets' Vec<Vec<u32>> build is the "
+                  "same class; the property is held by the "
+                  "dispatch_targets_dedup_and_home unit gate.",
+          }
+
+          names = []
+          for f in sorted(pathlib.Path('crates/tp-ring/src').rglob('*.rs')):
+              flag = False
+              for line in f.read_text().splitlines():
+                  s = line.strip()
+                  if not flag:
+                      if '#[kani::proof]' in s:
+                          flag = True
+                      continue
+                  # attributes and comments (incl. doc comments) between
+                  # the proof attr and the fn must not break extraction --
+                  # the 50c8b3f fix class
+                  if s.startswith('#[') or s.startswith('//'):
+                      continue
+                  m = re.match(r'(?:pub )?fn\s+([a-z0-9_]+)\s*\(', s)
+                  if m:
+                      names.append(m.group(1))
+                  flag = False
+          names = sorted(set(names))
+          if not names:
+              sys.exit("plan-tp-ring: no #[kani::proof] harnesses found in crates/tp-ring/src -- grep is broken, refusing to emit an empty matrix")
+          skipped = [n for n in names if n in SKIP]
+          unknown_skips = [s for s in SKIP if s not in names]
+          if unknown_skips:
+              sys.exit(f"plan-tp-ring: SKIP lists harnesses that do not exist: {unknown_skips} -- prune the SKIP table")
+          run = [n for n in names if n not in SKIP]
+          if not run:
+              sys.exit("plan-tp-ring: every harness is skipped -- refusing to emit an empty matrix")
+          for n in skipped:
+              print(f"SKIPPED (recorded, not verified): {n} -- {SKIP[n]}")
+          # ONE harness per shard, like plan-engine: the admitted set is
+          # designed-cheap but three of the six (both schedule.rs harnesses
+          # + kani_fill_frame_layout, which landed after the 2026-12-21
+          # fishtank measurement run) have never been measured on a
+          # dedicated runner -- a singleton bounds wall time by the slowest
+          # single proof and makes a straggler red exactly its own
+          # attributable shard instead of sinking a paired job.
+          shards = [[n] for n in run]
+          matrix = {"shard": [" ".join(s) for s in shards]}
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"matrix={json.dumps(matrix)}\n")
+          print(f"{len(run)} harnesses in {len(shards)} shards ({len(skipped)} skipped-with-reason):")
+          for s in shards:
+              print("  " + " ".join(s))
+          EOF
+
+  kani-tp-ring:
+    needs: [changes, plan-tp-ring]
+    if: needs.changes.outputs.tp-ring == 'true'
+    runs-on: ubuntu-latest
+    # Singleton shard: kani install (~4 min) + a featureless tp-ring
+    # compile (pure-std crate -- the nixl/uverbs transport features are
+    # off, the feature-gated bins drop out) + ONE designed-cheap proof
+    # (fixed-dims = zero symbolic inputs, or constant-divisor symbolic
+    # elems, or a measured-green pure-integer form). 60 min is ~10x
+    # headroom over that bill while bounding the job; a wall-class
+    # straggler times out its own shard, attributable, instead of
+    # stacking into a 300-min engine-class budget.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-tp-ring.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: smgglrs-ai/tempura
+    steps:
+      # Same layout contract as kani-kernels: workspace members (kernels,
+      # engine) reference cuda-oxide via relative sibling paths, and cargo
+      # resolves member path-dep manifests even when building only
+      # tp-ring -- without the sibling clone every cargo invocation at
+      # this workspace root fails in 0s.
+      - uses: actions/checkout@v4
+        with:
+          path: smgglrs-ai/tempura
+
+      - uses: actions/checkout@v4
+        with:
+          repository: NVLabs/cuda-oxide
+          path: NVLabs/cuda-oxide
+          fetch-depth: 1
+
+      - name: Install Kani
+        run: cargo install --version ${{ env.KANI_VERSION }} --locked kani-verifier && cargo kani setup
+
+      - name: Verify tp-ring shard
+        run: |
+          ARGS=""
+          for h in ${{ matrix.shard }}; do ARGS="$ARGS --harness $h"; done
+          echo "shard: $ARGS"
+          cargo kani --package tp-ring -Z unstable-options --ignore-global-asm $ARGS
+        # Featureless (default) build: the schedule/alltoall harnesses are
+        # pure-integer core code with no nixl/uverbs dependency; the
+        # transport bins are required-features-gated out of the build.
+        # --ignore-global-asm is kept for uniformity with the other Kani
+        # jobs (tp-ring itself has no global ASM; harmless here).
+        # --harness is substring-matched against the fully qualified name;
+        # coverage is guaranteed by plan-tp-ring's enumeration: every
+        # #[kani::proof] fn in crates/tp-ring/src is in exactly one shard
+        # string unless SKIPped there with a recorded reason.
