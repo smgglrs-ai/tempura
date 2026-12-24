@@ -388,6 +388,116 @@ vector) + this entry.)**
   aarch64 since IQ-1 (driver.rs's Avx2 arm references the x86-only
   run_avx2 with no non-x86 stub) — owner: the IQ-5 aarch64-port round.
 
+**STATUS 2026-12-22d (branch `scaffold-r1` — THE R4b SURFACED PAIR'S
+CLOSE: the f32 PAGED route's SWA window + the softcap arm's window — the
+two items the R4b round surfaced and routed, now fixed + gated with the
+full fishtank battery; the round's chained IQ-2b scoping-audit legs
+measured the tiled-GEMM composite decomposition that KILLED the
+scaffold-owns-the-composite hypothesis and opened the IQ-2b lane on its
+own branch. Commit e83d987 (code, pushed 2026-12-22) + this entry.)**
+
+- **(1) THE FIX (two correctness bugs of the same class R4b closed on
+  the quantized m=1 route):** (a) THE f32 PAGED route dropped the SWA
+  window at every seq — `paged_flash_attention`/
+  `CpuPagedAttention::forward_paged` had NO window parameter, so
+  mono-contiguous-f32 and paged-f32 diverged at kv>window at every seq;
+  the fix threads `window: Option<usize>` through the paged twin (the
+  `naive_attention_ggml` mask verbatim — `window_start = causal_limit -
+  w + 1`, masked rows never dereferenced, fully-masked tiles skipped
+  before the tile buffer is allocated) and the engine's f32 paged arm
+  passes `cfg.layer_sliding_window(layer)`. (b) THE SOFTCAP ARM dropped
+  windows at every seq on BOTH engine routes — the standing dispatch
+  took the softcap branch BEFORE the SWA branch and ran FULL attention
+  (the gemma-2 class: softcap + SWA on the same layer; the f32
+  CONTIGUOUS arm carried the bug too, not just the quantized route the
+  R4b entry named); both arms now route windowed softcap layers through
+  `CpuAttentionSoftcap::forward_windowed` (the same naive body with
+  `Some(w)` — the kernel already existed). Class change ONLY at
+  kv_len > window; at window >= kv_len the bits are the standing class.
+- **(2) THE ADMISSION:** three poison discriminators (out-of-window
+  cache rows INVISIBLE bit-exactly, in-window rows visible), ALL THREE
+  PROVEN FAILING on the pre-tip 3a2d697 in a scratch worktree (the
+  poison leaks catastrophically on the paged f32 route, the quantized
+  softcap arm, AND the f32 contiguous softcap arm):
+  `test_paged_attention_window_binds_and_matches_reference` (kernels —
+  the band + poison + the None-arm standing-class pin),
+  `swa_window_paged_f32_softcap` (engine f32 — paged-vs-contiguous band
+  + paged AND contiguous poison legs), `swa_softcap_window_quantized`
+  (engine quantized — m=1 + m>1 poison legs). Born-split
+  `paged_flash_window_mask_in_bounds` Kani shard + manifest row; the
+  harness-shard contract fired on kv_cache.rs (the poison accessors
+  touched the file) and its TEN pre-contract harnesses were SEEDED at
+  first touch. `PagedKvCache` gains `k_pages_mut`/`v_pages_mut`
+  (poison-test accessors, no production writer). LOCAL BATTERY:
+  kernels --lib 666/0, engine --lib 373/0 (371 + the 2 new),
+  kernel-verify 55/55, crossval STRICT 69/0 (laptop class), workspace
+  --exclude bench-gpu 27 suites green.
+- **(3) THE FISHTANK LEGS — ALL COMPLETE, THE ROUND CLOSES:**
+  - **THE 34-HARNESS KANI BILL: 34/34 SUCCESS** (the verify-delta queue
+    at e83d987: the R4b 23-harness bill + the born-split
+    `paged_flash_window_mask_in_bounds` shard + the ten first-touch
+    kv_cache.rs rows; verdicts in
+    /data/iqbench/scaffold-swa2-kani-done.txt, log
+    /data/iqbench/scaffold-swa2-kani.log — the rope.rs `unified_*`
+    harnesses queued under tempura-KERNELS from the start, the R4b
+    package-assignment lesson applied; drained over a long window
+    yielding to a foreign synthos CBMC sweep per the amended
+    memory-only solver bar, completing 19:53 2026-12-22).
+  - **pd-quality gemma: VERDICT PASS** — all four arms BIT-EXACT vs
+    mono (delta 0e0, tolerance 0), 0 NaN, count 4080; **THE ANCHOR
+    HELD EXACTLY: nll 14536.398604 / bits 40cc64330577bdf9** (the
+    2026-12-22b armed-class record) — the regression proof both fixes
+    changed nothing on the eval protocol's shapes (its kv <= 512 never
+    binds; the class-change scope is kv > window only).
+  - **pd-quality qwen3: VERDICT PASS** — **nll 13160.893604 / bits
+    40c9b47261a060f3** held exactly (no qwen3-class code path touched).
+  - **AMBIENT, HONESTLY RECORDED:** gemma start at 1-min loadavg 1.14
+    (the foreign synthos CBMC sweep the sole tenant); end-of-run tail
+    23.22 (the driver's own final-arm loadavg decay; the pd-quality
+    legs completed 15:02:42).
+- **(4) THE CHAINED IQ-2b SCOPING-AUDIT LEGS (the round's second
+  deliverable, run after pd-quality on the same worktree):** the FIRST
+  attempt produced NO data — the audit driver fired against a worktree
+  with no `target/release/tempura` build (every serve arm died "No such
+  file or directory"); the rebuild driver fixed it and the legs ran.
+  - **The tiled ON/OFF A/B at the 8B IQ4_XS pp512, interleaved x2:
+    tiled-ON 63.51/63.72 median vs tiled-OFF 40.53/40.57 tok/s** — the
+    tiled GEMM slice owns 36.4% of the untiled composite.
+  - **The sudo-perf attribution (the first perf attempt died at
+    perf_event_paranoid=2):** tiled-ON = **50.0%
+    run_microtile_avx2_iq4xs::<256> + 26.8% SCALAR
+    vec_dot_q5_k_q8_k** (`vec_dot_best` had NO Q5K arm — a dispatch
+    gap; 36 Q5_K tensors in the UD mix = all 32 attn_v + ffn_down blk
+    0-3) **+ 14.9% Vec<u8> alloc churn** (two heap Vecs per 256-elem
+    block in the scalar q4_k/q5_k dots) **+ 7.2% par_attention_prefill
+    — THE SCAFFOLD-OWNS-THE-COMPOSITE HYPOTHESIS IS DEAD** (~92% of
+    the tiled-ON composite is GEMM-side).
+  - **The fixes for these landed on the NEW branch `scaffold-iq2b`**
+    (831cdcc: the Q5K vec_dot_best dispatch arm + the scalar-dot alloc
+    kill; f6dca50 + 4bc335e: the design-doc re-scope + the round-2
+    AVX512VNNI microtile design) — that branch owns the lane from
+    here; see docs/iq-tiled-design.md's IQ-2 re-scope section and the
+    scaffold-iq2b status entries (not duplicated here).
+- **(5) SURFACED + ROUTED (owners, in the standing style):** (a) the
+  `f32dot_ggml_avx512.bin` crossval vector was NEVER generated on
+  fishtank (designed for avx512f hosts; fishtank crossval STRICT was
+  never green — 68/69 with the missing-vector panic) — being closed on
+  scaffold-iq2b (the pinned-llama scratch build at 279ba5e9); (b) the
+  engine `par_prefill_bisect_wiring` test FAILS on fishtank
+  (PRE-EXISTING, REPRODUCED at e83d987): the pinned f32 fingerprint is
+  the LAPTOP class and the Zen 5 host takes AVX-512 f32-dot rows — the
+  already-routed host-class finding (parameterize or re-record; owner:
+  engine wiring); (c) the pd_eval gemma tenant during the audit arms
+  was the SIBLING session's r30-anchor-x86 battery (parentage
+  verified) — a recorded tenant, not an orphan.
+- **(6) CLOSE-OUT:** the R4b surfaced pair is fully closed — the engine
+  now applies the SWA window on every route (f32 contiguous, f32 paged,
+  quantized contiguous, quantized paged) and through the softcap
+  dispatch; the wave's window-gap list stays at ZERO, and the scaffold
+  SIMD wave's remaining ladder is the tiled-GEMM lane, now owned by
+  branch scaffold-iq2b. PUSHED: origin/scaffold-r1 e83d987 + this
+  entry.
+
 **STATUS 2026-12-22c (branch `scaffold-r1` — SCAFFOLD SIMD R4b: THE m=1
 WINDOWED-DECODE CLOSE — the wave's last recorded gap, closed by an audit
 that overturned its framing: the parallel windowed-decode kernel ALREADY
