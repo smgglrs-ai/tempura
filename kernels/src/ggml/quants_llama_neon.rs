@@ -737,6 +737,141 @@ pub unsafe fn ggml_vec_dot_q4_1_q8_1(n: usize, x: &[BlockQ4_1], y: &[BlockQ8_1])
     }
 }
 
+// -- ggml_vec_dot_q5_0_q8_0 -- arm/quants.c ggml_vec_dot_q5_0_q8_0 (NEON+DOTPROD) --
+
+/// (!b) << 4 expansion table: byte k of entry b is 0x10 when bit k of b is
+/// clear, 0x00 when set (llama.cpp's table_b2b_1, B8(10, 00)).
+static TABLE_B2B_1: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut w = 0u64;
+        let mut k = 0;
+        while k < 8 {
+            let byte: u8 = if (b >> k) & 1 == 1 { 0 } else { 0x10 };
+            w |= (byte as u64) << (8 * k);
+            k += 1;
+        }
+        t[b] = w;
+        b += 1;
+    }
+    t
+};
+
+/// NEON + dotprod kernel. Translated from llama.cpp
+/// ggml-cpu/arch/arm/quants.c, `#elif defined(__ARM_NEON)` branch of
+/// ggml_vec_dot_q5_0_q8_0. The 5th-bit planes are expanded through the
+/// (!b)<<4 table so `(nibble) - qhl` computes the centered 5-bit value in one
+/// vsubq_s8; block PAIRS with two f32x4 accumulators, odd tail scalar.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn ggml_vec_dot_q5_0_q8_0_neon(n: usize, x: &[BlockQ5_0], y: &[BlockQ8_0]) -> f32 {
+    use std::arch::aarch64::*;
+
+    const QK: usize = 32;
+    let nb = n / QK;
+
+    let m4b = vdupq_n_u8(0x0F);
+    let mzero = vdupq_n_s32(0);
+
+    let mut sumv0 = vdupq_n_f32(0.0);
+    let mut sumv1 = vdupq_n_f32(0.0);
+
+    let mut ib = 0usize;
+    while ib + 1 < nb {
+        let x0 = &x[ib];
+        let x1 = &x[ib + 1];
+        let y0 = &y[ib];
+        let y1 = &y[ib + 1];
+
+        let qh0 = u32::from_le_bytes(x0.qh);
+        let qh1 = u32::from_le_bytes(x1.qh);
+
+        let mut tmp0 = [0u64; 4];
+        let mut tmp1 = [0u64; 4];
+        for (k, t) in tmp0.iter_mut().enumerate() {
+            *t = TABLE_B2B_1[((qh0 >> (8 * k)) & 0xFF) as usize];
+        }
+        for (k, t) in tmp1.iter_mut().enumerate() {
+            *t = TABLE_B2B_1[((qh1 >> (8 * k)) & 0xFF) as usize];
+        }
+
+        let qhl0 = vld1q_s8(tmp0.as_ptr() as *const i8);
+        let qhh0 = vld1q_s8(tmp0.as_ptr().add(2) as *const i8);
+        let qhl1 = vld1q_s8(tmp1.as_ptr() as *const i8);
+        let qhh1 = vld1q_s8(tmp1.as_ptr().add(2) as *const i8);
+
+        let v0_0 = vld1q_u8(x0.qs.as_ptr());
+        let v0_1 = vld1q_u8(x1.qs.as_ptr());
+
+        let v0_0l = vreinterpretq_s8_u8(vandq_u8(v0_0, m4b));
+        let v0_0h = vreinterpretq_s8_u8(vshrq_n_u8(v0_0, 4));
+        let v0_1l = vreinterpretq_s8_u8(vandq_u8(v0_1, m4b));
+        let v0_1h = vreinterpretq_s8_u8(vshrq_n_u8(v0_1, 4));
+
+        // add high bit and sub 16 (equivalent to sub 0x10 when bit is zero)
+        let v0_0lf = vsubq_s8(v0_0l, qhl0);
+        let v0_0hf = vsubq_s8(v0_0h, qhh0);
+        let v0_1lf = vsubq_s8(v0_1l, qhl1);
+        let v0_1hf = vsubq_s8(v0_1h, qhh1);
+
+        let v1_0l = vld1q_s8(y0.qs.as_ptr());
+        let v1_0h = vld1q_s8(y0.qs.as_ptr().add(16));
+        let v1_1l = vld1q_s8(y1.qs.as_ptr());
+        let v1_1h = vld1q_s8(y1.qs.as_ptr().add(16));
+
+        sumv0 = vmlaq_n_f32(
+            sumv0,
+            vcvtq_f32_s32(vaddq_s32(
+                vdotq_s32(mzero, v0_0lf, v1_0l),
+                vdotq_s32(mzero, v0_0hf, v1_0h),
+            )),
+            f16_to_f32(x0.d) * f16_to_f32(y0.d),
+        );
+        sumv1 = vmlaq_n_f32(
+            sumv1,
+            vcvtq_f32_s32(vaddq_s32(
+                vdotq_s32(mzero, v0_1lf, v1_1l),
+                vdotq_s32(mzero, v0_1hf, v1_1h),
+            )),
+            f16_to_f32(x1.d) * f16_to_f32(y1.d),
+        );
+
+        ib += 2;
+    }
+
+    let mut sumf = vaddvq_f32(sumv0) + vaddvq_f32(sumv1);
+
+    // odd tail block (scalar, mirroring the generic's op order)
+    while ib < nb {
+        let qh = u32::from_le_bytes(x[ib].qh);
+        let mut sumi0 = 0i32;
+        let mut sumi1 = 0i32;
+        for j in 0..QK / 2 {
+            let xh_0 = (((qh & (1u32 << j)) >> j) << 4) as u8;
+            let xh_1 = ((qh & (1u32 << (j + 16))) >> (j + 12)) as u8;
+            let x0 = (((x[ib].qs[j] & 0x0F) | xh_0) as i8 as i32) - 16;
+            let x1 = (((x[ib].qs[j] >> 4) | xh_1) as i8 as i32) - 16;
+            sumi0 += x0 * y[ib].qs[j] as i32;
+            sumi1 += x1 * y[ib].qs[j + QK / 2] as i32;
+        }
+        let sumi = sumi0 + sumi1;
+        sumf += (f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)) * sumi as f32;
+        ib += 1;
+    }
+
+    sumf
+}
+
+/// Arch entry point: runtime dotprod detection, generic fallback.
+pub unsafe fn ggml_vec_dot_q5_0_q8_0(n: usize, x: &[BlockQ5_0], y: &[BlockQ8_0]) -> f32 {
+    assert_eq!(n % 32, 0);
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe { ggml_vec_dot_q5_0_q8_0_neon(n, x, y) }
+    } else {
+        super::quants_llama_generic::ggml_vec_dot_q5_0_q8_0_generic(n, x, y)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Correctness tests: NEON vs the scalar generic reference (the ground truth).
 // The vec_dots are integer-exact in the quantized domain; q8_0/q4_0 match
@@ -746,8 +881,8 @@ pub unsafe fn ggml_vec_dot_q4_1_q8_1(n: usize, x: &[BlockQ4_1], y: &[BlockQ8_1])
 #[cfg(test)]
 mod tests {
     use super::tests_support::{
-        make_q2k, make_q3k, make_q4_0, make_q4_1, make_q4k, make_q5k, make_q6k, make_q8_0, make_q8_1,
-        make_q8k, Rng,
+        make_q2k, make_q3k, make_q4_0, make_q4_1, make_q4k, make_q5_0, make_q5k, make_q6k,
+        make_q8_0, make_q8_1, make_q8k, Rng,
     };
     use super::*;
 
@@ -799,6 +934,22 @@ mod tests {
             // <=3.3e-6 over 16 seed draws). Integer-exact in the quantized
             // domain; a real decode bug is percent-level.
             check_close(got, want, 1e-4, &format!("q4_1_q8_1 k={k}"));
+        }
+    }
+
+    #[test]
+    fn test_q5_0_q8_0_neon_matches_generic() {
+        let mut rng = Rng::new(0x50A7E);
+        for k in [32usize, 33 * 32, 4096, 11008] {
+            let x: Vec<BlockQ5_0> = (0..k / 32).map(|_| make_q5_0(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+            let want = super::super::quants_llama_generic::ggml_vec_dot_q5_0_q8_0_generic(k, &x, &y);
+            let got = unsafe { ggml_vec_dot_q5_0_q8_0(k, &x, &y) };
+            // 1e-4: pair accumulators vs the generic's per-block scalar sum,
+            // rel-to-result inflates on near-cancelling draws (measured band
+            // <=6.1e-6 over 16 draws, worst at |result|=2.8). Integer-exact
+            // in the quantized domain; a real decode bug is percent-level.
+            check_close(got, want, 1e-4, &format!("q5_0_q8_0 k={k}"));
         }
     }
 
@@ -967,6 +1118,14 @@ mod neon_bench {
             let (t_neon, got) = bench(|| unsafe { ggml_vec_dot_q4_1_q8_1(k, &x41, &y81) }, 200);
             report("q4_1_q8_1", k, t_scalar, t_neon, want, got, 20.0 / 32.0);
 
+            let x50: Vec<BlockQ5_0> = (0..nb).map(|_| make_q5_0(&mut rng)).collect();
+            let (t_scalar, want) = bench(
+                || super::super::quants_llama_generic::ggml_vec_dot_q5_0_q8_0_generic(k, &x50, &y8),
+                200,
+            );
+            let (t_neon, got) = bench(|| unsafe { ggml_vec_dot_q5_0_q8_0(k, &x50, &y8) }, 200);
+            report("q5_0_q8_0", k, t_scalar, t_neon, want, got, 22.0 / 32.0);
+
             let (t_scalar, want) = bench(
                 || super::super::quants_llama_generic::ggml_vec_dot_q4_0_q8_0_generic(k, &x4, &y8),
                 200,
@@ -1008,8 +1167,8 @@ mod neon_bench {
 #[cfg(test)]
 mod tests_support {
     use super::super::blocks::{
-        BlockQ2K, BlockQ3K, BlockQ4_1, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8_1, BlockQ8K,
-        BlockQ8_0,
+        BlockQ2K, BlockQ3K, BlockQ4_1, BlockQ4K, BlockQ4_0, BlockQ5_0, BlockQ5K, BlockQ6K,
+        BlockQ8_1, BlockQ8K, BlockQ8_0,
     };
 
     pub struct Rng(pub u64);
@@ -1087,6 +1246,14 @@ mod tests_support {
             d: super::super::helpers::f32_to_f16(d),
             s: super::super::helpers::f32_to_f16(d * sum as f32),
             qs,
+        }
+    }
+
+    pub fn make_q5_0(rng: &mut Rng) -> BlockQ5_0 {
+        BlockQ5_0 {
+            d: rng.f16_scale(),
+            qh: [(); 4].map(|_| rng.byte()),
+            qs: [(); 16].map(|_| rng.byte()),
         }
     }
 
