@@ -1121,17 +1121,19 @@ mod tests {
         } else if host_simd {
             assert!(sd >= 1, "armed child on a SIMD host: the SIMD arm must serve");
             assert_eq!(cd, 0, "armed child on a SIMD host: the scalar arm must not serve");
-            let arm = if cfg!(target_arch = "x86_64")
-                && is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512dq")
+            #[cfg(target_arch = "x86_64")]
             {
-                RmsNormMulArm::Avx512
-            } else {
-                RmsNormMulArm::Avx2
-            };
-            let mut forced_simd = vec![0.0f32; rows * h];
-            rms_norm_mul_rows_forced(arm, &x, &w, &mut forced_simd, h, 1e-5);
-            assert_eq!(stock, forced_simd, "armed stock != forced SIMD arm");
+                let arm = if is_x86_feature_detected!("avx512f")
+                    && is_x86_feature_detected!("avx512dq")
+                {
+                    RmsNormMulArm::Avx512
+                } else {
+                    RmsNormMulArm::Avx2
+                };
+                let mut forced_simd = vec![0.0f32; rows * h];
+                rms_norm_mul_rows_forced(arm, &x, &w, &mut forced_simd, h, 1e-5);
+                assert_eq!(stock, forced_simd, "armed stock != forced SIMD arm");
+            }
         }
 
         let fp: String = stock.iter().map(|v| format!("{:08x}", v.to_bits())).collect();

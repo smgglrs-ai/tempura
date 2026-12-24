@@ -1384,35 +1384,28 @@ mod prop_tests {
         /// forall-random-blocks: BYTE-IDENTICAL tiles (the pshufb LUT
         /// expansion is the scalar LUT lookup element-for-element; the
         /// placement maps were verified to coincide at the design
-        /// study). AVX2 hosts only; others return.
+        /// study). AVX2 hosts only; others don't compile the test.
         #[test]
+        #[cfg(target_arch = "x86_64")]
         fn prop_tile_iq4_xs_simd_matches_scalar(
             d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
             scales_h in any::<u16>(),
             scales_l in any_bytes::<4>(),
             qs in any_bytes::<128>(),
         ) {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if !is_x86_feature_detected!("avx2") {
-                    eprintln!("SKIP: host lacks AVX2");
-                    return Ok(());
-                }
-                let blk = BlockIQ4XS { d: d_bits, scales_h, scales_l, qs };
-                let mut t_scalar: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
-                unpack_iq4_xs(&[blk], 1, 1, &mut t_scalar);
-                let mut t_simd: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
-                // SAFETY: gated on the runtime AVX2 probe above
-                unsafe { unpack_iq4_xs_simd(&[blk], 1, 1, &mut t_simd) };
-                prop_assert_eq!(t_simd.q[0][0], t_scalar.q[0][0]);
-                prop_assert_eq!(t_simd.scales[0][0], t_scalar.scales[0][0]);
-                prop_assert_eq!(t_simd.d[0][0].to_bits(), t_scalar.d[0][0].to_bits());
+            if !is_x86_feature_detected!("avx2") {
+                eprintln!("SKIP: host lacks AVX2");
+                return Ok(());
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let _ = (d_bits, scales_h, scales_l, qs);
-                Ok(())
-            }
+            let blk = BlockIQ4XS { d: d_bits, scales_h, scales_l, qs };
+            let mut t_scalar: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+            unpack_iq4_xs(&[blk], 1, 1, &mut t_scalar);
+            let mut t_simd: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+            // SAFETY: gated on the runtime AVX2 probe above
+            unsafe { unpack_iq4_xs_simd(&[blk], 1, 1, &mut t_simd) };
+            prop_assert_eq!(t_simd.q[0][0], t_scalar.q[0][0]);
+            prop_assert_eq!(t_simd.scales[0][0], t_scalar.scales[0][0]);
+            prop_assert_eq!(t_simd.d[0][0].to_bits(), t_scalar.d[0][0].to_bits());
         }
     }
 // -- IQ-3b: the K-QUANT tile identities (the IQ-0 discipline -- the
