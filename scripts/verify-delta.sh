@@ -76,7 +76,7 @@ kani_harnesses_in() {
     pend && /^ *#\[/ { next }
     # comment lines between the proof attr and the fn must not reset pend
     # (the q8_k_bsums_partition class: doc comments there made the lint
-    # under-count a file's harnesses -- a fail-closed hole, #37 wave 1)
+    # under-count the harnesses of that file -- a fail-closed hole, #37 wave 1)
     pend && /^[[:space:]]*\/\// { next }
     pend && /fn [a-z0-9_]+\(/ {
       match($0, /fn [a-z0-9_]+/)
