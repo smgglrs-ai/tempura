@@ -74,6 +74,10 @@ kani_harnesses_in() {
   awk '
     /kani::proof/ { pend=1; next }
     pend && /^ *#\[/ { next }
+    # comment lines between the proof attr and the fn must not reset pend
+    # (the q8_k_bsums_partition class: doc comments there made the lint
+    # under-count a file's harnesses -- a fail-closed hole, #37 wave 1)
+    pend && /^[[:space:]]*\/\// { next }
     pend && /fn [a-z0-9_]+\(/ {
       match($0, /fn [a-z0-9_]+/)
       print substr($0, RSTART+3, RLENGTH-3); pend=0; next
