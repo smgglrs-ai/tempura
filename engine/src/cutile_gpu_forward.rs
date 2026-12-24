@@ -628,25 +628,33 @@ fn qwen4_take_q8_scratch(
     k_total: usize,
     stream: &Arc<cuda_core::Stream>,
 ) -> (Arc<Tensor<u32>>, Arc<Tensor<u32>>) {
+    // KEYED BY THE pow2 LADDER of k_total (issue #24): the grouped-MoE
+    // prefill scratch is requested at k_total = n_slots * w_in with
+    // n_slots = m * n_used -- a per-distinct-m key set otherwise. The
+    // quantize/GEMV kernels read and write exactly k_total elements
+    // packed at the start, so a rung-sized buffer serves any smaller
+    // request; the m=1 decode callers pass constants (h, n_used*e_inter)
+    // whose keys are unchanged.
+    let key = next_pow2(k_total);
     let qs = {
         let mut m = qs_map.borrow_mut();
-        m.get(&k_total).cloned().unwrap_or_else(|| {
-            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k_total / 4])
+        m.get(&key).cloned().unwrap_or_else(|| {
+            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[key / 4])
                 .sync_on(stream)
                 .expect("q4 moe: q8 qs alloc failed")
                 .into();
-            m.insert(k_total, t.clone());
+            m.insert(key, t.clone());
             t
         })
     };
     let ds = {
         let mut m = ds_map.borrow_mut();
-        m.get(&k_total).cloned().unwrap_or_else(|| {
-            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k_total.div_ceil(32)])
+        m.get(&key).cloned().unwrap_or_else(|| {
+            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[key.div_ceil(32)])
                 .sync_on(stream)
                 .expect("q4 moe: q8 ds alloc failed")
                 .into();
-            m.insert(k_total, t.clone());
+            m.insert(key, t.clone());
             t
         })
     };
@@ -697,6 +705,35 @@ fn next_pow2(x: usize) -> usize {
         return 1;
     }
     1usize << (usize::BITS - (x - 1).leading_zeros()) as usize
+}
+
+/// The ragged-prefill m ladder (issue #24 / the qwen4oom round's recorded
+/// sketch, the GDN warm-up pattern): pooled prefill buffers are keyed by
+/// the ladder value instead of the raw chunk m. m <= 16 stays exact (the
+/// serving batch-decode keys and the Lean-verified db_batch 16-row tail
+/// contract are untouched); m > 16 rounds up to the pow2 rung, so the
+/// grow-only keyed-by-m prefill maps hold one entry per RUNG per
+/// (slot, n) -- under a 512-token chunk cap that is 5 rungs (32/64/128/
+/// 256/512) plus the 16 exact small keys, instead of one entry per
+/// distinct ragged m (the c=40 stress run's ~1 GB per few hundred
+/// sessions, bounded only by the distinct-m count). The GEMM kernels
+/// still run at the TRUE m: an oversized pooled output is the
+/// designed-for packed-row case (rows [0, m) at stride n, tail never
+/// read -- the qwen4_gpu_qmm extraction rule), so numerics are
+/// bit-identical by construction.
+fn q4_prefill_m_key(m: usize) -> usize {
+    if m <= 16 {
+        m
+    } else {
+        next_pow2(m)
+    }
+}
+
+/// Pooled prefill-output row count for a request m: the ladder rung, but
+/// never below ceil16(m) (the Lean-verified db_batch twin's linear
+/// out.len >= 16*n contract).
+fn q4_prefill_buf_rows(m: usize) -> usize {
+    q4_prefill_m_key(m).max(m.div_ceil(16) * 16)
 }
 
 /// IEEE 754 f16 bit pattern -> f32 (used in the Q2_0 upload path).
@@ -1153,12 +1190,18 @@ fn f32_dequant_cache_budget() -> u64 {
 /// per step at m=6 that made the no-graph path run ~0.5-0.7 s/step.
 #[derive(Default)]
 struct NoGraphBatchScratch {
-    /// Per-slot GEMM output rows [m * n], keyed (slot, n, m).  One buffer per
-    /// key is safe across layers and steps: same-stream ordering guarantees
-    /// the previous consumer of a slot's output finished reading before the
-    /// next layer's same-slot GEMV writes it, and no consumer of a projection
-    /// output outlives its layer (lm_head logits are downloaded before the
-    /// next step's SLOT_LOGITS write).
+    /// Per-slot GEMM output rows [rung * n], keyed (slot, n, m-LADDER)
+    /// (q4_prefill_m_key -- issue #24; m <= 16 keys are the exact m, m > 16
+    /// collapses onto the pow2 rungs so ragged prefill chunks share one
+    /// buffer per (slot, n) instead of retaining one per distinct m).
+    /// One buffer per key is safe across layers and steps: same-stream
+    /// ordering guarantees the previous consumer of a slot's output finished
+    /// reading before the next layer's same-slot GEMV writes it, and no
+    /// consumer of a projection output outlives its layer (lm_head logits
+    /// are downloaded before the next step's SLOT_LOGITS write).  Kernels
+    /// write rows [0, m) PACKED at stride n -- consumers read packed rows
+    /// (the qwen4_gpu_qmm extraction rule), so a rung-sized buffer serving
+    /// a smaller m is bit-identical.
     gemm_out: std::collections::HashMap<(usize, usize, usize), Arc<Tensor<f32>>>,
     /// (slot, n, m) keys where the f32 pooled tiled GEMM was rejected (its
     /// internal sync_on is capture-illegal, or it rejected the shape):
@@ -1228,6 +1271,10 @@ struct NoGraphBatchScratch {
     /// Q4K batch compact activation rows [m * k] f32, keyed (slot, k, m) --
     /// the row-strided GEMM input repacked to contiguous rows when
     /// row_stride != k. Fully overwritten by D->D row copies in stream order.
+    /// Compact [rung * k] batch activations, keyed (slot, k, m-LADDER)
+    /// (q4_prefill_m_key -- issue #24): the batch kernels read exactly
+    /// rows [0, m) freshly written by the D->D row repack, so one
+    /// rung-sized buffer serves every m in the rung.
     q4k_batch_act: std::collections::HashMap<(usize, usize, usize), Arc<Tensor<f32>>>,
     /// Batched-RoPE state per m (TEMPURA_NO_BATCH_ROPE bisects the route
     /// off): shared by the generic no-graph path AND the m>=2 ragged graph
@@ -9968,13 +10015,16 @@ impl CutileGpuModel {
             let act: Arc<Tensor<f32>> = if a.size() == m * k {
                 a.clone()
             } else {
+                // KEYED BY THE m LADDER (issue #24): the compact buffer
+                // serves any m in the rung (rows [0, m) freshly written,
+                // the kernel reads exactly those rows).
                 let compact = {
                     let mut pool = self.nograph.borrow_mut();
                     pool.q4k_batch_act
-                        .entry((slot, k, m))
+                        .entry((slot, k, q4_prefill_m_key(m)))
                         .or_insert_with(|| {
                             Arc::new(
-                                api::zeros::<f32>(&[m * k])
+                                api::zeros::<f32>(&[q4_prefill_buf_rows(m) * k])
                                     .sync_on(stream)
                                     .expect("gemm_any_d2d_batch: q4k batch act alloc"),
                             )
@@ -10001,19 +10051,22 @@ impl CutileGpuModel {
             // batch path): every 16-row chunk slice then keeps a >= 16*n
             // tail for the Lean-verified db_batch twin's linear out
             // contract (the PTX kernels need only rows*n; consumers read
-            // rows [0, m) only).
+            // rows [0, m) only). KEYED BY THE m LADDER (q4_prefill_m_key):
+            // ragged prefill chunks share one rung entry per (slot, n) --
+            // the buffer serves any m in the rung packed-row (issue #24).
             let out: Arc<Tensor<f32>> = {
-                let pad_rows = (m + 15) / 16 * 16;
+                let rows = q4_prefill_buf_rows(m);
+                let key_m = q4_prefill_m_key(m);
                 let mut pool = self.nograph.borrow_mut();
-                match pool.gemm_out.get(&(slot, n, m)) {
+                match pool.gemm_out.get(&(slot, n, key_m)) {
                     Some(buf) => buf.clone(),
                     None => {
                         let buf = Arc::new(
-                            api::zeros::<f32>(&[pad_rows * n])
+                            api::zeros::<f32>(&[rows * n])
                                 .sync_on(stream)
                                 .expect("gemm_any_d2d_batch: output alloc"),
                         );
-                        pool.gemm_out.insert((slot, n, m), buf.clone());
+                        pool.gemm_out.insert((slot, n, key_m), buf.clone());
                         buf
                     }
                 }
@@ -10131,17 +10184,18 @@ impl CutileGpuModel {
             // Compact row-major [m, k] activation (the db batch kernel reads
             // flat f32 rows; the Q8_1 quantize step the Q4K arm needs does
             // not apply here). Shared with the Q4K arm's pool: keyed by
-            // (slot, k, m), and a given slot+model has one k per weight.
+            // (slot, k, m-ladder) (q4_prefill_m_key, issue #24), and a
+            // given slot+model has one k per weight.
             let act: Arc<Tensor<f32>> = if a.size() == m * k {
                 a.clone()
             } else {
                 let compact = {
                     let mut pool = self.nograph.borrow_mut();
                     pool.q4k_batch_act
-                        .entry((slot, k, m))
+                        .entry((slot, k, q4_prefill_m_key(m)))
                         .or_insert_with(|| {
                             Arc::new(
-                                api::zeros::<f32>(&[m * k])
+                                api::zeros::<f32>(&[q4_prefill_buf_rows(m) * k])
                                     .sync_on(stream)
                                     .expect("gemm_any_d2d_batch: q6k batch act alloc"),
                             )
@@ -10168,19 +10222,21 @@ impl CutileGpuModel {
             // batch path): every 16-row chunk slice then keeps a >= 16*n
             // tail for the Lean-verified db_batch twin's linear out
             // contract (the PTX kernels need only rows*n; consumers read
-            // rows [0, m) only).
+            // rows [0, m) only). KEYED BY THE m LADDER (q4_prefill_m_key,
+            // issue #24) -- packed-row semantics as above.
             let out: Arc<Tensor<f32>> = {
-                let pad_rows = (m + 15) / 16 * 16;
+                let rows = q4_prefill_buf_rows(m);
+                let key_m = q4_prefill_m_key(m);
                 let mut pool = self.nograph.borrow_mut();
-                match pool.gemm_out.get(&(slot, n, m)) {
+                match pool.gemm_out.get(&(slot, n, key_m)) {
                     Some(buf) => buf.clone(),
                     None => {
                         let buf = Arc::new(
-                            api::zeros::<f32>(&[pad_rows * n])
+                            api::zeros::<f32>(&[rows * n])
                                 .sync_on(stream)
                                 .expect("gemm_any_d2d_batch: output alloc"),
                         );
-                        pool.gemm_out.insert((slot, n, m), buf.clone());
+                        pool.gemm_out.insert((slot, n, key_m), buf.clone());
                         buf
                     }
                 }
@@ -10210,24 +10266,27 @@ impl CutileGpuModel {
         }
 
         // Fallback: M sequential GEMVs (no L2 reuse but still GPU-resident).
-        // Output buffer cached by (slot, n, m) and the activation row by
-        // (slot, row_stride): the fresh `api::zeros(...).sync_on(...)` this
-        // replaces is a FULL cuStreamSynchronize + alloc per call, which at
-        // 7 projections x 32 layers x (1 + m) calls serialized the whole
-        // step (~1500 drains at m=6).  Buffer reuse is safe: every element
-        // of both buffers is overwritten (D->D copy) before it is read, in
-        // stream order, and no projection output outlives its layer.
+        // Output buffer cached by (slot, n, m-LADDER) (q4_prefill_m_key,
+        // issue #24) and the activation row by (slot, row_stride): the fresh
+        // `api::zeros(...).sync_on(...)` this replaces is a FULL
+        // cuStreamSynchronize + alloc per call, which at 7 projections x 32
+        // layers x (1 + m) calls serialized the whole step (~1500 drains at
+        // m=6).  Buffer reuse is safe: every element of both buffers is
+        // overwritten (D->D copy) before it is read, in stream order, and no
+        // projection output outlives its layer. The rows write PACKED at
+        // stride n into the (possibly rung-sized) buffer.
         let out: Arc<Tensor<f32>> = {
+            let key_m = q4_prefill_m_key(m);
             let mut pool = self.nograph.borrow_mut();
-            match pool.gemm_out.get(&(slot, n, m)) {
+            match pool.gemm_out.get(&(slot, n, key_m)) {
                 Some(buf) => buf.clone(),
                 None => {
                     let buf = Arc::new(
-                        api::zeros::<f32>(&[m * n])
+                        api::zeros::<f32>(&[q4_prefill_buf_rows(m) * n])
                             .sync_on(stream)
                             .expect("gemm_any_d2d_batch: output alloc"),
                     );
-                    pool.gemm_out.insert((slot, n, m), buf.clone());
+                    pool.gemm_out.insert((slot, n, key_m), buf.clone());
                     buf
                 }
             }
@@ -32775,5 +32834,217 @@ mod f32_dequant_cache_tests {
                 assert_eq!(out[j * 64 + 32 + l], expect_hi, "j={j} l={l}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod q4_prefill_ladder_tests {
+    //! Issue #24 (the qwen4oom round's recorded follow-up): the
+    //! ragged-prefill m ladder. Pure arithmetic, no CUDA -- the retention
+    //! curve is modeled over the ACTUAL key formulas of the grow-only
+    //! keyed-by-m structures the qwen4 prefill path grows:
+    //! `nograph.gemm_out[(slot, n, m)]` + `nograph.q4k_batch_act[(slot,
+    //! k, m)]` (buffers ceil16(m)*n / ceil16(m)*k) and the grouped-MoE Q8
+    //! scratch (`k_total = m * n_used * w_in`) -- the LANDED ladder scope.
+    //! The three LIFO pools (q/qsa/dn, classes keyed by the request size
+    //! = m * width) are modeled at their UNCHANGED exact-n keying: the
+    //! anchor-pool redesign that would ladder them was REVERTED after a
+    //! real GPU divergence (the status entry has the trace evidence) --
+    //! this model records that residual honestly.
+
+    use super::{next_pow2, q4_prefill_buf_rows, q4_prefill_m_key};
+    use std::collections::HashMap;
+
+    #[test]
+    fn ladder_math() {
+        // m <= 16 stays exact: the serving batch-decode keys and the
+        // Lean-verified db_batch twin's 16-row tail are untouched.
+        for m in 1..=16 {
+            assert_eq!(q4_prefill_m_key(m), m);
+            assert_eq!(q4_prefill_buf_rows(m), 16);
+        }
+        // m > 16 collapses onto the pow2 rungs (the GDN warm-up ladder).
+        for (m, rung) in [
+            (17usize, 32usize),
+            (32, 32),
+            (33, 64),
+            (64, 64),
+            (65, 128),
+            (100, 128),
+            (256, 256),
+            (257, 512),
+            (511, 512),
+            (512, 512),
+        ] {
+            assert_eq!(q4_prefill_m_key(m), rung, "m={m}");
+            assert_eq!(q4_prefill_buf_rows(m), rung, "m={m}");
+        }
+    }
+
+    /// Deterministic ragged session stream: session i prefills a prompt
+    /// of 1..4096 tokens through 512-token chunked prefill; only the
+    /// LAST chunk is ragged (m = prompt_len mod 512, or 512 when exact).
+    fn ragged_stream(sessions: usize, seed: u64) -> Vec<usize> {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        (0..sessions)
+            .map(|_| {
+                let prompt_len = 1 + (next() % 4096) as usize;
+                let m = prompt_len % 512;
+                if m == 0 {
+                    512
+                } else {
+                    m
+                }
+            })
+            .collect()
+    }
+
+    /// The (slot, n) grid the qwen4-35B bridge GEMMs hit at prefill, as
+    /// representative distinct widths (retention is per (slot, n, m-key);
+    /// duplicated widths across slots scale the bytes, not the shape of
+    /// the curve -- the assertion ratios are width-count invariant).
+    const PREFILL_GEMM_WIDTHS: &[usize] = &[
+        12_288, // GDN qkvz (3*dn_dim)
+        4_096,  // GDN out_proj / QSA qfull / QSA o / HC / shared down
+        1_024,  // QSA k / v (kv_dim)
+        2_048,  // HC mixers (lr + hc)
+        1_536,  // shared-expert gate/up (s_inter)
+        256,    // QSA indexer k/q (idx_dim * n_idx_h)
+        32,     // GDN alpha/beta (heads)
+    ];
+
+    /// LIFO-pool request widths (elements): the launcher outputs that
+    /// scale with m (hc_norm m*hc_dim, conv m*conv_dim, hidden m*h, the
+    /// QSA staging rows, gates m*heads).
+    const POOL_WIDTHS: &[usize] = &[16_384, 8_192, 4_096, 2_048, 1_024, 32];
+
+    fn map_total<K: std::hash::Hash + Eq>(m: &HashMap<K, u64>) -> u64 {
+        m.values().sum()
+    }
+
+    #[test]
+    fn ragged_prefill_retention_curve() {
+        let sessions = 300;
+        let stream = ragged_stream(sessions, 0x0246_8ACE);
+
+        // gemm_out + q4k_batch_act (both keyed (slot, n/k, m-key), one
+        // buffer of buf_rows * width f32s per key).
+        let mut before = HashMap::<(u8, usize, usize), u64>::new();
+        let mut after = HashMap::<(u8, usize, usize), u64>::new();
+        // the three LIFO pools (class key = request size).
+        let mut pools_before = HashMap::<usize, u64>::new();
+        let mut pools_after = HashMap::<usize, u64>::new();
+        // the grouped-MoE Q8 scratch (its OWN maps in the real code --
+        // key = k_total = m * 8 * 1024 elements: u32 qs + u32 ds).
+        let mut moe_before = HashMap::<usize, u64>::new();
+        let mut moe_after = HashMap::<usize, u64>::new();
+
+        for &m in &stream {
+            let rung = q4_prefill_m_key(m);
+            let rows_before = m.div_ceil(16) * 16;
+            for &w in PREFILL_GEMM_WIDTHS {
+                for kind in 0..2u8 {
+                    // kind 0: gemm_out (f32 out rows); kind 1: the compact
+                    // act twin at ONE k-width per n (h_pad) -- half the
+                    // sites in practice; counting every site only makes
+                    // the before-arm grow faster.
+                    before.insert((kind, w, m), rows_before as u64 * w as u64 * 4);
+                    after.insert((kind, w, rung), (rung as u64).max(16) * w as u64 * 4);
+                }
+            }
+            for &w in POOL_WIDTHS {
+                let n = m * w;
+                pools_before.insert(n, n as u64 * 4);
+                // LANDED SCOPE (the pool redesign was REVERTED after a
+                // real divergence -- see the status entry): the LIFO pool
+                // classes stay exact-n; only the MoE scratch (a plain
+                // HashMap in the engine, no ownership protocol) is
+                // laddered.
+                pools_after.insert(n, n as u64 * 4);
+            }
+            let k_total = m * 8 * 1024;
+            moe_before.insert(k_total, k_total as u64 + k_total as u64 / 8);
+            let kb = next_pow2(k_total);
+            moe_after.insert(kb, kb as u64 + kb as u64 / 8);
+        }
+
+        let b_maps = map_total(&before);
+        let a_maps = map_total(&after);
+        let b_pools = map_total(&pools_before);
+        let a_pools = map_total(&pools_after);
+        let b_moe = map_total(&moe_before);
+        let a_moe = map_total(&moe_after);
+        let b_total = b_maps + b_pools + b_moe;
+        let a_total = a_maps + a_pools + a_moe;
+
+        eprintln!(
+            "[q4-retention] {sessions} ragged sessions: gemm/act maps {} -> {} B, \
+             moe scratch {} -> {} B, LIFO pools {} -> {} B (LANDED SCOPE: the \
+             pools stay exact-n -- the anchor-pool redesign was reverted, see \
+             the status entry), total {:.2} -> {:.2} MiB",
+            b_maps,
+            a_maps,
+            b_moe,
+            a_moe,
+            b_pools,
+            a_pools,
+            b_total as f64 / (1 << 20) as f64,
+            a_total as f64 / (1 << 20) as f64,
+        );
+
+        // The LANDED fix collapses the maps + the MoE scratch (the
+        // structures literally keyed by m): before grows ~linearly in the
+        // distinct-m count, after is ladder-bounded.
+        let distinct_m = stream.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(
+            b_maps > distinct_m as u64 * 40_000,
+            "the before-arm must reproduce the keyed-by-m growth signature"
+        );
+        assert!(
+            after.len() <= PREFILL_GEMM_WIDTHS.len() * 2 * (16 + 5),
+            "after-arm map keys must be ladder-bounded (got {})",
+            after.len()
+        );
+        assert!(
+            b_maps > a_maps * 5,
+            "the ladder must collapse the map retention (b={b_maps} a={a_maps})"
+        );
+        assert_eq!(
+            b_pools, a_pools,
+            "the LANDED scope leaves the LIFO pool classes exact-n (recorded residual)"
+        );
+        // the bound is ABSOLUTE: an exhaustive sweep of every possible
+        // ragged chunk m (1..=512 under the 512-token chunk cap) is the
+        // steady-state worst case for the laddered structures.
+        let mut sweep_maps = HashMap::<(u8, usize, usize), u64>::new();
+        let mut sweep_moe = HashMap::<usize, u64>::new();
+        for m in 1..=512usize {
+            let rung = q4_prefill_m_key(m);
+            for &w in PREFILL_GEMM_WIDTHS {
+                for kind in 0..2u8 {
+                    sweep_maps.insert((kind, w, rung), (rung as u64).max(16) * w as u64 * 4);
+                }
+            }
+            let kb = next_pow2(m * 8 * 1024);
+            sweep_moe.insert(kb, kb as u64 + kb as u64 / 8);
+        }
+        eprintln!(
+            "[q4-retention] exhaustive sweep (all m in 1..=512): maps {} B + \
+             moe scratch {} B -- the steady-state ladder bound for the landed fix",
+            map_total(&sweep_maps),
+            map_total(&sweep_moe),
+        );
+        assert!(a_maps <= map_total(&sweep_maps));
+        assert!(a_moe <= map_total(&sweep_moe));
+        assert!(
+            sweep_maps.len() <= PREFILL_GEMM_WIDTHS.len() * 2 * (16 + 5),
+            "the exhaustive sweep must be ladder-bounded"
+        );
     }
 }
