@@ -200,6 +200,138 @@ pub unsafe fn residual_add_avx2(dst: &mut [f32], src: &[f32], n: usize) {
     }
 }
 
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The fused family's optimized-vs-reference pairs, admitted to the
+// kernel-verify registry contract:
+//
+//  - `fused_rmsnorm_q8snap` / `fused_residual_rmsnorm_q8snap` fuse the
+//    residual add + ggml-compatible RMSNorm + q8_snap into one pass over
+//    the data. The reference composition (`Unfused*` markers) is
+//    `CpuRMSNormGgml::forward` + `portable_math::q8_snap` run sequentially
+//    (plus the residual add for the second variant). The fusion is
+//    BIT-IDENTICAL to the composition: the sequential f64 sum, the
+//    `(sum / n) as f32` double-rounded mean, the `1/(mean+eps).sqrt()`
+//    scale and the per-element `(x * scale) * w` expression tree are the
+//    same ops in the same order on both sides (CpuRMSNormGgml's AVX2 mul
+//    arm computes the identical per-element tree -- its own module comment
+//    pins that class).
+//  - `fused_sqrelu_mul` / `residual_add` runtime-dispatch between an AVX2
+//    arm and a scalar tail loop. The AVX2 arms are BIT-IDENTICAL to the
+//    scalar bodies: every element is `max(g,0)^2 * u` / `d + s` evaluated
+//    by the identical expression tree -- no lane reassociation exists
+//    because each output element depends on exactly one input lane pair.
+
+/// Tier-A reference marker: the sequential composition
+/// `CpuRMSNormGgml::forward` + `q8_snap` over one row.
+#[cfg(feature = "cpu")]
+pub struct UnfusedRmsNormQ8Snap;
+
+/// Tier-B marker for `fused_rmsnorm_q8snap` (one pass; live in the fused
+/// CPU block path).
+#[cfg(feature = "cpu")]
+pub struct FusedRmsNormQ8Snap;
+
+/// Tier-A reference marker: residual add + `CpuRMSNormGgml::forward` +
+/// `q8_snap` as three sequential passes.
+#[cfg(feature = "cpu")]
+pub struct UnfusedResidualRmsNormQ8Snap;
+
+/// Tier-B marker for `fused_residual_rmsnorm_q8snap`.
+#[cfg(feature = "cpu")]
+pub struct FusedResidualRmsNormQ8Snap;
+
+/// Tier-A reference marker: the scalar fallback body of
+/// `fused_sqrelu_mul` (`r = max(g, 0); r * r * u` per element).
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+pub struct FusedSqreluMulScalar;
+
+/// Tier-B marker for `fused_sqrelu_mul_avx2` (the runtime-detected AVX2
+/// arm of `fused_sqrelu_mul`).
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+pub struct FusedSqreluMulAvx2;
+
+/// Tier-A reference marker: the scalar fallback body of `residual_add`
+/// (`dst[i] += src[i]`).
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+pub struct ResidualAddScalar;
+
+/// Tier-B marker for `residual_add_avx2` (the runtime-detected AVX2 arm of
+/// `residual_add`).
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+pub struct ResidualAddAvx2;
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<UnfusedRmsNormQ8Snap> for FusedRmsNormQ8Snap {
+    /// Bit-identity: same sequential f64 sum, same double-rounded mean,
+    /// same scale, same per-element mul tree, same trailing q8_snap --
+    /// pinned bitwise by the kernel-verify
+    /// `fused_q8snap_vs_sequential_bit_identical` arm.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify fused_q8snap_vs_sequential_bit_identical + \
+         bitpin:kernels fused::test_fused_rmsnorm_q8snap_matches_sequential"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<UnfusedResidualRmsNormQ8Snap> for FusedResidualRmsNormQ8Snap {
+    /// Bit-identity (the same class as the single-row variant plus a
+    /// per-element residual add, which is bit-exact by definition) --
+    /// pinned bitwise by the kernel-verify
+    /// `fused_q8snap_vs_sequential_bit_identical` arm.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify fused_q8snap_vs_sequential_bit_identical + \
+         bitpin:kernels fused::test_fused_residual_rmsnorm_q8snap"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+impl crate::VerifiedEquivalent<FusedSqreluMulScalar> for FusedSqreluMulAvx2 {
+    /// Bit-identity: per-element `max(g,0)^2 * u` with an identical
+    /// expression tree on both arms (no lane reassociation -- one output
+    /// lane per input lane pair) -- pinned bitwise by the kernel-verify
+    /// `fused_avx2_arms_vs_scalar_bit_identical` arm.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify fused_avx2_arms_vs_scalar_bit_identical + \
+         bitpin:kernels fused::test_fused_sqrelu_mul"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+impl crate::VerifiedEquivalent<ResidualAddScalar> for ResidualAddAvx2 {
+    /// Bit-identity: per-element `d + s`, identical on both arms -- pinned
+    /// bitwise by the kernel-verify `fused_avx2_arms_vs_scalar_bit_identical`
+    /// arm.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify fused_avx2_arms_vs_scalar_bit_identical + \
+         bitpin:kernels fused::test_residual_add"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

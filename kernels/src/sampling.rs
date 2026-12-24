@@ -347,6 +347,60 @@ impl Sampler for CpuSampler {
     }
 }
 
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The sampling family's optimized-vs-reference pair: the FUSED decode-path
+// sampler (`sample_from_logits` -> `sample_fused`: O(n) bounded min-heap
+// top-k + O(k) softmax/top-p/RNG draw over the surviving candidates, no
+// full-vocab sort, no probs materialization) vs the FULL path
+// (`apply` + `sample_token`: full-vocab sort_unstable, dense probs array,
+// index-ordered sampling walk). Same-token agreement for the same RNG
+// stream: same temperature division, same descending accumulation orders,
+// same index-ordered walk, same last-index fallthrough.
+//
+// The ONE documented divergence class: tie order at the top-k boundary,
+// where the full path's `sort_unstable` order is itself UNSPECIFIED (the
+// fused heap deterministically keeps lower indices) -- the reference is
+// not well-defined there, so the bound below cites the agreement gates on
+// tie-free fixtures (random continuous logits make ties measure-zero) and
+// the all-filtered edge. The E1 TV gates additionally pin BOTH paths to an
+// analytic f64 model of the chain semantics (TV < 0.02 at 30k draws).
+
+/// Tier-A reference marker: `CpuSampler::apply` + `sample_token` (the
+/// full-vocab sort path).
+#[cfg(feature = "cpu")]
+pub struct CpuSamplerFull;
+
+/// Tier-B marker: `CpuSampler::sample_from_logits` -> `sample_fused` (the
+/// fused decode-path arm, live in the server's decode loop).
+#[cfg(feature = "cpu")]
+pub struct CpuSamplerFused;
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuSamplerFull> for CpuSamplerFused {
+    /// Token-exact agreement (the output is a discrete token id, so the
+    /// meaningful bound is 0.0: same token for the same RNG stream on
+    /// every gated fixture) -- scoped to configs where the full path is
+    /// itself deterministic (distinct top-k boundary values; the
+    /// tie-order class is unspecified in the REFERENCE, not a fused-path
+    /// defect, and is pinned separately by
+    /// fused_sampler_topk_boundary_ties_deterministic).
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify sampler_fused_vs_full_token_agreement + \
+         dual:kernels sampling::fused_sampler_matches_full_path + \
+         dual:kernels sampling::fused_sampler_all_inf_fallthrough + \
+         dual:kernels sampler_distribution::full_chain_emits_analytic_distribution_tv + \
+         kani:tempura-kernels::topk_heap_sift_down_in_bounds + \
+         kani:tempura-kernels::topk_heap_sift_up_in_bounds"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 pub struct CudaSampler;
 

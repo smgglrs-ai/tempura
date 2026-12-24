@@ -1,4 +1,5 @@
 use rand::{Rng, SeedableRng};
+use rand::RngCore;
 use serde::Serialize;
 use tempura_kernel_api::{
     Attention, MatMul, MatMulQ, RMSNorm, RoPE, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE,
@@ -560,6 +561,205 @@ impl DualPipelineRunner {
         for &n in ns {
             results.push(compare_dequant_single(
                 format, ref_d, opt_d, n, rel_tol,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
+    // -- #34 A3 kernels-family arms (the registry-repair round, w2k1) --------
+    //
+    // Purpose-built DualPipeline comparisons for the CPU families admitted
+    // to the registry this round. One arm per equivalence class; the
+    // registry rows' proof strings cite these tests by name.
+
+    /// Compare two single-row f32 transforms elementwise, BY BITS.
+    ///
+    /// Both sides are closures `f(x: &mut [f32], aux: &[f32]) -> Vec<f32>`
+    /// over the SAME seeded payload (`x` random, `aux` random; the fused
+    /// family's two-input shapes split `aux` inside the closure). The
+    /// returned Vec is the graded output (the in-place row, a fused
+    /// output buffer, or a concatenation where a pair of outputs exists).
+    /// `rel_tol` is the maximum permissible fraction of differing
+    /// elements; `rel_tol = 0.0` demands bit-identity -- the meaningful
+    /// gate for the fused family's per-element classes (no lane
+    /// reassociation exists: every output element depends on one input
+    /// lane pair, and the q8snap fusions share the sequential f64 sum
+    /// and the per-element expression tree with the unfused composition).
+    pub fn compare_fused_pair(
+        &self,
+        name: &str,
+        ref_f: &dyn Fn(&mut [f32], &[f32]) -> Vec<f32>,
+        opt_f: &dyn Fn(&mut [f32], &[f32]) -> Vec<f32>,
+        ns: &[usize],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for (i, &n) in ns.iter().enumerate() {
+            results.push(compare_fused_pair_single(
+                name, ref_f, opt_f, n, rel_tol, i as u64,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
+    /// Compare the TL2 LUT-GEMV against its scalar oracle, BY BITS.
+    ///
+    /// Both sides are closures `f(activations, i2s_bytes, out, m, k) ->
+    /// bool` over the SAME seeded payload: random ternary I2S weights
+    /// (every trit in {-1, 0, +1}, plus the 4-byte f32 weight scale the
+    /// format stores at `m*k/4`) and random f32 activations. The AVX2
+    /// side repacks I2S -> TL2 inside the closure (the production
+    /// preprocess) and runs `tl2_forward`; the reference side runs
+    /// `tl2_gemv_direct_scalar`. `rel_tol = 0.0` demands bit-identity --
+    /// the integer stage is exact for all inputs (the Kani triplet/pair
+    /// equivalence proofs) and the only divergence class is the
+    /// activation-quantization tie (half-even vs half-away-from-zero),
+    /// measure-zero on the seeded fixtures. Shapes are scoped to the
+    /// I2S group + two-part block contract (k % 128 == 0 and
+    /// two_k = k % 96 a multiple of 32 -- every real BitNet dim).
+    pub fn compare_gemv_tl2(
+        &self,
+        name: &str,
+        ref_gemv: &dyn Fn(&[f32], &[u8], &mut [f32], usize, usize) -> bool,
+        opt_gemv: &dyn Fn(&[f32], &[u8], &mut [f32], usize, usize) -> bool,
+        shapes: &[(usize, usize)],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for (i, &(m, k)) in shapes.iter().enumerate() {
+            results.push(compare_gemv_tl2_single(
+                ref_gemv, opt_gemv, m, k, rel_tol, i as u64,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
+    /// Compare two decode-path samplers by TOKEN AGREEMENT.
+    ///
+    /// Both sides are closures `f(logits, params, rng) -> Option<u32>` --
+    /// the fused arm (`sample_from_logits`) and the full path (`apply` +
+    /// `sample_token`) plug in with the same shape. Per case, `trials`
+    /// draws run through BOTH arms with identically-seeded RNGs (same
+    /// stream => same r per trial), and the graded `max_abs_diff` is the
+    /// fraction of trials whose tokens differ. `rel_tol = 0.0` demands
+    /// exact token agreement on every trial -- the samplers' discrete
+    /// output makes a partial-tolerance meaningless, and the one
+    /// documented divergence class (top-k boundary tie order) is
+    /// unspecified in the REFERENCE path itself, so the fixtures use
+    /// random continuous logits where ties are measure-zero.
+    pub fn compare_sampler_decode(
+        &self,
+        name: &str,
+        ref_f: &dyn Fn(&[f32], &tempura_kernel_api::SamplingParams, &mut dyn RngCore) -> Option<u32>,
+        opt_f: &dyn Fn(&[f32], &tempura_kernel_api::SamplingParams, &mut dyn RngCore) -> Option<u32>,
+        cases: &[(usize, tempura_kernel_api::SamplingParams)],
+        trials: u32,
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for (ci, &(n, ref params)) in cases.iter().enumerate() {
+            results.push(compare_sampler_decode_single(
+                ref_f, opt_f, n, params, trials, rel_tol, ci as u64,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
+    /// Compare two f32 GEMM arms CANCELLATION-AWARE (the
+    /// compare_gemm_iq4xs grading, f32 operands): per element
+    /// `|got - ref| <= rel_tol * absum + 1e-6` where `absum` is the f64
+    /// sum of `|a[i,k] * b[k,j]|` over the reduction -- rel-to-result
+    /// false-positives on cancellative sums are the q6k-mmq lesson.
+    /// `rel_tol = 0.0` demands bit-identity per element. Both sides are
+    /// closures `f(m, n, k, a, b, dst)` filling `dst[m*n]` from the SAME
+    /// row-major `a[m*k]` / `b[k*n]` (a layout arm transposes inside its
+    /// closure).
+    pub fn compare_gemm_f32(
+        &self,
+        name: &str,
+        ref_gemm: &dyn Fn(usize, usize, usize, &[f32], &[f32], &mut [f32]),
+        opt_gemm: &dyn Fn(usize, usize, usize, &[f32], &[f32], &mut [f32]),
+        shapes: &[(usize, usize, usize)],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for (i, &(m, n, k)) in shapes.iter().enumerate() {
+            results.push(compare_gemm_f32_single(
+                name, ref_gemm, opt_gemm, m, n, k, rel_tol, i as u64,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
+    /// Compare the polar-quant INCREMENTAL quantizer against the FULL
+    /// quantizer, BY BITS: `compress(data1) + compress_append(data2)`
+    /// must equal `compress(data1 ++ data2)` -- the mins/maxs/quantized
+    /// payloads AND the decompressed rows all compared elementwise.
+    /// `rel_tol` is the maximum permissible fraction of differing
+    /// elements; 0.0 demands bit-identity (the per-group arithmetic is
+    /// the same op sequence in both paths).
+    pub fn compare_kv_append(
+        &self,
+        name: &str,
+        bits: u8,
+        group_size: usize,
+        shapes: &[(usize, usize, usize)],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for (i, &(first, second, head_dim)) in shapes.iter().enumerate() {
+            results.push(compare_kv_append_single(
+                bits, group_size, first, second, head_dim, rel_tol, i as u64,
             ));
         }
         let pass = results.iter().all(|r| r.pass);
@@ -2113,6 +2313,464 @@ fn compare_dequant_single(
             format!("{mismatches}/{n} elements differ in bits (fraction {fraction:.3e} <= tol {rel_tol:.3e})")
         } else {
             format!("{mismatches}/{n} elements differ in bits (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})")
+        },
+    }
+}
+
+// -- #34 A3 grading arms (w2k1) ----------------------------------------------
+
+/// Seeded payload for the fused-family arms: one random f32 row + a
+/// random aux row of TWICE that length (the two-input shapes split it --
+/// e.g. residual ++ weight for the residual-variant closures; single-
+/// input closures use the first half).
+fn compare_fused_pair_single(
+    name: &str,
+    ref_f: &dyn Fn(&mut [f32], &[f32]) -> Vec<f32>,
+    opt_f: &dyn Fn(&mut [f32], &[f32]) -> Vec<f32>,
+    n: usize,
+    rel_tol: f32,
+    case: u64,
+) -> KernelTestResult {
+    let test_name = format!("{name} n={n}");
+    if n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: "n=0".into(),
+        };
+    }
+    let x = random_vec(n, 0x5EED_0000 + case);
+    let aux = random_vec(2 * n, 0xB0B5_0000 + case);
+    let out_ref = ref_f(&mut x.clone(), &aux);
+    let out_opt = opt_f(&mut x.clone(), &aux);
+    if out_ref.len() != out_opt.len() {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!(
+                "output lengths differ: ref {} vs opt {}",
+                out_ref.len(),
+                out_opt.len()
+            ),
+        };
+    }
+    let mismatches = out_ref
+        .iter()
+        .zip(out_opt.iter())
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let fraction = mismatches as f32 / out_ref.len() as f32;
+    let pass = fraction <= rel_tol;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: fraction,
+        l2_distance: 0.0, // bitwise grading; the fraction is in max_abs_diff
+        detail: if pass {
+            format!(
+                "{mismatches}/{} elements differ in bits (fraction {fraction:.3e} <= tol {rel_tol:.3e})",
+                out_ref.len()
+            )
+        } else {
+            format!(
+                "{mismatches}/{} elements differ in bits (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})",
+                out_ref.len()
+            )
+        },
+    }
+}
+
+/// Seeded ternary I2S weights + random activations for the TL2 arms:
+/// every trit in {-1, 0, +1} (2-bit codes 0..2 -- a raw random byte would
+/// produce the invalid code 3 = trit +2, which overflows the base-3 LUT
+/// index and the 4-bit nibble packing), a positive random f32 weight
+/// scale in the 4 tail bytes (read by BOTH sides -- repack derives the
+/// TL2 scale from it, the oracle takes it as the w_scale parameter).
+fn make_tl2_payload(m: usize, k: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut i2s = vec![0u8; m * k / 4 + 4];
+    for byte in i2s.iter_mut().take(m * k / 4) {
+        let t: [u8; 4] = std::array::from_fn(|_| rng.random_range(0u8..3));
+        *byte = (t[0] << 6) | (t[1] << 4) | (t[2] << 2) | t[3];
+    }
+    let scale: f32 = 0.5 + rng.random::<f32>();
+    i2s[m * k / 4..].copy_from_slice(&scale.to_ne_bytes());
+    let acts: Vec<f32> = (0..k)
+        .map(|_| {
+            // Tie-free by construction on the seeded fixtures: random f32
+            // draws do not land act*scale on an exact n+0.5 boundary (the
+            // documented divergence class is pinned by the bound's doc,
+            // not exercised here).
+            rng.random::<f32>() * 2.0 - 1.0
+        })
+        .collect();
+    (i2s, acts)
+}
+
+fn compare_gemv_tl2_single(
+    ref_gemv: &dyn Fn(&[f32], &[u8], &mut [f32], usize, usize) -> bool,
+    opt_gemv: &dyn Fn(&[f32], &[u8], &mut [f32], usize, usize) -> bool,
+    m: usize,
+    k: usize,
+    rel_tol: f32,
+    case: u64,
+) -> KernelTestResult {
+    let test_name = format!("tl2 m={m} k={k}");
+    // The I2S ternary decode is 128-element-grouped (k % 128 == 0) and the
+    // two-part tail covers BK2=32-column blocks (two_k % 32 == 0). Both
+    // hold for every real BitNet dim (2560/640/6912/8640/3200); k=96
+    // (pre-packed-converter data only) and two_k % 32 != 0 are outside
+    // the repack+oracle contract -- see the marker block in tl2.rs.
+    if k % 128 != 0 || k % 96 % 32 != 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!(
+                "k={k}: outside the gated class (k % 128 == 0, two_k = {} a multiple of 32)",
+                k % 96
+            ),
+        };
+    }
+    let (i2s, acts) = make_tl2_payload(m, k, 0x7E2_5EED + case);
+    let mut out_ref = vec![0.0f32; m];
+    let mut out_opt = vec![0.0f32; m];
+    let ok_ref = ref_gemv(&acts, &i2s, &mut out_ref, m, k);
+    let ok_opt = opt_gemv(&acts, &i2s, &mut out_opt, m, k);
+    if !ok_ref || !ok_opt {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!("impl returned false (ref={ok_ref}, opt={ok_opt})"),
+        };
+    }
+    let mismatches = out_ref
+        .iter()
+        .zip(out_opt.iter())
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let fraction = mismatches as f32 / m as f32;
+    let mad = max_abs_diff(&out_ref, &out_opt);
+    let pass = fraction <= rel_tol;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: mad,
+        l2_distance: 0.0,
+        detail: if pass {
+            format!(
+                "{mismatches}/{m} outputs differ in bits (max_abs_diff {mad:.6}, tol {rel_tol:.3e})"
+            )
+        } else {
+            format!(
+                "{mismatches}/{m} outputs differ in bits (max_abs_diff {mad:.6} EXCEEDS tol {rel_tol:.3e})"
+            )
+        },
+    }
+}
+
+fn compare_sampler_decode_single(
+    ref_f: &dyn Fn(&[f32], &tempura_kernel_api::SamplingParams, &mut dyn RngCore) -> Option<u32>,
+    opt_f: &dyn Fn(&[f32], &tempura_kernel_api::SamplingParams, &mut dyn RngCore) -> Option<u32>,
+    n: usize,
+    params: &tempura_kernel_api::SamplingParams,
+    trials: u32,
+    rel_tol: f32,
+    case: u64,
+) -> KernelTestResult {
+    let test_name = format!(
+        "sampler n={n} temp={} k={} p={} min_p={}",
+        params.temperature, params.top_k, params.top_p, params.min_p
+    );
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED_0000 + case);
+    let logits: Vec<f32> = (0..n)
+        .map(|_| rng.random::<f32>() * 20.0 - 10.0)
+        .collect();
+    let mut mismatches = 0usize;
+    let mut bail: Option<String> = None;
+    for t in 0..trials {
+        let seed = 0xBEEF_0000u64 + case * 1000 + t as u64;
+        let mut rng_ref = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut rng_opt = rand::rngs::StdRng::seed_from_u64(seed);
+        let ref_tok = ref_f(&logits, params, &mut rng_ref);
+        let opt_tok = opt_f(&logits, params, &mut rng_opt);
+        match (ref_tok, opt_tok) {
+            (Some(a), Some(b)) => {
+                if a != b {
+                    mismatches += 1;
+                }
+            }
+            (None, None) => {
+                bail = Some(format!("both arms bailed (trial {t}) -- fused path does not cover this config"));
+                break;
+            }
+            (a, b) => {
+                bail = Some(format!(
+                    "coverage mismatch at trial {t}: ref={a:?} opt={b:?}"
+                ));
+                break;
+            }
+        }
+    }
+    if let Some(msg) = bail {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: msg,
+        };
+    }
+    let fraction = mismatches as f32 / trials as f32;
+    let pass = fraction <= rel_tol;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: fraction,
+        l2_distance: 0.0, // token agreement; the mismatch fraction is in max_abs_diff
+        detail: if pass {
+            format!("{mismatches}/{trials} trials disagree (fraction {fraction:.3e} <= tol {rel_tol:.3e})")
+        } else {
+            format!("{mismatches}/{trials} trials disagree (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})")
+        },
+    }
+}
+
+fn compare_gemm_f32_single(
+    name: &str,
+    ref_gemm: &dyn Fn(usize, usize, usize, &[f32], &[f32], &mut [f32]),
+    opt_gemm: &dyn Fn(usize, usize, usize, &[f32], &[f32], &mut [f32]),
+    m: usize,
+    n: usize,
+    k: usize,
+    rel_tol: f32,
+    case: u64,
+) -> KernelTestResult {
+    let test_name = format!("{name} m={m} n={n} k={k}");
+    if m == 0 || n == 0 || k == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: "zero dimension".into(),
+        };
+    }
+    let a = random_vec(m * k, 0x0A11_0000 + case);
+    let b = random_vec(k * n, 0x0B22_0000 + case);
+    let mut out_ref = vec![0.0f32; m * n];
+    let mut out_opt = vec![0.0f32; m * n];
+    ref_gemm(m, n, k, &a, &b, &mut out_ref);
+    opt_gemm(m, n, k, &a, &b, &mut out_opt);
+
+    // Cancellation-aware absum: sum_k |a[i,k] * b[k,j]| in f64.
+    let mut max_abs = 0.0f32;
+    let mut max_ratio = 0.0f32;
+    let mut worst = usize::MAX;
+    let mut bad: Option<(usize, f32, f32, f64)> = None;
+    for i in 0..m {
+        for j in 0..n {
+            let idx = i * n + j;
+            let mut absum = 0.0f64;
+            for c in 0..k {
+                absum +=
+                    (a[i * k + c] as f64).abs() * (b[c * n + j] as f64).abs();
+            }
+            let d = (out_ref[idx] - out_opt[idx]).abs();
+            if rel_tol == 0.0 {
+                if out_ref[idx].to_bits() != out_opt[idx].to_bits() && bad.is_none() {
+                    bad = Some((idx, out_ref[idx], out_opt[idx], absum));
+                }
+            } else if d as f64 > rel_tol as f64 * absum + 1e-6 && bad.is_none() {
+                bad = Some((idx, out_ref[idx], out_opt[idx], absum));
+            }
+            max_abs = max_abs.max(d);
+            let ratio = d as f64 / absum.max(1e-6);
+            if ratio > max_ratio as f64 {
+                max_ratio = ratio as f32;
+                worst = idx;
+            }
+        }
+    }
+    let pass = bad.is_none();
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: max_abs,
+        l2_distance: max_abs, // dst-matrix grade: max_abs is the l-inf distance
+        detail: if pass {
+            format!(
+                "max_|got-ref|/absum={max_ratio:.3e} (worst idx {worst}) within tol={rel_tol:.3e}"
+            )
+        } else {
+            format!(
+                "exceeds {rel_tol:.3e}*absum at idx {:?} (ref={:?} opt={:?} absum={:?})",
+                bad.map(|b| b.0),
+                bad.map(|b| b.1),
+                bad.map(|b| b.2),
+                bad.map(|b| b.3)
+            )
+        },
+    }
+}
+
+fn compare_kv_append_single(
+    bits: u8,
+    group_size: usize,
+    first: usize,
+    second: usize,
+    head_dim: usize,
+    rel_tol: f32,
+    case: u64,
+) -> KernelTestResult {
+    use tempura_kernels::turboquant::CpuPolarQuant;
+    use tempura_kernels::KvCacheCompressor;
+    let test_name = format!("turboquant append first={first} second={second} head={head_dim}");
+    let pq = match CpuPolarQuant::new(bits, group_size) {
+        Ok(pq) => pq,
+        Err(e) => {
+            return KernelTestResult {
+                test_name,
+                pass: false,
+                max_abs_diff: f32::NAN,
+                l2_distance: f32::NAN,
+                detail: format!("bad quantizer config: {e}"),
+            }
+        }
+    };
+    let data1 = random_vec(first * head_dim, 0x3EED_0000 + case * 2);
+    let data2 = random_vec(second * head_dim, 0x3EED_0001 + case * 2);
+    let mut combined = data1.clone();
+    combined.extend_from_slice(&data2);
+
+    let full = pq.compress(&combined, head_dim).unwrap();
+    let mut inc = pq.compress(&data1, head_dim).unwrap();
+    pq.compress_append(&mut inc, &data2).unwrap();
+
+    let mut mismatches = 0usize;
+    let mut total = 0usize;
+    // Field-wise comparison: byte-exact for the u8 payloads, bit-exact for
+    // the f32 scales and the decompressed rows.
+    fn cmp_field<T>(
+        a: &[T],
+        b: &[T],
+        what: &str,
+        eq: impl Fn(&T, &T) -> bool,
+        mismatches: &mut usize,
+        total: &mut usize,
+    ) -> Option<String> {
+        if a.len() != b.len() {
+            return Some(format!(
+                "{what} length differs: {} vs {}",
+                a.len(),
+                b.len()
+            ));
+        }
+        *total += a.len();
+        for (x, y) in a.iter().zip(b.iter()) {
+            if !eq(x, y) {
+                *mismatches += 1;
+            }
+        }
+        None
+    }
+    for (what, res) in [
+        (
+            "mins",
+            cmp_field(
+                &full.mins,
+                &inc.mins,
+                "mins",
+                |x: &f32, y: &f32| x.to_bits() == y.to_bits(),
+                &mut mismatches,
+                &mut total,
+            ),
+        ),
+        (
+            "maxs",
+            cmp_field(
+                &full.maxs,
+                &inc.maxs,
+                "maxs",
+                |x: &f32, y: &f32| x.to_bits() == y.to_bits(),
+                &mut mismatches,
+                &mut total,
+            ),
+        ),
+        (
+            "quantized",
+            cmp_field(
+                &full.quantized,
+                &inc.quantized,
+                "quantized",
+                |x: &u8, y: &u8| x == y,
+                &mut mismatches,
+                &mut total,
+            ),
+        ),
+    ] {
+        if let Some(msg) = res {
+            return KernelTestResult {
+                test_name,
+                pass: false,
+                max_abs_diff: f32::NAN,
+                l2_distance: f32::NAN,
+                detail: format!("{what}: {msg}"),
+            };
+        }
+    }
+    if full.num_vectors != inc.num_vectors {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!(
+                "num_vectors differs: {} vs {}",
+                full.num_vectors, inc.num_vectors
+            ),
+        };
+    }
+    let dec_full = pq.decompress(&full).unwrap();
+    let dec_inc = pq.decompress(&inc).unwrap();
+    if let Some(msg) = cmp_field(
+        &dec_full,
+        &dec_inc,
+        "decompressed",
+        |x: &f32, y: &f32| x.to_bits() == y.to_bits(),
+        &mut mismatches,
+        &mut total,
+    ) {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: msg,
+        };
+    }
+    let fraction = if total == 0 {
+        0.0
+    } else {
+        mismatches as f32 / total as f32
+    };
+    let pass = fraction <= rel_tol;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: fraction,
+        l2_distance: 0.0, // bitwise grading; the fraction is in max_abs_diff
+        detail: if pass {
+            format!("{mismatches}/{total} elements differ (fraction {fraction:.3e} <= tol {rel_tol:.3e})")
+        } else {
+            format!("{mismatches}/{total} elements differ (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})")
         },
     }
 }
@@ -4368,6 +5026,342 @@ mod tests {
         assert_eq!(configs.len(), 3);
     }
 
+    // -- #34 A3 kernels-family dual-pipeline tests (w2k1) ---------------------
+    //
+    // One arm per admitted family; the registry rows' proof strings cite
+    // these tests by name. Mirror the existing style: bounded configs,
+    // explicit tolerance, assert report.pass.
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fused_avx2_arms_vs_scalar_bit_identical() {
+        use tempura_kernels::fused::{fused_sqrelu_mul_avx2, residual_add_avx2};
+        // The graded arms call the RAW AVX2 bodies (not the runtime
+        // dispatcher), so the pinned arm is the AVX2 one specifically.
+        // Guarded reachability: without AVX2 the arm is unreachable and
+        // the run records a SKIP (the standing SIMD-row scoping rule --
+        // this host has AVX2, so the gate runs here).
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("skip: fused_avx2_arms_vs_scalar_bit_identical -- host lacks avx2");
+            return;
+        }
+        let runner = DualPipelineRunner::new(0.0);
+
+        // fused_sqrelu_mul: the raw AVX2 arm vs the scalar body it
+        // dispatches over. Per element max(g,0)^2 * u -- identical
+        // expression tree, no lane reassociation (one output lane per
+        // input lane pair). Odd n exercises the AVX2 tail loop.
+        let sqrelu_scalar = |g: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let n = g.len();
+            let up = &aux[..n];
+            for i in 0..n {
+                let r = g[i].max(0.0);
+                g[i] = r * r * up[i];
+            }
+            g.to_vec()
+        };
+        let sqrelu_avx2 = |g: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let n = g.len();
+            let up = &aux[..n];
+            unsafe {
+                fused_sqrelu_mul_avx2(g, up, n);
+            }
+            g.to_vec()
+        };
+        let report = runner.compare_fused_pair(
+            "fused_sqrelu_mul avx2 vs scalar",
+            &sqrelu_scalar,
+            &sqrelu_avx2,
+            &[8, 17, 64, 128],
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "fused_sqrelu_mul avx2 vs scalar failed");
+
+        // residual_add: the raw AVX2 arm vs the scalar body.
+        let add_scalar = |d: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let s = &aux[..d.len()];
+            for i in 0..d.len() {
+                d[i] += s[i];
+            }
+            d.to_vec()
+        };
+        let add_avx2 = |d: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let n = d.len();
+            let s = &aux[..n];
+            unsafe {
+                residual_add_avx2(d, s, n);
+            }
+            d.to_vec()
+        };
+        let report = runner.compare_fused_pair(
+            "residual_add avx2 vs scalar",
+            &add_scalar,
+            &add_avx2,
+            &[8, 17, 64, 128],
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "residual_add avx2 vs scalar failed");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fused_q8snap_vs_sequential_bit_identical() {
+        use tempura_kernels::fused::{fused_residual_rmsnorm_q8snap, fused_rmsnorm_q8snap};
+        use tempura_kernels::portable_math::q8_snap;
+        use tempura_kernels::rmsnorm::CpuRMSNormGgml;
+        use tempura_kernels::RMSNorm;
+
+        let runner = DualPipelineRunner::new(0.0);
+        let eps = 1e-5f32;
+
+        // The unfused reference: CpuRMSNormGgml::forward + q8_snap as two
+        // sequential passes. n spans full q8 blocks (multiples of 32) and
+        // a partial-block tail (100). aux = weight.
+        let seq = |x: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let n = x.len();
+            let w = &aux[..n];
+            CpuRMSNormGgml.forward(x, w, n, eps).unwrap();
+            q8_snap(x);
+            x.to_vec()
+        };
+        let fused = |x: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let n = x.len();
+            let w = &aux[..n];
+            fused_rmsnorm_q8snap(x, w, n, eps);
+            x.to_vec()
+        };
+        let report = runner.compare_fused_pair(
+            "fused_rmsnorm_q8snap vs CpuRMSNormGgml+q8_snap",
+            &seq,
+            &fused,
+            &[32, 64, 100, 128],
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "fused_rmsnorm_q8snap vs sequential failed");
+
+        // The residual variant: aux carries residual ++ weight; the graded
+        // output is the hidden update ++ the normed row.
+        let seq_res = |hidden: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let n = hidden.len();
+            let (residual, weight) = aux.split_at(n);
+            for i in 0..n {
+                hidden[i] += residual[i];
+            }
+            let mut normed = hidden.to_vec();
+            CpuRMSNormGgml.forward(&mut normed, weight, n, eps).unwrap();
+            q8_snap(&mut normed);
+            let mut out = hidden.to_vec();
+            out.extend_from_slice(&normed);
+            out
+        };
+        let fused_res = |hidden: &mut [f32], aux: &[f32]| -> Vec<f32> {
+            let n = hidden.len();
+            let (residual, weight) = aux.split_at(n);
+            let mut normed = vec![0.0f32; n];
+            fused_residual_rmsnorm_q8snap(hidden, residual, &mut normed, weight, n, eps);
+            let mut out = hidden.to_vec();
+            out.extend_from_slice(&normed);
+            out
+        };
+        let report = runner.compare_fused_pair(
+            "fused_residual_rmsnorm_q8snap vs sequential",
+            &seq_res,
+            &fused_res,
+            &[32, 64, 100, 128],
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "fused_residual_rmsnorm_q8snap vs sequential failed");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tl2_gemv_lut_vs_direct_scalar() {
+        use tempura_kernels::tl2::{repack_i2s_to_tl2, tl2_forward, tl2_gemv_direct_scalar};
+
+        // Reachability guard: the LUT path runtime-dispatches to AVX2 and
+        // silently no-ops without it (tl2_gemv_tiles_cfg returns false
+        // inside the pool closure), which would compare the oracle against
+        // a zeroed buffer -- record a SKIP instead of grading a vacuous
+        // arm. This host has AVX2, so the gate runs here.
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("skip: tl2_gemv_lut_vs_direct_scalar -- host lacks avx2");
+            return;
+        }
+        let runner = DualPipelineRunner::new(0.0);
+
+        // The AVX2 LUT-GEMV side: repack I2S -> TL2 (the production
+        // preprocess; both scales derive from the same 4 tail bytes) then
+        // run the tiled LUT path.
+        let lut_arm = |acts: &[f32], i2s: &[u8], out: &mut [f32], m: usize, k: usize| -> bool {
+            let (tl2_data, tl2_scale) = match repack_i2s_to_tl2(i2s, m, k) {
+                Some(x) => x,
+                None => return false,
+            };
+            tl2_forward(acts, &tl2_data, tl2_scale, out, m, k)
+        };
+        // The scalar oracle: the module's designated ground truth, run
+        // over the raw I2S bytes with the weight scale they store.
+        let scalar_arm = |acts: &[f32], i2s: &[u8], out: &mut [f32], m: usize, k: usize| -> bool {
+            let off = m * k / 4;
+            let w_scale = f32::from_ne_bytes([
+                i2s[off],
+                i2s[off + 1],
+                i2s[off + 2],
+                i2s[off + 3],
+            ]);
+            tl2_gemv_direct_scalar(acts, i2s, w_scale, out, m, k);
+            true
+        };
+
+        // Shapes scoped to the real-BitNet dim class: k a multiple of 128
+        // (the I2S 128-element group contract -- repack and the scalar
+        // oracle both decode by group) with two_k = k % 96 a multiple of
+        // 32 (the two-part BK2 block). k=128 -> two_k=32 (the two-part
+        // tail path); 256/640 -> two_k=64; 384 -> pure three-part.
+        let report = runner.compare_gemv_tl2(
+            "tl2_lut_gemv vs direct_scalar",
+            &scalar_arm,
+            &lut_arm,
+            &[(128, 128), (128, 256), (256, 384), (128, 640)],
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "tl2 lut gemv vs direct scalar failed");
+    }
+
+    #[test]
+    fn sampler_fused_vs_full_token_agreement() {
+        use tempura_kernels::sampling::CpuSampler;
+        use tempura_kernels::{Sampler, SamplingParams};
+
+        let runner = DualPipelineRunner::new(0.0);
+
+        // The full path: apply + sample_token over the dense probs.
+        let full = |logits: &[f32],
+                    params: &SamplingParams,
+                    rng: &mut dyn RngCore|
+         -> Option<u32> {
+            let mut probs = vec![0.0f32; logits.len()];
+            CpuSampler.apply(logits, &mut probs, params).unwrap();
+            Some(CpuSampler.sample_token(&probs, Some(rng)))
+        };
+        // The fused decode path: top-k heap + O(k) softmax over the
+        // surviving candidates.
+        let fused = |logits: &[f32],
+                     params: &SamplingParams,
+                     rng: &mut dyn RngCore|
+         -> Option<u32> {
+            CpuSampler.sample_from_logits(logits, params, Some(rng))
+        };
+
+        // Mirrors the in-kernels fused_sampler_matches_full_path case
+        // table: (temperature, top_k, top_p, min_p), typical_p disabled so
+        // the fused path covers the config.
+        let mk = |temp: f32, k: usize, p: f32, min_p: f32| SamplingParams {
+            temperature: temp,
+            top_k: k,
+            top_p: p,
+            min_p,
+            ..SamplingParams::default()
+        };
+        let cases: Vec<(usize, SamplingParams)> = vec![
+            (1000, mk(1.0, 50, 1.0, 0.0)),
+            (1000, mk(0.8, 40, 0.95, 0.0)),
+            (1000, mk(1.3, 10, 0.9, 0.0)),
+            (1000, mk(0.7, 128, 1.0, 0.0)),
+            (1000, mk(0.9, 25, 0.9, 0.05)),
+        ];
+        let report = runner.compare_sampler_decode(
+            "CpuSampler fused vs full (token agreement)",
+            &full,
+            &fused,
+            &cases,
+            20,
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "sampler fused vs full token agreement failed");
+    }
+
+    #[test]
+    fn matmul_bt_vs_rowmajor() {
+        use tempura_kernels::matmul::CpuMatMul;
+        use tempura_kernels::MatMul;
+
+        let runner = DualPipelineRunner::new(0.0);
+
+        // The canonical row-major arm: forward over b stored [k, n].
+        let rowmajor =
+            |m: usize, n: usize, k: usize, a: &[f32], b: &[f32], dst: &mut [f32]| {
+                CpuMatMul.forward(a, b, dst, m, n, k).unwrap();
+            };
+        // The layout arm: forward_b_transposed over the SAME values laid
+        // out [n, k] (the transpose the arm exists to avoid).
+        let bt = |m: usize, n: usize, k: usize, a: &[f32], b: &[f32], dst: &mut [f32]| {
+            let mut b_t = vec![0.0f32; n * k];
+            for i in 0..n {
+                for c in 0..k {
+                    b_t[i * k + c] = b[c * n + i];
+                }
+            }
+            CpuMatMul
+                .forward_b_transposed(a, &b_t, dst, m, n, k)
+                .unwrap();
+        };
+
+        // REASSOCIATION class (the gemm crate packs the two stride
+        // configs differently): cancellation-aware 1e-4 band, matching the
+        // row's documented class -- NOT bit-identity, NOT a worst-case
+        // tolerance.
+        let report = runner.compare_gemm_f32(
+            "CpuMatMul forward_b_transposed vs forward",
+            &rowmajor,
+            &bt,
+            &[(1, 16, 8), (4, 32, 16), (8, 64, 64), (1, 1024, 512)],
+            1e-4,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "matmul bt vs rowmajor failed");
+    }
+
+    #[test]
+    fn turboquant_append_vs_full_bit_exact() {
+        // compare_kv_append drives CpuPolarQuant internally (both arms
+        // over the same seeded data): compress(first) + compress_append(
+        // second) must equal compress(first ++ second), bits compared
+        // across mins/maxs/quantized payloads AND the decompressed rows.
+        let runner = DualPipelineRunner::new(0.0);
+        let report = runner.compare_kv_append(
+            "CpuPolarQuant append vs full",
+            3,
+            32,
+            &[(3, 2, 64), (2, 5, 128), (4, 1, 96), (1, 3, 33)],
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "turboquant append vs full failed");
+    }
+
     /// Registry of all MatMulQ implementors with formal dual-channel verification.
     ///
     /// When adding a new optimized kernel, add its VerifiedEquivalent impl to
@@ -4993,6 +5987,133 @@ mod tests {
             "#34 A1: a Cuda* impl's verification_tier() is no longer Proven -- update its row's tier string"
         );
         // [#34-A1:gpu-rows:END] ----------------------------------------------------
+        // #34 A3 kernels-family rows (w2k1, the registry-repair round) --
+        // the CPU families that previously carried NO VerifiedEquivalent
+        // impl at all. One row per admitted pair; the proof strings cite
+        // the dual-pipeline arms above (this file) and the standing
+        // in-kernels bit gates / Kani harnesses. Appended as ONE
+        // contiguous block per the shared-file protocol (the parallel
+        // w2k2 child owns the repack/flash_attn/mul_mat/vec_llama/neon
+        // rows); existing rows are never edited.
+        rows.extend(vec![
+            // sampling.rs: the fused decode-path sampler vs the full-vocab
+            // sort path. Token-exact agreement on the same RNG stream
+            // (discrete output; the top-k-boundary tie order is
+            // unspecified in the REFERENCE itself and pinned separately).
+            Row {
+                kernel: "CpuSamplerFused",
+                reference: "CpuSamplerFull",
+                error_bound: <tempura_kernels::sampling::CpuSamplerFused as VerifiedEquivalent<tempura_kernels::sampling::CpuSamplerFull>>::max_relative_error(),
+                proof: <tempura_kernels::sampling::CpuSamplerFused as VerifiedEquivalent<tempura_kernels::sampling::CpuSamplerFull>>::proof_name(),
+                tier: "tested",
+            },
+            // sampler_chain.rs: the f32 LogitProcessor chain vs the
+            // analytic f64 model of its documented semantics (the E1
+            // #38 gate; margin-gated against tie-unspecified configs).
+            Row {
+                kernel: "SamplerChainF32",
+                reference: "AnalyticChainReference",
+                error_bound: <tempura_kernels::sampler_chain::SamplerChainF32 as VerifiedEquivalent<tempura_kernels::sampler_chain::AnalyticChainReference>>::max_relative_error(),
+                proof: <tempura_kernels::sampler_chain::SamplerChainF32 as VerifiedEquivalent<tempura_kernels::sampler_chain::AnalyticChainReference>>::proof_name(),
+                tier: "tested",
+            },
+            // turboquant.rs: the incremental append quantizer vs the
+            // full-batch reference -- bit-identity (same per-group op
+            // sequence, same group order).
+            Row {
+                kernel: "PolarQuantAppend",
+                reference: "PolarQuantFull",
+                error_bound: <tempura_kernels::turboquant::PolarQuantAppend as VerifiedEquivalent<tempura_kernels::turboquant::PolarQuantFull>>::max_relative_error(),
+                proof: <tempura_kernels::turboquant::PolarQuantAppend as VerifiedEquivalent<tempura_kernels::turboquant::PolarQuantFull>>::proof_name(),
+                tier: "tested",
+            },
+            // mxfp4.rs: the padding-mask contract of the tiled activation
+            // quantizer -- poisoned vs clean padding, byte-identity. (The
+            // family's GPU-vs-CPU axis is a PENDING ARM: cutile/sm_120a,
+            // no impl exists -- see the marker block in kernels/src/
+            // mxfp4.rs.)
+            Row {
+                kernel: "Mxfp4TiledQuantMasked",
+                reference: "Mxfp4TiledQuantClean",
+                error_bound: <tempura_kernels::mxfp4::Mxfp4TiledQuantMasked as VerifiedEquivalent<tempura_kernels::mxfp4::Mxfp4TiledQuantClean>>::max_relative_error(),
+                proof: <tempura_kernels::mxfp4::Mxfp4TiledQuantMasked as VerifiedEquivalent<tempura_kernels::mxfp4::Mxfp4TiledQuantClean>>::proof_name(),
+                tier: "tested",
+            },
+            // allreduce.rs: the ring bridge vs the order-faithful
+            // tp-ring reference -- bit-exact (the reduction order IS the
+            // spec), pinned by the in-kernels world/shape/seg sweeps.
+            Row {
+                kernel: "RingAllReduceMemWire",
+                reference: "RingReference",
+                error_bound: <tempura_kernels::allreduce::RingAllReduceMemWire as VerifiedEquivalent<tempura_kernels::allreduce::RingReference>>::max_relative_error(),
+                proof: <tempura_kernels::allreduce::RingAllReduceMemWire as VerifiedEquivalent<tempura_kernels::allreduce::RingReference>>::proof_name(),
+                tier: "tested",
+            },
+            // matmul.rs (CPU side): the transposed-B layout arm vs the
+            // canonical row-major arm -- a gemm-crate packing
+            // REASSOCIATION class, banded cancellation-aware.
+            Row {
+                kernel: "CpuMatMulBt",
+                reference: "CpuMatMul",
+                error_bound: <tempura_kernels::matmul::CpuMatMulBt as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::max_relative_error(),
+                proof: <tempura_kernels::matmul::CpuMatMulBt as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::proof_name(),
+                tier: "tested",
+            },
+        ]);
+
+        // #34 A3 x86_64-only rows (w2k1): the AVX2-armed families. On
+        // other arches these compile out and the table prints its
+        // arch-independent length.
+        #[cfg(target_arch = "x86_64")]
+        rows.extend(vec![
+            // fused.rs: the one-pass q8snap fusions vs their sequential
+            // compositions -- bit-identity (same f64 sum, same
+            // double-rounded mean, same per-element expression tree).
+            Row {
+                kernel: "FusedRmsNormQ8Snap",
+                reference: "UnfusedRmsNormQ8Snap",
+                error_bound: <tempura_kernels::fused::FusedRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedRmsNormQ8Snap>>::max_relative_error(),
+                proof: <tempura_kernels::fused::FusedRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedRmsNormQ8Snap>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "FusedResidualRmsNormQ8Snap",
+                reference: "UnfusedResidualRmsNormQ8Snap",
+                error_bound: <tempura_kernels::fused::FusedResidualRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedResidualRmsNormQ8Snap>>::max_relative_error(),
+                proof: <tempura_kernels::fused::FusedResidualRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedResidualRmsNormQ8Snap>>::proof_name(),
+                tier: "tested",
+            },
+            // fused.rs: the raw AVX2 elementwise arms vs their scalar
+            // bodies -- bit-identity (no lane reassociation exists).
+            Row {
+                kernel: "FusedSqreluMulAvx2",
+                reference: "FusedSqreluMulScalar",
+                error_bound: <tempura_kernels::fused::FusedSqreluMulAvx2 as VerifiedEquivalent<tempura_kernels::fused::FusedSqreluMulScalar>>::max_relative_error(),
+                proof: <tempura_kernels::fused::FusedSqreluMulAvx2 as VerifiedEquivalent<tempura_kernels::fused::FusedSqreluMulScalar>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "ResidualAddAvx2",
+                reference: "ResidualAddScalar",
+                error_bound: <tempura_kernels::fused::ResidualAddAvx2 as VerifiedEquivalent<tempura_kernels::fused::ResidualAddScalar>>::max_relative_error(),
+                proof: <tempura_kernels::fused::ResidualAddAvx2 as VerifiedEquivalent<tempura_kernels::fused::ResidualAddScalar>>::proof_name(),
+                tier: "tested",
+            },
+            // tl2.rs: the AVX2 LUT-GEMM vs the scalar ternary oracle --
+            // the integer stage is exact for all inputs (Kani-proven
+            // triplet/pair equivalence); the band covers the
+            // activation-quantization tie class (half-even vs
+            // half-away), measure-zero on representative data. Scoped to
+            // the repack contract (k % 128 == 0, two_k a multiple of 32
+            // -- every real BitNet dim).
+            Row {
+                kernel: "Tl2Avx2Lut",
+                reference: "Tl2DirectScalar",
+                error_bound: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<tempura_kernels::tl2::Tl2DirectScalar>>::max_relative_error(),
+                proof: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<tempura_kernels::tl2::Tl2DirectScalar>>::proof_name(),
+                tier: "tested",
+            },
+        ]);
 
         println!("\n{:<22} {:<16} {:>12} {}", "Kernel", "Reference", "Error bound", "Proof");
         println!("{}", "-".repeat(90));

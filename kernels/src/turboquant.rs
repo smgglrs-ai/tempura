@@ -222,6 +222,50 @@ impl KvCacheCompressor for CudaPolarQuant {
     }
 }
 
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The turboquant family's optimized-vs-reference pair: the INCREMENTAL
+// streaming quantizer (`compress` then `compress_append`, the KV-cache
+// append path -- it exists so a growing cache never requantizes the
+// prefix) vs the FULL-BATCH quantizer (`compress` over the concatenated
+// vectors, the reference arm). The per-group arithmetic is the identical
+// expression sequence in both paths (fold min/max, `range`, normalized
+// `round`), and the group stream is appended in the same order the full
+// path emits it, so the compressed payloads and the decompressed rows
+// are BIT-IDENTICAL -- pinned by the kernel-verify
+// `turboquant_append_vs_full_bit_exact` arm.
+//
+// NOTE: the family's other axis -- `CpuPolarQuant` (f32 scalar) vs the
+// `todo!()` CudaPolarQuant -- has no GPU kernel yet (no pair exists).
+
+/// Tier-A reference marker: `CpuPolarQuant::compress` over the full
+/// concatenated vector stream.
+#[cfg(feature = "cpu")]
+pub struct PolarQuantFull;
+
+/// Tier-B marker: `CpuPolarQuant::compress` + `compress_append` (the
+/// incremental streaming arm).
+#[cfg(feature = "cpu")]
+pub struct PolarQuantAppend;
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<PolarQuantFull> for PolarQuantAppend {
+    /// Bit-identity: each group is quantized by the same op sequence in
+    /// both paths and the group stream order matches; the round-trip
+    /// error class of the FORMAT itself (~15% mean rel L2 at 3 bits) is
+    /// a property of `CpuPolarQuant` as a whole, not of this pair.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify turboquant_append_vs_full_bit_exact + \
+         bitpin:kernels turboquant::prop_tests::prop_compress_append_equivalent"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     #[kani::proof]
