@@ -142,6 +142,19 @@ fn rope_neox_partial(
 // migrated there; the wiring children below measure the kernels-side
 // counter's delta around each forward.
 
+/// Inclusive lower bound of the causal + sliding-window attendable KV
+/// range for the query at absolute position `q_pos` (HF Phi/Gemma-3
+/// semantics: the window is a pure mask property, query p attends
+/// [p-w+1, p]; None or w=0 degenerates to full-causal [0, p] -- the
+/// llama.cpp n_swa>0 guard class). Used by the flash-attn arm's mask
+/// build (#27); the Kani harness and the mask unit pin live on it.
+pub(crate) fn swa_window_start(q_pos: usize, window: Option<usize>) -> usize {
+    match window {
+        Some(w) if w > 0 => q_pos.saturating_sub(w - 1),
+        _ => 0,
+    }
+}
+
 /// Shared single-token attention layer processing (post-GEMV).
 /// Covers: Q-gate extraction, qk_norm, partial RoPE, KV cache append,
 /// attention, sigmoid gating, and attention sub-norm.
@@ -1301,6 +1314,10 @@ where
                 let mut attn_out = vec![0.0f32; seq_len * q_dim];
                 let attn_scale = cfg.layer_attn_scale(head_dim);
                 let cl = cache_layer_map[layer].unwrap();
+                // #27: the STANDARD family's window consult goes through the
+                // effective_layer_window override (TEMPURA_NO_SWA /
+                // TEMPURA_SWA_FORCE) at every dispatch arm below.
+                let layer_window = cfg.effective_layer_window(layer);
                 if let Some(ref mut paged) = session.paged_cache {
                     if tempura_kernels::kv_quant_sim::kv_sim_enabled() {
                         tempura_kernels::kv_quant_sim::kv_sim_roundtrip(&mut k, head_dim);
@@ -1328,7 +1345,7 @@ where
                     // pinned by test_paged_forward_matches_contiguous).
                     if seq_len == 1
                         && cfg.attn_logit_softcapping.is_none()
-                        && cfg.layer_sliding_window(layer).is_none()
+                        && layer_window.is_none()
                     {
                         // kv_start=0: the condition excludes SWA layers, so
                         // this arm is always the full-context shape (the
@@ -1364,7 +1381,7 @@ where
                                 head_dim,
                                 attn_scale,
                                 cfg.attn_logit_softcapping.unwrap_or(0.0),
-                                cfg.layer_sliding_window(layer),
+                                layer_window,
                             )
                             .unwrap();
                     }
@@ -1384,7 +1401,7 @@ where
                         // (the R4b surfaced item; CpuAttentionSoftcap::
                         // forward_windowed is the same naive body with
                         // Some(w)).
-                        if let Some(w) = cfg.layer_sliding_window(layer) {
+                        if let Some(w) = layer_window {
                             tempura_kernels::attention::CpuAttentionSoftcap::new(cap)
                                 .forward_windowed(
                                     &q,
@@ -1418,9 +1435,10 @@ where
                                 )
                                 .unwrap();
                         }
-                    } else if let Some(w) = cfg.layer_sliding_window(layer) {
-                        // Interleaved-SWA layers (Gemma-3 5:1, Llama-4 3:1):
-                        // causal + window mask. SCAFFOLD SIMD R4: the
+                    } else if let Some(w) = layer_window {
+                        // Interleaved-SWA layers (Gemma-3 5:1, Llama-4 3:1)
+                        // and the PLAIN all-layers window (the Phi class,
+                        // #27): causal + window mask. SCAFFOLD SIMD R4: the
                         // contiguous windowed arm routes through the
                         // pipeline's Attention selector — seq>1 armed
                         // dispatches the parallel prefill twin's window
@@ -7125,6 +7143,10 @@ where
                     );
                     }
                     attn_out.fill(0.0);
+                    // #27: the STANDARD family's window consult goes through
+                    // the effective_layer_window override (TEMPURA_NO_SWA /
+                    // TEMPURA_SWA_FORCE) at every dispatch arm below.
+                    let layer_window = cfg.effective_layer_window(layer);
                     if paged_fast {
                         // The paged decode twin (bit-exact vs the contiguous
                         // m=1 arm below: same values, same op order, only
@@ -7137,8 +7159,7 @@ where
                         // at kv_len > window this is a class change. At
                         // window >= kv_len (kv_start=0) the bits are the
                         // standing full-cache class exactly.
-                        let kv_start = cfg
-                            .layer_sliding_window(layer)
+                        let kv_start = layer_window
                             .map(|w| kv_len.saturating_sub(w))
                             .unwrap_or(0);
                         let paged = session.paged_cache.as_ref().unwrap();
@@ -7181,7 +7202,7 @@ where
                         // naive softcap body with Some(w)). Class change
                         // ONLY at kv_len > window; at window >= kv_len
                         // the bits are the standing class.
-                        if let Some(w) = cfg.layer_sliding_window(layer) {
+                        if let Some(w) = layer_window {
                             sc.forward_windowed(
                                 &q,
                                 &k_cache,
@@ -7239,19 +7260,27 @@ where
                         // Prefill: n_tokens=seq_len, causal mask required.
                         // kv_prev = kv_len - seq_len (tokens already in cache before this prefill)
                         let kv_prev = kv_len - seq_len;
-                        // Causal mask: shape [seq_len x kv_len] as F16.
-                        // mask[i][j] = 0 (attend) if j <= kv_prev + i, else -inf (block).
+                        // Causal + sliding-window mask: shape [seq_len x
+                        // kv_len] as F16. mask[i][j] = 0 (attend) iff
+                        // window_start <= j <= kv_prev + i, else -inf.
+                        // The window arm is the #27 close: the standing mask
+                        // was plain causal, so a windowed model on this
+                        // opt-in route silently ran full attention (the
+                        // recorded gap class the R4 rounds closed on the
+                        // other arms).
                         let f16_neg_inf: u16 = 0xFC00u16; // F16 -inf
                         let f16_zero: u16 = 0u16;
                         let mut mask_f16 = vec![f16_zero; seq_len * kv_len];
                         for i in 0..seq_len {
                             let attend_up_to = kv_prev + i; // inclusive
+                            let window_start = swa_window_start(attend_up_to, layer_window);
                             for j in 0..kv_len {
-                                mask_f16[i * kv_len + j] = if j <= attend_up_to {
-                                    f16_zero
-                                } else {
-                                    f16_neg_inf
-                                };
+                                mask_f16[i * kv_len + j] =
+                                    if j <= attend_up_to && j >= window_start {
+                                        f16_zero
+                                    } else {
+                                        f16_neg_inf
+                                    };
                             }
                         }
                         let k_f16 = session.cache.k_data_f16(cl_q, kv_len);
@@ -7282,9 +7311,7 @@ where
                             0,       // ic_start
                             kv_len,  // ic_end
                         );
-                    } else if session.paged_cache.is_none()
-                        && cfg.layer_sliding_window(layer).is_none()
-                    {
+                    } else if session.paged_cache.is_none() && layer_window.is_none() {
                         // SCAFFOLD SIMD R1.5: the plain contiguous
                         // full-attention arm is the pipeline's Attention
                         // selector — seq>1 armed dispatches the parallel
@@ -7305,7 +7332,7 @@ where
                                 1.0 / (head_dim as f32).sqrt(),
                             )
                             .unwrap();
-                    } else if cfg.layer_sliding_window(layer).is_some() {
+                    } else if layer_window.is_some() {
                         // SCAFFOLD SIMD R4 (the gemma windowed re-arm) +
                         // the m=1 windowed-decode close (2026-12-22c): the
                         // SWA arm routes through the selector's windowed
@@ -7321,7 +7348,10 @@ where
                         // f32 route and llama.cpp are windowed), a class
                         // change at kv_len > window; at window >= kv_len
                         // (kv_start=0) the re-arm is pure parallelization.
-                        let w = cfg.layer_sliding_window(layer).unwrap();
+                        // The PLAIN all-layers window (the Phi class, #27)
+                        // takes this same arm: pattern-less windows make
+                        // every layer sliding.
+                        let w = layer_window.unwrap();
                         self.pipeline
                             .attention
                             .forward_windowed(
@@ -11100,7 +11130,7 @@ where
                             sess, cl, n_heads, n_kv_heads, head_dim, q_dim, kv_dim, actual_q_cols,
                             has_q_gate, rope_hd, layer_theta, &positions,
                             qnw, knw, qweights.get_f32(asn), cfg.layer_norm_eps, ggml_compat,
-                            cfg.sliding_window,
+                            cfg.effective_layer_window(layer),
                         );
                         {
                             let q8 = unsafe { std::slice::from_raw_parts_mut(q8p as *mut u8, q8_act_len) };
@@ -14249,6 +14279,38 @@ mod kani_proofs {
         assert!(cache_idx < num_layers);
         assert!(cache_idx == layer);
     }
+
+    /// #27: the causal + sliding-window mask bound (HF semantics: query
+    /// p attends [p-w+1, p]) is total and exact for every (position,
+    /// window) pair -- no overflow, lo <= hi always, the window span
+    /// exact once it bites, and the degenerate w=0 / None shapes collapse
+    /// to full-causal.
+    #[kani::proof]
+    fn swa_window_start_well_formed() {
+        let q_pos: usize = kani::any();
+        let w: usize = kani::any();
+        kani::assume(q_pos < 128);
+        kani::assume(w < 128);
+
+        let start = super::swa_window_start(q_pos, Some(w));
+        // Total: saturating arithmetic never panics; lo <= causal hi.
+        assert!(start <= q_pos);
+        if w == 0 {
+            // Degenerate window -> full causal (the loader filters w=0
+            // GGUFs; the helper stays total).
+            assert!(start == 0);
+        } else if w > q_pos {
+            // Window wider than the prefix: nothing masked.
+            assert!(start == 0);
+        } else {
+            // The window bites: the attendable span [start, q_pos] is
+            // exactly w tokens.
+            assert!(q_pos - start == w - 1);
+            assert!(q_pos - start + 1 == w);
+        }
+        // Full attention never masks the prefix.
+        assert_eq!(super::swa_window_start(q_pos, None), 0);
+    }
 }
 
 #[cfg(test)]
@@ -14501,6 +14563,265 @@ mod tests {
             l1, lf,
             "windowed layers must change the output vs full attention"
         );
+    }
+
+    #[test]
+    fn test_swa_window_start_bounds() {
+        // Full causal: the prefix [0, p] is attendable.
+        assert_eq!(swa_window_start(0, None), 0);
+        assert_eq!(swa_window_start(7, None), 0);
+        // HF window semantics (query p attends [p-w+1, p], window
+        // inclusive of the query's own position).
+        assert_eq!(swa_window_start(7, Some(8)), 0);
+        assert_eq!(swa_window_start(7, Some(7)), 1);
+        assert_eq!(swa_window_start(7, Some(4)), 4);
+        assert_eq!(swa_window_start(7, Some(2)), 6);
+        assert_eq!(swa_window_start(7, Some(1)), 7);
+        // w=0 degenerates to full causal (the loader filters it, the
+        // helper stays total).
+        assert_eq!(swa_window_start(7, Some(0)), 0);
+        // The Phi-3.5 shape: window wider than any legal context ->
+        // start clamps at 0 (the declared window can never bite).
+        assert_eq!(swa_window_start(131071, Some(262144)), 0);
+        assert_eq!(swa_window_start(262143, Some(262144)), 0);
+        assert_eq!(swa_window_start(262144, Some(262144)), 1);
+    }
+
+    // -- #27: the Phi-class window A/B wiring (plain all-layers window,
+    // pattern-less -- what a Phi-3.5 GGUF declares) ----------------------
+    //
+    // Phi-3.5's window (262144) exceeds its context (131072), so the
+    // declared window can NEVER bite at a legal length and the real-model
+    // ppl A/B arms are bit-identical BY CONSTRUCTION (HF's windowed mask
+    // equals full causal below the window; llama.cpp's disabled arm
+    // agrees). The non-vacuity proof therefore lives here, on the
+    // QUANTIZED route a Phi GGUF actually takes, as a four-way contract
+    // over child processes (the OnceLock env caches force fresh
+    // processes -- the par_prefill bisect contract):
+    //   (a) a windowed forward DIFFERS from full attention at
+    //       kv_len > window (the mask is live; 128-token prompt, w=2);
+    //   (b) TEMPURA_NO_SWA=1 reproduces the FULL-attention fingerprints
+    //       EXACTLY (the llama.cpp disabled-arm equivalence);
+    //   (c) TEMPURA_SWA_FORCE=2 on a windowLESS model reproduces the
+    //       declared-window fingerprints EXACTLY (the probe override is
+    //       semantics-faithful);
+    //   (d) both runs bit-deterministic; the windowed twin's dispatch
+    //       counter pins the armed arm (num_layers per route) and the
+    //       bisected arm (0).
+
+    fn swa_bisect_child_logits_fp() -> String {
+        fn fp(logits: &[f32]) -> String {
+            logits
+                .iter()
+                .map(|x| format!("{:08x}", x.to_bits()))
+                .collect::<Vec<_>>()
+                .join("")
+        }
+
+        // The Phi class: plain window, no pattern -> every layer sliding.
+        let mut swa_cfg = ModelConfig::tiny_test();
+        swa_cfg.num_layers = 3;
+        swa_cfg.max_seq_len = 256;
+        swa_cfg.sliding_window = Some(2);
+        let mut full_cfg = swa_cfg.clone();
+        full_cfg.sliding_window = None;
+
+        let prompt: Vec<u32> = (0..128).collect();
+        let loader = RandomWeightLoader::from_config(&swa_cfg, 7);
+
+        let windowed0 = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        let f32_logits = |cfg: &ModelConfig| {
+            let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+            model.load_weights(&loader).unwrap();
+            let mut s = InferenceSession::new(cfg, TraceLevel::Off, 42);
+            model.forward(&mut s, &prompt)
+        };
+        let quant_logits = |cfg: &ModelConfig| {
+            let qw = crate::weights::QuantizedWeights::new_typed(
+                std::collections::HashMap::new(),
+                loader.tensors.clone(),
+            );
+            let mut qmodel = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+            qmodel.quantized_weights = Some(qw);
+            let mut s = InferenceSession::new(cfg, TraceLevel::Off, 42);
+            qmodel.forward(&mut s, &prompt)
+        };
+
+        let l_full_f32 = f32_logits(&full_cfg);
+        let l_swa_f32 = f32_logits(&swa_cfg);
+        let l_full_q = quant_logits(&full_cfg);
+        let l_swa_q = quant_logits(&swa_cfg);
+
+        let windowed = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - windowed0;
+
+        // Exact-count proofs only in the PARENT's isolated child: in a
+        // full-suite run other tests share the process-global counters
+        // (the R1-① lesson).
+        let exact = std::env::var("SWA_CHILD_EXACT")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if exact {
+            let no_swa = std::env::var("TEMPURA_NO_SWA")
+                .map(|v| v != "0")
+                .unwrap_or(false);
+            let forced = std::env::var("TEMPURA_SWA_FORCE").is_ok();
+            // The windowed twin serves every layer of every model whose
+            // EFFECTIVE window is Some (2 routes x num_layers per such
+            // model); the plain twin serves the rest.
+            let n_windowed_models = match (no_swa, forced) {
+                (true, _) => 0,                 // bisected: full attention everywhere
+                (false, false) => 1,            // declared window only (the swa model)
+                (false, true) => 2,             // forced: both models windowed
+            };
+            assert_eq!(
+                windowed,
+                2 * n_windowed_models * swa_cfg.num_layers as u64,
+                "windowed twin dispatch count (f32+quant routes x windowed models x layers)"
+            );
+        }
+
+        println!("SWA_F32_FULL_FP {}", fp(&l_full_f32));
+        println!("SWA_F32_SWA_FP {}", fp(&l_swa_f32));
+        println!("SWA_Q_FULL_FP {}", fp(&l_full_q));
+        println!("SWA_Q_SWA_FP {}", fp(&l_swa_q));
+        println!("SWA_WINN {}", windowed);
+        format!(
+            "{}|{}|{}|{}",
+            fp(&l_full_f32),
+            fp(&l_swa_f32),
+            fp(&l_full_q),
+            fp(&l_swa_q)
+        )
+    }
+
+    /// Child half of `swa_bisect_wiring`; also a live regression test of
+    /// the DEFAULT (windowed) arms under a plain suite run.
+    #[test]
+    fn swa_bisect_child() {
+        swa_bisect_child_logits_fp();
+    }
+
+    #[test]
+    fn swa_bisect_wiring() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "model::tests::swa_bisect_child";
+        let arms: [(&str, &[(&str, &str)]); 3] = [
+            ("default-windowed", &[]),
+            ("no-swa-bisected", &[("TEMPURA_NO_SWA", "1")]),
+            ("force-probe", &[("TEMPURA_SWA_FORCE", "2")]),
+        ];
+        let mut fps: Vec<(String, String, String, String)> = Vec::new();
+        for (tag, env) in arms.iter() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            cmd.env("SWA_CHILD_EXACT", "1");
+            for v in ["TEMPURA_NO_SWA", "TEMPURA_SWA_FORCE", "TEMPURA_NO_PAR_PREFILL"] {
+                cmd.env_remove(v);
+            }
+            for (k, v) in env.iter() {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let grab = |marker: &str| -> String {
+                stdout
+                    .lines()
+                    .find(|l| l.contains(marker))
+                    .and_then(|l| l.split_once(marker))
+                    .map(|(_, t)| t.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let f32_full = grab("SWA_F32_FULL_FP ");
+            let f32_swa = grab("SWA_F32_SWA_FP ");
+            let q_full = grab("SWA_Q_FULL_FP ");
+            let q_swa = grab("SWA_Q_SWA_FP ");
+            let winn = grab("SWA_WINN ");
+            assert!(!f32_full.is_empty(), "{tag}: child printed no f32 full fp");
+            assert!(!f32_swa.is_empty(), "{tag}: child printed no f32 swa fp");
+            assert!(!q_full.is_empty(), "{tag}: child printed no quant full fp");
+            assert!(!q_swa.is_empty(), "{tag}: child printed no quant swa fp");
+            assert!(!winn.is_empty(), "{tag}: child printed no windowed count");
+            eprintln!(
+                "{tag}: windowed twin dispatches = {} (f32+quant)",
+                winn
+            );
+            fps.push((f32_full, f32_swa, q_full, q_swa));
+        }
+
+        let default_arm = &fps[0];
+        let bisected = &fps[1];
+        let forced = &fps[2];
+
+        // (a) NON-VACUITY: the declared window changes the output at
+        // kv_len > window on BOTH routes (the 128-token prompt, w=2 --
+        // positions >= 2 are masked back to a 2-token span).
+        assert_ne!(
+            default_arm.0, default_arm.1,
+            "f32 route: the windowed forward must differ from full attention"
+        );
+        assert_ne!(
+            default_arm.2, default_arm.3,
+            "quant route: the windowed forward must differ from full attention"
+        );
+
+        // (b) The disabled arm: TEMPURA_NO_SWA=1 reproduces the
+        // FULL-attention fingerprints EXACTLY (the llama.cpp
+        // warn-and-disable equivalence -- bit-identical because the
+        // bisected window never reaches the kernels).
+        assert_eq!(
+            bisected.1, default_arm.0,
+            "f32 route: TEMPURA_NO_SWA must reproduce full attention exactly"
+        );
+        assert_eq!(
+            bisected.3, default_arm.2,
+            "quant route: TEMPURA_NO_SWA must reproduce full attention exactly"
+        );
+
+        // (c) The probe: TEMPURA_SWA_FORCE=2 windows the windowLESS
+        // model into the declared-window fingerprints EXACTLY (the
+        // override is semantics-faithful), and the declared-window model
+        // is unchanged by it.
+        assert_eq!(
+            forced.0, default_arm.1,
+            "f32 route: the forced window must reproduce the declared window exactly"
+        );
+        assert_eq!(
+            forced.2, default_arm.3,
+            "quant route: the forced window must reproduce the declared window exactly"
+        );
+        assert_eq!(forced.1, default_arm.1, "f32: force leaves the declared-window model unchanged");
+        assert_eq!(forced.3, default_arm.3, "quant: force leaves the declared-window model unchanged");
+
+        // (d) Determinism: re-run the default arm; every fingerprint is
+        // bit-identical.
+        let exe2 = std::env::current_exe().expect("test binary path");
+        let mut cmd = std::process::Command::new(&exe2);
+        cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+        let out = cmd.output().expect("spawn test binary");
+        assert!(out.status.success(), "determinism child failed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let grab = |marker: &str| -> String {
+            stdout
+                .lines()
+                .find(|l| l.contains(marker))
+                .and_then(|l| l.split_once(marker))
+                .map(|(_, t)| t.trim().to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(grab("SWA_F32_FULL_FP "), default_arm.0, "f32 full: determinism");
+        assert_eq!(grab("SWA_F32_SWA_FP "), default_arm.1, "f32 swa: determinism");
+        assert_eq!(grab("SWA_Q_FULL_FP "), default_arm.2, "quant full: determinism");
+        assert_eq!(grab("SWA_Q_SWA_FP "), default_arm.3, "quant swa: determinism");
     }
 
     // -- TEMPURA_NO_PAR_PREFILL bisect wiring (SCAFFOLD SIMD R1) -------

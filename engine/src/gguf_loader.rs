@@ -2099,7 +2099,11 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
                 | crate::config::HiddenAct::GeluQuick
                 | crate::config::HiddenAct::GeGLU
         ),
-        sliding_window: get_usize("attention.sliding_window"),
+        // .filter: a GGUF carrying sliding_window=0 means "no window"
+        // (llama.cpp's n_swa>0 guard, PR #13676) -- Some(0) would reach
+        // the kernels as a window that masks the query's own position
+        // (kv_start = kv_len - 0) and NaN the softmax (#27).
+        sliding_window: get_usize("attention.sliding_window").filter(|w| *w > 0),
         sliding_window_pattern,
         rope_theta_swa,
         attn_scale_denominator,
@@ -4322,6 +4326,7 @@ mod tests {
         let hc = u32_metadata_bytes(4);
         let hckv = u32_metadata_bytes(4);
         let bc = u32_metadata_bytes(2);
+        let sw = u32_metadata_bytes(262144);
 
         let metadata: Vec<(&str, u32, &[u8])> = vec![
             ("general.architecture", 8, &arch_bytes),
@@ -4330,6 +4335,10 @@ mod tests {
             ("phi3.attention.head_count", 4, &hc),
             ("phi3.attention.head_count_kv", 4, &hckv),
             ("phi3.block_count", 4, &bc),
+            // The Phi-3.5 GGUF carries the HF config's sliding_window
+            // (262144 on the real model); llama.cpp reads it then zeroes
+            // it (PR #13676) -- tempura keeps and applies it (#27).
+            ("phi3.attention.sliding_window", 4, &sw),
         ];
 
         let tensor_infos = vec![("token_embd.weight", [4u64].as_slice(), 0u32, 0u64)];
@@ -4344,6 +4353,46 @@ mod tests {
         assert_eq!(loader.config.hidden_act, crate::config::HiddenAct::SiluGate);
         assert!(!loader.config.parallel_attn_ffn);
         assert!(loader.config.use_layernorm);
+        // The Phi class: a plain window with NO pattern is a window on
+        // EVERY layer (HF builds one mask for all 32 layers; there is no
+        // sliding_window_pattern in the Phi config).
+        assert_eq!(loader.config.sliding_window, Some(262144));
+        assert!(loader.config.sliding_window_pattern.is_none());
+        for layer in 0..loader.config.num_layers {
+            assert!(loader.config.layer_is_sliding(layer), "layer {layer}");
+            assert_eq!(loader.config.layer_sliding_window(layer), Some(262144));
+        }
+    }
+
+    #[test]
+    fn test_gguf_sliding_window_zero_means_disabled() {
+        // The llama.cpp n_swa>0 guard class (#27): a GGUF carrying
+        // sliding_window=0 means "no window" -- Some(0) would reach the
+        // kernels as a window masking the query's own position
+        // (kv_start = kv_len - 0) and NaN the softmax.
+        let values: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+        let tensor_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let arch_bytes = string_metadata_bytes("phi3");
+        let hs = u32_metadata_bytes(64);
+        let is = u32_metadata_bytes(128);
+        let hc = u32_metadata_bytes(4);
+        let hckv = u32_metadata_bytes(4);
+        let bc = u32_metadata_bytes(2);
+        let sw0 = u32_metadata_bytes(0);
+        let metadata: Vec<(&str, u32, &[u8])> = vec![
+            ("general.architecture", 8, &arch_bytes),
+            ("phi3.embedding_length", 4, &hs),
+            ("phi3.feed_forward_length", 4, &is),
+            ("phi3.attention.head_count", 4, &hc),
+            ("phi3.attention.head_count_kv", 4, &hckv),
+            ("phi3.block_count", 4, &bc),
+            ("phi3.attention.sliding_window", 4, &sw0),
+        ];
+        let tensor_infos = vec![("token_embd.weight", [4u64].as_slice(), 0u32, 0u64)];
+        let data = build_minimal_gguf(&metadata, &tensor_infos, &tensor_bytes);
+        let loader = GgufLoader::from_bytes(&data).unwrap();
+        assert_eq!(loader.config.sliding_window, None);
+        assert!(!loader.config.layer_is_sliding(0));
     }
 
     #[test]

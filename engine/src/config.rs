@@ -1102,6 +1102,46 @@ impl ModelConfig {
         }
     }
 
+    /// `layer_sliding_window` with the #27 A/B + probe overrides applied
+    /// (STANDARD family attention arms only -- the gemma-4 / bitnet / MLA /
+    /// qwen4 dedicated forwards keep their own dispatches):
+    ///
+    /// - `TEMPURA_NO_SWA=1` reproduces llama.cpp's Phi warn-and-disable
+    ///   arm (llama.cpp PR #13676 zeroes n_swa for the whole Phi family)
+    ///   exactly: full attention everywhere, one env, both the f32 and
+    ///   quantized routes. This is the DISABLED arm of the ppl A/B.
+    /// - `TEMPURA_SWA_FORCE=<n>` overrides the declared window -- a
+    ///   LIVENESS PROBE, not the model's semantics: Phi-3.5's declared
+    ///   window 262144 exceeds its 131072 context, so the declared
+    ///   window can never bite at any legal length and a forced small
+    ///   window is the only end-to-end proof the mask is live on real
+    ///   weights. Also applies to models that declare no window.
+    ///
+    /// Both cache in OnceLocks (the house pattern): the wiring children
+    /// run in fresh processes (`swa_bisect_wiring`).
+    pub fn effective_layer_window(&self, layer: usize) -> Option<usize> {
+        static NO_SWA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static FORCE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if *NO_SWA.get_or_init(|| {
+            std::env::var("TEMPURA_NO_SWA")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+        }) {
+            return None;
+        }
+        let force = FORCE
+            .get_or_init(|| {
+                std::env::var("TEMPURA_SWA_FORCE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .clone();
+        if let Some(w) = force {
+            return Some(w);
+        }
+        self.layer_sliding_window(layer)
+    }
+
     /// Effective RoPE base for layer `il` (SWA layers carry their own base
     /// on Gemma-3: 10000 local vs 1e6 global).
     pub fn layer_rope_theta(&self, layer: usize) -> f32 {
@@ -1470,6 +1510,25 @@ mod tests {
         assert!(c.use_layernorm);
         assert!(!c.rmsnorm_offset);
         assert!(c.parallel_attn_ffn);
+    }
+
+    #[test]
+    fn test_effective_layer_window_delegates_without_env() {
+        // #27: with no override envs set, the effective window IS the
+        // declared one at every layer -- the Phi class (pattern-less
+        // window) windows EVERY layer. The env arms are proven by the
+        // fresh-process wiring children (model::tests::swa_bisect_wiring);
+        // the OnceLock caches make in-process env flips unreliable.
+        let mut c = ModelConfig::tiny_test();
+        c.num_layers = 3;
+        c.sliding_window = Some(8);
+        for layer in 0..c.num_layers {
+            assert_eq!(c.effective_layer_window(layer), Some(8), "layer {layer}");
+        }
+        c.sliding_window = None;
+        for layer in 0..c.num_layers {
+            assert_eq!(c.effective_layer_window(layer), None, "layer {layer}");
+        }
     }
 
     #[test]

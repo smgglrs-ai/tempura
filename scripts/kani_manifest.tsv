@@ -166,6 +166,7 @@ argmax_greedy_skips_sampler	engine/src/model.rs	generate
 path_selection_deterministic	engine/src/model.rs	use_persistent_thread_path
 hybrid_models_avoid_persistent_path_without_sqrelu	engine/src/model.rs	use_persistent_thread_path
 cache_layer_map_identity_for_pure_attention	engine/src/model.rs	cache_layer_map
+swa_window_start_well_formed	engine/src/model.rs	swa_window_start
 # ---- engine/src/kv_cache.rs (seeded at first touch, the R4b-surfaced
 # pair's close 2026-12-22d: the file gained the poison-test page
 # accessors; its harnesses predate the manifest contract. The first six
