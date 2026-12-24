@@ -307,6 +307,85 @@ Commits cf0d51f..78c5572 + this entry.)**
   out per the design's format-coverage decision; the aarch64
   tiled-driver latent gap (r2's finding) still open for the IQ-5 owner.
 
+**STATUS 2026-12-22f (branch `scaffold-iq2b-r2` — IQ-2b ROUND 2 CLOSED: THE
+AVX512VNNI MICROTILE — the design's central claim CONFIRMED ON HARDWARE
+(vnni == avx2 BIT-FOR-BIT, the rel_tol-0.0 comparator green on the Zen 5
+host) and the measurement IN THE PROJECTION BAND: pp512 174.0-180.4 tok/s
+vs the AVX2 microtile's 106.7-108.0 = 1.64x on the microtile, 3.2x over
+untiled, and the TWO-ROUND CHAIN 62.6 -> 176 = 2.81x composite. Commits
+aa6c974..36ee083 + the cce084f merge + this entry.)**
+
+- **(1) THE IMPLEMENTATION (six commits, per the 4bc335e design):** the
+  bsums GROUP-MAJOR flip (removes the recorded IQ-1 deviation, free —
+  nothing read bsums); `microtile_avx512.rs` (the 8x16 dpbusd band
+  verbatim from upstream tiled-kernel.cpp:95-204, the in-place JIT src1
+  repack + its scalar mirror, the runtime gate avx512f+vl+dq+vnni); the
+  driver wiring (vnni -> avx2 -> scalar, TEMPURA_NO_TILED_AVX512 bisect,
+  TILED_VNNI_DISPATCH_CALLS); the SIMD src0 unpack (nib4+pshufb,
+  byte-identical placement, TEMPURA_NO_TILED_UNPACK_AVX2); the five-case
+  fresh-process bisect matrix with COUNTER-DELTA wiring proofs (the
+  bit-exact class cannot use value discriminators); the
+  dpbusd_bias_correction Verus lemma family (169 verified/0 errors).
+- **(2) THE BIT-IDENTITY CLAIM, CONFIRMED ON THE ZEN 5 HOST:** kernels
+  --lib **677/0** with the VNNI pins UNSKIPPED (the laptop runs 676/0 —
+  the pins SKIP loudly there); kernel-verify **56/56** including
+  `gemm_iq4xs_vnni_vs_avx2_bitidentical` at rel_tol 0.0; the
+  corrupted-bsums discriminator GREEN (the correction path is live);
+  THE STANDING C-ORACLE GATES BOTH ARMS: `ggml_crossval_iq4xs_tiled_dst`
+  PASSES with the vnni arm engaged — NO REGEN NEEDED (the exact-i32
+  argument holds on the C side too; the C-oracle-regen question in the
+  design is closed empirically). crossval STRICT 69/69 after the
+  cce084f merge brought the 28baceb avx512 vector (the r2 branch
+  predated it; the pre-merge run's 68/69 was the missing-vector panic).
+- **(3) THE MEASUREMENT (fishtank, record-ambient, interleaved x2, the
+  foreign synthos pml4 CBMC sweep the recorded tenant):**
+  | arm | pp512 medians | what it is |
+  |---|---|---|
+  | r2-vnni | **174.04 / 178.46** | the VNNI microtile |
+  | r2-avx2 | 108.00 / 106.70 | TEMPURA_NO_TILED_AVX512 |
+  | r2-untiled | 54.22 / 54.89 | TEMPURA_NO_TILED_MM |
+  **VNNI = 1.64x over the AVX2 microtile, 3.2x over untiled.** The
+  design's projection band (~160-200) hit at 174-180 — the
+  vpdpbusd.zmm uop-throughput unknown resolved at the GOOD end.
+- **(4) THE r1 CORRECTION (the repair A/B, clean ambient — the v-r1 run
+  was CONTAMINATED by its own orphaned serves, loadavg 3.16 -> 6.59 ->
+  7.01 across arms):** r1-default 103.12/102.58 vs r1-q5k-bisect
+  87.99/87.56 vs pre-round 62.31/62.97 = **1.64x honest round-1
+  composite** (the contaminated headline was 1.69x — the contamination
+  inflated it slightly; the verdict stands). THE TWO-ROUND CHAIN:
+  pre-round 62.6 -> r2-vnni 176.25 avg = **2.81x composite**. Gap to
+  llama's tiled 509-513: 2.9x — exactly the design's honest "does not
+  close in round 2" forecast; the residual decomposes into band
+  loads/u32 broadcast, unpack+quantize (~5%), threading (upstream's
+  dynamic chunk queue vs our static split), and llama's fully-SIMD+MT
+  scaffold.
+- **(5) THE GATES:** LOCAL (laptop): kernels 676/0, kernel-verify
+  56/56, crossval STRICT 69/0, workspace --exclude bench-gpu 27 suites,
+  Verus module 169/0. FISHTANK: kernels 677/0 (pins live), kernel-verify
+  56/56 (the 0.0 comparator), crossval 69/69 post-merge, THE 16-HARNESS
+  KANI BILL **16/16 SUCCESS** (15/16 in the first driver3 pass -- the one
+  failure, vnni_band_address_in_bounds, was a HARNESS bug the bill
+  caught exactly as the shard contract intends: the kani::assume
+  expressions themselves did the unchecked symbolic-usize addition
+  (j0 + MICRO, i0 + 8 -- the CBMC round-9 authoring class); fixed at
+  00f77bc with subtraction-form bounds, re-solved SUCCESS, no
+  production code changed), and **THE pd_eval END-TO-END EVIDENCE:
+  nll 8993.530822 / bits 40c190c3f1f63fc3 -- EXACTLY the r1 default
+  arm's value, VERDICT PASS, all four arms bit-exact vs mono, 0 NaN**
+  -- the bit-identity claim holds on the REAL MODEL: round 2 changed
+  ZERO output bits (427.9 s, same wall class as r1's 424.5).
+- **(6) ROUTED:** the tiled driver has NOT COMPILED on aarch64 since
+  IQ-1 (driver.rs's Avx2 arm references the x86-only run_avx2 with no
+  non-x86 stub) — owner: the IQ-5 aarch64-port round. The driver-kill
+  process-group bug class (r1's orphans contaminated its own A/B) is
+  recorded; the v2 driver's pkill-on-port + port-free verification is
+  the fix pattern.
+- **(7) NEXT LADDERS (per the re-ranked design):** the quantize
+  threading micro-round (its share ~2% of a ~3 s composite), the grid
+  family (IQ2*/IQ3* microtile arms), and the threading/scaffold
+  questions — reassess against the post-round-2 profile before any
+  persistent-panel decision.
+
 **STATUS 2026-12-22e (branch `scaffold-iq2b` — IQ-2b ROUND 1 CLOSED: THE
 Q5K DISPATCH ARM + THE ALLOC KILL, the scoping audit's two cheap levers =
 1.69x composite at the 8B IQ4_XS pp512, MEASURED 117.4-118.0 vs the
