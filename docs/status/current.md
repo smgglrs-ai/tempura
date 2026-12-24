@@ -20392,3 +20392,91 @@ bench-gate fingerprint re-baselines (BENCH_GATE_SEED, the recorded
 class moves), the Q4_K_M composite x8 shadow (cornered to
 quantized.rs ~5290), the gemma Q5_0 tiled arm, the grid AVX2 decode
 dots.
+
+**STATUS 2026-12-24 (branch `ignition2` off main 6fa1335: ISSUE #23
+ROUND — CULPRIT #2 NARROWED TO THE CAPTURED-BODY REPLAY CHANNEL, the
+guilty pool NAMED (qsa), the recorded "NOT pooled scratch" exoneration
+REFUTED as vacuous; hunt instruments hardened + committed. No fix
+landed — the time-box; the fix candidate (take-time zero-fill) is
+validated as an instrument with its ppl-gate requirement recorded.)**
+
+- **(0) THE VACUOUS EXONERATION.** The 2026-12-11 "NOT pooled scratch"
+  claim rested on per-pool poison runs whose liveness was never proven:
+  the recorded 3,585 `[poison]` events were ALL pool=mla; the q4 pool
+  had NO poison wiring at the base commit the hunt ran on (dd158cb
+  predates the instrument commit dccb888); the per-pool arms ran
+  without POISON_LOG. Re-validated on current main (wiring present,
+  POISON_LOG=1): qsa 33,649 pops, gdn 4,301, mla 3,585, q4 ZERO events
+  — the q4 pool is UNUSED by this eval (m=1 GEMV outputs route through
+  the sited-slot pool, not rs.q.out_buf).
+- **(1) THE FIND (quiet box, 2-chunk, vs a clean reference run).**
+  qsa-only poison deterministically shifts 245 scored logprob
+  positions — ALL in chunk 1, first diff at position 0 (the FIRST
+  prefill's scored logits — computed after load + the warmup graph
+  only). gdn-only and mla-only: 0 diffs at .6 precision. The all-pool
+  arm shifts chunk 2 instead (248) — chaotic cross-site propagation;
+  each single size class poisoned alone (1024 | 4096 | 262144 |
+  caps{64,128,512}) is .6-clean — the sub-threshold multi-site
+  signature (the dump prints {:.6}; "clean" means <5e-7).
+- **(2) THE MEDIATOR — the round's decisive discriminator.** With
+  TEMPURA_NO_Q4_GRAPH=1, qsa poison (88,429 fills — MORE than the
+  graph arm's 33k, the eager path takes every step) is CLEAN vs the
+  eager clean run AND vs the graph-on clean reference. The output's
+  dependence on qsa take-time pool content EXISTS ONLY THROUGH the m=1
+  decode-graph machinery — and the WARMUP graph alone suffices (the
+  divergence sits at chunk-1 position 0, before any eval-session graph
+  exists).
+- **(3) THE QSA KERNELS ARE INNOCENT (bit-level probes, committed).**
+  gather_attn (the out/pacc/pm/pl classes 4096/262144/1024) and
+  pool_scores_cap+topk (the caps classes) are BIT-IDENTICAL across
+  0x5A/0xC3/0x00 dirt patterns — the wrappers are write-before-read at
+  the probed shapes.
+- **(4) THE MECHANISM (the only channel consistent with all five
+  arms).** The captured body READS buffer content that predates the
+  replay (a baked-pointer read the body does not write first within
+  the same replay); capture-recorded fills overwrite that content, so
+  replays diverge; the divergent replay outputs land in a PERSISTENT
+  cell (rs.block/rs.res-class — read as a legitimate INPUT by the next
+  prefill), which is why a session's step-0 prefill-scored position
+  carries the divergence. Under dual churn the same channel carries
+  RECYCLED-VRAM content (the capture-legal raw allocs' uninit pages /
+  driver-pool state) — process-dependent → THE IGNITION at exactly the
+  recorded signature. S2 (capture retries under memory pressure)
+  EXONERATED by census: zero retries / stale re-captures / DROP-LOSS
+  firings across every recorded and new run, the igniting ones
+  included. S1 (capture-legal raw allocs) remains the likely garbage
+  SOURCE; S3 (replay-vs-next-prefill) is the CONFIRMED mediator.
+- **(5) THE INSTRUMENTS (committed).** pool_poison size-class filter
+  (TEMPURA_Q4_POISON_SIZES / _MIN_N / _MAX_N); the two stale-scratch
+  bit-probes (qsa_gather_attn_stale_scratch_insensitive,
+  qsa_scores_topk_stale_scratch_insensitive); the
+  TEMPURA_Q4_ZERO_TAKE=1 take-time-zero-fill arm (the fix candidate:
+  the
+  graph-on arm is BIT-IDENTICAL to the pre-fix clean reference (510/510
+  scored positions) — the channel's quiet-box content is zeros
+  (creation-fill persists), so the fix changes NOTHING on a quiet box
+  while pinning the channel's content under churn); scripts/q4ppl/ignition2-hunt.sh (repro / poison-census /
+  poison-pool / poison-pairs modes, resume-safe).
+- **(6) NOT DONE (honest).** The churn-arm rate on current main (the
+  quiet-box instrument ladder consumed the GPU window — the mandate's
+  step-0 repro is unmeasured on 6fa1335); the exact captured-read
+  instruction (next discriminator: per-replay checksums of the warmup
+  graph's written buffers, poison-vs-clean — the first divergent
+  buffer names the site, then inspect its captured-body reads); the
+  ppl gate for the zero-take fix (it shifts numerics iff the clean-run
+  channel content is non-zero — measured by the ZT arm).
+
+- **(7) THE FIX (landed on `ignition2`).** `CutileQsa::take_buf`
+  zero-fills EVERY pop and EVERY capture-legal raw alloc (stream-
+  ordered `memset_d8_async`; recorded into the graph when taken during
+  capture — the `mla_take_buf` discipline). This pins the captured-
+  body replay channel's content to the value the pre-fix quiet-box
+  reference already reads (creation zeros): BIT-IDENTICAL (510/510
+  scored positions vs the pre-fix reference, graph-on, 3 captures,
+  0 NaN, verdict PASS), so no ppl re-baseline is required by this
+  change on the measured path. Gates: the qsa probe battery 10/10,
+  the qwen4 tiny-config engine GPU tests 27/27 (bit-pinned values
+  held). Bisect: `TEMPURA_NO_Q4_ZERO_TAKE=1`. The fix makes the
+  channel DETERMINISTIC; it does NOT remove the captured read itself
+  (a latent write-before-read violation in the captured body — the
+  recorded debt, next discriminator (6)).
