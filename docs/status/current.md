@@ -1,3 +1,163 @@
+**STATUS 2026-12-24g (branch landing-39 -> main, the epic #39 landing
+session): THE TWO OVERNIGHT BRANCHES LANDED — ignition2 (the #23 qsa
+take-time zero-fill, merge 7124be7) + q4-retention (the #24
+engine-maps ladder, merge b59f049) — both --no-ff, the FULL MERGE
+BATTERY GREEN at the merged tip (fishtank, 16:04-17:11 CET), and the
+load-bearing finding: THE Q4-RETENTION TIP DID NOT MATCH ITS OWN
+RECORDED FINAL SCOPE — the RED-gated anchor pool was still in the
+tree.**
+
+- **(0) PREFLIGHT:** both tips matched the recorded hashes (ignition2
+  3b22a5ac, q4-retention 5945251); origin/main @ 2ee3254; merge bases
+  6fa1335 / c76a7b8 (both ancestors of main — no moved-tip leg).
+- **(1) THE POOL FINDING (b59f049's load-bearing resolution).** The
+  #24 FINAL STATE comment and the branch's own status entry (2) say the
+  three kernels-side LIFO pool rewrites (cutile_{qsa,qwen4,deltanet}.rs:
+  pow2 class keys + the in_use anchor/view protocol) were gated RED
+  (non-deterministic garbage-class divergence on buffer reuse, 8 engine
+  GPU-forward tests, the stale-in_use trace) and "restored to origin
+  main". **The git tip still carried them** — the recorded revert was
+  never committed (5945251's diff holds only the engine test-model
+  rewrite). Merging the tip verbatim would have re-landed the pool.
+  Per the recorded final scope + the #39 mandate ("do NOT re-land the
+  anchor pool"), the merge resolves those three files to the main side
+  (= main pools + the ignition2 zero-fill): the merged-tree delta vs
+  main for them is ZERO — exactly the configuration #24 gated green
+  (engine maps + main pools -> engine cutile 400/400). The stale-in_use
+  root cause stays open on #24; the #24 session's bookkeeping failure
+  (uncommitted revert) is recorded here so it is not repeated.
+- **(2) THE MERGES:** 7124be7 (ignition2) auto-merged clean — the
+  take_buf zero-fill (TEMPURA_NO_Q4_ZERO_TAKE=1 bisects) + the hunt
+  instruments (pool_poison size-class filter, the two stale-scratch
+  bit-probes, scripts/q4ppl/ignition2-hunt.sh); the branch's status
+  entry sits at its tail append position. b59f049 (q4-retention): the
+  engine-maps ladder (q4_prefill_m_key: m<=16 EXACT, m>16 -> pow2 rung
+  32..512; buffers at q4_prefill_buf_rows; kernels run at TRUE m) +
+  the retention probe; docs/status BOTH-KEEP (the branch's 24f entry
+  threaded newest-first above main's debt-audit 24f); marker sweep
+  clean everywhere (the tp-zcp lesson held).
+- **(3) THE MERGED-TIP BATTERY (b59f049, fishtank, niced 10 under the
+  konro fleet's fishtank-cpu claim per the 12-24e precedent; GPU under
+  this session's fishtank-gpu claim):** builds PASS (workspace-excl-
+  bench-gpu, server nixl, server nixl+cutile — fresh worktree
+  tempura-landing39 + the oxide PTX copy, the recorded env artifact);
+  **engine cutile 400/0 (+1 ignored) SERIAL (102.8s) AND parallel
+  (16.7s)**; **kernels cutile 754/0 (+3 ignored) + 5/0 in the second
+  binary** (752 = the #24 final-state count + the 2 ignition2
+  stale-scratch probes); kernels CPU 697/0 (+3 ignored), engine CPU
+  373/0, kernel-verify 64/0, server 82/0, tp-ring 10/0, integration
+  13/0; **engine nixl 378/0 (+7 ignored) + the real-UCX ignored set
+  7/7; server nixl 95/0** (the nixl152-ucx123 stack); tp-ring local
+  N=2/3/4 PASS; **qsa probe battery 10/10 + qwen4 tiny-config engine
+  GPU tests 27/27** (the ignition2 gates, re-run named at the tip);
+  **R30-ANCHOR-X86 PASS — gemma 16 chunks nll 14540.645888 / bits
+  40cc6652ac764aeb and qwen3 16 chunks nll 13160.893604 / bits
+  40c9b47261a060f3, all four arms BIT-EXACT vs mono, 0 NaN** (the
+  standing IQ-class anchors — the pre-IQ values in the epic brief were
+  superseded on main by 3208dcd before this landing); the network
+  battery 4/4 PASS (pd-network-equivalence token-identical,
+  pd-network-multiflush byte-exact, pd-server-equivalence chat+
+  streaming text-identical, pd-reconnect 3-concurrent-after-kill -9);
+  **Verus 1641 verified / 0 errors** (the standing count, drift
+  sections clean). Kani: the verify-delta-derived bill for BOTH merge
+  ranges is EMPTY (no manifest-covered or changed harnesses in scope —
+  no kani-bearing file touched, harness counts unchanged at kernels
+  272 / engine 68); the full suite rides CI on the main push.
+- **(4) THE RECORDS:** #39 closed with the battery table; #23
+  commented (fix landed; the churn-repro + per-replay-checksum
+  discriminator stay open); #24 commented (maps half on main; the
+  pool-half root cause + the 35B real-model re-measure stay open —
+  NOTE /data/qwen4/model.gguf IS present on fishtank with its sha.txt,
+  the #24 "not on fishtank anymore" note was wrong). Record paths:
+  fishtank /tmp/opencode/landing39/ (per-stage logs + battery.log).
+
+**STATUS 2026-12-24f (branch `q4-retention`, issue #24 — the overnight
+wave-3 retention fix): THE RAGGED-PREFILL-m LADDER LANDED FOR THE
+ENGINE MAPS (the structures literally keyed by m) — gated green on the
+GPU (engine cutile battery 400/400 + kernels 755/0 + the CPU
+batteries); the LIFO-pool half of the fix was designed, implemented,
+and then REVERTED after a real, reproduced divergence (the trace
+evidence below) — the recorded partial.**
+
+- **(0) THE PROBE (CPU-side, `q4_prefill_ladder_tests` in
+  engine/src/cutile_gpu_forward.rs — pure arithmetic over the ACTUAL key
+  formulas of the structures the qwen4 prefill path grows; no CUDA)**:
+  the before/after retention model over a representative 35B prefill
+  site grid, 300 deterministic ragged sessions (512-token chunking, last
+  chunk ragged):
+  `maps 9,944,739,840 -> 193,392,640 B (62x collapse); moe scratch ->
+  laddered; LIFO pools UNCHANGED (the reverted half)`. The maps'
+  exhaustive-domain bound (every possible ragged m in 1..=512):
+  `212,459,520 B` — session-count-independent by construction. The
+  model's before-arm overstates the observed c=40 rate ~10x: it counts
+  every site at uniform ragged m; the real run also DIED at VRAM
+  exhaustion rather than accumulating — the LAW is the claim:
+  linear-in-distinct-m vs ladder-bounded.
+- **(1) THE LANDED FIX (engine, the maps literally keyed by m)**: the
+  m>1 arms of `gemm_any_d2d_slot` (q4k kpar batch, q6k db batch, the
+  per-row fallback — `nograph.gemm_out[(slot, n, m)]`),
+  `nograph.q4k_batch_act[(slot, k, m)]`, and `qwen4_take_q8_scratch`
+  (the grouped-MoE Q8 scratch, k_total = m*n_used*w_in) now key by
+  `q4_prefill_m_key(m)`: **m <= 16 stays EXACT** (serving batch-decode
+  keys, the Lean-verified db_batch 16-row tail, the m2p graph bodies
+  untouched), **m > 16 rounds to the pow2 rung** (32/64/128/256/512
+  under the chunk cap — the GDN warm-up ladder pattern, the recorded
+  sketch). Buffers are allocated at `q4_prefill_buf_rows(m)` (the rung,
+  floored at ceil16). The kernels still run at the TRUE m: an oversized
+  pooled output is the DESIGNED-FOR packed-row case — rows [0, m)
+  written at stride n, tail never read (the `qwen4_gpu_qmm` extraction
+  rule, the `prefix_view`/`silu_mul_device_scratch`/`split_silu`/
+  `hc_mix` capacity-tolerant launchers, "NO reshapes (capacity-sized
+  pooled GEMM outputs)") — numerics unchanged by construction, and the
+  battery proves it: every qwen4 tiny-config prefill-arm bit-exactness
+  test passes with the re-keyed buffers. Audited every consumer of the
+  re-keyed buffers (GDN/QSA/HC/MoE prefill arms): all explicit-m or
+  packed-row; the f32 batch arm (grid-driven `forward_bt_d2d_into`)
+  is NOT re-keyed and keeps exact m.
+- **(2) THE REVERTED HALF (the three LIFO pools q/qsa/dn) — designed,
+  landed, gated RED, reverted, recorded**: the anchor-pool design
+  (classes = the pow2 ladder of the request; `take_buf(n)` pops a
+  next_pow2(n)-sized OWNING anchor and hands out a non-owning [n]
+  `borrow_raw_parts` view; `ret` recovers the anchor via an in-flight
+  pointer map `in_use`; unknown pointers on put dropped — ret is an
+  ownership transfer; `deepen_pool` pushes anchors directly) PASSED
+  its own unit tests (one anchor recycles a whole ragged rung, LIFO
+  exclusivity, deepen depth-bounded, capture-legal elementwise probe)
+  but FAILED the engine battery with NON-DETERMINISTIC garbage-class
+  divergence on buffer REUSE (`test_gdn_gpu_forward_matches_cpu`:
+  prefill ok, decode 2.7e0; rerun: prefill 1.1e0 —
+  allocation-layout-dependent). The instrumented trace
+  (TEMPURA_POOL_DEBUG: panic-on-unknown-put + panic-on-stale-insert)
+  caught the signature: **a fresh allocation landed on a pointer whose
+  anchor was still registered in `in_use` — i.e. an in-flight anchor's
+  memory was freed by something outside the protocol** (the timeline
+  shows TAKE-insert at ptr P with NO intervening RET, then a POP
+  returning a different tensor object at P). The root cause is NOT
+  pinned (suspects: a clone/unwrap path in the family-warm-up/capture
+  machinery that drops a live anchor's storage handle, or an engine ret
+  path passing a non-view tensor). Bisect facts: with the pools
+  reverted and ONLY the engine maps change, the FULL engine cutile
+  battery passes 400/400 single-threaded; with the pools present the
+  same battery fails 8 GPU-forward tests. The design + trace are
+  recorded here for the follow-up session; the files were restored to
+  origin/main (the anchor pool must NOT be re-landed without first
+  explaining the stale-in_use signature).
+- **(3) THE GATES (all green on fishtank, GPU claimed per the lease
+  after the #23 hunt released it)**: engine cutile battery **400/400**
+  (--test-threads=1; 367-test standing battery + my 2 ladder tests +
+  the qwen4/MLA/hybrid/graph suites), kernels cutile battery **755/0**
+  (+5 in the second binary), kernels CPU 697/0, kernel-verify 64/0,
+  engine CPU 373/0. NOT run (the model is not on fishtank anymore):
+  the 35B ppl gate / 2-chunk probe vs the standing fingerprints, and
+  the real GuideLLM-style session-cycling retention curve — the
+  tiny-config battery covers the numerics class; the real-model
+  re-measure is the recorded follow-up (the 35B GGUF needs a re-pull).
+- **(4) SCOPE NOTE**: the standard-family prefill maps (mmq partials
+  keyed (splits, m, n), the mxfp4 (m_pad, k) bufs) were NOT touched —
+  this issue is the qwen4 c=40 path; a sibling audit of the Llama-path
+  prefill maps is the recorded follow-up if the same signature shows
+  there.
+
 **STATUS 2026-12-24f (branch debt-audit, issue #21 closed — THE
 VERIFICATION-DEBT BULK AUDIT: docs/status/verification-debt.md is now
 the populated org-policy ledger; every pre-2026-12-23 recorded gap
@@ -22425,3 +22585,91 @@ bench-gate fingerprint re-baselines (BENCH_GATE_SEED, the recorded
 class moves), the Q4_K_M composite x8 shadow (cornered to
 quantized.rs ~5290), the gemma Q5_0 tiled arm, the grid AVX2 decode
 dots.
+
+**STATUS 2026-12-24 (branch `ignition2` off main 6fa1335: ISSUE #23
+ROUND — CULPRIT #2 NARROWED TO THE CAPTURED-BODY REPLAY CHANNEL, the
+guilty pool NAMED (qsa), the recorded "NOT pooled scratch" exoneration
+REFUTED as vacuous; hunt instruments hardened + committed. No fix
+landed — the time-box; the fix candidate (take-time zero-fill) is
+validated as an instrument with its ppl-gate requirement recorded.)**
+
+- **(0) THE VACUOUS EXONERATION.** The 2026-12-11 "NOT pooled scratch"
+  claim rested on per-pool poison runs whose liveness was never proven:
+  the recorded 3,585 `[poison]` events were ALL pool=mla; the q4 pool
+  had NO poison wiring at the base commit the hunt ran on (dd158cb
+  predates the instrument commit dccb888); the per-pool arms ran
+  without POISON_LOG. Re-validated on current main (wiring present,
+  POISON_LOG=1): qsa 33,649 pops, gdn 4,301, mla 3,585, q4 ZERO events
+  — the q4 pool is UNUSED by this eval (m=1 GEMV outputs route through
+  the sited-slot pool, not rs.q.out_buf).
+- **(1) THE FIND (quiet box, 2-chunk, vs a clean reference run).**
+  qsa-only poison deterministically shifts 245 scored logprob
+  positions — ALL in chunk 1, first diff at position 0 (the FIRST
+  prefill's scored logits — computed after load + the warmup graph
+  only). gdn-only and mla-only: 0 diffs at .6 precision. The all-pool
+  arm shifts chunk 2 instead (248) — chaotic cross-site propagation;
+  each single size class poisoned alone (1024 | 4096 | 262144 |
+  caps{64,128,512}) is .6-clean — the sub-threshold multi-site
+  signature (the dump prints {:.6}; "clean" means <5e-7).
+- **(2) THE MEDIATOR — the round's decisive discriminator.** With
+  TEMPURA_NO_Q4_GRAPH=1, qsa poison (88,429 fills — MORE than the
+  graph arm's 33k, the eager path takes every step) is CLEAN vs the
+  eager clean run AND vs the graph-on clean reference. The output's
+  dependence on qsa take-time pool content EXISTS ONLY THROUGH the m=1
+  decode-graph machinery — and the WARMUP graph alone suffices (the
+  divergence sits at chunk-1 position 0, before any eval-session graph
+  exists).
+- **(3) THE QSA KERNELS ARE INNOCENT (bit-level probes, committed).**
+  gather_attn (the out/pacc/pm/pl classes 4096/262144/1024) and
+  pool_scores_cap+topk (the caps classes) are BIT-IDENTICAL across
+  0x5A/0xC3/0x00 dirt patterns — the wrappers are write-before-read at
+  the probed shapes.
+- **(4) THE MECHANISM (the only channel consistent with all five
+  arms).** The captured body READS buffer content that predates the
+  replay (a baked-pointer read the body does not write first within
+  the same replay); capture-recorded fills overwrite that content, so
+  replays diverge; the divergent replay outputs land in a PERSISTENT
+  cell (rs.block/rs.res-class — read as a legitimate INPUT by the next
+  prefill), which is why a session's step-0 prefill-scored position
+  carries the divergence. Under dual churn the same channel carries
+  RECYCLED-VRAM content (the capture-legal raw allocs' uninit pages /
+  driver-pool state) — process-dependent → THE IGNITION at exactly the
+  recorded signature. S2 (capture retries under memory pressure)
+  EXONERATED by census: zero retries / stale re-captures / DROP-LOSS
+  firings across every recorded and new run, the igniting ones
+  included. S1 (capture-legal raw allocs) remains the likely garbage
+  SOURCE; S3 (replay-vs-next-prefill) is the CONFIRMED mediator.
+- **(5) THE INSTRUMENTS (committed).** pool_poison size-class filter
+  (TEMPURA_Q4_POISON_SIZES / _MIN_N / _MAX_N); the two stale-scratch
+  bit-probes (qsa_gather_attn_stale_scratch_insensitive,
+  qsa_scores_topk_stale_scratch_insensitive); the
+  TEMPURA_Q4_ZERO_TAKE=1 take-time-zero-fill arm (the fix candidate:
+  the
+  graph-on arm is BIT-IDENTICAL to the pre-fix clean reference (510/510
+  scored positions) — the channel's quiet-box content is zeros
+  (creation-fill persists), so the fix changes NOTHING on a quiet box
+  while pinning the channel's content under churn); scripts/q4ppl/ignition2-hunt.sh (repro / poison-census /
+  poison-pool / poison-pairs modes, resume-safe).
+- **(6) NOT DONE (honest).** The churn-arm rate on current main (the
+  quiet-box instrument ladder consumed the GPU window — the mandate's
+  step-0 repro is unmeasured on 6fa1335); the exact captured-read
+  instruction (next discriminator: per-replay checksums of the warmup
+  graph's written buffers, poison-vs-clean — the first divergent
+  buffer names the site, then inspect its captured-body reads); the
+  ppl gate for the zero-take fix (it shifts numerics iff the clean-run
+  channel content is non-zero — measured by the ZT arm).
+
+- **(7) THE FIX (landed on `ignition2`).** `CutileQsa::take_buf`
+  zero-fills EVERY pop and EVERY capture-legal raw alloc (stream-
+  ordered `memset_d8_async`; recorded into the graph when taken during
+  capture — the `mla_take_buf` discipline). This pins the captured-
+  body replay channel's content to the value the pre-fix quiet-box
+  reference already reads (creation zeros): BIT-IDENTICAL (510/510
+  scored positions vs the pre-fix reference, graph-on, 3 captures,
+  0 NaN, verdict PASS), so no ppl re-baseline is required by this
+  change on the measured path. Gates: the qsa probe battery 10/10,
+  the qwen4 tiny-config engine GPU tests 27/27 (bit-pinned values
+  held). Bisect: `TEMPURA_NO_Q4_ZERO_TAKE=1`. The fix makes the
+  channel DETERMINISTIC; it does NOT remove the captured read itself
+  (a latent write-before-read violation in the captured body — the
+  recorded debt, next discriminator (6)).
