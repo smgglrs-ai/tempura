@@ -682,6 +682,9 @@ impl Tl2Config {
 // indices + sign bits, tiled by BMxBK).
 
 fn i2s_extract_trit(i2s: &[u8], row: usize, col: usize, k: usize) -> i8 {
+    // CONTRACT (same as repack_i2s_to_tl2): k % 128 == 0 -- the byte index
+    // below walks a 128-element group's 32 bytes; a partial group would
+    // read past the row (and, on the last row, past the buffer).
     let row_bytes = k / 4;
     let group = col / 128;
     let within = col % 128;
@@ -697,6 +700,14 @@ fn i2s_extract_trit(i2s: &[u8], row: usize, col: usize, k: usize) -> i8 {
 /// preprocess_two_weights_tl2 from convert-hf-to-gguf-bitnet.py.
 /// Input: I2S packed bytes (2-bit ternary, 4 per byte, 128-element groups).
 /// Output: (tl2_data, scale) -- nibble indices + sign bits in tiled layout.
+///
+/// CONTRACT: `k` must be a multiple of 128 (the I2S 128-element group the
+/// ternary decode walks). Every real BitNet dim (2560/640/6912/8640/3200)
+/// satisfies it; a k with a partial group would silently decode its tail
+/// columns as zero weights (and `i2s_extract_trit` would read out of
+/// bounds), so this fails closed with `None` -- the engine then keeps the
+/// raw Q2/I2S tensor. Found by the kernel-verify tl2_gemv_lut_vs_direct_scalar
+/// arm (#34 A3, 2026-12-24).
 pub fn repack_i2s_to_tl2(i2s: &[u8], m: usize, k: usize) -> Option<(Vec<u8>, f32)> {
     let cfg = Tl2Config::for_dims(m, k)?;
     repack_i2s_to_tl2_with_config(i2s, m, k, &cfg)
@@ -708,6 +719,9 @@ pub fn repack_i2s_to_tl2_with_config(
     k: usize,
     cfg: &Tl2Config,
 ) -> Option<(Vec<u8>, f32)> {
+    if k % 128 != 0 {
+        return None;
+    }
     let big_bm = cfg.bm; // BM in the Python -- tile height
     let big_by = cfg.bk; // BY/BK in the Python -- reduction tile
     let bmm: usize = 32; // bmm in the Python -- inner tile
@@ -2519,6 +2533,72 @@ pub fn tl2_gemv_direct_scalar(
 // ground-truth oracle: it computes the same mathematical result (ternary weights
 // x quantized activations) from the I2S format directly. DualPipeline tests
 // compare this oracle against the AVX2 TL2 path.
+
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The TL2 family's optimized-vs-reference pair: the AVX2 LUT-GEMM
+// (`tl2_preprocess` + `tl2_gemv`/`tl2_forward` -> three_tbl_impl[_bk96] +
+// two_tbl_impl, the bitnet.cpp codegen translation, live in the BitNet
+// decode/prefill path) vs `tl2_gemv_direct_scalar` (the scalar oracle the
+// module comment above designates for exactly this comparison).
+//
+// EQUIVALENCE CLASS, per stage:
+//   - scale: `per_tensor_quant` (AVX2 max-reduction) and
+//     `per_tensor_quant_scalar` compute max(|x|) -- order-invariant, so the
+//     127/max bits agree; pinned by test_per_tensor_quant_scalar_matches_avx2.
+//   - integer stage: EXACT for all inputs -- the LUT lookup equals the
+//     direct dot per triplet/pair and the grouped accumulation equals the
+//     sequential sum (the Kani harnesses tl2_three_lut_equals_direct_dot,
+//     tl2_two_lut_equals_direct_dot and
+//     tl2_scalar_avx2_integer_block_equivalent; every partial fits i16/i32
+//     per tl2_i16_accumulator_no_overflow_bk96).
+//   - f32 epilogue: the identical `cbits as f32 / lut_scale * w_scale`
+//     expression on both sides.
+//   - the ONE divergence class: activation-quantization ties. The AVX2
+//     LUT ctors round with _mm256_round_ps(_MM_FROUND_TO_NEAREST_INT)
+//     (half-to-even) while the oracle uses f32::round (half-away-from-zero);
+//     a product landing exactly on n+0.5 quantizes the activation
+//     differently. Measure-zero on the seeded random fixtures, deterministic
+//     given the seed. The bound below is therefore a measured REGRESSION
+//     band on tie-free representative data, NOT a worst-case tolerance --
+//     the standing SIMD-row discipline.
+// SCOPE: shapes with k a multiple of 128 (the I2S 128-element group the
+// ternary decode walks -- repack now fails closed on anything else) and
+// two_k = k % 96 a multiple of BK2=32 (the two-part block). Every real
+// BitNet dim (2560/640/6912/8640/3200) satisfies both: k % 128 == 0
+// implies two_k in {0, 32, 64}. The k=96 shape (pre-packed converter data
+// only, never repacked) is outside this row's claim -- recorded on #34.
+
+/// Tier-A reference marker: `tl2_gemv_direct_scalar` (the scalar ternary
+/// oracle over the I2S weight format).
+pub struct Tl2DirectScalar;
+
+/// Tier-B marker for the AVX2 LUT-GEMV arm (`tl2_preprocess` +
+/// `tl2_gemv`/`tl2_forward`), the bitnet.cpp TL2 translation.
+#[cfg(target_arch = "x86_64")]
+pub struct Tl2Avx2Lut;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<Tl2DirectScalar> for Tl2Avx2Lut {
+    /// Measured REGRESSION band (the seeded kernel-verify arm measures 0
+    /// differing bits at every gated shape), NOT a worst-case tolerance:
+    /// the integer stage is exact for all inputs; the only divergence
+    /// class is the activation-quantization tie (half-even vs
+    /// half-away-from-zero), measure-zero on representative data.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify tl2_gemv_lut_vs_direct_scalar + \
+         kani:tempura-kernels::tl2_three_lut_equals_direct_dot + \
+         kani:tempura-kernels::tl2_two_lut_equals_direct_dot + \
+         kani:tempura-kernels::tl2_scalar_avx2_integer_block_equivalent + \
+         bitpin:kernels tl2::test_per_tensor_quant_scalar_matches_avx2"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {

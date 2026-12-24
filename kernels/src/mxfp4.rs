@@ -339,6 +339,54 @@ pub fn f16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The mxfp4 family's CPU surface is the REFERENCE tier: every function in
+// this file is a single scalar implementation (no SIMD/fast arm exists),
+// and it serves as the reference for the sm_120 GPU quant kernel
+// (`mxfp4_quant_ptx` -- "Output layout matches
+// quantize_activation_to_mxfp4_tiled (CPU reference)") and for the ggml
+// dequant crossval (`ggml_crossval_mxfp4_dequantize`, cited by the
+// ScalarDequantRegistry row). The GPU-vs-CPU pair is therefore a PENDING
+// ARM on this host (cutile + sm_120a hardware; no VerifiedEquivalent impl
+// exists for the PTX kernel -- the A1 GPU-row round owns that admission).
+//
+// The one REAL in-file equivalence: the m16k32 TILED activation quantizer
+// carries a padding-mask contract -- the shared tile-max scale spans all
+// 16 rows of a tile, so rows >= m_valid MUST be excluded from the max and
+// written as zero nibbles (the M=4 all-NaN batch bug: an unmasked stale
+// row makes every valid row's output allocation-dependent). The masked
+// arm over a POISONED buffer must be byte-identical to the same call over
+// a CLEAN buffer -- pinned by `quantize_activation_tiled_masks_padding_rows`.
+
+/// Tier-A reference marker: `quantize_activation_to_mxfp4_tiled` over a
+/// clean (zeroed) padding region.
+pub struct Mxfp4TiledQuantClean;
+
+/// Tier-B marker: `quantize_activation_to_mxfp4_tiled` over a poisoned
+/// padding region (NaN/Inf/huge garbage in rows >= m_valid), live in the
+/// engine's batch-quantization path (engine/src/cutile_gpu_forward.rs).
+pub struct Mxfp4TiledQuantMasked;
+
+impl crate::VerifiedEquivalent<Mxfp4TiledQuantClean> for Mxfp4TiledQuantMasked {
+    /// Byte-identity: the padding mask makes the packed nibbles and the
+    /// tile scales independent of stale padding-row contents -- pinned
+    /// fail-closed by the poisoned-vs-clean unit gate (scales AND packed
+    /// bytes compared by equality). The E2M1/UE8M0 primitives the tiling
+    /// shares with the GPU kernel carry their own Kani proofs.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "bitpin:kernels mxfp4::quantize_activation_tiled_masks_padding_rows + \
+         kani:tempura-kernels::ue8m0_encode_covers_max_abs + \
+         kani:tempura-kernels::e2m1_nibble_encoding_sign_and_magnitude"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

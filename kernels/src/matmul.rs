@@ -130,6 +130,45 @@ impl MatMul for CpuMatMul {
     }
 }
 
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The matmul family's CPU-side pair: `forward_b_transposed` (the
+// [n, k]-strided layout arm -- it exists so weights stored transposed are
+// consumed without materializing a transpose) vs `forward` (the canonical
+// row-major [k, n] contract). Both arms dispatch into the `gemm` crate's
+// f32 microkernel set with different packing orders, so the pair is a
+// REASSOCIATION class (same products, different accumulation trees):
+// measured as a cancellation-aware regression band by the kernel-verify
+// `matmul_bt_vs_rowmajor` arm -- NOT a worst-case tolerance.
+//
+// (The family's cross-device pair -- CudaMatMul vs CpuMatMul -- already
+// carries its impl below; its registry row belongs to the A1 GPU-row
+// round, which owns every Cuda* row.)
+
+/// Tier-B marker for `CpuMatMul::forward_b_transposed` (the transposed-B
+/// layout arm; live in the engine's transposed-weight decode path).
+#[cfg(feature = "cpu")]
+pub struct CpuMatMulBt;
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuMatMul> for CpuMatMulBt {
+    /// Measured REGRESSION band on representative data (the kernel-verify
+    /// arm grades cancellation-aware, per element
+    /// |got - ref| <= tol * sum_k |a*b| + 1e-6), NOT a worst-case
+    /// tolerance: the gemm crate's packing orders differ between the two
+    /// stride configs, making the difference unbounded under adversarial
+    /// cancellation while staying ~1e-7 on representative fixtures.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify matmul_bt_vs_rowmajor"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(feature = "cutile")]
 pub use crate::cutile_matmul::CutileMatMul;
 
