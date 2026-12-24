@@ -23,6 +23,30 @@ LINE = re.compile(
 # phase order for "first divergence" reporting
 PHASES = ["captured", "pre", "seg0", "seg1", "seg2", "seg3", "end"]
 
+# take-site legend (kernels/src/cutile_qsa.rs @ ignition-loop-closeout):
+# the #[track_caller] site line -> the wrapper that owns it
+TAKE_SITES = {
+    556: "head_rmsnorm",
+    599: "imrope",
+    687: "pool_scores",
+    731: "pool_scores_cap",
+    870: "gather_attn(out)",
+    871: "gather_attn(pacc)",
+    872: "gather_attn(pm)",
+    873: "gather_attn(pl)",
+}
+
+
+def legend(name):
+    if not name.startswith("take:"):
+        return ""
+    try:
+        line = int(name.split(":")[3])
+    except (IndexError, ValueError):
+        return ""
+    w = TAKE_SITES.get(line)
+    return f"  [site: {w}]" if w else ""
+
 
 def parse(path):
     out = {}
@@ -74,7 +98,7 @@ def main():
 
     diffs.sort(key=lambda k: (k[0], phase_rank(k), k[2]))
     first = diffs[0]
-    print(f"\nFIRST DIVERGENT BUFFER: rep={first[0]} pt={first[1]} nm={first[2]}")
+    print(f"\nFIRST DIVERGENT BUFFER: rep={first[0]} pt={first[1]} nm={first[2]}{legend(first[2])}")
     print(f"  clean : ptr={a[first][0]} n={a[first][1]} ck={a[first][2]}")
     print(f"  poison: ptr={b[first][0]} n={b[first][1]} ck={b[first][2]}")
 
@@ -92,7 +116,7 @@ def main():
         if len(other) > 12:
             print(f"    ... +{len(other)-12} more")
         for n in take_names[:12]:
-            print(f"    {n}")
+            print(f"    {n}{legend(n)}")
         if len(take_names) > 12:
             print(f"    ... +{len(take_names)-12} more take sites")
 
