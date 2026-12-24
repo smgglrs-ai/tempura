@@ -257,23 +257,171 @@ mod kani_proofs {
         assert!(lo <= hi && hi <= elems);
     }
 
+    /// The structural property set of an allgather schedule at FIXED dims
+    /// (the #35/B5 widening): everything the exhaustive unit gate
+    /// `schedule_partitions_and_covers` (tests/ring.rs) checks for
+    /// send_schedule, asserted through the Kani-verified allgather path.
+    /// ZERO symbolic inputs — pure concrete execution, the cheapest CBMC
+    /// class (the kani_expert_block_partition precedent); the `vec![zero;
+    /// total]` allocation has a CONCRETE total here, unlike the symbolic
+    /// size that drove the 111 GB blow-up (see the note at the bottom of
+    /// this module).
+    ///
+    /// Properties: steps ascend 0..world-2 with every step present; every
+    /// segment sits inside its step's `chunk_range` span, aligned to
+    /// seg_elems multiples; segments within a step are contiguous and the
+    /// step closes exactly on the chunk's end; non-final segments are
+    /// exactly seg_elems long (the remainder lands on the last one); every
+    /// element of [0, elems) is sent EXACTLY ONCE except the kept chunk
+    /// (rank+1) mod world — the fully-reduced chunk the rank already owns
+    /// (the load-bearing identity, lib.rs) — and all phases are AllGather.
+    fn check_allgather_fixed_dims(
+        rank: u32,
+        world: u32,
+        elems: usize,
+        seg: usize,
+        expected_len: usize,
+    ) {
+        let cfg = RingConfig {
+            rank,
+            world,
+            elems,
+            seg_elems: seg,
+            slots: 2,
+        };
+        let sched = allgather_schedule(&cfg);
+        assert_eq!(sched.len(), expected_len, "schedule length");
+        if world <= 1 {
+            return; // the world-1 edge: the EMPTY schedule is the contract
+        }
+        assert!(
+            elems >= world as usize,
+            "the validate() contract: non-empty chunks"
+        );
+        let mut cover = [0u8; 16];
+        let kept = (rank + 1) % world;
+        let mut expected_step = 0usize;
+        let mut seg_in_step = 0usize;
+        for i in 0..sched.len() {
+            let s = &sched[i];
+            assert_eq!(s.step as usize, expected_step, "steps ascend, no skips");
+            assert!(s.step < world - 1);
+            assert_eq!(s.phase, Phase::AllGather);
+            assert!(s.chunk < world);
+            assert!(s.elo < s.ehi, "segments non-empty");
+            assert!(s.ehi - s.elo <= seg, "segment within seg_elems");
+            assert_eq!(
+                s.seg_idx as usize, seg_in_step,
+                "seg_idx counts within the step"
+            );
+            let (lo, hi) = chunk_range(elems, s.chunk, world);
+            assert!(s.elo >= lo, "segment starts inside its chunk");
+            assert!(s.ehi <= hi, "segment stays inside its chunk");
+            assert_eq!((s.elo - lo) % seg, 0, "aligned to the segment grid");
+            let last_of_step = i + 1 == sched.len() || sched[i + 1].step != s.step;
+            if last_of_step {
+                assert_eq!(s.ehi, hi, "the step tiles the chunk span exactly");
+                expected_step += 1;
+                seg_in_step = 0;
+            } else {
+                assert_eq!(s.ehi - s.elo, seg, "non-final segment is exactly seg_elems");
+                assert_eq!(sched[i + 1].elo, s.ehi, "contiguous within the step");
+                seg_in_step += 1;
+            }
+            for e in s.elo..s.ehi {
+                cover[e] += 1;
+            }
+        }
+        assert_eq!(expected_step, (world - 1) as usize, "every step present");
+        let (klo, khi) = chunk_range(elems, kept, world);
+        for e in 0..elems {
+            if e >= klo && e < khi {
+                assert_eq!(
+                    cover[e], 0,
+                    "the kept chunk (rank+1 mod world) is never sent"
+                );
+            } else {
+                assert_eq!(cover[e], 1, "every sent element exactly once");
+            }
+        }
+    }
+
+    /// B5 (#35): the allgather schedule composition verified at FIVE
+    /// concrete instances instead of one — the boundary set of the
+    /// exhaustive unit gates (tests/ring.rs, N=2..4):
+    ///
+    /// - world=1: the empty-schedule edge (allgather degenerates to nil).
+    /// - world=2, elems=5, seg=2: the minimum ring, non-divisible chunks
+    ///   (3+2) and a 1-element remainder segment.
+    /// - world=3, elems=12, seg=5: the original instance (divisible
+    ///   chunks, seg larger than a chunk).
+    /// - world=3, elems=10, seg=2: non-divisible chunks (4/3/3) AND seg
+    ///   remainders, rank=2 so the kept chunk is chunk 0.
+    /// - world=4, elems=13, seg=3: the unit-gate max world, chunks
+    ///   4/3/3/3, seg=3 mixing 1-segment and 3+1-remainder steps.
+    ///
+    /// NO symbolic dims anywhere (the round-9 pattern; the symbolic-sized
+    /// allocation class is documented at the bottom of this module).
     #[kani::proof]
     fn allgather_schedule_fixed_dims_partition() {
-        // Fixed dims + pure integer arithmetic ONLY (the round-9 pattern —
-        // symbolic-sized Vec allocation is the documented CBMC wall).
-        // world=3, elems=12, seg=5: chunk sizes 4/4/4; segments per chunk
-        // ceil(4/5)=1. Schedule length must be 2 steps x 1 seg = 2.
-        let cfg = RingConfig { rank: 1, world: 3, elems: 12, seg_elems: 5, slots: 2 };
+        check_allgather_fixed_dims(0, 1, 4, 2, 0);
+        check_allgather_fixed_dims(0, 2, 5, 2, 2);
+        check_allgather_fixed_dims(1, 3, 12, 5, 2);
+        check_allgather_fixed_dims(2, 3, 10, 2, 4);
+        check_allgather_fixed_dims(1, 4, 13, 3, 4);
+        // the original instance's concrete pins (kept from the
+        // pre-widening harness): step 0 sends the rank's own chunk, step 1
+        // the received one — chunk 1 then chunk 0 for rank 1 of world 3.
+        let cfg = RingConfig {
+            rank: 1,
+            world: 3,
+            elems: 12,
+            seg_elems: 5,
+            slots: 2,
+        };
         let sched = allgather_schedule(&cfg);
-        assert_eq!(sched.len(), 2);
-        for seg in &sched {
-            assert!(seg.elo <= seg.ehi && seg.ehi <= 12);
-            assert_eq!(seg.phase, Phase::AllGather);
-            assert!(seg.step < 2);
-        }
-        // step 0 sends the rank's own chunk, step 1 the received one.
         assert_eq!(sched[0].chunk, 1);
         assert_eq!(sched[1].chunk, 0);
+    }
+
+    /// The sanctioned symbolic twin (#35/B5): the partition property's
+    /// algebraic core over `chunk_range` for ALL elems in the unit-gate
+    /// range — concrete worlds 2..4 (so every divisor is a CONSTANT, the
+    /// measured-green kani_own_roundtrip cost class), symbolic elems,
+    /// straight-line asserts, no loops over symbolic lengths. Proves the
+    /// chunk ranges tile [0, elems) exactly — lo(0)=0, adjacent chunks
+    /// contiguous, hi(world-1)=elems — with every chunk bounded by
+    /// max_chunk_elems.
+    ///
+    /// NOT attempted (both walls documented, recorded here per the
+    /// fail-closed rule): a symbolic-WORLD twin is the symbolic-divisor
+    /// div/mod CBMC wall class (alltoall.rs kani_expert_block_partition
+    /// comment: 30+ min SAT, 9 GB on the loaded box — the same shape as
+    /// chunk_range_bounds, which has never been measured solo); a
+    /// symbolic-elems/seg twin over the schedule BUILD needs symbolic
+    /// trip counts in the count-then-fill loops — the 111 GB
+    /// send_schedule_in_bounds class. The fixed-dims family above plus
+    /// this algebraic core is the deliverable.
+    #[kani::proof]
+    fn chunk_range_partition_symbolic_elems() {
+        for world in [2u32, 3, 4] {
+            let n = world as usize;
+            let elems: usize = kani::any_where(|e| *e >= n && *e <= 16);
+            assert_eq!(chunk_range(elems, 0, world).0, 0, "first chunk starts at 0");
+            let mut prev_hi = 0usize;
+            for chunk in 0..world {
+                let (lo, hi) = chunk_range(elems, chunk, world);
+                assert!(lo <= hi && hi <= elems);
+                assert!(hi > lo, "chunks non-empty (elems >= world)");
+                assert_eq!(
+                    lo, prev_hi,
+                    "adjacent chunks contiguous — no gap, no overlap"
+                );
+                assert!(hi - lo <= max_chunk_elems(elems, world));
+                prev_hi = hi;
+            }
+            assert_eq!(prev_hi, elems, "chunks cover the whole buffer");
+        }
     }
 
     // send_schedule_in_bounds was REMOVED 2026-12-08 after it drove CBMC to
