@@ -967,11 +967,11 @@ mod tests {
     fn q4_pool_pow2_ladder_collapse() {
         let (_d, stream) = dev_stream();
         let p = CutileQwen4::new();
-        // 48 ragged request sizes inside one rung (m*64 for m in 17..=64
-        // spans 1088..4096 elements -- all ladder to class 4096): one
+        // 32 ragged request sizes inside ONE rung (m*64 for m in 33..=64
+        // spans 2112..4096 elements -- all ladder to class 4096): one
         // anchor recycles for the whole run.
         let mut seen_ptrs = std::collections::HashSet::new();
-        for m in 17..=64usize {
+        for m in 33..=64usize {
             let n = m * 64;
             let t = p.take_buf(&stream, n).unwrap();
             assert_eq!(t.size(), n, "the view carries the requested size");

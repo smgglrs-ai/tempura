@@ -873,7 +873,7 @@ mod tests {
         let (_d, stream) = dev_stream();
         let p = CutileQsa::new();
         let mut seen = std::collections::HashSet::new();
-        for m in 17..=64usize {
+        for m in 33..=64usize {
             let n = m * 64;
             let t = p.take_buf(&stream, n).unwrap();
             assert_eq!(t.size(), n);
