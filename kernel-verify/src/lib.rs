@@ -4373,6 +4373,16 @@ mod tests {
     /// When adding a new optimized kernel, add its VerifiedEquivalent impl to
     /// kernels/src/quantized.rs and a row to this table. A missing impl will
     /// surface here at review time -- this test is the checklist.
+    ///
+    /// GPU-row contract (#34 A1): the Cuda* kernels are cfg-gated in
+    /// tempura-kernels (feature `cuda`; the Cuda* names alias the cutile
+    /// types), so their rows live in the `#[cfg(feature = "cutile")]`
+    /// extension below. The plain suite compiles that block out and prints
+    /// the pre-GPU length; `cargo test --features cutile` (the fishtank
+    /// leg) checks the rows. A new Cuda* impl without a row there is the
+    /// same review-time miss as a CPU one; a row whose impl disappears
+    /// fails the cutile compile; a drifted bound/proof/tier fails the
+    /// loop asserts below.
     #[test]
     fn verified_equivalent_registry() {
         use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
@@ -4899,6 +4909,90 @@ mod tests {
                 tier: "tested",
             },
         ]);
+
+        // [#34-A1:gpu-rows:BEGIN] --------------------------------------------------
+        //
+        // The GPU (cuda/cutile) rows -- issue #34 class A1: the five Cuda*
+        // VerifiedEquivalent impls (kernels/src/{quantized,matmul,rmsnorm,
+        // rope,attention}.rs -- all `#[cfg(feature = "cuda")]` type aliases
+        // of the cutile kernels) previously carried ZERO rows here. The rows
+        // are gated on THIS crate's `cutile` feature, which forwards
+        // tempura-kernels' cuda+cutile (see kernel-verify/Cargo.toml -- the
+        // cuda forward is what makes these turbofishes resolve at all; the
+        // plain suite compiles this block out with zero behavior change).
+        // The cutile suite (the fishtank wave-3 leg) is the ONLY run that
+        // checks them -- its greenness is UNCLAIMED until that run happens
+        // (an unrun harness is a vacuous pass). Checklist property: a new
+        // Cuda* impl without a row here surfaces at review time exactly
+        // like a CPU one; a row whose impl disappeared fails the cutile
+        // compile; a drifted bound/proof/tier fails the loop asserts below
+        // or the tier pin after the extend.
+        #[cfg(feature = "cutile")]
+        rows.extend(vec![
+            // CutileQuantizedGemm handles Q4K/Q6K/I2S; the Q4K path
+            // dequantizes identically to CpuMatMulQ4K, Q6K/I2S ride
+            // activation-quant paths with looser bounds -- the impl's
+            // bound is the conservative multi-format ceiling, and the
+            // proof cites the dual-pipeline q6k arm (gpu_tests).
+            Row {
+                kernel: "CudaMatMulQ4K",
+                reference: "CpuMatMulQ4K",
+                error_bound: <tempura_kernels::quantized::CudaMatMulQ4K as VerifiedEquivalent<tempura_kernels::quantized::CpuMatMulQ4K>>::max_relative_error(),
+                proof: <tempura_kernels::quantized::CudaMatMulQ4K as VerifiedEquivalent<tempura_kernels::quantized::CpuMatMulQ4K>>::proof_name(),
+                tier: "proven",
+            },
+            Row {
+                kernel: "CudaMatMul",
+                reference: "CpuMatMul",
+                error_bound: <tempura_kernels::matmul::CudaMatMul as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::max_relative_error(),
+                proof: <tempura_kernels::matmul::CudaMatMul as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::proof_name(),
+                tier: "proven",
+            },
+            Row {
+                kernel: "CudaRMSNorm",
+                reference: "CpuRMSNorm",
+                error_bound: <tempura_kernels::rmsnorm::CudaRMSNorm as VerifiedEquivalent<tempura_kernels::rmsnorm::CpuRMSNorm>>::max_relative_error(),
+                proof: <tempura_kernels::rmsnorm::CudaRMSNorm as VerifiedEquivalent<tempura_kernels::rmsnorm::CpuRMSNorm>>::proof_name(),
+                tier: "proven",
+            },
+            Row {
+                kernel: "CudaRoPE",
+                reference: "CpuRoPE",
+                error_bound: <tempura_kernels::rope::CudaRoPE as VerifiedEquivalent<tempura_kernels::rope::CpuRoPE>>::max_relative_error(),
+                proof: <tempura_kernels::rope::CudaRoPE as VerifiedEquivalent<tempura_kernels::rope::CpuRoPE>>::proof_name(),
+                tier: "proven",
+            },
+            // 1% bound: online-softmax flash attention vs the naive
+            // reference -- the loosest row in the table but within the
+            // loop's 5% assert.
+            Row {
+                kernel: "CudaAttention",
+                reference: "CpuAttention",
+                error_bound: <tempura_kernels::attention::CudaAttention as VerifiedEquivalent<tempura_kernels::attention::CpuAttention>>::max_relative_error(),
+                proof: <tempura_kernels::attention::CudaAttention as VerifiedEquivalent<tempura_kernels::attention::CpuAttention>>::proof_name(),
+                tier: "proven",
+            },
+        ]);
+
+        // Tier pin for the rows above: all five impls claim Proven
+        // (read from their verification_tier()s at wiring time). The
+        // hardcoded `tier:` strings must not silently drift from the
+        // impls if a future round downgrades one.
+        #[cfg(feature = "cutile")]
+        assert!(
+            <tempura_kernels::quantized::CudaMatMulQ4K as VerifiedEquivalent<tempura_kernels::quantized::CpuMatMulQ4K>>::verification_tier()
+                == tempura_kernels::VerificationTier::Proven
+                && <tempura_kernels::matmul::CudaMatMul as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::verification_tier()
+                    == tempura_kernels::VerificationTier::Proven
+                && <tempura_kernels::rmsnorm::CudaRMSNorm as VerifiedEquivalent<tempura_kernels::rmsnorm::CpuRMSNorm>>::verification_tier()
+                    == tempura_kernels::VerificationTier::Proven
+                && <tempura_kernels::rope::CudaRoPE as VerifiedEquivalent<tempura_kernels::rope::CpuRoPE>>::verification_tier()
+                    == tempura_kernels::VerificationTier::Proven
+                && <tempura_kernels::attention::CudaAttention as VerifiedEquivalent<tempura_kernels::attention::CpuAttention>>::verification_tier()
+                    == tempura_kernels::VerificationTier::Proven,
+            "#34 A1: a Cuda* impl's verification_tier() is no longer Proven -- update its row's tier string"
+        );
+        // [#34-A1:gpu-rows:END] ----------------------------------------------------
 
         println!("\n{:<22} {:<16} {:>12} {}", "Kernel", "Reference", "Error bound", "Proof");
         println!("{}", "-".repeat(90));
