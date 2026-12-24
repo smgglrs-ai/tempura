@@ -1203,10 +1203,20 @@ mod tests {
             "armed and bisected fingerprints differ -- the mul lever is NOT bit-exact"
         );
         // Non-vacuity: the counter deltas differ (the arms really served
-        // different bodies).
+        // different bodies). SIMD hosts only: on aarch64 there is no
+        // SIMD mul arm (the scalar body always serves), so the armed
+        // child legitimately degenerates to the bisected one -- assert
+        // THAT degeneracy instead (the bit-exactness assertion above
+        // still carries the class contract on every host).
+        #[cfg(target_arch = "x86_64")]
         assert_ne!(
             results[0].1, results[1].1,
             "armed and bisected counter deltas identical -- vacuous wiring"
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(
+            results[0].1, results[1].1,
+            "non-SIMD host: the armed child must degenerate to the bisected (scalar) body"
         );
     }
 }
