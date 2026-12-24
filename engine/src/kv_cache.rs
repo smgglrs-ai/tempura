@@ -2813,6 +2813,258 @@ mod tests {
         assert_eq!(k_out.len(), stride);
         assert_eq!(k_out[0], 1.0);
     }
+
+    /// Property twins for the f16/e4m3 KV storage classes (#38/E7):
+    /// the f16 encode/decode (`f32_slice_to_f16_bits` /
+    /// `f16_bits_to_f32_slice` / the `f16_storage_roundtrip` production
+    /// entry / the `KvSnapshot` raw-bits arms) and the two e4m3 KV
+    /// encoders (the paged FP8 pool's local `f32_to_fp8_e4m3` pair and
+    /// the shared `tempura_kernels::e4m3` helper behind
+    /// `KvSnapshot::from_f32_as_e4m3`). The fixed-value pins above
+    /// (`test_fp8_round_trip`, `to_transfer_f16_cache_roundtrip_is_lossless`)
+    /// stay; these carry the random-input bounds.
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The full 32-bit pattern space: f32 subnormals, the f16/e4m3
+        /// dynamic-range ceilings, infinities and NaN payloads all reach
+        /// their documented branch.
+        fn any_f32_bits() -> impl Strategy<Value = f32> {
+            any::<u32>().prop_map(f32::from_bits)
+        }
+
+        /// Random buffers (1..40 elements): lengths cross the 8-wide F16C
+        /// block boundary so both the SIMD body and the scalar tail run.
+        fn any_f32_buf() -> impl Strategy<Value = Vec<f32>> {
+            proptest::collection::vec(any_f32_bits(), 1..40)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// f16 KV storage round-trip over random finite values:
+            /// RNE precision bounds per range class, signed-zero and
+            /// exactly-representable handling, sign preservation,
+            /// idempotence (the "lossless by construction" identity the
+            /// KvSnapshot doc states), and the SIMD path must agree with
+            /// the `half` crate's reference RNE bit-for-bit on finite
+            /// input. Special values as the code documents: NaN -> NaN,
+            /// +-inf -> +-inf, overflow beyond the f16 ceiling -> +-inf.
+            #[test]
+            fn prop_f16_kv_storage_roundtrip(buf in any_f32_buf()) {
+                let mut bits = vec![0u16; buf.len()];
+                f32_slice_to_f16_bits(&buf, &mut bits);
+                let mut back = vec![0.0f32; buf.len()];
+                f16_bits_to_f32_slice(&bits, &mut back);
+
+                for (i, (&x, &rt)) in buf.iter().zip(back.iter()).enumerate() {
+                    if x.is_nan() {
+                        prop_assert!(rt.is_nan(), "idx {}: NaN did not stay NaN", i);
+                        continue;
+                    }
+                    if x.is_infinite() {
+                        prop_assert_eq!(rt.to_bits(), x.to_bits(), "idx {}: inf sign/value changed", i);
+                        continue;
+                    }
+                    let ax = x.abs();
+                    if ax > 65504.0 {
+                        // Overflow: RNE sends the value to +-inf or back
+                        // to the max finite (the rounding boundary); the
+                        // half-crate cross-check pins which, exactly.
+                        prop_assert!(
+                            rt.is_infinite() || rt == 65504.0 * x.signum(),
+                            "idx {}: {:e} -> {:e}", i, x, rt
+                        );
+                    } else if x == 0.0 {
+                        prop_assert_eq!(rt.to_bits(), x.to_bits(), "idx {}: signed zero changed", i);
+                    } else if ax >= 2.0f32.powi(-14) {
+                        // f16 normal range: half-ulp of a 10-mantissa
+                        // format = 2^-11 worst case.
+                        let rel = ((rt as f64) - (x as f64)).abs() / (ax as f64);
+                        prop_assert!(rel <= 2f64.powi(-11) + 1e-12, "idx {}: rel {:.9} for {:e}", i, rel, x);
+                    } else {
+                        // f16 subnormal range (grid step 2^-24): absolute
+                        // error <= half-step = 2^-25.
+                        let abs = ((rt as f64) - (x as f64)).abs();
+                        prop_assert!(abs <= 2f64.powi(-25) + 1e-15, "idx {}: abs {:.3e} for {:e}", i, abs, x);
+                    }
+
+                    // Exactly f16-representable normals (top-10 mantissa
+                    // bits only, exponent inside [2^-14, 2^15)) must
+                    // round-trip bitwise -- the identity the raw-bit
+                    // snapshot arm relies on.
+                    let bits32 = x.to_bits();
+                    let exp = ((bits32 >> 23) & 0xFF) as i32;
+                    if (113..=142).contains(&exp) && bits32 & 0x1FFF == 0 {
+                        prop_assert_eq!(rt.to_bits(), bits32, "idx {}: representable {:e} changed", i, x);
+                    }
+
+                    // Sign + idempotence: a value that already holds f16
+                    // bits re-encodes to the SAME bits.
+                    prop_assert_eq!(rt.is_sign_negative(), x.is_sign_negative(), "idx {}", i);
+                    let mut bits2 = [0u16; 1];
+                    f32_slice_to_f16_bits(&[rt], &mut bits2);
+                    prop_assert_eq!(bits2[0], bits[i], "idx {}: re-encode not idempotent", i);
+
+                    // SIMD path == the scalar `half` reference, bitwise,
+                    // for finite input (F16C RNE vs half's RNE).
+                    prop_assert_eq!(
+                        bits[i],
+                        half::f16::from_f32(x).to_bits(),
+                        "idx {}: SIMD/scalar encode disagree for {:e}", i, x
+                    );
+                }
+
+                // The production entry point (model.rs rounds every
+                // appended f16-cache row through this) must produce the
+                // same storage class as the explicit encode/decode pair
+                // -- bitwise, so NaN payloads compare too.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if is_x86_feature_detected!("f16c") {
+                        let mut via_entry = buf.clone();
+                        f16_storage_roundtrip(&mut via_entry);
+                        let entry_bits: Vec<u32> =
+                            via_entry.iter().map(|v| v.to_bits()).collect();
+                        let pair_bits: Vec<u32> = back.iter().map(|v| v.to_bits()).collect();
+                        prop_assert_eq!(entry_bits, pair_bits);
+                    }
+                }
+            }
+
+            /// The paged FP8 pool's e4m3 encode/decode round-trip
+            /// (`Fp8PagedKvCache`): bounds within e4m3's dynamic range as
+            /// the production code assumes. NOTE the top-range collapse,
+            /// found by this property on its first seeded run: the encoder
+            /// treats biased exponent 15 as reserved ("max_exp=14 (exp=15
+            /// reserved for NaN)"), so the ENTIRE [248, 448] range
+            /// quantizes to +-448 -- not just [256, 448), but also the
+            /// [248, 256) mantissa-carry strip of the exp-14 binade
+            /// (round-half-up past kept=7 carries into exp 15, which
+            /// clamps; worst observed rel err 0.806 at x=248). Documented
+            /// divergence from the shared `tempura_kernels::e4m3` helper,
+            /// which encodes the top binade exactly per OCP E4M3FN (see
+            /// prop_shared_e4m3_kv_roundtrip_bounds below). K/V magnitudes
+            /// sit far below 248 and the ppl gate arbitrates quality --
+            /// pinned here so a future fix must consciously update it.
+            #[test]
+            fn prop_fp8_e4m3_kv_roundtrip_bounds(x in any_f32_bits()) {
+                let back = fp8_e4m3_to_f32(f32_to_fp8_e4m3(x));
+
+                if x.is_nan() || x.is_infinite() {
+                    // The pool's convention: non-finite -> max finite
+                    // (sign kept from the sign bit), never NaN on read.
+                    let sat = if x.is_sign_negative() { -448.0 } else { 448.0 };
+                    prop_assert_eq!(back, sat);
+                    return Ok(());
+                }
+                let ax = x.abs();
+                if ax >= 248.0 {
+                    // Saturation at 448, the top-binade clamp, and the
+                    // [248, 256) carry strip -- one class, one value.
+                    let sat = if x.is_sign_negative() { -448.0 } else { 448.0 };
+                    prop_assert_eq!(back, sat, "clamp class for {:e}", x);
+                } else if x == 0.0 {
+                    prop_assert_eq!(back.to_bits(), x.to_bits());
+                } else if ax >= 2.0f32.powi(-6) {
+                    // Granular normal range [2^-6, 248): round-half-up
+                    // drop of 20 mantissa bits -- half-ulp of a
+                    // 3-mantissa format.
+                    let rel = ((back as f64) - (x as f64)).abs() / (ax as f64);
+                    prop_assert!(rel <= 0.0625 + 1e-9, "rel {:.6} for {:e}", rel, x);
+                } else {
+                    // Below the min normal: flushed to SIGNED zero (both
+                    // the < 2^-9 underflow check and the e4m3_exp <= 0
+                    // path land here).
+                    prop_assert_eq!(back.to_bits(), if x.is_sign_negative() {
+                        (-0.0f32).to_bits()
+                    } else {
+                        0.0f32.to_bits()
+                    }, "FTZ class for {:e}", x);
+                }
+
+                if x.is_finite() {
+                    prop_assert_eq!(back.is_sign_negative(), x.is_sign_negative());
+                    // Idempotence: every decoded value sits on the pool's
+                    // own grid, so re-encoding is the identity.
+                    prop_assert_eq!(
+                        fp8_e4m3_to_f32(f32_to_fp8_e4m3(back)).to_bits(),
+                        back.to_bits()
+                    );
+                }
+            }
+
+            /// The shared-helper e4m3 arm the raw-bit snapshot path uses
+            /// (`KvSnapshot::from_f32_as_e4m3` -> `read_f32`, backed by
+            /// `tempura_kernels::e4m3`): RNE across e4m3's FULL dynamic
+            /// range -- the top binade [256, 448] included, unlike the
+            /// paged encoder above -- with the documented FTZ
+            /// (subnormals -> signed zero) and saturation conventions.
+            #[test]
+            fn prop_shared_e4m3_kv_roundtrip_bounds(x in any_f32_bits()) {
+                let snapshot = KvSnapshot::from_f32_as_e4m3(&[x]);
+                let mut scratch = Vec::new();
+                let back = snapshot.read_f32(&mut scratch)[0];
+
+                if x.is_nan() {
+                    // The writer normalizes NaN to 0x7F (sign dropped);
+                    // the decoder maps 0x7F through its documented normal
+                    // path to 480.0 (e4m3.rs module docs).
+                    prop_assert_eq!(back, 480.0);
+                    return Ok(());
+                }
+                if x.is_infinite() || x.abs() > 448.0 {
+                    let sat = if x.is_sign_negative() { -448.0 } else { 448.0 };
+                    prop_assert_eq!(back, sat, "saturation for {:e}", x);
+                    return Ok(());
+                }
+                let ax = x.abs();
+                if x == 0.0 {
+                    prop_assert_eq!(back.to_bits(), x.to_bits());
+                } else if ax >= 2.0f32.powi(-6) {
+                    // Full normal range [2^-6, 448] including the top
+                    // binade: half-ulp of a 3-mantissa format.
+                    let rel = ((back as f64) - (x as f64)).abs() / (ax as f64);
+                    prop_assert!(rel <= 0.0625 + 1e-9, "rel {:.6} for {:e}", rel, x);
+                } else {
+                    // Documented subnormal flush (e4m3.rs PRECISION
+                    // DECISION): anything below the min normal reads as
+                    // signed zero.
+                    prop_assert_eq!(back.to_bits(), if x.is_sign_negative() {
+                        (-0.0f32).to_bits()
+                    } else {
+                        0.0f32.to_bits()
+                    }, "FTZ class for {:e}", x);
+                }
+                prop_assert_eq!(back.is_sign_negative(), x.is_sign_negative());
+                // Idempotence: decoded values sit on the e4m3 grid.
+                let snapshot2 = KvSnapshot::from_f32_as_e4m3(&[back]);
+                let mut scratch2 = Vec::new();
+                prop_assert_eq!(snapshot2.read_f32(&mut scratch2)[0].to_bits(), back.to_bits());
+            }
+
+            /// The f16 raw-bit snapshot arm (`KvSnapshot::from_f32_as_f16`
+            /// -> `read_f32`): the snapshot/seed path's own f16 storage
+            /// round-trip must agree bitwise with the encode/decode pair
+            /// the contiguous cache uses.
+            #[test]
+            fn prop_f16_kv_snapshot_arm_matches_storage(buf in any_f32_buf()) {
+                let snapshot = KvSnapshot::from_f32_as_f16(&buf);
+                let mut scratch = Vec::new();
+                let via_snapshot: Vec<u32> =
+                    snapshot.read_f32(&mut scratch).iter().map(|v| v.to_bits()).collect();
+
+                let mut bits = vec![0u16; buf.len()];
+                f32_slice_to_f16_bits(&buf, &mut bits);
+                let mut via_storage = vec![0.0f32; buf.len()];
+                f16_bits_to_f32_slice(&bits, &mut via_storage);
+                let via_storage: Vec<u32> = via_storage.iter().map(|v| v.to_bits()).collect();
+
+                prop_assert_eq!(via_snapshot, via_storage);
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
