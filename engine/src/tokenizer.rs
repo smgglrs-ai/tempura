@@ -992,4 +992,383 @@ mod tests {
         let tok = Tokenizer::from_gguf_metadata(&metadata).unwrap();
         assert!(!tok.chat_template().source().contains("Reasoning effort is set to"));
     }
+
+    /// Property tests (issue #38 class E6): the golden tests above pin one
+    /// fixture per construction path; these pin the properties that must
+    /// hold for EVERY input a tokenizer sees -- round-trip where the code
+    /// guarantees it (and the documented weaker property where it does
+    /// not), special-token boundaries, and chat-template determinism.
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        const IM_START_ID: u32 = 256;
+        const IM_END_ID: u32 = 257;
+        /// Vocab chars the plain-BPE fixture carries as single-token
+        /// entries (ids 258..263).
+        const VOCAB_CHARS: [char; 6] = ['a', 'b', 'c', 'm', 'z', ' '];
+
+        /// The GPT-2 byte-level alphabet: byte b maps to the char at the
+        /// same index (bytes 33..126, 161..172, 174..255 map to
+        /// themselves; the rest map to 256+n). `tokenizer.ggml.model ==
+        /// "gpt2"` attaches the ByteLevel pre-tokenizer + decoder, so this
+        /// vocab covers EVERY byte -- the real production class for GGUF
+        /// BPE models (Llama-3 / Qwen / Mistral-NeMo carry model "gpt2").
+        fn byte_level_alphabet() -> Vec<String> {
+            let initial: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
+            let mut cs: Vec<u32> = initial.clone();
+            let mut n = 0u32;
+            for b in 0..256u32 {
+                if !initial.contains(&b) {
+                    cs.push(256 + n);
+                    n += 1;
+                }
+            }
+            cs.iter()
+                .map(|c| char::from_u32(*c).expect("byte-level char").to_string())
+                .collect()
+        }
+
+        /// GGUF BPE fixture with model "gpt2": 256 byte-level chars plus
+        /// two registered specials. Built entirely in code -- no model
+        /// file.
+        fn gguf_bpe_gpt2_metadata() -> HashMap<String, GgufValue> {
+            let mut tokens: Vec<GgufValue> = byte_level_alphabet()
+                .into_iter()
+                .map(GgufValue::String)
+                .collect();
+            tokens.push(GgufValue::String("<|im_start|>".to_string()));
+            tokens.push(GgufValue::String("<|im_end|>".to_string()));
+            let mut types: Vec<GgufValue> = (0..256).map(|_| GgufValue::U32(1)).collect();
+            types.push(GgufValue::U32(3)); // CONTROL
+            types.push(GgufValue::U32(3)); // CONTROL
+            let mut md = HashMap::new();
+            md.insert(
+                "tokenizer.ggml.tokens".to_string(),
+                GgufValue::Array(tokens),
+            );
+            md.insert(
+                "tokenizer.ggml.token_type".to_string(),
+                GgufValue::Array(types),
+            );
+            md.insert(
+                "tokenizer.ggml.bos_token_id".to_string(),
+                GgufValue::U32(IM_START_ID),
+            );
+            md.insert(
+                "tokenizer.ggml.eos_token_id".to_string(),
+                GgufValue::U32(IM_END_ID),
+            );
+            md.insert(
+                "tokenizer.ggml.model".to_string(),
+                GgufValue::String("gpt2".to_string()),
+            );
+            md
+        }
+
+        /// GGUF BPE fixture WITHOUT a model key: the plain path attaches
+        /// no pre-tokenizer and no decoder, so byte-fallback renders as
+        /// literal "<0xNN>" text and decode space-joins token strings --
+        /// the documented weaker class.
+        fn gguf_bpe_plain_metadata() -> HashMap<String, GgufValue> {
+            let mut tokens: Vec<GgufValue> = (0..256u32)
+                .map(|i| GgufValue::String(format!("<0x{i:02X}>")))
+                .collect();
+            tokens.push(GgufValue::String("<|im_start|>".to_string()));
+            tokens.push(GgufValue::String("<|im_end|>".to_string()));
+            for c in VOCAB_CHARS {
+                tokens.push(GgufValue::String(c.to_string()));
+            }
+            let mut types: Vec<GgufValue> = (0..256).map(|_| GgufValue::U32(6)).collect();
+            types.push(GgufValue::U32(3));
+            types.push(GgufValue::U32(3));
+            for _ in VOCAB_CHARS {
+                types.push(GgufValue::U32(1));
+            }
+            let mut md = HashMap::new();
+            md.insert(
+                "tokenizer.ggml.tokens".to_string(),
+                GgufValue::Array(tokens),
+            );
+            md.insert(
+                "tokenizer.ggml.token_type".to_string(),
+                GgufValue::Array(types),
+            );
+            md.insert(
+                "tokenizer.ggml.eos_token_id".to_string(),
+                GgufValue::U32(IM_END_ID),
+            );
+            md
+        }
+
+        /// Plain fixture plus a registered think-open special token: the
+        /// `is_thinking` detection must switch to the ChatML thinking
+        /// template (built via concat! -- the literal is load-bearing).
+        fn gguf_thinking_metadata() -> HashMap<String, GgufValue> {
+            let mut md = gguf_bpe_plain_metadata();
+            let think = concat!("<", "think", ">");
+            if let Some(GgufValue::Array(existing)) = md.get_mut("tokenizer.ggml.tokens") {
+                existing.push(GgufValue::String(think.to_string()));
+            }
+            if let Some(GgufValue::Array(existing)) = md.get_mut("tokenizer.ggml.token_type") {
+                existing.push(GgufValue::U32(3));
+            }
+            md
+        }
+
+        fn bpe_tokenizer_gpt2() -> Tokenizer {
+            Tokenizer::from_gguf_metadata(&gguf_bpe_gpt2_metadata()).unwrap()
+        }
+
+        fn bpe_tokenizer_plain() -> Tokenizer {
+            Tokenizer::from_gguf_metadata(&gguf_bpe_plain_metadata()).unwrap()
+        }
+
+        fn vocab_text(max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(VOCAB_CHARS.to_vec()), 0..max)
+                .prop_map(|cs| cs.into_iter().collect())
+        }
+
+        fn arb_string(max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(any::<char>(), 0..max)
+                .prop_map(|cs| cs.into_iter().collect())
+        }
+
+        /// Arbitrary text that must not contain a registered special
+        /// substring (kept out so the skipping-decode property has a
+        /// clean expected value).
+        fn arb_plain_string(max: usize) -> impl Strategy<Value = String> {
+            arb_string(max).prop_filter("no special substrings", |s| {
+                !s.contains("<|im_start|>") && !s.contains("<|im_end|>")
+            })
+        }
+
+        fn arb_messages() -> impl Strategy<Value = Vec<ChatMessageInput>> {
+            prop::collection::vec(
+                (
+                    prop::sample::select(vec!["user", "assistant", "system"]),
+                    arb_string(16),
+                ),
+                0..4,
+            )
+            .prop_map(|msgs| {
+                msgs.into_iter()
+                    .map(|(role, content)| ChatMessageInput {
+                        role: role.to_string(),
+                        content,
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+        }
+
+        /// SPM fixture (llama.cpp port, model "llama" + scores): 256 byte
+        /// tokens, the escaped-space piece, single chars, two specials.
+        fn spm_fixture() -> crate::spm_tokenizer::SpmModel {
+            let mut owned: Vec<String> = (0..256).map(|i| format!("<0x{i:02X}>")).collect();
+            owned.push("\u{2581}".to_string());
+            for c in 'a'..='z' {
+                owned.push(c.to_string());
+            }
+            owned.push("<|im_start|>".to_string());
+            owned.push("<|im_end|>".to_string());
+            let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            let mut types: Vec<u32> = vec![6; 256];
+            types.push(1);
+            for _ in 'a'..='z' {
+                types.push(1);
+            }
+            types.push(3);
+            types.push(3);
+            let scores: Vec<f32> = vec![0.0; owned.len()];
+            crate::spm_tokenizer::SpmModel::new(&refs, Some(&scores), Some(&types))
+        }
+
+        proptest! {
+            /// (b) Round-trip where the code guarantees it, strongest
+            /// form: the gpt2 (byte-level) class covers every byte, so
+            /// ARBITRARY text round-trips byte-exactly through the
+            /// keep-special decoder -- including multi-byte UTF-8 and
+            /// interleaved specials.
+            #[test]
+            fn prop_roundtrip_exact_arbitrary_text(text in arb_string(48)) {
+                let tok = bpe_tokenizer_gpt2();
+                let ids = tok.encode(&text).unwrap();
+                prop_assert_eq!(&tok.decode_keep_special(&ids).unwrap(), &text);
+                // deterministic function of the input
+                prop_assert_eq!(&tok.encode(&text).unwrap(), &ids);
+            }
+
+            /// (a) Special-token boundaries: a registered special is
+            /// never split across ids (matched as one whole id, wherever
+            /// it appears) and never merges with neighboring text -- the
+            /// keep-special decode is byte-exact, and the skipping
+            /// decoder removes exactly the special and nothing else.
+            #[test]
+            fn prop_special_tokens_never_split_or_merged(
+                left in arb_plain_string(16),
+                right in arb_plain_string(16),
+                special in prop::sample::select(vec!["<|im_start|>", "<|im_end|>"]),
+            ) {
+                let tok = bpe_tokenizer_gpt2();
+                let text = format!("{left}{special}{right}");
+                let ids = tok.encode(&text).unwrap();
+                let special_id = if special == "<|im_start|>" { IM_START_ID } else { IM_END_ID };
+                prop_assert!(ids.contains(&special_id), "special split across ids: {ids:?}");
+                prop_assert_eq!(&tok.decode_keep_special(&ids).unwrap(), &text);
+                prop_assert_eq!(&tok.decode(&ids).unwrap(), &format!("{left}{right}"));
+            }
+
+            /// (b) Documented NON-guarantee (the plain GGUF BPE class, no
+            /// model key): no decoder is attached, so decode space-joins
+            /// the per-token strings and byte-fallback renders literally
+            /// ("<0xC3><0xA9>"). The promised weaker properties: encode
+            /// never fails on arbitrary text, encode/decode are
+            /// deterministic, and vocab-covered text is reconstructed
+            /// exactly by the PER-TOKEN concatenation the chat stream
+            /// relay relies on.
+            #[test]
+            fn prop_plain_bpe_decode_is_space_joined(text in vocab_text(32)) {
+                let tok = bpe_tokenizer_plain();
+                let ids = tok.encode(&text).unwrap();
+                let ids2 = tok.encode(&text).unwrap();
+                prop_assert_eq!(&ids, &ids2);
+                // per-token concatenation reconstructs the text exactly
+                // (the monolithic chat stream relay's assembly contract)
+                let per_token: String =
+                    ids.iter().map(|i| tok.decode(&[*i]).unwrap()).collect();
+                prop_assert_eq!(&per_token, &text);
+                // the batch decode space-joins token strings: the
+                // documented weaker decode of this construction
+                let joined = tok.decode(&ids).unwrap();
+                let expected: Vec<String> =
+                    ids.iter().map(|i| tok.decode(&[*i]).unwrap()).collect();
+                prop_assert_eq!(&joined, &expected.join(" "));
+                // encode never fails on arbitrary text either
+                tok.encode(&"\u{1F600}\u{00E9}<wired>").unwrap();
+            }
+
+            /// (c) Chat-template determinism: rendering is a pure
+            /// function of its inputs -- same messages + options produce
+            /// byte-identical output on every call, through both the
+            /// Tokenizer wrapper and the ChatTemplate handle.
+            #[test]
+            fn prop_chat_template_render_is_deterministic(
+                msgs in arb_messages(),
+                add_gen in any::<bool>(),
+                thinking in proptest::option::of(any::<bool>()),
+            ) {
+                let tok = bpe_tokenizer_plain();
+                let a = tok
+                    .apply_chat_template_with_opts(&msgs, add_gen, &[], thinking, None);
+                let b = tok
+                    .apply_chat_template_with_opts(&msgs, add_gen, &[], thinking, None);
+                prop_assert!(a.is_err() == b.is_err());
+                if let (Ok(a), Ok(b)) = (a, b) {
+                    prop_assert_eq!(&a, &b);
+                    let c = tok
+                        .chat_template()
+                        .apply_with_opts(&msgs, add_gen, &[], thinking, None)
+                        .unwrap();
+                    prop_assert_eq!(&a, &c);
+                }
+            }
+
+            /// (c) Construction determinism: the same GGUF metadata
+            /// always produces the same tokenizer surface -- vocab size,
+            /// eos/bos ids, template source, and encode behavior.
+            #[test]
+            fn prop_from_gguf_metadata_is_deterministic(text in vocab_text(24)) {
+                let md = gguf_bpe_plain_metadata();
+                let a = Tokenizer::from_gguf_metadata(&md).unwrap();
+                let b = Tokenizer::from_gguf_metadata(&md).unwrap();
+                prop_assert_eq!(a.vocab_size(), b.vocab_size());
+                prop_assert_eq!(a.eos_token_id(), b.eos_token_id());
+                prop_assert_eq!(a.bos_token_id(), b.bos_token_id());
+                prop_assert_eq!(a.chat_template().source(), b.chat_template().source());
+                prop_assert_eq!(&a.encode(&text).unwrap(), &b.encode(&text).unwrap());
+                prop_assert_eq!(
+                    &a.decode_keep_special(&a.encode(&text).unwrap()).unwrap(),
+                    &b.decode_keep_special(&b.encode(&text).unwrap()).unwrap()
+                );
+            }
+
+            /// (c) The thinking-template variant renders deterministically
+            /// too, and its generation prompt opens the think block
+            /// exactly as the ChatML contract requires.
+            #[test]
+            fn prop_thinking_template_is_deterministic(
+                msgs in arb_messages(),
+                thinking in proptest::option::of(any::<bool>()),
+            ) {
+                let tok = Tokenizer::from_gguf_metadata(&gguf_thinking_metadata()).unwrap();
+                let think = concat!("<", "think", ">");
+                let a = tok
+                    .apply_chat_template_with_opts(&msgs, true, &[], thinking, None);
+                let b = tok
+                    .apply_chat_template_with_opts(&msgs, true, &[], thinking, None);
+                prop_assert!(a.is_err() == b.is_err());
+                if let (Ok(a), Ok(b)) = (a, b) {
+                    prop_assert_eq!(&a, &b);
+                    // enable_thinking only opens the block when
+                    // explicitly true (absent renders falsy, matching
+                    // the non-thinking tail)
+                    if thinking == Some(true) {
+                        prop_assert!(
+                            a.trim_end().ends_with(think),
+                            "open think block missing: {a:?}"
+                        );
+                    }
+                }
+            }
+
+            /// SPM path (llama.cpp port): decode(encode(x)) == x is the
+            /// documented SentencePiece round-trip guarantee, exact for
+            /// text without special tokens.
+            #[test]
+            fn prop_spm_roundtrip(text in vocab_text(32)) {
+                let spm = spm_fixture();
+                let ids = spm.tokenize_text(&text);
+                prop_assert_eq!(&spm.decode(&ids), &text);
+            }
+
+            /// SPM special-token boundaries: specials partition as single
+            /// ids and the decode drops exactly them (never a neighbor).
+            ///
+            /// RECORDED GAP (pinned as current behavior, NOT a promise):
+            /// each post-special fragment re-receives the escaped-space
+            /// dummy prefix (`tokenize_raw` hardcodes prepend_dummy=true,
+            /// while the user-defined path prepends only the first chunk),
+            /// and decode strips one leading space in total -- so
+            /// `decode(encode(left + special + right))` yields
+            /// `left + " " + right` instead of `left + right`. Whether
+            /// llama.cpp re-prefixes post-special fragments the same way
+            /// needs the llama.cpp arbiter; filed on issue #38.
+            #[test]
+            fn prop_spm_special_partition(
+                left in vocab_text(12),
+                right in vocab_text(12),
+                special in prop::sample::select(vec!["<|im_start|>", "<|im_end|>"]),
+            ) {
+                let spm = spm_fixture();
+                let text = format!("{left}{special}{right}");
+                let ids = spm.tokenize_text(&text);
+                let n = spm.vocab_len() as u32;
+                let special_id = if special == "<|im_start|>" {
+                    n - 2
+                } else {
+                    n - 1
+                };
+                prop_assert!(ids.contains(&special_id), "special split: {ids:?}");
+                let decoded = spm.decode(&ids);
+                let expected = match (left.is_empty(), right.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => right.clone(),
+                    (false, true) => left.clone(),
+                    (false, false) => format!("{left} {right}"),
+                };
+                prop_assert_eq!(&decoded, &expected);
+            }
+        }
+    }
 }
