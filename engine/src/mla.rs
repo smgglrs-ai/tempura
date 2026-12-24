@@ -55,6 +55,27 @@ fn yarn_ramp(low: f32, high: f32, i0: usize) -> f32 {
     1.0 - y.clamp(0.0, 1.0)
 }
 
+/// The flat element addresses of rope pair `j` in [`MlaRope::apply`]'s
+/// `[seq][n_heads][stride]` layout: head h's token-t row starts at
+/// `(t * n_heads + h) * stride`, the rope portion at `+ rope_off`, and
+/// the Norm-mode adjacent pair j occupies `base + 2j` / `base + 2j + 1`.
+///
+/// Extracted pure (the round-9 extract-and-prove pattern, the tp.rs
+/// `composed_windows` precedent): `apply` calls this and the Kani
+/// harness proves it -- the in-place f32 rotation body (a cos/sin Vec
+/// per position) stays outside CBMC's reach, with the unit tests.
+fn mla_rope_pair_addr(
+    t: usize,
+    h: usize,
+    j: usize,
+    n_heads: usize,
+    stride: usize,
+    rope_off: usize,
+) -> (usize, usize) {
+    let base = (t * n_heads + h) * stride + rope_off;
+    (base + j * 2, base + j * 2 + 1)
+}
+
 impl MlaRope {
     pub fn new(cfg: &ModelConfig, mla: &MlaConfig) -> Self {
         let rope_dim = mla.qk_rope_head_dim;
@@ -156,12 +177,12 @@ impl MlaRope {
         for (t, &pos) in positions.iter().enumerate() {
             let (cos, sin) = self.cos_sin(pos);
             for h in 0..n_heads {
-                let base = (t * n_heads + h) * stride + rope_off;
                 for j in 0..self.rope_dim / 2 {
-                    let x0 = x[base + j * 2];
-                    let x1 = x[base + j * 2 + 1];
-                    x[base + j * 2] = x0 * cos[j] - x1 * sin[j];
-                    x[base + j * 2 + 1] = x0 * sin[j] + x1 * cos[j];
+                    let (a0, a1) = mla_rope_pair_addr(t, h, j, n_heads, stride, rope_off);
+                    let x0 = x[a0];
+                    let x1 = x[a1];
+                    x[a0] = x0 * cos[j] - x1 * sin[j];
+                    x[a1] = x0 * sin[j] + x1 * cos[j];
                 }
             }
         }
@@ -197,6 +218,40 @@ pub fn mla_kq_scale(cfg: &ModelConfig, mla: &MlaConfig) -> f32 {
     mscale * mscale / (mla.q_head_dim as f32).sqrt()
 }
 
+/// The index math of [`mla_attention_absorbed`], extracted pure (the
+/// round-9 extract-and-prove pattern, the qwen4.rs `ple_row_indices`
+/// precedent): the production loops call these and the Kani harnesses
+/// prove them, so a drift in the absorbed indexing now fails the
+/// proofs. The f32 dot/softmax body itself stays outside CBMC -- it
+/// allocates a symbolic-length scores Vec per (t, h), the unwind trap
+/// behind the mla_attention_absorbed_index_in_bounds note -- with the
+/// unit tests and the exact-arithmetic identity in
+/// verus-verified/src/mla.rs.
+
+/// One cached latent row: `[c_kv (kv_lora) || k_pe (rope_dim)]` -- the
+/// shared row width of the q and k_rows layouts.
+fn mla_absorbed_row_width(kv_lora: usize, rope_dim: usize) -> usize {
+    kv_lora + rope_dim
+}
+
+/// Causal mask length for query t: the step's first token sits at
+/// kv_len - seq_len, so query t attends [0, kv_len - seq_len + t + 1).
+/// Callers guarantee kv_len >= seq_len.
+fn mla_causal_attend_len(t: usize, seq_len: usize, kv_len: usize) -> usize {
+    kv_len - seq_len + t + 1
+}
+
+/// Flat base of the (t, h) row in a `[seq][n_heads][width]` layout --
+/// q's rows (width = the row width) and out's rows (width = kv_lora).
+fn mla_head_row_base(t: usize, h: usize, n_heads: usize, width: usize) -> usize {
+    (t * n_heads + h) * width
+}
+
+/// Flat base of cached latent row s in the `[kv_len][row]` layout.
+fn mla_kv_row_base(s: usize, row: usize) -> usize {
+    s * row
+}
+
 /// Reference absorbed-MLA attention over the latent cache.
 ///
 /// - `q`: [seq][n_heads][kv_lora + rope] -- per head
@@ -219,15 +274,14 @@ pub fn mla_attention_absorbed(
     rope_dim: usize,
     scale: f32,
 ) {
-    let row = kv_lora + rope_dim;
-    let q_start = kv_len - seq_len; // position of this step's first token
+    let row = mla_absorbed_row_width(kv_lora, rope_dim);
     for t in 0..seq_len {
-        let attend = q_start + t + 1;
+        let attend = mla_causal_attend_len(t, seq_len, kv_len);
         for h in 0..n_heads {
-            let qh = &q[(t * n_heads + h) * row..][..row];
+            let qh = &q[mla_head_row_base(t, h, n_heads, row)..][..row];
             let mut scores = vec![0.0f32; attend];
             for (s, sc) in scores.iter_mut().enumerate() {
-                let kr = &k_rows[s * row..][..row];
+                let kr = &k_rows[mla_kv_row_base(s, row)..][..row];
                 let mut dot = 0.0f64;
                 for i in 0..row {
                     dot += (qh[i] as f64) * (kr[i] as f64);
@@ -245,14 +299,14 @@ pub fn mla_attention_absorbed(
                 *s /= sum;
             }
             // weighted latent sum
-            let oh = &mut out[(t * n_heads + h) * kv_lora..][..kv_lora];
+            let oh = &mut out[mla_head_row_base(t, h, n_heads, kv_lora)..][..kv_lora];
             oh.fill(0.0);
             for s in 0..attend {
                 let w = scores[s];
                 if w == 0.0 {
                     continue;
                 }
-                let kr = &k_rows[s * row..][..kv_lora];
+                let kr = &k_rows[mla_kv_row_base(s, row)..][..kv_lora];
                 for i in 0..kv_lora {
                     oh[i] += w * kr[i];
                 }
@@ -489,13 +543,16 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// mla_attention_absorbed index math, mirrored from the real loops
-    /// (the function itself allocates a symbolic-length scores Vec per
-    /// (t, h) -- the CBMC symbolic-allocation unwind trap that killed
-    /// sampler_full_execution_no_panic -- so the index arithmetic is
-    /// restated here; the numerical behavior stays with the unit tests
-    /// and the exact-arithmetic identity is proved in
-    /// verus-verified/src/mla.rs).
+    /// The absorbed-MLA attention index math, proved AT the extracted
+    /// pure fns the production loops call ([`mla_absorbed_row_width`],
+    /// [`mla_causal_attend_len`], [`mla_head_row_base`],
+    /// [`mla_kv_row_base`]) -- a drift in mla_attention_absorbed's
+    /// indexing now fails this. The function itself stays outside Kani:
+    /// it allocates a symbolic-length scores Vec per (t, h) -- the CBMC
+    /// symbolic-allocation unwind trap that killed
+    /// sampler_full_execution_no_panic -- so the numerical behavior
+    /// stays with the unit tests and the exact-arithmetic identity is
+    /// proved in verus-verified/src/mla.rs.
     #[kani::proof]
     #[kani::unwind(5)]
     fn mla_attention_absorbed_index_in_bounds() {
@@ -510,37 +567,40 @@ mod kani_proofs {
         kani::assume(rope_dim >= 1 && rope_dim <= 2);
         kani::assume(kv_len >= seq_len && kv_len <= 4);
 
-        let row = kv_lora + rope_dim;
+        // the caller's buffer contracts: q [seq][heads][row],
+        // k_rows [kv_len][row], out [seq][heads][kv_lora]
+        let row = mla_absorbed_row_width(kv_lora, rope_dim);
         let q_len = seq_len * n_heads * row;
         let k_len = kv_len * row;
         let out_len = seq_len * n_heads * kv_lora;
-        let q_start = kv_len - seq_len;
 
         for t in 0..seq_len {
-            let attend = q_start + t + 1;
+            let attend = mla_causal_attend_len(t, seq_len, kv_len);
             assert!(attend >= 1 && attend <= kv_len);
             for h in 0..n_heads {
-                // q row slice: (t * n_heads + h) * row .. + row
-                let q_base = (t * n_heads + h) * row;
+                // q row slice: base .. base + row
+                let q_base = mla_head_row_base(t, h, n_heads, row);
                 assert!(q_base + row <= q_len);
                 for s in 0..attend {
                     // k row slice: s * row .. + row
-                    assert!(s * row + row <= k_len);
+                    assert!(mla_kv_row_base(s, row) + row <= k_len);
                 }
-                // out slice: (t * n_heads + h) * kv_lora .. + kv_lora
-                let o_base = (t * n_heads + h) * kv_lora;
+                // out slice: base .. base + kv_lora
+                let o_base = mla_head_row_base(t, h, n_heads, kv_lora);
                 assert!(o_base + kv_lora <= out_len);
                 // weighted latent sum reads only the kv_lora prefix
                 for s in 0..attend {
-                    assert!(s * row + kv_lora <= k_len);
+                    assert!(mla_kv_row_base(s, row) + kv_lora <= k_len);
                 }
             }
         }
     }
 
-    /// MlaRope::apply index math: the in-place rotation touches
-    /// base + j*2 + {0,1}, all inside x when the rope portion fits in the
-    /// head stride (rope_off + rope_dim <= stride).
+    /// MlaRope::apply's in-place rotation touches exactly the addresses
+    /// [`mla_rope_pair_addr`] returns, all inside x when the rope
+    /// portion fits in the head stride (rope_off + rope_dim <= stride)
+    /// -- proved AT the extracted fn the production loop calls, so a
+    /// drift in apply's addressing now fails this.
     #[kani::proof]
     #[kani::unwind(9)]
     fn mla_rope_apply_index_in_bounds() {
@@ -559,17 +619,19 @@ mod kani_proofs {
         let x_len = seq_len * n_heads * stride;
         for t in 0..seq_len {
             for h in 0..n_heads {
-                let base = (t * n_heads + h) * stride + rope_off;
                 for j in 0..rope_dim / 2 {
-                    assert!(base + j * 2 < x_len);
-                    assert!(base + j * 2 + 1 < x_len);
+                    let (a0, a1) = mla_rope_pair_addr(t, h, j, n_heads, stride, rope_off);
+                    assert!(a0 < x_len);
+                    assert!(a1 < x_len);
                 }
             }
         }
     }
 
     /// Causality: q_start = kv_len - seq_len is a valid non-negative
-    /// offset and every query's mask length is in [1, kv_len].
+    /// offset and every query's mask length is in [1, kv_len] -- proved
+    /// AT [`mla_causal_attend_len`], the extracted fn the production
+    /// t-loop calls.
     #[kani::proof]
     #[kani::unwind(9)]
     fn mla_causal_attend_bounds() {
@@ -577,9 +639,8 @@ mod kani_proofs {
         let kv_len: usize = kani::any();
         kani::assume(seq_len >= 1 && seq_len <= 8);
         kani::assume(kv_len >= seq_len && kv_len <= 16);
-        let q_start = kv_len - seq_len;
         for t in 0..seq_len {
-            let attend = q_start + t + 1;
+            let attend = mla_causal_attend_len(t, seq_len, kv_len);
             assert!(attend >= 1);
             assert!(attend <= kv_len);
         }

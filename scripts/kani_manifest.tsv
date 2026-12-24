@@ -440,3 +440,19 @@ iq3xxs_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq3_xxs
 iq3s_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq3_s
 iq1s_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq1_s
 ksigns_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq2_xxs,dequantize_row_iq3_xxs
+# ---- engine/src/mla.rs (issue #35 class-B2 extract-and-prove: the
+# restated index-math harnesses now prove the extracted pure fns the
+# production loops call -- mla_absorbed_row_width / mla_causal_attend_len /
+# mla_head_row_base / mla_kv_row_base (mla_attention_absorbed) and
+# mla_rope_pair_addr (MlaRope::apply). The covers name the production
+# fns too so a change to either side pulls the shards) ----
+mla_attention_absorbed_index_in_bounds	engine/src/mla.rs	mla_absorbed_row_width,mla_causal_attend_len,mla_head_row_base,mla_kv_row_base,mla_attention_absorbed
+mla_rope_apply_index_in_bounds	engine/src/mla.rs	mla_rope_pair_addr,apply
+mla_causal_attend_bounds	engine/src/mla.rs	mla_causal_attend_len,mla_attention_absorbed
+# ---- engine/src/weights.rs (issue #35 class-B2 extract-and-prove: the
+# restated group-slicing/packed-byte harnesses now prove the extracted
+# pure fns the dequantize_tensor I8/I4 arms call -- dequant_group_range /
+# dequant_i4_byte_index. The covers name dequantize_tensor too so a
+# change to the production arms pulls the shards) ----
+dequant_i8_group_indices_in_bounds	engine/src/weights.rs	dequant_group_range,dequantize_tensor
+dequant_i4_packed_index_in_bounds	engine/src/weights.rs	dequant_group_range,dequant_i4_byte_index,dequantize_tensor
