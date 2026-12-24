@@ -440,3 +440,116 @@ iq3xxs_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq3_xxs
 iq3s_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq3_s
 iq1s_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq1_s
 ksigns_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq2_xxs,dequantize_row_iq3_xxs
+# ---- kernels/src/mxfp4.rs (seeded per #37 class D, the pre-contract
+# backlog: 21 harnesses owed rows by the growth rule.
+# grid_dim_is_sm_count_nonzero and k64_tiles_from_k_blocks_no_overflow
+# mirror the mxf4_batch_gemm_tiled PTX-side grid/tile geometry -- no host
+# fn holds that arithmetic, their rows name no source fn and a change
+# pulls them via the same-file fallback only (the
+# gpu_attention_thread_decomposition precedent);
+# mxfp4_graph_eligibility_is_deterministic mirrors
+# CutileGpuModel::mxfp4_eligible_for_batch_graph in
+# engine/src/cutile_gpu_forward.rs -- the row keeps the property bound to
+# its mirror site, the cutile_* kv_cache precedent) ----
+e2m1_nibble_fits_in_4_bits	kernels/src/mxfp4.rs	f32_to_e2m1
+pack_unpack_roundtrip	kernels/src/mxfp4.rs	pack_e2m1_pair
+e2m1_decode_in_representable_set	kernels/src/mxfp4.rs	e2m1_to_f32
+e2m1_sign_bit_correct	kernels/src/mxfp4.rs	f32_to_e2m1
+grid_dim_is_sm_count_nonzero	kernels/src/mxfp4.rs	
+k64_tiles_from_k_blocks_no_overflow	kernels/src/mxfp4.rs	
+n_col_tiles_exact_division	kernels/src/mxfp4.rs	quantize_matrix_to_mxfp4_tiled
+ue8m0_scale_covers_block_max	kernels/src/mxfp4.rs	compute_ue8m0_scale,ue8m0_to_f32
+e2m1_magnitude_table_correct	kernels/src/mxfp4.rs	e2m1_to_f32
+ue8m0_decode_is_power_of_two	kernels/src/mxfp4.rs	ue8m0_to_f32
+ue8m0_encode_covers_max_abs	kernels/src/mxfp4.rs	compute_ue8m0_scale,ue8m0_to_f32
+e2m1_nibble_encoding_sign_and_magnitude	kernels/src/mxfp4.rs	f32_to_e2m1,e2m1_to_f32
+k64_tiles_from_hidden_size	kernels/src/mxfp4.rs	quantize_matrix_to_mxfp4_tiled,quantize_activation_to_mxfp4_tiled
+activation_buffer_sizes_exact	kernels/src/mxfp4.rs	quantize_activation_to_mxfp4_tiled
+m_pad_16_covers_all_batch_sizes	kernels/src/mxfp4.rs	quantize_activation_to_mxfp4_tiled
+mxfp4_graph_eligibility_is_deterministic	kernels/src/mxfp4.rs	mxfp4_eligible_for_batch_graph
+bf16_to_f32_byte_count_preserved	kernels/src/mxfp4.rs	bf16_bytes_to_f32
+bf16_to_f32_exponent_preserved	kernels/src/mxfp4.rs	bf16_bytes_to_f32
+bf16_to_f32_sign_preserved	kernels/src/mxfp4.rs	bf16_bytes_to_f32
+bf16_bytes_to_f32_length_invariant	kernels/src/mxfp4.rs	bf16_bytes_to_f32
+bf16_to_f32_mantissa_zero_extended	kernels/src/mxfp4.rs	bf16_bytes_to_f32
+# ---- kernels/src/tl2.rs (seeded per #37 class D: 17 harnesses. Pure-
+# integer scalar models of the AVX2 LUT path -- the SIMD ctor/tbl bodies
+# are the modeled sites where named, so a change to them re-pulls the
+# models (the microtile_avx512 precedent); tl2_gemv_direct_scalar is the
+# scalar reference the LUT-vs-direct equivalence harnesses check) ----
+tl2_three_lut_entry_values_bounded	kernels/src/tl2.rs	three_lut_entries
+tl2_three_lut_unused_entries_zero	kernels/src/tl2.rs	three_lut_entries
+tl2_two_lut_entry_values_bounded	kernels/src/tl2.rs	two_lut_entries
+tl2_two_lut_unused_entries_zero	kernels/src/tl2.rs	two_lut_entries
+tl2_three_lut_i8_saturation_range	kernels/src/tl2.rs	three_lut_entries,three_lut_ctor
+tl2_i16_accumulator_no_overflow_bk96	kernels/src/tl2.rs	three_tbl_impl_bk96
+tl2_base3_triplet_index_in_range	kernels/src/tl2.rs	repack_i2s_to_tl2_with_config,tl2_gemv_direct_scalar
+tl2_base2_pair_index_in_range	kernels/src/tl2.rs	repack_i2s_to_tl2_with_config,tl2_gemv_direct_scalar
+tl2_config_three_k_two_k_partition	kernels/src/tl2.rs	for_dims
+tl2_nibble_extraction_in_range	kernels/src/tl2.rs	three_tbl_impl,three_tbl_impl_bk96,two_tbl_impl
+tl2_per_tensor_quant_positive	kernels/src/tl2.rs	per_tensor_quant,per_tensor_quant_scalar
+tl2_i2s_extract_trit_value_range	kernels/src/tl2.rs	i2s_extract_trit
+tl2_direct_dot_accumulator_no_overflow	kernels/src/tl2.rs	tl2_gemv_direct_scalar
+tl2_three_lut_equals_direct_dot	kernels/src/tl2.rs	three_lut_entries,tl2_gemv_direct_scalar
+tl2_two_lut_equals_direct_dot	kernels/src/tl2.rs	two_lut_entries,tl2_gemv_direct_scalar
+tl2_scalar_avx2_integer_block_equivalent	kernels/src/tl2.rs	three_lut_entries,tl2_gemv_direct_scalar,three_tbl_impl,three_tbl_impl_bk96
+tl2_weight_scale_decode_deterministic	kernels/src/tl2.rs	per_tensor_quant,per_tensor_quant_scalar
+# ---- engine/src/net_transfer.rs (seeded per #37 class D: 15 harnesses.
+# The paged twins' allocator-conservation property spans
+# PagedKvCache::hydrate_block in engine/src/kv_cache.rs -- named on the
+# paged rows so a change there re-pulls them (the cutile_* kv_cache
+# mirror-site precedent); unnamed accessor changes fall back to the
+# conservative same-file pull) ----
+header_roundtrip_arbitrary	engine/src/net_transfer.rs	to_bytes,from_bytes
+header_roundtrip_state_shape	engine/src/net_transfer.rs	to_bytes,from_bytes
+page_roundtrip_arbitrary	engine/src/net_transfer.rs	to_bytes,from_bytes
+assembler_absorbs_any_arrival_order	engine/src/net_transfer.rs	insert,validate,into_session
+paged_assembler_absorbs_any_arrival_order	engine/src/net_transfer.rs	insert,validate,hydrate_block,into_paged
+assembler_absorbs_any_arrival_order_fixed_dims	engine/src/net_transfer.rs	insert,validate,into_session
+paged_assembler_absorbs_any_arrival_order_fixed_dims	engine/src/net_transfer.rs	insert,validate,hydrate_block,into_paged
+seq_tracker_conservation_arbitrary_arrivals	engine/src/net_transfer.rs	observe
+stream_bytes_sizes_valid_shapes_from_below	engine/src/net_transfer.rs	session_stream_bytes
+stream_bytes_monotone_in_seq_len	engine/src/net_transfer.rs	session_stream_bytes
+stream_bytes_state_section_accounted_from_below	engine/src/net_transfer.rs	session_stream_bytes,session_stream_bytes_with_state
+arena_bytes_honors_double_buffer_layout	engine/src/net_transfer.rs	arena_bytes_for_slot
+sizing_arithmetic_never_panics_on_any_input	engine/src/net_transfer.rs	session_stream_bytes,arena_bytes_for_slot
+epoch_decision_total_and_exclusive	engine/src/net_transfer.rs	epoch_decision
+ack_word_packing_roundtrip_and_monotone	engine/src/net_transfer.rs	pack_ack_word,unpack_ack_word
+# ---- kernels/src/gpu_block_layout.rs (seeded per #37 class D: 11
+# harnesses, extracted from the cutile-gated decode whose cargo-kani
+# build runs featureless. The Q2_0/Q4K layout harnesses mirror the
+# upload + GPU-decode sites they document: upload_q2_bytes and
+# upload_q4k_bytes in engine/src/cutile_gpu_forward.rs, the
+# cutile_q2_0/q4k/q6k_gemv(_bn) decodes in
+# kernels/src/cutile_quantized_gemm.rs (holds no harnesses itself, so
+# the rows keep these proofs bound to their mirror sites);
+# q4k_6bit_scale_range mirrors q4k_unpack_scales in
+# kernels/src/quantized.rs, the extraction dequant_q4k_block calls) ----
+q2_0_block_byte_indices_in_bounds	kernels/src/gpu_block_layout.rs	upload_q2_bytes
+q2_0_2bit_extraction_range	kernels/src/gpu_block_layout.rs	cutile_q2_0_gemv,cutile_q2_0_gemv_bn
+q2_0_centered_value_range	kernels/src/gpu_block_layout.rs	cutile_q2_0_gemv,cutile_q2_0_gemv_bn
+q2_0_ieee_trick_no_nan	kernels/src/gpu_block_layout.rs	cutile_q2_0_gemv,cutile_q2_0_gemv_bn
+q2_0_packed_word_slot_in_bounds	kernels/src/gpu_block_layout.rs	cutile_q2_0_gemv,cutile_q2_0_gemv_bn
+q4k_block_upload_no_oob	kernels/src/gpu_block_layout.rs	dequant_q4k_block,upload_q4k_bytes
+q4k_nibble_range	kernels/src/gpu_block_layout.rs	dequant_q4k_block,cutile_q4k_gemv,cutile_q4k_gemv_bn
+q4k_6bit_scale_range	kernels/src/gpu_block_layout.rs	q4k_unpack_scales
+q6k_block_upload_no_oob	kernels/src/gpu_block_layout.rs	dequant_q6k_block,cutile_q6k_gemv,cutile_q6k_gemv_bn
+dequant_q4k_block_no_panic	kernels/src/gpu_block_layout.rs	dequant_q4k_block,q4k_unpack_scales
+dequant_q6k_block_no_panic	kernels/src/gpu_block_layout.rs	dequant_q6k_block
+# ---- kernels/src/ggml/quantize.rs (seeded per #37 class D: 10
+# harnesses. The nvfp4 no-panic row names its exercised call tree --
+# best_index_mxfp4 in-file, f32_to_ue4m3 in ggml/helpers.rs;
+# q8_k_bsums_partition carries a comment between #[kani::proof] and its
+# fn, which verify-delta.sh's kani_harnesses_in extraction skips -- its
+# row is seeded per the tree's direct count of #[kani::proof] attrs, see
+# #37) ----
+q8_0_scale_nonneg	kernels/src/ggml/quantize.rs	quantize_row_q8_0
+q8_0_quant_in_range	kernels/src/ggml/quantize.rs	quantize_row_q8_0
+q8_k_bsums_partition	kernels/src/ggml/quantize.rs	quantize_row_q8_k
+q8_0_output_in_range	kernels/src/ggml/quantize.rs	quantize_row_q8_0
+q8_k_bsums_sum_fits_i16	kernels/src/ggml/quantize.rs	quantize_row_q8_k
+ue4m3_encode_no_panic	kernels/src/ggml/quantize.rs	f32_to_ue4m3
+nvfp4_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_nvfp4,best_index_mxfp4,f32_to_ue4m3
+q8_0_row_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_q8_0
+q8_1_row_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_q8_1
+q8_k_row_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_q8_k
