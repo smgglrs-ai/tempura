@@ -18,14 +18,16 @@ jobs:
   # 90+ min each; docs-only or script-only pushes must not pay for them.
   # Dependency edges are respected: engine builds against kernels, so a
   # kernels change runs BOTH kernels and engine verification; a pure engine
-  # change runs only engine. Shared surface (workspace manifests, lockfile,
-  # .cargo config, this workflow) counts as affecting both.
+  # change runs only engine. The server suite (#36/C1) carries the same
+  # edge to kernels. Shared surface (workspace manifests, lockfile,
+  # .cargo config, this workflow) counts as affecting all.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       tempura-kernels: ${{ steps.filter.outputs.tempura-kernels }}
       tempura-engine: ${{ steps.filter.outputs.tempura-engine }}
+      tempura-server: ${{ steps.filter.outputs.tempura-server }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +49,22 @@ jobs:
               - 'kernels/**'
               - 'kernel-api/**'
               - 'tools/**/Cargo.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/kani.yml'
+            # #36/C1: the server Kani suite. server/** is the crate itself;
+            # kernels/** + engine/** because tempura-server builds against
+            # tempura-engine which builds against tempura-kernels (same
+            # dependency-edge logic that puts kernels/** in the engine
+            # filter -- an upstream change must not leave the server
+            # harnesses unverified; orchestrator fix at merge: F's original
+            # omitted engine/** on a today's-coverage argument, which is the
+            # exact silent-gap class the audit flagged).
+            tempura-server:
+              - 'server/**'
+              - 'engine/**'
+              - 'kernels/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
@@ -170,6 +188,72 @@ jobs:
               print("  " + " ".join(s))
           EOF
 
+  # #36/C1: the server twin of plan-engine. The batch.rs trio was repaired
+  # against the real BatchScheduler in the same arc (issue #35/B1), so this
+  # enumeration is the source of truth for what kani-server runs: every
+  # #[kani::proof] fn in server/src lands in exactly one singleton shard,
+  # and a NEW harness cannot be silently skipped. The SKIP table starts
+  # EMPTY: nothing is recorded as un-runnable yet (the repaired harnesses
+  # are pending their first fishtank/CI run -- a run that hits a wall lands
+  # here WITH its recorded reason, never as a silent absence).
+  plan-server:
+    needs: changes
+    if: needs.changes.outputs.tempura-server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enumerate and shard server harnesses
+        id: plan
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib, re, sys
+
+          # Harnesses that CANNOT pass today, with the recorded reason. They
+          # stay in-tree (never deleted, never weakened) and are excluded
+          # from CI shards here -- loudly, so the skip is auditable. A new
+          # harness is never in this set, so the self-maintaining property
+          # holds: everything found by the grep runs unless explicitly listed
+          # below with a reason. (Empty as of the #36/C1 wiring: no measured
+          # walls on the server suite yet.)
+          SKIP = {}
+
+          names = []
+          for f in sorted(pathlib.Path('server/src').rglob('*.rs')):
+              flag = False
+              for line in f.read_text().splitlines():
+                  if '#[kani::proof]' in line:
+                      flag = True
+                  m = re.search(r'\bfn\s+(\w+)', line)
+                  if flag and m:
+                      names.append(m.group(1))
+                      flag = False
+          names = sorted(set(names))
+          if not names:
+              sys.exit("plan-server: no #[kani::proof] harnesses found in server/src -- grep is broken, refusing to emit an empty matrix")
+          skipped = [n for n in names if n in SKIP]
+          unknown_skips = [s for s in SKIP if s not in names]
+          if unknown_skips:
+              sys.exit(f"plan-server: SKIP lists harnesses that do not exist: {unknown_skips} -- prune the SKIP table")
+          run = [n for n in names if n not in SKIP]
+          if not run:
+              sys.exit("plan-server: every harness is skipped -- refusing to emit an empty matrix")
+          for n in skipped:
+              print(f"SKIPPED (recorded, not verified): {n} -- {SKIP[n]}")
+          # ONE harness per shard (same decision as plan-engine, run 217:
+          # pairing can stack slow harnesses past any budget; wall time is
+          # bounded by the slowest SINGLE harness).
+          shards = [[n] for n in run]
+          matrix = {"shard": [" ".join(s) for s in shards]}
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"matrix={json.dumps(matrix)}\n")
+          print(f"{len(run)} harnesses in {len(shards)} shards ({len(skipped)} skipped-with-reason):")
+          for s in shards:
+              print("  " + " ".join(s))
+          EOF
+
   kani-kernels:
     needs: changes
     if: needs.changes.outputs.tempura-kernels == 'true'
@@ -250,3 +334,54 @@ jobs:
         # fixed-dims harnesses to stub std::fmt::write -- Kani models the
         # panic-print path and every assert failure branch would otherwise
         # drag fmt/memchr into each explored path).
+
+  kani-server:
+    needs: [changes, plan-server]
+    if: needs.changes.outputs.tempura-server == 'true'
+    runs-on: ubuntu-latest
+    # Singleton shard, same reasoning as kani-engine: wall time is bounded
+    # by the slowest single harness + compile (the server dep tree --
+    # tokio/axum -- makes the compile the dominant cost; 300 min gives
+    # the same headroom).
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-server.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: smgglrs-ai/tempura
+    steps:
+      # Same layout as kani-engine/kani-kernels: tempura-server's manifest
+      # references cuda-oxide via RELATIVE sibling paths
+      # (../../../NVLabs/cuda-oxide/... for the optional cutile/cuda-core
+      # deps), and cargo resolves optional path-dep manifests even when
+      # the features are off -- the sibling clone MUST exist.
+      - uses: actions/checkout@v4
+        with:
+          path: smgglrs-ai/tempura
+
+      - uses: actions/checkout@v4
+        with:
+          repository: NVLabs/cuda-oxide
+          path: NVLabs/cuda-oxide
+          fetch-depth: 1
+
+      - name: Install Kani
+        run: cargo install --version ${{ env.KANI_VERSION }} --locked kani-verifier && cargo kani setup
+
+      - name: Verify tempura-server shard
+        run: |
+          ARGS=""
+          for h in ${{ matrix.shard }}; do ARGS="$ARGS --harness $h"; done
+          echo "shard: $ARGS"
+          cargo kani --package tempura-server -Z unstable-options --ignore-global-asm $ARGS
+        # Same --harness substring-matching note as kani-engine; coverage
+        # is guaranteed by plan-server (every #[kani::proof] fn in
+        # server/src is in exactly one shard string).
+        # --ignore-global-asm: tempura-server -> tempura-engine ->
+        # tempura-kernels -> gemm -> pulp carries the same global ASM as
+        # the engine job (the dep is transitive through the workspace).
+        # NO -Z stubbing here (unlike kani-engine): the batch.rs
+        # harnesses use no #[kani::stub] and no panic-formatting paths
+        # (index scans, no unwrap/expect) -- mirror engine and add it
+        # only if a server harness ever records the fmt-wall need.
