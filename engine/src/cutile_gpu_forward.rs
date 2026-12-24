@@ -33017,8 +33017,8 @@ mod q4_prefill_ladder_tests {
         // byte-identical sets (the same seed makes the streams prefixes
         // of one another, so key-set equality is exactly "the extra
         // sessions added nothing").
-        let stream10 = ragged_stream(sessions * 10, 0x0246_8ACE);
-        let stream20 = ragged_stream(sessions * 20, 0x0246_8ACE);
+        let stream10 = ragged_stream(sessions * 20, 0x0246_8ACE);
+        let stream20 = ragged_stream(sessions * 40, 0x0246_8ACE);
         let mut after10 = HashMap::<(u8, usize, usize), u64>::new();
         let mut pools10 = HashMap::<usize, u64>::new();
         let mut after20 = HashMap::<(u8, usize, usize), u64>::new();
@@ -33063,7 +33063,7 @@ mod q4_prefill_ladder_tests {
         );
         assert!(
             map_total(&after10) >= a_maps,
-            "10x the sessions superset the 1x keys (prefix stream)"
+            "20x the sessions superset the 1x keys (prefix stream)"
         );
     }
 }
