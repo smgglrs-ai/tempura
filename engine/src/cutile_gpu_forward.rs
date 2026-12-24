@@ -10862,6 +10862,33 @@ impl CutileGpuModel {
                         row + rows
                     )
                 });
+            // EPIC-P stall-spike probe (#42): TEMPURA_Q4_STREAM_PROBE=1
+            // samples cuStreamQuery right after each chunk launch. In the
+            // healthy class the kernels are instant, so query flips to
+            // Ok(true) within a few samples; a query that NEVER flips (or
+            // errors) names the stuck side of the stream. Diagnostic only.
+            if std::env::var("TEMPURA_Q4_STREAM_PROBE").as_deref() == Ok("1") {
+                let mut probe = format!(
+                    "[q4-stream-probe] post-launch {weight_name} row={row} rows={rows}: "
+                );
+                for sample in 0..6 {
+                    match stream.query() {
+                        Ok(true) => {
+                            probe.push_str("drained");
+                            break;
+                        }
+                        Ok(false) => probe.push_str(&format!("pend{sample} ")),
+                        Err(e) => {
+                            probe.push_str(&format!("ERROR {e:?}"));
+                            break;
+                        }
+                    }
+                    if sample < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                eprintln!("{probe}");
+            }
             row += rows;
         }
         Some(out)
@@ -12085,6 +12112,33 @@ impl CutileGpuModel {
         let out = self.gemm_any_d2d_slot(&a, weight_name, m, SLOT_Q4_BRIDGE);
         if gemm_trace {
             eprintln!("[q4-gemm-trace] quant dispatch done, downloading");
+        }
+        // EPIC-P stall-spike probe (#42): TEMPURA_Q4_STREAM_PROBE=1 drains
+        // the stream query BEFORE the D2H is enqueued. cuStreamQuery is
+        // legal on a stream holding pending kernels; if the GEMM kernels
+        // completed, query says drained HERE and any later sync spin can
+        // only be the D2H itself (or the sync's completion tracking); if
+        // query says pending forever, the KERNELS never completed.
+        // Diagnostic only.
+        if std::env::var("TEMPURA_Q4_STREAM_PROBE").as_deref() == Ok("1") {
+            let mut probe = format!("[q4-stream-probe] pre-download {weight_name} m={m}: ");
+            for sample in 0..8 {
+                match self.matmul.stream().query() {
+                    Ok(true) => {
+                        probe.push_str("drained");
+                        break;
+                    }
+                    Ok(false) => probe.push_str(&format!("pend{sample} ")),
+                    Err(e) => {
+                        probe.push_str(&format!("ERROR {e:?}"));
+                        break;
+                    }
+                }
+                if sample < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            eprintln!("{probe}");
         }
         let host = self.download_device_tensor(&out);
         // The pooled prefill outputs can be LARGER than m*n (grown by an
