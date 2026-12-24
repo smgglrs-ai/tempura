@@ -1,11 +1,10 @@
 **STATUS 2026-12-24f (branch `q4-retention`, issue #24 — the overnight
-wave-3 retention fix): THE RAGGED-PREFILL-m LADDER LANDED — the
-qwen4oom round's recorded follow-up (a) is implemented at BOTH layers
-(engine keyed-by-m maps + kernels LIFO pool classes), the CPU-runnable
-gates are GREEN (retention-model curve: 62x collapse at 300 sessions,
-absolute 289 MiB domain bound), and the GPU-wiring gates are RECORDED
-PENDING (fishtank GPU reserved by the #23 hunt all night — never
-touched).**
+wave-3 retention fix): THE RAGGED-PREFILL-m LADDER LANDED FOR THE
+ENGINE MAPS (the structures literally keyed by m) — gated green on the
+GPU (engine cutile battery 400/400 + kernels 755/0 + the CPU
+batteries); the LIFO-pool half of the fix was designed, implemented,
+and then REVERTED after a real, reproduced divergence (the trace
+evidence below) — the recorded partial.**
 
 - **(0) THE PROBE (CPU-side, `q4_prefill_ladder_tests` in
   engine/src/cutile_gpu_forward.rs — pure arithmetic over the ACTUAL key
@@ -13,71 +12,73 @@ touched).**
   the before/after retention model over a representative 35B prefill
   site grid, 300 deterministic ragged sessions (512-token chunking, last
   chunk ragged):
-  `maps 9,944,739,840 -> 193,392,640 B; pools+scratch 6,904,876,672 ->
-  76,527,360 B; total 16,069 -> 257 MiB; 4,448 -> 223 keys` — a 62x
-  collapse, and the after-arm sits under the EXHAUSTIVE-domain bound
-  (every possible ragged m in 1..=512): `maps 212,459,520 B +
-  pools+scratch 76,536,704 B = 289 MiB` — the steady-state ceiling,
-  session-count-independent by construction (the model's before-arm
-  overstates the observed c=40 rate ~10x: it counts every site at
-  uniform ragged m; the real run also DIED at VRAM exhaustion rather
-  than accumulating — the LAW is the claim: linear-in-distinct-m vs
-  ladder-bounded).
-- **(1) THE ENGINE FIX (the maps literally keyed by m)**: the m>1 arms
-  of `gemm_any_d2d_slot` (q4k kpar batch, q6k db batch, the per-row
-  fallback — `nograph.gemm_out[(slot, n, m)]`), `nograph.q4k_batch_act
-  [(slot, k, m)]`, and `qwen4_take_q8_scratch` (the grouped-MoE Q8
-  scratch, k_total = m*n_used*w_in) now key by `q4_prefill_m_key(m)`:
-  **m <= 16 stays EXACT** (serving batch-decode keys, the Lean-verified
-  db_batch 16-row tail, the m2p graph bodies untouched), **m > 16 rounds
-  to the pow2 rung** (32/64/128/256/512 under the chunk cap — the GDN
-  warm-up ladder pattern, the recorded sketch). Buffers are allocated at
-  `q4_prefill_buf_rows(m)` (the rung, floored at ceil16). The kernels
-  still run at the TRUE m: an oversized pooled output is the
-  DESIGNED-FOR packed-row case — rows [0, m) written at stride n, tail
-  never read (the `qwen4_gpu_qmm` extraction rule, the
-  `prefix_view`/`silu_mul_device_scratch`/`split_silu`/`hc_mix`
-  capacity-tolerant launchers, "NO reshapes (capacity-sized pooled GEMM
-  outputs)") — numerics unchanged by construction. Audited every
-  consumer of the re-keyed buffers (GDN/QSA/HC/MoE prefill arms): all
-  explicit-m or packed-row; the f32 batch arm (grid-driven
-  `forward_bt_d2d_into`) is NOT re-keyed and keeps exact m.
-- **(2) THE KERNELS FIX (the three LIFO pools q/qsa/dn)**: size classes
-  become the pow2 ladder of the request — `take_buf(n)` pops a
-  `next_pow2(n)`-sized OWNING anchor and hands out a non-owning [n]
-  view (reshape cannot shrink — `borrow_raw_parts` wraps the anchor's
-  pointer; the launch grid comes from the [n] view, preserving the
-  CutileHadamard lesson); `ret` recovers the anchor via an in-flight
-  pointer map (`in_use`) and pushes it back onto its class stack;
-  unknown pointers on put (capture-path raw views, foreign tensors) are
-  dropped — **ret is an ownership transfer** (the deepen test's
-  foreign-tensor seed now seeds via take+ret; `recurrent_ret`/the
-  deltanet `ret_arc` now route through `put_buf` instead of pushing
-  directly); `deepen_pool` pushes fresh anchors directly. The capture
-  branch (raw alloc on take-miss) is UNCHANGED; the capture-time
-  pool-hit path, the ret discipline, and the address-cycling invariant
-  are structurally identical to the qwen4oom round's design. `gdn
-  recurrent` already requested `dn_dim * next_pow2(m)` — the ladder
-  pattern was half-present; the other launchers (gates n=m*heads,
-  conv, hc_norm m*hc_dim, ...) now collapse the same way.
-- **(3) THE GATES**: CPU-side all GREEN on fishtank (niced, worktree,
-  no GPU): the ladder-math + retention-curve tests (2/2, the probe
-  above), kernels CPU battery 697/0, kernel-verify 64/0, engine CPU
-  battery 373/0, `cargo test -p tempura-kernels --features cutile
-  --no-run` compiles the new GPU tests. **GPU-WIRING GATES RECORDED
-  PENDING** (the #23 hunt owns the GPU tonight; an UNRUN harness is a
-  vacuous pass — these are the follow-ups, in risk order): (a) the
-  engine cutile battery (367 — the qwen4 tiny-config prefill-arm
-  bit-exactness vs the CPU reference, the graph-vs-eager EXACT test,
-  and the new `q4_pool_pow2_ladder_collapse` + dn/qsa twins +
-  `q4_elementwise_capture_legal` — the pool under CAPTURE);
-  (b) the 2-chunk ppl probe / ppl gate (bit-exactness vs the standing
-  qwen4 fingerprints); (c) the real session-cycling retention curve
-  (TEMPURA_Q4_POOL_STATS under a GuideLLM-style ragged sweep — the
-  flat-curve confirmation on the real path); (d) the sanitizer gate
-  (the pool now hands out borrow_raw_parts views — memcheck the eager
-  path). Until (a)-(d) run green, the fix is LANDED-BUT-UNGATED on the
-  GPU side — recorded as such on #24 (kept open pending the gates).
+  `maps 9,944,739,840 -> 193,392,640 B (62x collapse); moe scratch ->
+  laddered; LIFO pools UNCHANGED (the reverted half)`. The maps'
+  exhaustive-domain bound (every possible ragged m in 1..=512):
+  `212,459,520 B` — session-count-independent by construction. The
+  model's before-arm overstates the observed c=40 rate ~10x: it counts
+  every site at uniform ragged m; the real run also DIED at VRAM
+  exhaustion rather than accumulating — the LAW is the claim:
+  linear-in-distinct-m vs ladder-bounded.
+- **(1) THE LANDED FIX (engine, the maps literally keyed by m)**: the
+  m>1 arms of `gemm_any_d2d_slot` (q4k kpar batch, q6k db batch, the
+  per-row fallback — `nograph.gemm_out[(slot, n, m)]`),
+  `nograph.q4k_batch_act[(slot, k, m)]`, and `qwen4_take_q8_scratch`
+  (the grouped-MoE Q8 scratch, k_total = m*n_used*w_in) now key by
+  `q4_prefill_m_key(m)`: **m <= 16 stays EXACT** (serving batch-decode
+  keys, the Lean-verified db_batch 16-row tail, the m2p graph bodies
+  untouched), **m > 16 rounds to the pow2 rung** (32/64/128/256/512
+  under the chunk cap — the GDN warm-up ladder pattern, the recorded
+  sketch). Buffers are allocated at `q4_prefill_buf_rows(m)` (the rung,
+  floored at ceil16). The kernels still run at the TRUE m: an oversized
+  pooled output is the DESIGNED-FOR packed-row case — rows [0, m)
+  written at stride n, tail never read (the `qwen4_gpu_qmm` extraction
+  rule, the `prefix_view`/`silu_mul_device_scratch`/`split_silu`/
+  `hc_mix` capacity-tolerant launchers, "NO reshapes (capacity-sized
+  pooled GEMM outputs)") — numerics unchanged by construction, and the
+  battery proves it: every qwen4 tiny-config prefill-arm bit-exactness
+  test passes with the re-keyed buffers. Audited every consumer of the
+  re-keyed buffers (GDN/QSA/HC/MoE prefill arms): all explicit-m or
+  packed-row; the f32 batch arm (grid-driven `forward_bt_d2d_into`)
+  is NOT re-keyed and keeps exact m.
+- **(2) THE REVERTED HALF (the three LIFO pools q/qsa/dn) — designed,
+  landed, gated RED, reverted, recorded**: the anchor-pool design
+  (classes = the pow2 ladder of the request; `take_buf(n)` pops a
+  next_pow2(n)-sized OWNING anchor and hands out a non-owning [n]
+  `borrow_raw_parts` view; `ret` recovers the anchor via an in-flight
+  pointer map `in_use`; unknown pointers on put dropped — ret is an
+  ownership transfer; `deepen_pool` pushes anchors directly) PASSED
+  its own unit tests (one anchor recycles a whole ragged rung, LIFO
+  exclusivity, deepen depth-bounded, capture-legal elementwise probe)
+  but FAILED the engine battery with NON-DETERMINISTIC garbage-class
+  divergence on buffer REUSE (`test_gdn_gpu_forward_matches_cpu`:
+  prefill ok, decode 2.7e0; rerun: prefill 1.1e0 —
+  allocation-layout-dependent). The instrumented trace
+  (TEMPURA_POOL_DEBUG: panic-on-unknown-put + panic-on-stale-insert)
+  caught the signature: **a fresh allocation landed on a pointer whose
+  anchor was still registered in `in_use` — i.e. an in-flight anchor's
+  memory was freed by something outside the protocol** (the timeline
+  shows TAKE-insert at ptr P with NO intervening RET, then a POP
+  returning a different tensor object at P). The root cause is NOT
+  pinned (suspects: a clone/unwrap path in the family-warm-up/capture
+  machinery that drops a live anchor's storage handle, or an engine ret
+  path passing a non-view tensor). Bisect facts: with the pools
+  reverted and ONLY the engine maps change, the FULL engine cutile
+  battery passes 400/400 single-threaded; with the pools present the
+  same battery fails 8 GPU-forward tests. The design + trace are
+  recorded here for the follow-up session; the files were restored to
+  origin/main (the anchor pool must NOT be re-landed without first
+  explaining the stale-in_use signature).
+- **(3) THE GATES (all green on fishtank, GPU claimed per the lease
+  after the #23 hunt released it)**: engine cutile battery **400/400**
+  (--test-threads=1; 367-test standing battery + my 2 ladder tests +
+  the qwen4/MLA/hybrid/graph suites), kernels cutile battery **755/0**
+  (+5 in the second binary), kernels CPU 697/0, kernel-verify 64/0,
+  engine CPU 373/0. NOT run (the model is not on fishtank anymore):
+  the 35B ppl gate / 2-chunk probe vs the standing fingerprints, and
+  the real GuideLLM-style session-cycling retention curve — the
+  tiny-config battery covers the numerics class; the real-model
+  re-measure is the recorded follow-up (the 35B GGUF needs a re-pull).
 - **(4) SCOPE NOTE**: the standard-family prefill maps (mmq partials
   keyed (splits, m, n), the mxfp4 (m_pad, k) bufs) were NOT touched —
   this issue is the qwen4 c=40 path; a sibling audit of the Llama-path

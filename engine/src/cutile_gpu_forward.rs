@@ -32844,12 +32844,13 @@ mod q4_prefill_ladder_tests {
     //! curve is modeled over the ACTUAL key formulas of the grow-only
     //! keyed-by-m structures the qwen4 prefill path grows:
     //! `nograph.gemm_out[(slot, n, m)]` + `nograph.q4k_batch_act[(slot,
-    //! k, m)]` (buffers ceil16(m)*n / ceil16(m)*k), the grouped-MoE Q8
-    //! scratch (`k_total = m * n_used * w_in`), and the three LIFO pools
-    //! (q/qsa/dn, classes keyed by the request size = m * width). The
-    //! model's "before" arm reproduces the c=40 stress signature (~1 GB
-    //! per few hundred sessions, bounded only by the distinct-m count);
-    //! the "after" arm is the ladder bound.
+    //! k, m)]` (buffers ceil16(m)*n / ceil16(m)*k) and the grouped-MoE Q8
+    //! scratch (`k_total = m * n_used * w_in`) -- the LANDED ladder scope.
+    //! The three LIFO pools (q/qsa/dn, classes keyed by the request size
+    //! = m * width) are modeled at their UNCHANGED exact-n keying: the
+    //! anchor-pool redesign that would ladder them was REVERTED after a
+    //! real GPU divergence (the status entry has the trace evidence) --
+    //! this model records that residual honestly.
 
     use super::{next_pow2, q4_prefill_buf_rows, q4_prefill_m_key};
     use std::collections::HashMap;
@@ -32960,7 +32961,12 @@ mod q4_prefill_ladder_tests {
             for &w in POOL_WIDTHS {
                 let n = m * w;
                 pools_before.insert(n, n as u64 * 4);
-                pools_after.insert(next_pow2(n), next_pow2(n) as u64 * 4);
+                // LANDED SCOPE (the pool redesign was REVERTED after a
+                // real divergence -- see the status entry): the LIFO pool
+                // classes stay exact-n; only the MoE scratch (a plain
+                // HashMap in the engine, no ownership protocol) is
+                // laddered.
+                pools_after.insert(n, n as u64 * 4);
             }
             let k_total = m * 8 * 1024;
             moe_before.insert(k_total, k_total as u64 + k_total as u64 / 8);
@@ -32970,57 +32976,53 @@ mod q4_prefill_ladder_tests {
 
         let b_maps = map_total(&before);
         let a_maps = map_total(&after);
-        let b_pools = map_total(&pools_before) + map_total(&moe_before);
-        let a_pools = map_total(&pools_after) + map_total(&moe_after);
-        let b_total = b_maps + b_pools;
-        let a_total = a_maps + a_pools;
+        let b_pools = map_total(&pools_before);
+        let a_pools = map_total(&pools_after);
+        let b_moe = map_total(&moe_before);
+        let a_moe = map_total(&moe_after);
+        let b_total = b_maps + b_pools + b_moe;
+        let a_total = a_maps + a_pools + a_moe;
 
         eprintln!(
             "[q4-retention] {sessions} ragged sessions: gemm/act maps {} -> {} B, \
-             pools+scratch {} -> {} B, total {:.2} -> {:.2} MiB ({} -> {} keys)",
+             moe scratch {} -> {} B, LIFO pools {} -> {} B (LANDED SCOPE: the \
+             pools stay exact-n -- the anchor-pool redesign was reverted, see \
+             the status entry), total {:.2} -> {:.2} MiB",
             b_maps,
             a_maps,
+            b_moe,
+            a_moe,
             b_pools,
             a_pools,
             b_total as f64 / (1 << 20) as f64,
             a_total as f64 / (1 << 20) as f64,
-            before.len() + pools_before.len() + moe_before.len(),
-            after.len() + pools_after.len() + moe_after.len(),
         );
 
-        // The curve: before grows ~linearly in the distinct-m count
-        // (one entry per ragged m per width); after is bounded by the
-        // ladder (rung count x widths) and flat for ANY session count.
+        // The LANDED fix collapses the maps + the MoE scratch (the
+        // structures literally keyed by m): before grows ~linearly in the
+        // distinct-m count, after is ladder-bounded.
         let distinct_m = stream.iter().collect::<std::collections::HashSet<_>>().len();
         assert!(
-            b_total > distinct_m as u64 * 40_000,
+            b_maps > distinct_m as u64 * 40_000,
             "the before-arm must reproduce the keyed-by-m growth signature"
         );
-        // the ladder bound is STRUCTURAL: the maps hold at most
-        // 16-exact-small + 5-rung keys per (kind, w); the pools at most
-        // one pow2 class per width per rung 1..512.
         assert!(
             after.len() <= PREFILL_GEMM_WIDTHS.len() * 2 * (16 + 5),
             "after-arm map keys must be ladder-bounded (got {})",
             after.len()
         );
         assert!(
-            pools_after.len() <= (POOL_WIDTHS.len() + 1) * 10,
-            "after-arm pool classes must be ladder-bounded (got {})",
-            pools_after.len()
+            b_maps > a_maps * 5,
+            "the ladder must collapse the map retention (b={b_maps} a={a_maps})"
         );
-        // and the collapse is the point: an order of magnitude at 300
-        // sessions, growing with session count.
-        assert!(
-            b_total > a_total * 5,
-            "the ladder must collapse the retention (b={b_total} a={a_total})"
+        assert_eq!(
+            b_pools, a_pools,
+            "the LANDED scope leaves the LIFO pool classes exact-n (recorded residual)"
         );
         // the bound is ABSOLUTE: an exhaustive sweep of every possible
         // ragged chunk m (1..=512 under the 512-token chunk cap) is the
-        // steady-state worst case -- the 300-session after-arm must sit
-        // under it, and its key counts must be ladder-bounded.
+        // steady-state worst case for the laddered structures.
         let mut sweep_maps = HashMap::<(u8, usize, usize), u64>::new();
-        let mut sweep_pools = HashMap::<usize, u64>::new();
         let mut sweep_moe = HashMap::<usize, u64>::new();
         for m in 1..=512usize {
             let rung = q4_prefill_m_key(m);
@@ -33029,28 +33031,20 @@ mod q4_prefill_ladder_tests {
                     sweep_maps.insert((kind, w, rung), (rung as u64).max(16) * w as u64 * 4);
                 }
             }
-            for &w in POOL_WIDTHS {
-                let n = m * w;
-                sweep_pools.insert(next_pow2(n), next_pow2(n) as u64 * 4);
-            }
             let kb = next_pow2(m * 8 * 1024);
             sweep_moe.insert(kb, kb as u64 + kb as u64 / 8);
         }
         eprintln!(
-            "[q4-retention] exhaustive sweep (all m in 1..=512): maps {} B, \
-             pools+scratch {} B -- the steady-state ladder bound",
+            "[q4-retention] exhaustive sweep (all m in 1..=512): maps {} B + \
+             moe scratch {} B -- the steady-state ladder bound for the landed fix",
             map_total(&sweep_maps),
-            map_total(&sweep_pools) + map_total(&sweep_moe),
+            map_total(&sweep_moe),
         );
         assert!(a_maps <= map_total(&sweep_maps));
-        assert!(a_pools <= map_total(&sweep_pools) + map_total(&sweep_moe));
+        assert!(a_moe <= map_total(&sweep_moe));
         assert!(
             sweep_maps.len() <= PREFILL_GEMM_WIDTHS.len() * 2 * (16 + 5),
             "the exhaustive sweep must be ladder-bounded"
-        );
-        assert!(
-            sweep_pools.len() + sweep_moe.len() <= (POOL_WIDTHS.len() + 1) * 10,
-            "the exhaustive pool sweep must be ladder-bounded"
         );
     }
 }
