@@ -1,3 +1,77 @@
+**STATUS 2026-12-24e (branch main, the wave-2 landing session): THE
+IQ/SCAFFOLD STACK IS ON MAIN — the real merge landed (10f7f4d), the GB10
+aarch64 branch-check ran FIRST and forced four honest fixes, the
+post-merge fishtank battery + the re-baselined anchors PASSED on the
+merged tree, and the #30 family collapse executed (six branches + five
+worktrees gone, both straggler records landed first).**
+
+**(1) THE AARCH64 BRANCH CHECK (gx10-9b99, the r30close-precedent
+battery on merge-iq-stack BEFORE the merge): PASS after four 1:1
+branch-tip fixes** — the check exists precisely because b33's overnight
+battery validated MAIN, not the branch. The four findings (all
+zero-x86-change, all test/tool-side, all pushed to merge-iq-stack):
+
+| fix | finding |
+|---|---|
+| 264063d | spec_probe + nixl_pd still named `CpuAttention` in explicit TransformerModel annotations — E0308, ARCH-INDEPENDENT: no plain `cargo build` and no `--features nixl` example arm had ever run on the branch (the laptop battery's `--exclude bench-gpu` masked the bin; the feature masked the example) |
+| 3f94c76 | two TEST-side ungated x86 references: rmsnorm's `cfg!() && is_x86_feature_detected!` arm selection (cfg! is a runtime bool — the macro still expands on aarch64) + the unpack IQ-2b proptest's non-x86 `Ok(())` arm — the kernels lib-test compile broke one layer below bd85357's production stub fix |
+| 2284834 | par_prefill_bisect_wiring's two fingerprint constants are LIBM-bound (powf + the progression's cos/sin) — aarch64 classes measured on 9b99 (standing 0xc6f477f283c6f2ed, rope 0x6cd6d19090504114; both routes, all five child arms green, counter asserts green) |
+| f057ec8 | rmsnorm_bisect_wiring's non-vacuity assert_ne is SIMD-host-only — the armed child legitimately degenerates to the scalar body on aarch64; the degeneracy is now asserted per-arch |
+
+Final 9b99 battery @ f057ec8: build PASS, ws-tests PASS (kernels 573/0
++1 ignored, engine 373/0, server 82/0, tp-ring 10/0, kernel-verify +
+small crates green), engine-nixl PASS (378/0, 7 ignored), server-nixl
+PASS (95/0 — exactly the r30close number), tp-ring local N=2/3/4 PASS
+with checksums BIT-IDENTICAL to b33's main-tree battery. Aggregate
+1573/0.
+
+**(2) THE MERGE (10f7f4d):** `git merge --no-ff f057ec8` into main
+@ 6fa1335 — the composed ba1c810 stack + the four branch-tip fixes, 75
+files. Conflict resolutions: docs/status BOTH-KEEP newest-first
+interleave (the branch's 14 entries threaded around main's 12-24/12-23c
+entries, both tail appendix paragraphs kept chronologically);
+kani_manifest UNION with the dedup (both sides independently seeded the
+same five gguf_loader rows — main's round-34 coverage superset kept,
+116 unique rows); scaffold-simd-design add/add (the branch's evolved
+superset; main's five unique lines all superseded). Marker sweep clean
+(the tp-zcp lesson held). `ba1c810` is now an ancestor of main — the
+#33 load-bearing correction is RESOLVED.
+
+**(3) THE STRAGGLER MERGES (the #30 ancestry precondition):** two
+branch tips were NOT ancestors of main when the collapse audit ran —
+scaffold-r1's remote tip 6d6efa0 (the 12-22d status entry, the #30
+comment's recorded catch: "must ride along before the family deletes")
+and scaffold-iq2b-r2's tip 67eca46 (the 12-22f status entry + the
+00f77bc harness-fix commit whose assume-subtraction bounds were already
+in main byte-identically — the merge restored the CBMC round-9
+why-comment the composed branch had dropped). Both landed as merges:
+957d25e (22d inserted at its chronological position 22e→22d→22c) and
+9be163b (22f at 23a→22f→22e; harness comment both-keep). Docs +
+test-comment only — zero production delta vs 10f7f4d.
+
+**(4) THE POST-MERGE FISHTANK BATTERY (@ 4624e72, fishtank-cpu, niced
+10 under the #23 agent's qwen4 sweep):** the merged tree forced ONE more
+fix — par_prefill_bisect_wiring's pins are HOST-class-bound, not
+arch-bound (the 12-22d entry had ROUTED this exact failure on Zen 5
+without fixing it): fishtank's classes measured (standing
+0x2c13dcd6f1b7cd35, rope 0x98d485921a8ffebf, both routes, all arms
+green) and the constants became recorded-class SETS (laptop + Zen 5 +
+aarch64) — fail-closed preserved (a real drift or unrecorded host class
+still fails; the non-vacuity check is "not in the standing set").
+4624e72 = test-only. Battery then: build PASS; ws-tests PASS (kernels
+697/0 +3 ignored, engine 373/0, server 82/0, tp-ring 10/0,
+kernel-verify 64/0, integration 13/0); engine-nixl PASS; server-nixl
+PASS; tp-ring local 2/3/4 PASS — checksums BIT-IDENTICAL to the 9b99
+aarch64 runs (cross-arch ring bit-exactness); r30-anchor-x86:
+**R30-ANCHOR-X86 PASS — gemma 14540.645888/40cc6652ac764aeb and qwen3 13160.893604/40c9b47261a060f3, all four arms BIT-EXACT vs mono, 0 NaN** (the re-baselined script reproduces the IQ class on the merged tree — the landing gate). One session mistake honestly recorded: the first battery launch was never killed before the relaunch, so TWO anchor runs competed for ~90 min (each ~7x slow); the stray run was killed by process group (verified PIDs) and the kept run completed clean. Aggregate: build PASS, kernels 697/0, engine 373/0, server 82/95-class, tp-ring bit-exact.
+
+**(5) THE #30 COLLAPSE:** all six family tips verified merged pairwise into main BEFORE any deletion; the two straggler records landed first (957d25e, 9be163b); branches merge-iq-stack, scaffold-iq2b, -r2, -r3, scaffold-r1 (local+remote) and scaffold-r1-docs (local) deleted; worktrees merge-main, scaffold-iq2b, -r2, -r3, ggml-scaffold-r1 removed (the quiet-box-record branch preserved); A's two fishtank evidence checkouts removed with their records preserved at ~/tempura-records/iq33-20261224/ (452K: both ppl-gate-runs, bench-gate-runs, the iq33 logs). All five unique tips remain reachable from origin/main. Issue #30 closed.
+
+**Record paths:** 9b99 `/tmp/opencode/wave2-*.log` (battery v1/v2/v3 +
+harvest), fishtank `/tmp/opencode/wave2ft-*.log` + the anchor log;
+fishtank evidence-checkout records preserved at
+`~/tempura-records/iq33-20261224/` before the checkout removal.
+
 **STATUS 2026-12-24 (issue #33 fishtank legs, branch iq33-docs-fix off
 b6f9acb → 1b60bea on main): THE PPL GATE PASS ×2 (main AND the IQ tree)
 + THE ANCHOR RE-BASELINES MEASURED AND GATED — and the load-bearing
