@@ -587,3 +587,14 @@ dequant_i4_packed_index_in_bounds	engine/src/weights.rs	dequant_group_range,dequ
 chunk_range_bounds	crates/tp-ring/src/schedule.rs	chunk_range
 allgather_schedule_fixed_dims_partition	crates/tp-ring/src/schedule.rs	allgather_schedule,send_chunk,chunk_range
 chunk_range_partition_symbolic_elems	crates/tp-ring/src/schedule.rs	chunk_range,max_chunk_elems
+# ---- kernels/src/idiomatic/vec_dot.rs (the last #37 class-D file, seeded by
+# the verif-debt orchestrator when the owner's idiomatic-wave1 branch had not
+# landed by wave-3 time: the two no-panic harnesses cover their idiomatic
+# SIMD arms; the bit-equal harness names BOTH sides -- the idiomatic
+# vec_dot_q4_k_q8_k and the ggml generic mirror it pins (the kv_cache
+# cross-file mirror precedent; a change to either pulls the shard). If the
+# idiomatic-wave1 round rewrites these harnesses, its merge re-seeds per the
+# fail-closed lint) ----
+q4k_q8k_no_panic_and_bounds	kernels/src/idiomatic/vec_dot.rs	vec_dot_q4_k_q8_k
+q6k_q8k_no_panic_and_bounds	kernels/src/idiomatic/vec_dot.rs	vec_dot_q6_k_q8_k
+q4k_q8k_bit_equal_generic_concrete_scales	kernels/src/idiomatic/vec_dot.rs	vec_dot_q4_k_q8_k,ggml_vec_dot_q4_k_q8_k_generic
