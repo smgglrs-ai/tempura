@@ -14719,10 +14719,12 @@ mod tests {
         //       with -- the bisect contract: fingerprints stay
         //       reproducible both ways);
         //   (b) the ROPE-CLASS child (attention levers bisected, rope
-        //       ARMED) is host-independent (scalar attention arms;
+        //       ARMED) is attention-arm host-independent (scalar arms;
         //       tiny_test's head_dim=16 is below every SIMD lane width,
         //       so the ②③ arms degenerate on every host class) and is
-        //       pinned EXACTLY at the recorded theta-class fingerprint;
+        //       pinned EXACTLY at the recorded theta-class fingerprint
+        //       (per-arch constants: the rope cos/sin are libm calls,
+        //       and glibc's aarch64 libm differs from x86_64's);
         //   (c) the fully-armed child equals the rope-class child (the
         //       ②③ degeneracy at hd=16; the kernels-side hd=128 wiring
         //       carries the levers' must-differ proof) and is BANDED
@@ -14740,12 +14742,25 @@ mod tests {
         // pre-②③ tip 0eb9dc7 on this exact child shape; identical for
         // the f32 and quantized routes -- same model, same data). The
         // powf-ROPE class: conservative children force the rope bisect.
+        // PER-ARCH: the class is libm-bound (powf + the cos/sin of the
+        // progression both ride the host libm, which differs between
+        // glibc-x86_64 and glibc-aarch64) -- the aarch64 value measured
+        // on gx10-9b99 @ 3f94c76 (the wave-2 branch check, 2026-12-24).
+        #[cfg(target_arch = "x86_64")]
         const STANDING_FP_FNV64: u64 = 0xe9fc_70e6_d144_c2e9;
+        #[cfg(target_arch = "aarch64")]
+        const STANDING_FP_FNV64: u64 = 0xc6f4_77f2_83c6_f2ed;
         // The theta-progression ROPE class (SCAFFOLD SIMD R2): recorded
-        // at the R2 tip on this exact child shape, host-independent
-        // (scalar attention arms -- hd=16 degenerates under every SIMD
-        // lane width). The armed-rope fingerprint, both routes.
+        // at the R2 tip on this exact child shape. The attention arms
+        // are scalar at this shape (hd=16 degenerates under every SIMD
+        // lane width), but the cos/sin of the progression are libm
+        // calls, so the class is PER-ARCH the same way (aarch64 value
+        // measured on gx10-9b99 @ 3f94c76). The armed-rope fingerprint,
+        // both routes.
+        #[cfg(target_arch = "x86_64")]
         const ROPE_CLASS_FP_FNV64: u64 = 0x9f94_4227_bbad_4b5;
+        #[cfg(target_arch = "aarch64")]
+        const ROPE_CLASS_FP_FNV64: u64 = 0x6cd6_d190_9050_4114;
         // The class band on the logits (the measured rope-class delta
         // at tiny positions is ~1e-6 on cos/sin, the ②③ reassociation
         // ~1e-7; two-plus orders of headroom).
