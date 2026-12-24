@@ -899,17 +899,19 @@ async fn stream_decode_sse(
 
     tokio::spawn(async move {
         let mut generated: Vec<u32> = Vec::new();
-        let mut prev_text = String::new();
+        // prefix-delta assembly extracted to sse::PrefixDeltaAssembler
+        // (E2d): each chunk carries the bytes the new token added to the
+        // full-sequence decode, so the concatenated stream equals the
+        // non-streaming completion text exactly.
+        let mut delta_state = crate::sse::PrefixDeltaAssembler::new();
         let mut thinking_filter =
             crate::thinking::ThinkingStreamFilter::new(expect_thinking);
         while let Some(t) = tok_rx.recv().await {
             generated.push(t);
             let text = tokenizer.decode(&generated).unwrap_or_default();
-            if !text.starts_with(&prev_text) {
+            let Some(delta) = delta_state.push(&text) else {
                 continue;
-            }
-            let delta = text[prev_text.len()..].to_string();
-            prev_text = text;
+            };
             if delta.is_empty() && !matches!(shape, StreamChunkShape::Chat) {
                 continue;
             }
