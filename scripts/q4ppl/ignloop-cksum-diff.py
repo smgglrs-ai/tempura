@@ -17,7 +17,7 @@ import sys
 from collections import defaultdict
 
 LINE = re.compile(
-    r"\[q4-cksum\] rep=(\d+) pt=(\S+) nm=(\S+) ptr=([0-9a-f]+) n=(\d+) ck=([0-9a-f]+)"
+    r"\[q4-cksum\] cap=(\d+) rep=(\d+) pt=(\S+) nm=(\S+) ptr=([0-9a-f]+) n=(\d+) ck=([0-9a-f]+)"
 )
 
 # phase order for "first divergence" reporting
@@ -55,8 +55,8 @@ def parse(path):
         m = LINE.search(line)
         if not m:
             continue
-        rep, pt, nm, ptr, n, ck = m.groups()
-        key = (int(rep), pt, nm)
+        cap, rep, pt, nm, ptr, n, ck = m.groups()
+        key = (int(cap), int(rep), pt, nm)
         if key in out and out[key] != (ptr, int(n), ck):
             print(f"ALIGNMENT WARNING {path}: {key} seen twice with different content")
         out[key] = (ptr, int(n), ck)
@@ -92,25 +92,32 @@ def main():
 
     def phase_rank(k):
         try:
-            return PHASES.index(k[1])
+            return PHASES.index(k[2])
         except ValueError:
             return len(PHASES)
 
-    diffs.sort(key=lambda k: (k[0], phase_rank(k), k[2]))
+    diffs.sort(key=lambda k: (k[0], k[1], phase_rank(k), k[3]))
     first = diffs[0]
-    print(f"\nFIRST DIVERGENT BUFFER: rep={first[0]} pt={first[1]} nm={first[2]}{legend(first[2])}")
+    print(
+        f"\nFIRST DIVERGENT BUFFER: cap={first[0]} rep={first[1]} pt={first[2]} "
+        f"nm={first[3]}{legend(first[3])}"
+    )
     print(f"  clean : ptr={a[first][0]} n={a[first][1]} ck={a[first][2]}")
     print(f"  poison: ptr={b[first][0]} n={b[first][1]} ck={b[first][2]}")
 
     by_phase = defaultdict(list)
     for k in diffs:
-        by_phase[(k[0], k[1])].append(k[2])
+        by_phase[(k[0], k[1], k[2])].append(k[3])
     print(f"\nDIVERGENT BUFFERS PER PHASE ({len(diffs)} total):")
-    for (rep, pt) in sorted(by_phase, key=lambda k: (k[0], phase_rank((k[0], pt, "")))):
-        names = by_phase[(rep, pt)]
+    for key in sorted(
+        by_phase,
+        key=lambda k: (k[0], k[1], PHASES.index(k[2]) if k[2] in PHASES else 99),
+    ):
+        rep, pt = key[0], key[2]
+        names = by_phase[key]
         take_names = [n for n in names if n.startswith("take:")]
         other = [n for n in names if not n.startswith("take:")]
-        print(f"  rep={rep} pt={pt}: {len(names)} divergent")
+        print(f"  cap={key[0]} rep={key[1]} pt={pt}: {len(names)} divergent")
         for n in other[:12]:
             print(f"    {n}")
         if len(other) > 12:
