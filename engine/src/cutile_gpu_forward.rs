@@ -32936,10 +32936,13 @@ mod q4_prefill_ladder_tests {
         // buffer of buf_rows * width f32s per key).
         let mut before = HashMap::<(u8, usize, usize), u64>::new();
         let mut after = HashMap::<(u8, usize, usize), u64>::new();
-        // the three LIFO pools (class key = request size) and the MoE Q8
-        // scratch (key = k_total = m * 8 * 1024 elements, u32 qs + u32 ds).
+        // the three LIFO pools (class key = request size).
         let mut pools_before = HashMap::<usize, u64>::new();
         let mut pools_after = HashMap::<usize, u64>::new();
+        // the grouped-MoE Q8 scratch (its OWN maps in the real code --
+        // key = k_total = m * 8 * 1024 elements: u32 qs + u32 ds).
+        let mut moe_before = HashMap::<usize, u64>::new();
+        let mut moe_after = HashMap::<usize, u64>::new();
 
         for &m in &stream {
             let rung = q4_prefill_m_key(m);
@@ -32960,15 +32963,15 @@ mod q4_prefill_ladder_tests {
                 pools_after.insert(next_pow2(n), next_pow2(n) as u64 * 4);
             }
             let k_total = m * 8 * 1024;
-            pools_before.insert(k_total, k_total as u64 + k_total as u64 / 8);
+            moe_before.insert(k_total, k_total as u64 + k_total as u64 / 8);
             let kb = next_pow2(k_total);
-            pools_after.insert(kb, kb as u64 + kb as u64 / 8);
+            moe_after.insert(kb, kb as u64 + kb as u64 / 8);
         }
 
         let b_maps = map_total(&before);
         let a_maps = map_total(&after);
-        let b_pools = map_total(&pools_before);
-        let a_pools = map_total(&pools_after);
+        let b_pools = map_total(&pools_before) + map_total(&moe_before);
+        let a_pools = map_total(&pools_after) + map_total(&moe_after);
         let b_total = b_maps + b_pools;
         let a_total = a_maps + a_pools;
 
@@ -32981,8 +32984,8 @@ mod q4_prefill_ladder_tests {
             a_pools,
             b_total as f64 / (1 << 20) as f64,
             a_total as f64 / (1 << 20) as f64,
-            before.len() + pools_before.len(),
-            after.len() + pools_after.len(),
+            before.len() + pools_before.len() + moe_before.len(),
+            after.len() + pools_after.len() + moe_after.len(),
         );
 
         // The curve: before grows ~linearly in the distinct-m count
@@ -33018,6 +33021,7 @@ mod q4_prefill_ladder_tests {
         // under it, and its key counts must be ladder-bounded.
         let mut sweep_maps = HashMap::<(u8, usize, usize), u64>::new();
         let mut sweep_pools = HashMap::<usize, u64>::new();
+        let mut sweep_moe = HashMap::<usize, u64>::new();
         for m in 1..=512usize {
             let rung = q4_prefill_m_key(m);
             for &w in PREFILL_GEMM_WIDTHS {
@@ -33030,22 +33034,22 @@ mod q4_prefill_ladder_tests {
                 sweep_pools.insert(next_pow2(n), next_pow2(n) as u64 * 4);
             }
             let kb = next_pow2(m * 8 * 1024);
-            sweep_pools.insert(kb, kb as u64 + kb as u64 / 8);
+            sweep_moe.insert(kb, kb as u64 + kb as u64 / 8);
         }
         eprintln!(
             "[q4-retention] exhaustive sweep (all m in 1..=512): maps {} B, \
              pools+scratch {} B -- the steady-state ladder bound",
             map_total(&sweep_maps),
-            map_total(&sweep_pools),
+            map_total(&sweep_pools) + map_total(&sweep_moe),
         );
         assert!(a_maps <= map_total(&sweep_maps));
-        assert!(a_pools <= map_total(&sweep_pools));
+        assert!(a_pools <= map_total(&sweep_pools) + map_total(&sweep_moe));
         assert!(
             sweep_maps.len() <= PREFILL_GEMM_WIDTHS.len() * 2 * (16 + 5),
             "the exhaustive sweep must be ladder-bounded"
         );
         assert!(
-            sweep_pools.len() <= (POOL_WIDTHS.len() + 1) * 10,
+            sweep_pools.len() + sweep_moe.len() <= (POOL_WIDTHS.len() + 1) * 10,
             "the exhaustive pool sweep must be ladder-bounded"
         );
     }
