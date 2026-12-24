@@ -25,7 +25,7 @@ iq3s_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq3_s_block
 src1_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_src1_q8_k
 iq4xs_window_stride_index_safety	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs,cast_blocks
 src0_span_check_accepts_valid_windows	kernels/src/ggml/tiled/unpack.rs	check_src0_span
-unpack_iq4xs_simd_store_bounds	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_block_simd,unpack_iq4_xs_simd
+unpack_iq4xs_simd_store_bounds	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_block_simd,unpack_iq4_xs_simd,iq4xs_simd_src_offset,iq4xs_simd_store_offset
 q4k_scales_mins_decode_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q4k_scales_mins
 q4k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q4_k
 q5k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q5_k

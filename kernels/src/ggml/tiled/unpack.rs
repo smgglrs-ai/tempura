@@ -158,6 +158,29 @@ pub fn unpack_iq4_xs<const ROWS: usize, const SLABS: usize>(
 pub static TILED_UNPACK_SIMD_CALLS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// The SIMD block unpack's SOURCE-load offset (the #35/B2
+/// extract-and-prove seam, the interleave_offset pattern): `u`'s
+/// 32-byte chunk of the 128-byte qs plane starts at `32*u`. Pure and
+/// SHARED -- the AVX2 body calls it for its raw-pointer load, and the
+/// Kani shard `unpack_iq4xs_simd_store_bounds` proves the SAME
+/// arithmetic the body executes (the pre-repair shard restated the
+/// math inline and could not fail on drift).
+#[inline]
+pub fn iq4xs_simd_src_offset(u: usize) -> usize {
+    32 * u
+}
+
+/// The SIMD block unpack's STORE offset: the 16-byte store `(u, half)`
+/// lands at `64*u + 16*half` of the 256-byte q row, store order
+/// lo0/hi0/lo1/hi1 (the register-to-half pairing is pinned by the
+/// byte-identity proptest against the scalar arm; THIS fn is the
+/// address chain the Kani shard proves -- see
+/// [`iq4xs_simd_src_offset`]).
+#[inline]
+pub fn iq4xs_simd_store_offset(u: usize, half: usize) -> usize {
+    64 * u + 16 * half
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn unpack_iq4_xs_block_simd(
@@ -174,7 +197,11 @@ unsafe fn unpack_iq4_xs_block_simd(
     }
     let lut = _mm_loadu_si128(KVALUES_IQ4NL_BIASED.as_ptr() as *const __m128i);
     for u in 0..4 {
-        let v = _mm256_loadu_si256(blk.qs.as_ptr().add(32 * u) as *const __m256i);
+        // every raw-pointer offset goes through the pure index fns above
+        // (the #35/B2 extract): the Kani shard proves the SAME arithmetic
+        // this body executes -- a hand-edit here cannot drift from the proof
+        let v =
+            _mm256_loadu_si256(blk.qs.as_ptr().add(iq4xs_simd_src_offset(u)) as *const __m256i);
         let lo = _mm256_and_si256(v, _mm256_set1_epi8(0x0F));
         let hi = _mm256_srli_epi32(_mm256_and_si256(v, _mm256_set1_epi8(0xF0u8 as i8)), 4);
         let lo0 = _mm256_extracti128_si256::<0>(lo);
@@ -182,10 +209,22 @@ unsafe fn unpack_iq4_xs_block_simd(
         let lo1 = _mm256_extracti128_si256::<1>(lo);
         let hi1 = _mm256_extracti128_si256::<1>(hi);
         let q = q_row.as_mut_ptr();
-        _mm_storeu_si128(q.add(64 * u) as *mut __m128i, _mm_shuffle_epi8(lut, lo0));
-        _mm_storeu_si128(q.add(64 * u + 16) as *mut __m128i, _mm_shuffle_epi8(lut, hi0));
-        _mm_storeu_si128(q.add(64 * u + 32) as *mut __m128i, _mm_shuffle_epi8(lut, lo1));
-        _mm_storeu_si128(q.add(64 * u + 48) as *mut __m128i, _mm_shuffle_epi8(lut, hi1));
+        _mm_storeu_si128(
+            q.add(iq4xs_simd_store_offset(u, 0)) as *mut __m128i,
+            _mm_shuffle_epi8(lut, lo0),
+        );
+        _mm_storeu_si128(
+            q.add(iq4xs_simd_store_offset(u, 1)) as *mut __m128i,
+            _mm_shuffle_epi8(lut, hi0),
+        );
+        _mm_storeu_si128(
+            q.add(iq4xs_simd_store_offset(u, 2)) as *mut __m128i,
+            _mm_shuffle_epi8(lut, lo1),
+        );
+        _mm_storeu_si128(
+            q.add(iq4xs_simd_store_offset(u, 3)) as *mut __m128i,
+            _mm_shuffle_epi8(lut, hi1),
+        );
     }
 }
 
@@ -1119,6 +1158,20 @@ mod prop_tests {
         any::<f32>().prop_filter("finite", |v| v.is_finite() && v.abs() < 1e30)
     }
 
+    /// A fully random q8_K activation block for the src1 twin: every
+    /// payload bit pattern, d included as raw f32 bits -- the src1 copy
+    /// path does no float arithmetic, so nothing needs pinning (the
+    /// Kani harness assumes d finite; this carries the full space).
+    fn any_q8k_block() -> impl Strategy<Value = BlockQ8K> {
+        (any::<u32>(), any_bytes::<TILE_K>(), any_u16s::<NB_MAX>()).prop_map(
+            |(d_bits, qs, bsums)| BlockQ8K {
+                d: f32::from_bits(d_bits),
+                qs: core::array::from_fn(|i| qs[i] as i8),
+                bsums: core::array::from_fn(|g| bsums[g] as i16),
+            },
+        )
+    }
+
     fn q8_block(qs: [i8; TILE_K], d: f32) -> BlockQ8K {
         BlockQ8K { d, qs, bsums: [0i16; NB_MAX] }
     }
@@ -1406,6 +1459,121 @@ mod prop_tests {
             prop_assert_eq!(t_simd.q[0][0], t_scalar.q[0][0]);
             prop_assert_eq!(t_simd.scales[0][0], t_scalar.scales[0][0]);
             prop_assert_eq!(t_simd.d[0][0].to_bits(), t_scalar.d[0][0].to_bits());
+        }
+
+        /// src1_unpack_no_panic's proptest twin (the #35/B3 holding
+        /// gate): the Kani harness covers ONE concrete window (1 row,
+        /// kblk 0, SLABS 1) -- this carries the forall-random-blocks
+        /// leg the fixed-config class cannot. EVERY q8_K bit pattern
+        /// through BOTH production routes at a non-trivial window
+        /// (2 rows x kblk 1 x SLABS 2 -- the driver's real windowing
+        /// shape): the copy contract (codes exact, bsums sign-extended
+        /// i16 -> i32 exact, d bit-exact), the pad contract under
+        /// random prior tile state, and the contiguous route
+        /// reproducing the indirection route exactly.
+        #[test]
+        fn prop_src1_unpack_random_bytes(
+            row0 in proptest::collection::vec(any_q8k_block(), 3),
+            row1 in proptest::collection::vec(any_q8k_block(), 3),
+            dirty_q in any::<u8>(),
+            dirty_bsum in any::<i16>(),
+            dirty_d in any::<u32>(),
+        ) {
+            let rows: [&[BlockQ8K]; 2] = [&row0[..], &row1[..]];
+            let mut t: TileSrc1<4, 2> = TileSrc1::zeroed();
+            // pre-dirty the pad rows (2..4): the zero-pad contract must
+            // hold for ANY prior tile state
+            for r in 2..4 {
+                for slab in 0..2 {
+                    t.q[r][slab][0] = dirty_q as i8;
+                    t.bsums[slab][0][r] = dirty_bsum as i32;
+                    t.d[slab][r] = f32::from_bits(dirty_d);
+                }
+            }
+            unpack_src1_q8_k(&rows, 1, 2, &mut t);
+            // the copy contract through the kblk window: every code, every
+            // widened bsum, the d bit pattern
+            for r in 0..2 {
+                for slab in 0..2 {
+                    let blk = &rows[r][1 + slab];
+                    for e in 0..TILE_K {
+                        prop_assert_eq!(t.q[r][slab][e], blk.qs[e], "q r={} slab={} e={}", r, slab, e);
+                    }
+                    for g in 0..NB_MAX {
+                        prop_assert_eq!(
+                            t.bsums[slab][g][r],
+                            blk.bsums[g] as i32,
+                            "bsum r={} slab={} g={}",
+                            r,
+                            slab,
+                            g
+                        );
+                    }
+                    prop_assert_eq!(t.d[slab][r].to_bits(), blk.d.to_bits(), "d r={} slab={}", r, slab);
+                }
+            }
+            // the pad contract: rows 2..4 zeroed regardless of prior state
+            for r in 2..4 {
+                for slab in 0..2 {
+                    for e in 0..TILE_K {
+                        prop_assert_eq!(t.q[r][slab][e], 0i8, "pad q r={} slab={} e={}", r, slab, e);
+                    }
+                    for g in 0..NB_MAX {
+                        prop_assert_eq!(t.bsums[slab][g][r], 0, "pad bsum r={} slab={} g={}", r, slab, g);
+                    }
+                    prop_assert_eq!(
+                        t.d[slab][r].to_bits(),
+                        0.0f32.to_bits(),
+                        "pad d r={} slab={}",
+                        r,
+                        slab
+                    );
+                }
+            }
+            // the driver's contiguous route over the SAME random rows
+            // (flat layout, row_stride 3, same kblk window): the
+            // tile_src1_contig_matches_indirection unit pin, forall-random
+            let flat: Vec<BlockQ8K> = row0.iter().chain(row1.iter()).cloned().collect();
+            let mut t_ct: TileSrc1<4, 2> = TileSrc1::zeroed();
+            for r in 2..4 {
+                for slab in 0..2 {
+                    t_ct.q[r][slab][0] = dirty_q as i8;
+                    t_ct.bsums[slab][0][r] = dirty_bsum as i32;
+                    t_ct.d[slab][r] = f32::from_bits(dirty_d);
+                }
+            }
+            unpack_src1_q8_k_contig(&flat, 3, 1, 2, &mut t_ct);
+            for r in 0..4 {
+                for slab in 0..2 {
+                    for e in 0..TILE_K {
+                        prop_assert_eq!(
+                            t_ct.q[r][slab][e],
+                            t.q[r][slab][e],
+                            "contig q r={} slab={} e={}",
+                            r,
+                            slab,
+                            e
+                        );
+                    }
+                    for g in 0..NB_MAX {
+                        prop_assert_eq!(
+                            t_ct.bsums[slab][g][r],
+                            t.bsums[slab][g][r],
+                            "contig bsum r={} slab={} g={}",
+                            r,
+                            slab,
+                            g
+                        );
+                    }
+                    prop_assert_eq!(
+                        t_ct.d[slab][r].to_bits(),
+                        t.d[slab][r].to_bits(),
+                        "contig d r={} slab={}",
+                        r,
+                        slab
+                    );
+                }
+            }
         }
     }
 // -- IQ-3b: the K-QUANT tile identities (the IQ-0 discipline -- the
@@ -1879,31 +2047,40 @@ mod kani_proofs {
     }
 
     /// The SIMD src0 unpack's store-offset decomposition (the IQ-2b
-    /// round-2 born-split shard): a pure-integer model of
-    /// `unpack_iq4_xs_block_simd`'s address chain -- the 32-byte source
-    /// loads, the nibble halves, and the four 16-byte pshufb stores --
-    /// for EVERY in-range (u, half). The SIMD body itself is
-    /// probe-gated machine code (the vec_llama.rs manifest precedent);
-    /// the byte-identity pin against the scalar arm is the value
-    /// evidence, this shard carries the index math.
+    /// round-2 born-split shard), RE-POINTED at the production index map
+    /// (the #35/B2 repair, 2026-12-24): the address chain lives in the
+    /// pure fns the AVX2 body calls (`iq4xs_simd_src_offset` /
+    /// `iq4xs_simd_store_offset`), and this shard proves THOSE -- a
+    /// drift in the production offset math now FAILS the proof (the
+    /// pre-repair harness restated the arithmetic inline and could not).
+    /// For EVERY in-range (u, half): the 32-byte source load stays
+    /// inside the 128-byte qs plane, the 16-byte store stays inside the
+    /// TILE_K q row (overflow is Kani-implicit under checked
+    /// arithmetic), and the offset map is INJECTIVE -- the 16 stores
+    /// partition the row. The SIMD body itself is probe-gated machine
+    /// code (the vec_llama.rs manifest precedent); the byte-identity
+    /// pin against the scalar arm is the value evidence, this shard
+    /// carries the index math.
     #[kani::proof]
     fn unpack_iq4xs_simd_store_bounds() {
         let u: usize = kani::any();
-        kani::assume(u < 4);
-        // source load: qs[32u .. 32u+32] inside the 128-byte qs plane
-        assert!(32 * u + 32 <= 128);
-        // the four 16-byte stores: 64u + 16*half for half in 0..4
-        for half in 0..4 {
-            let off = 64 * u + 16 * half;
-            assert!(off + 16 <= TILE_K);
-        }
-        // and the map is a partition of the 256-byte q row: every store
-        // offset is distinct across (u, half)
+        let h: usize = kani::any();
+        kani::assume(u < 4 && h < 4);
+        // source load through the production offset fn: qs[src..src+32]
+        // inside the 128-byte qs plane
+        let src = iq4xs_simd_src_offset(u);
+        assert!(src + 32 <= 128);
+        // the 16-byte store at the production offset: [off, off+16)
+        // inside the TILE_K-byte q row
+        let off = iq4xs_simd_store_offset(u, h);
+        assert!(off + 16 <= TILE_K);
+        // injectivity: a second in-range store colliding with this one's
+        // offset must be the same (u, h)
         let u2: usize = kani::any();
         let h2: usize = kani::any();
         kani::assume(u2 < 4 && h2 < 4);
-        if 64 * u2 + 16 * h2 == 64 * u {
-            assert!(u2 == u && h2 == 0);
+        if iq4xs_simd_store_offset(u2, h2) == off {
+            assert!(u2 == u && h2 == h);
         }
     }
 
