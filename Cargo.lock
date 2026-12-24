@@ -3933,6 +3933,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "proptest",
  "rand 0.9.5",
  "serde",
  "serde_json",
