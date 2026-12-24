@@ -335,3 +335,13 @@ layernorm_indices_in_bounds	kernels/src/layernorm.rs	forward
 # ---- kernels/src/allreduce.rs (issue #37 first-touch seeding: the world-1
 # identity property of CpuAllReduce::sum_in_place) ----
 cpu_allreduce_is_identity	kernels/src/allreduce.rs	sum_in_place
+# ---- server/src/batch.rs (issue #35 B1 vacuity repair: the pre-repair trio
+# modeled parallel arrays and its own assumes -- these three drive the REAL
+# BatchScheduler at fixed dims (net_transfer *_fixed_dims pattern),
+# bound-checking the TLA+ BatchScheduler.tla safety properties (KvUsage/
+# no-double-alloc/NoDoubleSchedule/NoDoubleResident) on production state
+# transitions; covered fns are BatchScheduler methods, private helpers
+# reached through the public API included) ----
+admit_complete_slot_conservation_fixed_dims	server/src/batch.rs	new,submit,admit_new_requests,allocate_slot,release_slot,complete_sequence,allocated_slot_count,active_count
+preempt_conserves_requests_fixed_dims	server/src/batch.rs	new,submit,admit_new_requests,allocate_slot,release_slot,preempt_lowest_priority,active_count,pending_count,preempted_count,allocated_slot_count
+swap_tier_accounting_fixed_dims	server/src/batch.rs	new,submit,admit_new_requests,allocate_slot,touch,mark_swapped,mark_resident,select_swap_victim,resident_kv_tokens,swapped_count,allocated_slot_count,active_count
