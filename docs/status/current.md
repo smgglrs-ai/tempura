@@ -1,3 +1,64 @@
+**STATUS 2026-12-24 (issue #33 fishtank legs, branch iq33-docs-fix off
+b6f9acb → 1b60bea on main): THE PPL GATE PASS ×2 (main AND the IQ tree)
++ THE ANCHOR RE-BASELINES MEASURED AND GATED — and the load-bearing
+correction: THE IQ/SCAFFOLD MERGE IS NOT ON MAIN. Executed overnight on
+fishtank (own checkouts `tempura-iq33` @ 1b60bea and `tempura-iq33-iq`
+@ 3208dcd, pinned nightly-2026-04-03, oxide PTX current, quiet box,
+lease honored). (1) `ba1c810` (merge: the IQ/scaffold stack) rides
+`origin/merge-iq-stack` ONLY — `git merge-base --is-ancestor ba1c810
+origin/main` is FALSE; main carries the line's DOCS record (d9dc45e)
+plus the ggml-displace base (75a45f0) but NOT the 74 commits that move
+the anchor classes (the K-quant prefill wiring 1c7b24e/5478d30, the
+format-coverage audit 9abc12e, the grid loader fix 3fc05f3, the
+aarch64 stub fix bd85357). **#30's premise ("the merge content is on
+main, the branches are scaffolding") is FALSE until merge-iq-stack
+lands — a real merge is still owed (main moved 29 commits past
+ba1c810's base: the r34 chain + the ggml-displace tail).** (2) THE PPL
+GATE (Llama-3.1-8B Q4_K_M sha 7b064f58..3033557c, wiki.test.raw, ctx
+512, 32 chunks, SERIAL, default pairings, clean bisect_env): **PASS on
+both trees.** main: tempura/cpu ppl **7.2198** (the standing value
+EXACTLY), tempura/cuda 7.2011, ratios 1.0178/1.0151/0.9974 vs
+llama@418f905a — zero NaN. IQ tree: tempura/cpu **7.2265** (+0.09% =
+the prefill fold's honest quality cost, nll sum 16130.94→16138.48),
+tempura/cuda **7.2011 BIT-IDENTICAL to main** (the IQ line moves no
+GPU path for this model), ratios 1.0187/1.0151/0.9965, CPU arm wall
+1284s→869s (**1.48x faster** at the +0.09% cost). (3) THE ANCHORS,
+first-hand on both trees (r30-anchor-x86.sh, pd-quality 16 chunks, all
+four arms bit-exact vs mono, 0 NaN): main HOLDS the pre-IU anchors
+(gemma 14548.260667/40cc6a215d8c1ec1, qwen3 13156.103714/
+40c9b20d467fc76c — R30-ANCHOR-X86 PASS unchanged); the IQ tree moves
+to **gemma 14540.645888/40cc6652ac764aeb** (the K-quant prefill fold
+class; d9dc45e's claimed value CONFIRMED by independent measurement)
+and **qwen3 13160.893604/40c9b47261a060f3**. The IQ tree's own script
+still grepped its R4-era gemma value (one class behind its tip) —
+FIXED in **3208dcd on origin/merge-iq-stack** (fast-forward from
+ba1c810) and verified: the re-run prints R30-ANCHOR-X86 PASS. Main's
+script copy keeps the pre-IQ values — correct for main. (4) THE 8B
+BENCH-GATE FINGERPRINTS on the IQ tree: **PASS against the STANDING
+baselines, NO re-baseline needed** (probe 203820431232949, prefill
+170541132943326, det OK, 0 NaN, all six batch bits_sums verified,
+bench-gate-runs/20261224-025623) — the d9dc45e follow-up "the 8B
+fingerprint re-baseline" is REFUTED: only gemma's CPU class moves; no
+BENCH_GATE_SEED was used (a seed would have masked the hold). (5) THE
+TEMPURA_GRAPH_PREFILL LANDMINE, scoped: the fishtank login env carries
+it as an EMPTY string; main's `.is_ok()` (model.rs) treats empty as
+SET, and a 2-chunk probe proves the x8 path is a DIFFERENT numerics
+class (nll 889.69 vs 887.61) — but all #33 gates are IMMUNE (the
+anchor models fail the gate conditions: gemma via rmsnorm_offset,
+qwen3 via Q8_0 projections; the 8B GPU arm is a different path) and
+every tempura arm's PplRecord carried `bisect_env: {}` (bench-perplexity
+records every set TEMPURA_* var — the fail-closed visibility works).
+The env source cleanup on fishtank stays ROUTED to the owner (per
+2026-12-23d). (6) ALSO FIXED ON MAIN (**1b60bea**): the tp-zcp merge
+(51afa78) shipped docs/status/current.md AND AGENTS.md with raw
+`<<<<<<< HEAD / ======= / >>>>>>>` markers (both round-34 entries kept
+verbatim; six marker lines dropped). Record paths: fishtank
+`tempura-iq33/ppl-gate-runs/20261224-001323` (main),
+`tempura-iq33-iq/ppl-gate-runs/20261224-015416` + `bench-gate-runs/
+20261224-025623` (IQ tree), `/tmp/opencode/iq33/*.log`. Issue #33
+closes with this entry; #30 remains BLOCKED on landing
+merge-iq-stack — the orchestrator sequences it.**
+
 **STATUS 2026-12-23c (branch reland-policy, off 3be61cd): THE RISK-TIER
 VERIFICATION POLICY RE-LANDS ON MAIN + the stranded audit-round commits.
 Written 2026-12-23 against the Dec-09-era AGENTS.md, the policy (the flat
