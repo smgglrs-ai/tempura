@@ -5362,6 +5362,707 @@ mod tests {
         assert!(report.pass, "turboquant append vs full failed");
     }
 
+    // =========================================================================
+    // #34 A3 llama-family dual-pipeline comparators (#34-llama block -- the
+    // six families this round brought into the registry contract: mul_mat,
+    // repack_llama (Q6K), repack_llama2 (Q4K/Q4_0), flash_attn_llama,
+    // vec_llama SIMD arms, quants_llama_neon [aarch64 rows, pending arm]).
+    // Keep this block contiguous for the parallel w2k1 merge.
+    // =========================================================================
+
+    /// #34 A3 mul_mat: the dispatching production arm (mul_mat_q ->
+    /// vec_dot_best runtime SIMD dispatch + par_run) vs the scalar
+    /// reference (mul_mat_q_scalar -> the ScalarVecDotRegistry arm).
+    /// Both sides share the SAME activation quantizer, so the measured
+    /// class is exactly the dispatched dot-arm reassociation; graded
+    /// like the q4k/q6k matmul comparators (mad / max_ref). Non-vacuous
+    /// on SIMD hosts: the AVX2 arms are a reassociation class.
+    #[test]
+    fn mul_mat_q_dispatch_vs_scalar_reference() {
+        use tempura_kernels::ggml::mul_mat::{mul_mat_q, mul_mat_q_scalar};
+        use tempura_kernels::ggml::{GgmlType, blocks::*};
+
+        // Weight makers: seeded random valid blocks, n rows x k cols
+        // row-major (the layout both mul_mat arms consume).
+        let make_q4_0_weights = |n: usize, k: usize| -> Vec<u8> {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0xC0FFEE);
+            let blocks: Vec<BlockQ4_0> = (0..n * (k / 32))
+                .map(|_| BlockQ4_0 {
+                    d: half::f16::from_f32(0.01 + rng.random::<f32>() * 0.5).to_bits(),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        };
+        let make_q8_0_weights = |n: usize, k: usize| -> Vec<u8> {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0xBADF00D);
+            let src: Vec<f32> = (0..n * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n * (k / 32)];
+            for i in 0..blocks.len() {
+                tempura_kernels::ggml::quantize::quantize_row_q8_0(
+                    &src[i * 32..(i + 1) * 32],
+                    &mut blocks[i..i + 1],
+                );
+            }
+            blocks_to_bytes(&blocks)
+        };
+        let make_q5_k_weights = |n: usize, k: usize| -> Vec<u8> {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED5);
+            let blocks: Vec<BlockQ5K> = (0..n * (k / 256))
+                .map(|_| BlockQ5K {
+                    d: half::f16::from_f32(0.01 + rng.random::<f32>() * 0.5).to_bits(),
+                    dmin: half::f16::from_f32(0.01 + rng.random::<f32>() * 0.5).to_bits(),
+                    scales: std::array::from_fn(|_| rng.random::<u8>() & 0x3F),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        };
+
+        // (type, weights, m, n, k) -- the five dispatched formats with a
+        // live AVX2 arm, decode + prefill shapes.
+        let mut worst = 0.0f32;
+        let mut any_diff = false;
+        for (ty, weights, m, n, k) in [
+            (GgmlType::Q4_0, make_q4_0_weights(16, 256), 1usize, 16usize, 256usize),
+            (GgmlType::Q4_0, make_q4_0_weights(16, 256), 4, 16, 256),
+            (GgmlType::Q8_0, make_q8_0_weights(32, 256), 1, 32, 256),
+            (GgmlType::Q4K, make_q4k_weights(16, 256, 42), 1, 16, 256),
+            (GgmlType::Q4K, make_q4k_weights(16, 512, 42), 4, 16, 512),
+            (GgmlType::Q6K, make_q6k_weights(16, 256, 42), 1, 16, 256),
+            (GgmlType::Q6K, make_q6k_weights(8, 256, 42), 4, 8, 256),
+            (GgmlType::Q5K, make_q5_k_weights(16, 256), 1, 16, 256),
+        ] {
+            let acts: Vec<f32> = {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(99);
+                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+            };
+            let mut out_ref = vec![0.0f32; m * n];
+            let mut out_opt = vec![0.0f32; m * n];
+            mul_mat_q_scalar(ty, &weights, &acts, &mut out_ref, m, n, k);
+            mul_mat_q(ty, &weights, &acts, &mut out_opt, m, n, k);
+            let mad = max_abs_diff(&out_ref, &out_opt);
+            let max_ref = out_ref.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+            let rel_err = if max_ref > 1e-6 { mad / max_ref } else { mad };
+            eprintln!(
+                "mul_mat dispatch-vs-scalar {ty:?} m={m} n={n} k={k}: mad={mad:.6e} max_ref={max_ref:.6e} rel={rel_err:.3e}"
+            );
+            assert!(
+                rel_err <= 1e-4,
+                "{ty:?} m={m} n={n} k={k}: dispatch-vs-scalar rel={rel_err:.3e} exceeds the 1e-4 band"
+            );
+            worst = worst.max(rel_err);
+            any_diff |= mad > 0.0;
+        }
+        eprintln!(
+            "mul_mat dispatch-vs-scalar: worst rel={worst:.3e} (band 1e-4), any_bit_diff={any_diff}"
+        );
+    }
+
+    /// #34 A3 repack_llama (Q6K): the repacked-layout GEMV (m=1 decode)
+    /// and 8x4 GEMM (m>=4 prefill) vs the strided scalar reference
+    /// (mul_mat_q_scalar -> ScalarVecDotRegistry Q6K). The repack is a
+    /// lossless permutation; the GEMV shares the strided quantizer with
+    /// the reference (pure reassociation class), the GEMM additionally
+    /// carries the 4x4-interleave quantizer's tie-break class. Graded
+    /// mad / max_ref.
+    #[test]
+    fn repack_q6k_gemv_vs_strided_scalar() {
+        use tempura_kernels::ggml::blocks::*;
+        use tempura_kernels::ggml::mul_mat::mul_mat_q_scalar;
+        use tempura_kernels::ggml::quantize::quantize_row_q8_k;
+        use tempura_kernels::ggml::repack_llama::{
+            ggml_gemv_q6_k_8x8_q8_k, repack_q6_k_to_q6_k_8_bl,
+        };
+        use tempura_kernels::ggml::GgmlType;
+
+        let (m, n, k) = (1usize, 16usize, 256usize);
+        let weights = make_q6k_weights(n, k, 42);
+        let acts: Vec<f32> = {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(17);
+            (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+        };
+
+        // Reference: the strided scalar path.
+        let mut out_ref = vec![0.0f32; m * n];
+        mul_mat_q_scalar(GgmlType::Q6K, &weights, &acts, &mut out_ref, m, n, k);
+
+        // Optimized: repack (interleave=8) + the strided-quantizer GEMV.
+        let blocks: &[BlockQ6K] = unsafe {
+            std::slice::from_raw_parts(weights.as_ptr() as *const BlockQ6K, n * (k / 256))
+        };
+        let mut packed = Vec::new();
+        repack_q6_k_to_q6_k_8_bl(blocks, n, k / 256, 8, &mut packed).unwrap();
+        let mut q8k = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; k / 256];
+        quantize_row_q8_k(&acts, &mut q8k);
+        let mut out_opt = vec![0.0f32; m * n];
+        unsafe {
+            ggml_gemv_q6_k_8x8_q8_k(
+                k,
+                out_opt.as_mut_ptr(),
+                packed.as_ptr() as *const u8,
+                q8k.as_ptr() as *const u8,
+                m,
+                n,
+            );
+        }
+
+        let mad = max_abs_diff(&out_ref, &out_opt);
+        let max_ref = out_ref.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        let rel_err = if max_ref > 1e-6 { mad / max_ref } else { mad };
+        eprintln!(
+            "repack q6k gemv n={n} k={k}: mad={mad:.6e} max_ref={max_ref:.6e} rel={rel_err:.3e}"
+        );
+        assert!(
+            rel_err <= 1e-4,
+            "q6k gemv repacked-vs-strided rel={rel_err:.3e} exceeds the 1e-4 band"
+        );
+    }
+
+    #[test]
+    fn repack_q6k_gemm_vs_strided_scalar() {
+        use tempura_kernels::ggml::blocks::*;
+        use tempura_kernels::ggml::mul_mat::mul_mat_q_scalar;
+        use tempura_kernels::ggml::repack::quantize_mat_q8k_4x4;
+        use tempura_kernels::ggml::repack_llama::{
+            ggml_gemm_q6_k_8x4_q8_k, repack_q6_k_to_q6_k_8_bl,
+        };
+        use tempura_kernels::ggml::GgmlType;
+
+        for (m, n, k) in [(4usize, 16usize, 256usize), (8usize, 16usize, 512usize)] {
+            let weights = make_q6k_weights(n, k, 42);
+            let acts: Vec<f32> = {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(17);
+                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+            };
+
+            let mut out_ref = vec![0.0f32; m * n];
+            mul_mat_q_scalar(GgmlType::Q6K, &weights, &acts, &mut out_ref, m, n, k);
+
+            let blocks: &[BlockQ6K] = unsafe {
+                std::slice::from_raw_parts(weights.as_ptr() as *const BlockQ6K, n * (k / 256))
+            };
+            let mut packed = Vec::new();
+            repack_q6_k_to_q6_k_8_bl(blocks, n, k / 256, 4, &mut packed).unwrap();
+            let packed_a = quantize_mat_q8k_4x4(&acts, m, k);
+            let mut out_opt = vec![0.0f32; m * n];
+            unsafe {
+                ggml_gemm_q6_k_8x4_q8_k(
+                    k,
+                    out_opt.as_mut_ptr(),
+                    n,
+                    packed.as_ptr() as *const u8,
+                    packed_a.as_ptr() as *const u8,
+                    m,
+                    n,
+                );
+            }
+
+            let mad = max_abs_diff(&out_ref, &out_opt);
+            let max_ref = out_ref.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+            let rel_err = if max_ref > 1e-6 { mad / max_ref } else { mad };
+            eprintln!(
+                "repack q6k gemm m={m} n={n} k={k}: mad={mad:.6e} max_ref={max_ref:.6e} rel={rel_err:.3e}"
+            );
+            assert!(
+                rel_err <= 1e-4,
+                "q6k gemm m={m} n={n} k={k}: repacked-vs-strided rel={rel_err:.3e} exceeds the 1e-4 band"
+            );
+        }
+    }
+
+    /// #34 A3 repack_llama2 (Q4K): the repacked 8x8 GEMM vs the strided
+    /// scalar reference. Exercises the ENTRY (runtime avxvnni-probed --
+    /// records which body ran), the direct avxvnni body, and the
+    /// avx512vnni body when the host allows (PENDING HOST ARM on this
+    /// AVX2+avxvnni development laptop).
+    #[test]
+    fn repack_q4k_gemm_vs_strided_scalar() {
+        use tempura_kernels::ggml::blocks::*;
+        use tempura_kernels::ggml::mul_mat::mul_mat_q_scalar;
+        use tempura_kernels::ggml::repack::quantize_mat_q8k_4x8;
+        use tempura_kernels::ggml::repack_llama::repack_q4_k_to_q4_k_8_bl;
+        use tempura_kernels::ggml::repack_llama2::{
+            ggml_gemm_q4_k_8x8_q8_k, ggml_gemm_q4_k_8x8_q8_k_avx512vnni,
+            ggml_gemm_q4_k_8x8_q8_k_avxvnni,
+        };
+        use tempura_kernels::ggml::GgmlType;
+
+        for (m, n, k) in [(4usize, 16usize, 256usize), (8usize, 24usize, 512usize)] {
+            let weights = make_q4k_weights(n, k, 42);
+            let acts: Vec<f32> = {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(99);
+                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+            };
+
+            let mut out_ref = vec![0.0f32; m * n];
+            mul_mat_q_scalar(GgmlType::Q4K, &weights, &acts, &mut out_ref, m, n, k);
+
+            let blocks: &[BlockQ4K] = unsafe {
+                std::slice::from_raw_parts(weights.as_ptr() as *const BlockQ4K, n * (k / 256))
+            };
+            let mut packed = Vec::new();
+            repack_q4_k_to_q4_k_8_bl(blocks, n, k / 256, 8, &mut packed).unwrap();
+            let packed_a = quantize_mat_q8k_4x8(&acts, m, k);
+
+            let run = |label: &str, gemm: unsafe fn(usize, *mut f32, usize, *const u8, *const u8, usize, usize)| unsafe {
+                let mut out_opt = vec![0.0f32; m * n];
+                gemm(
+                    k,
+                    out_opt.as_mut_ptr(),
+                    n,
+                    packed.as_ptr() as *const u8,
+                    packed_a.as_ptr() as *const u8,
+                    m,
+                    n,
+                );
+                let mad = max_abs_diff(&out_ref, &out_opt);
+                let max_ref = out_ref.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                let rel_err = if max_ref > 1e-6 { mad / max_ref } else { mad };
+                eprintln!(
+                    "repack q4k gemm [{label}] m={m} n={n} k={k}: mad={mad:.6e} max_ref={max_ref:.6e} rel={rel_err:.3e}"
+                );
+                assert!(
+                    rel_err <= 1e-4,
+                    "q4k gemm [{label}] m={m} n={n} k={k}: repacked-vs-strided rel={rel_err:.3e} exceeds the 1e-4 band"
+                );
+            };
+
+            run("entry", ggml_gemm_q4_k_8x8_q8_k);
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                run("avxvnni", ggml_gemm_q4_k_8x8_q8_k_avxvnni);
+            } else {
+                eprintln!("repack q4k gemm [avxvnni]: SKIP -- host lacks avxvnni");
+            }
+            if std::arch::is_x86_feature_detected!("avx512vnni") {
+                run("avx512vnni", ggml_gemm_q4_k_8x8_q8_k_avx512vnni);
+            } else {
+                eprintln!(
+                    "repack q4k gemm [avx512vnni]: SKIP -- host lacks avx512vnni (PENDING HOST ARM)"
+                );
+            }
+        }
+    }
+
+    /// #34 A3 repack_llama2 (Q4_0): the unwired AVX2 LUT GEMV vs the
+    /// strided scalar reference (both sides share quantize_row_q8_0
+    /// activations -- pure lane-fold reassociation class).
+    #[test]
+    fn repack_q4_0_gemv_vs_strided_scalar() {
+        use tempura_kernels::ggml::blocks::*;
+        use tempura_kernels::ggml::mul_mat::mul_mat_q_scalar;
+        use tempura_kernels::ggml::quantize::quantize_row_q8_0;
+        use tempura_kernels::ggml::repack_llama2::{
+            ggml_gemv_q4_0_8x8_q8_0, repack_q4_0_to_q4_0_8_bl,
+        };
+        use tempura_kernels::ggml::GgmlType;
+
+        for (n, k) in [(16usize, 256usize), (8usize, 1024usize)] {
+            let m = 1usize;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0xC0FFEE);
+            let blocks: Vec<BlockQ4_0> = (0..n * (k / 32))
+                .map(|_| BlockQ4_0 {
+                    d: half::f16::from_f32(0.01 + rng.random::<f32>() * 0.5).to_bits(),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            let weights = blocks_to_bytes(&blocks);
+            let acts: Vec<f32> = {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(99);
+                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+            };
+
+            let mut out_ref = vec![0.0f32; m * n];
+            mul_mat_q_scalar(GgmlType::Q4_0, &weights, &acts, &mut out_ref, m, n, k);
+
+            let mut packed = Vec::new();
+            repack_q4_0_to_q4_0_8_bl(&blocks, n, k / 32, 8, &mut packed).unwrap();
+            let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0i8; 32] }; k / 32];
+            quantize_row_q8_0(&acts, &mut q8);
+            let mut out_opt = vec![0.0f32; m * n];
+            unsafe {
+                ggml_gemv_q4_0_8x8_q8_0(
+                    k,
+                    out_opt.as_mut_ptr(),
+                    packed.as_ptr() as *const u8,
+                    q8.as_ptr() as *const u8,
+                    m,
+                    n,
+                );
+            }
+
+            let mad = max_abs_diff(&out_ref, &out_opt);
+            let max_ref = out_ref.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+            let rel_err = if max_ref > 1e-6 { mad / max_ref } else { mad };
+            eprintln!(
+                "repack q4_0 gemv n={n} k={k}: mad={mad:.6e} max_ref={max_ref:.6e} rel={rel_err:.3e}"
+            );
+            assert!(
+                rel_err <= 1e-4,
+                "q4_0 gemv n={n} k={k}: repacked-vs-strided rel={rel_err:.3e} exceeds the 1e-4 band"
+            );
+        }
+    }
+
+    /// #34 A3 flash_attn_llama: the fused f16 K/V attention (all three
+    /// arms of the translated dispatch -- one_chunk decode, tiled
+    /// prefill, chunked partials + reduce) vs the naive f32 reference
+    /// (CpuAttention). Class: f16 K/V storage (the CpuAttentionF16
+    /// row's 0.001 envelope) + online-softmax rescaling. Layout note:
+    /// the flash kernel packs K/V head-major and Q head-major, the
+    /// Attention trait pos-major -- both are built from the same
+    /// logical values here. Graded like compare_attention (abs mad).
+    #[test]
+    fn flash_attn_ext_f16_vs_cpu_attention() {
+        use tempura_kernels::ggml::flash_attn_llama::{
+            flash_attn_ext_f16, flash_attn_ext_f16_one_chunk, flash_attn_ext_reduce_partials,
+        };
+
+        let to_f16 = |x: f32| half::f16::from_f32(x).to_bits();
+        let f16_inf: u16 = 0xFC00; // f16 -inf
+
+        // (seq_len, kv_len, n_heads, n_kv_heads, head_dim) -- bounded
+        // configs covering the one_chunk decode, tiled prefill (neq1>=64)
+        // and GQA shapes.
+        for (seq_len, kv_len, n_heads, n_kv_heads, head_dim) in [
+            (1usize, 128usize, 4usize, 4usize, 16usize),
+            (1usize, 700usize, 8usize, 2usize, 32usize),
+            (8usize, 8usize, 4usize, 4usize, 32usize),
+            (64usize, 64usize, 4usize, 2usize, 16usize),
+        ] {
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            // Logical values, seeded.
+            let q = random_vec(seq_len * n_heads * head_dim, 1);
+            let k = random_vec(kv_len * n_kv_heads * head_dim, 2);
+            let v = random_vec(kv_len * n_kv_heads * head_dim, 3);
+
+            // Reference: the naive f32 arm (causal masking internal).
+            let mut out_ref = vec![0.0f32; seq_len * n_heads * head_dim];
+            CpuAttention
+                .forward(
+                    &q,
+                    &k,
+                    &v,
+                    &mut out_ref,
+                    1,
+                    seq_len,
+                    kv_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    scale,
+                )
+                .unwrap();
+
+            // Flash-side layouts: q [head][token], k/v [kv_head][pos]
+            // (both f16); causal f16 mask [token][pos].
+            let kv_prev = kv_len - seq_len;
+            let mut q_f = vec![0.0f32; q.len()];
+            for s in 0..seq_len {
+                for h in 0..n_heads {
+                    for d in 0..head_dim {
+                        q_f[(h * seq_len + s) * head_dim + d] =
+                            q[(s * n_heads + h) * head_dim + d];
+                    }
+                }
+            }
+            let (mut k_f, mut v_f) = (
+                vec![0u16; k.len()],
+                vec![0u16; v.len()],
+            );
+            for p in 0..kv_len {
+                for h in 0..n_kv_heads {
+                    for d in 0..head_dim {
+                        k_f[(h * kv_len + p) * head_dim + d] =
+                            to_f16(k[(p * n_kv_heads + h) * head_dim + d]);
+                        v_f[(h * kv_len + p) * head_dim + d] =
+                            to_f16(v[(p * n_kv_heads + h) * head_dim + d]);
+                    }
+                }
+            }
+            let mut mask = vec![0u16; seq_len * kv_len];
+            for s in 0..seq_len {
+                for p in 0..kv_len {
+                    mask[s * kv_len + p] = if p <= kv_prev + s { 0 } else { f16_inf };
+                }
+            }
+
+            // Arm 1: the entry (one_chunk or tiled per neq1).
+            let mut out_opt = vec![0.0f32; seq_len * n_heads * head_dim];
+            flash_attn_ext_f16(
+                &q_f,
+                &k_f,
+                &v_f,
+                Some(&mask),
+                None,
+                &mut out_opt,
+                seq_len,
+                n_heads,
+                1,
+                kv_len,
+                n_kv_heads,
+                1,
+                head_dim,
+                head_dim,
+                scale,
+                0.0,
+                0.0,
+                None,
+                0,
+                0,
+                seq_len * n_heads,
+                0,
+                kv_len,
+            );
+            let mad = max_abs_diff(&out_ref, &out_opt);
+            eprintln!(
+                "flash_attn [entry] s={seq_len} kv={kv_len} h={n_heads} d={head_dim}: mad={mad:.6e}"
+            );
+            assert!(
+                mad <= 1e-3,
+                "flash_attn [entry] s={seq_len} kv={kv_len}: mad={mad:.6e} exceeds the 1e-3 f16 band"
+            );
+
+            // Arm 2: the chunked partials + reduce composition (the
+            // long-context dispatch; two KV chunks merged by
+            // reduce_partials). Decode shapes only (neq1=1) -- the
+            // partials path is the decode/long-context form. Layout:
+            // reduce_partials reads head-major
+            // (q_head * n_chunks + chunk) * partial_size, so each
+            // chunk call gets its slice offset by ci*partial_size with
+            // partial_stride = n_chunks * partial_size.
+            if seq_len == 1 {
+                let chunk = kv_len / 2;
+                let n_chunks = 2usize;
+                let partial_size = 2 + head_dim;
+                let mut partials = vec![0.0f32; n_heads * n_chunks * partial_size];
+                for (ci, (ic0, ic1)) in [(0usize, chunk), (chunk, kv_len)].into_iter().enumerate()
+                {
+                    let pchunk = &mut partials[ci * partial_size..];
+                    flash_attn_ext_f16_one_chunk(
+                        &q_f,
+                        &k_f,
+                        &v_f,
+                        Some(&mask),
+                        None,
+                        &mut out_opt,
+                        seq_len,
+                        n_heads,
+                        1,
+                        kv_len,
+                        n_kv_heads,
+                        1,
+                        head_dim,
+                        head_dim,
+                        scale,
+                        0.0,
+                        0.0,
+                        0,
+                        seq_len * n_heads,
+                        ic0,
+                        ic1,
+                        Some(pchunk),
+                        n_chunks * partial_size,
+                    );
+                }
+                let mut out_red = vec![0.0f32; seq_len * n_heads * head_dim];
+                flash_attn_ext_reduce_partials(
+                    &partials,
+                    &mut out_red,
+                    n_heads * seq_len,
+                    n_chunks,
+                    kv_len,
+                    chunk,
+                    head_dim,
+                    seq_len,
+                    n_heads,
+                    0,
+                    1,
+                );
+                let mad = max_abs_diff(&out_ref, &out_red);
+                eprintln!(
+                    "flash_attn [chunked-reduce] s={seq_len} kv={kv_len}: mad={mad:.6e}"
+                );
+                assert!(
+                    mad <= 1e-3,
+                    "flash_attn [chunked-reduce] s={seq_len} kv={kv_len}: mad={mad:.6e} exceeds the 1e-3 f16 band"
+                );
+            }
+        }
+    }
+
+    /// #34 A3 vec_llama: the live AVX2 f32-dot arm vs the ggml scalar
+    /// generic mirror (f64 accumulation -- C-vector bit-exact). The
+    /// class is lane-fold reassociation + f32-vs-f64 accumulation;
+    /// cancellation-aware grading (the compare_f32_dot absum form).
+    #[test]
+    fn vec_dot_f32_avx2_vs_generic_mirror() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let generic = |x: &[f32], y: &[f32]| -> f32 {
+            tempura_kernels::ggml::vec_llama::vec_dot_f32_generic(x, y)
+        };
+        let simd = |x: &[f32], y: &[f32]| -> f32 {
+            tempura_kernels::ggml::vec_llama::vec_dot_f32(x, y)
+        };
+        let ns = [64usize, 100, 128, 256, 1024];
+        let report = runner.compare_f32_dot(
+            "vec_dot_f32 avx2 vs ggml generic mirror",
+            &generic,
+            &simd,
+            &ns,
+            1e-4,
+        );
+        for r in &report.results {
+            eprintln!("  {}", r.detail);
+        }
+        assert!(
+            report.pass,
+            "vec_dot_f32 avx2-vs-generic mirror: {:?}",
+            report.results
+        );
+    }
+
+    /// #34 A3 vec_llama: the AVX-512 x16 arm vs the generic mirror
+    /// (host-gated: the laptop SKIPS -- PENDING HOST ARM on avx512f
+    /// hardware; the bit-exact pin vs the pin's own x16 arm is the
+    /// crossval cited by the row).
+    #[test]
+    fn vec_dot_f32_avx512_vs_generic_mirror() {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            eprintln!("SKIP: non-x86 host");
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("avx512f") {
+                eprintln!(
+                    "SKIP: host lacks avx512f (PENDING HOST ARM -- the laptop-asserts-AVX2-only class)"
+                );
+                return;
+            }
+            let runner = DualPipelineRunner::new(1e-4);
+            let generic = |x: &[f32], y: &[f32]| -> f32 {
+                tempura_kernels::ggml::vec_llama::vec_dot_f32_generic(x, y)
+            };
+            let simd = |x: &[f32], y: &[f32]| -> f32 {
+                tempura_kernels::ggml::vec_llama::vec_dot_f32_avx512(x, y)
+            };
+            let ns = [64usize, 128, 256, 1024];
+            let report = runner.compare_f32_dot(
+                "vec_dot_f32_avx512 vs ggml generic mirror",
+                &generic,
+                &simd,
+                &ns,
+                1e-4,
+            );
+            for r in &report.results {
+                eprintln!("  {}", r.detail);
+            }
+            assert!(
+                report.pass,
+                "vec_dot_f32_avx512-vs-generic mirror: {:?}",
+                report.results
+            );
+        }
+    }
+
+    /// #34 A3 vec_llama: the live softmax AVX2 arm (vec_soft_max_f32_
+    /// inplace) vs its scalar tail. Both exps are the SAME polynomial
+    /// (expf_avx2 / ggml_exp), so per-element values should match to
+    /// bits; the class is the sum grouping (f32 lane sums -> f64 vs
+    /// sequential f64). Reports both bands.
+    #[test]
+    fn soft_max_avx2_vs_scalar_class() {
+        for n in [8usize, 17, 64, 256, 1024] {
+            let x: Vec<f32> = {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(0x50F7);
+                (0..n).map(|_| -30.0f32 * rng.random::<f32>()).collect()
+            };
+            let max = 0.0f32; // the post-subtraction domain: scores - max <= 0
+
+            let mut y_vec = x.clone();
+            let sum_vec = tempura_kernels::ggml::vec_llama::vec_soft_max_f32_inplace(&mut y_vec, max);
+
+            let mut y_scalar = x.clone();
+            let mut sum_scalar = 0.0f64;
+            for v in y_scalar.iter_mut() {
+                let e = tempura_kernels::portable_math::ggml_exp(*v - max);
+                *v = e;
+                sum_scalar += e as f64;
+            }
+
+            let mut bit_diffs = 0usize;
+            let mut worst_el = 0.0f32;
+            for i in 0..n {
+                if y_vec[i].to_bits() != y_scalar[i].to_bits() {
+                    bit_diffs += 1;
+                }
+                worst_el = worst_el.max((y_vec[i] - y_scalar[i]).abs());
+            }
+            let sum_band = ((sum_vec - sum_scalar) / sum_scalar).abs() as f32;
+            eprintln!(
+                "soft_max avx2-vs-scalar n={n}: bit_diffs={bit_diffs}/{n} worst_el={worst_el:.3e} sum_rel={sum_band:.3e}"
+            );
+            assert!(
+                worst_el <= 1e-4,
+                "soft_max n={n}: per-element abs {worst_el:.3e} exceeds the 1e-4 band"
+            );
+            assert!(
+                sum_band <= 1e-4,
+                "soft_max n={n}: sum rel {sum_band:.3e} exceeds the 1e-4 band"
+            );
+        }
+    }
+
+    /// #34 A3 vec_llama: the live silu AVX2 arm (vec_silu_gate_inplace /
+    /// vec_swiglu_f32 share silu_avx2) vs the scalar silu_f32 tail. The
+    /// class is the exp approximation (expf_avx2 polynomial vs libm
+    /// expf). Hybrid grading: relative where |silu| is meaningful,
+    /// absolute floor near the zero crossing.
+    #[test]
+    fn silu_avx2_vs_scalar_class() {
+        for n in [8usize, 17, 64, 256, 4096] {
+            let x: Vec<f32> = {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(0x511u64);
+                (0..n).map(|_| rng.random::<f32>() * 24.0 - 12.0).collect()
+            };
+            let g: Vec<f32> = {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(0x512u64);
+                (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+            };
+
+            // vec_swiglu_f32: y = silu(x) * g (the fused.rs live form).
+            let mut y_vec = vec![0.0f32; n];
+            tempura_kernels::ggml::vec_llama::vec_swiglu_f32(&mut y_vec, &x, &g);
+            // vec_silu_gate_inplace: x = silu(x) * g (the model.rs/tp.rs live form).
+            let mut x_gate = x.clone();
+            tempura_kernels::ggml::vec_llama::vec_silu_gate_inplace(&mut x_gate, &g);
+
+            let silu = tempura_kernels::ggml::vec_llama::silu_f32;
+            let mut worst_rel = 0.0f32;
+            let mut worst_abs = 0.0f32;
+            for i in 0..n {
+                let expected = silu(x[i]) * g[i];
+                for got in [y_vec[i], x_gate[i]] {
+                    let diff = (got - expected).abs();
+                    worst_abs = worst_abs.max(diff);
+                    if expected.abs() > 1e-3 {
+                        worst_rel = worst_rel.max(diff / expected.abs());
+                    }
+                }
+            }
+            eprintln!(
+                "silu avx2-vs-scalar n={n}: worst_rel={worst_rel:.3e} worst_abs={worst_abs:.3e}"
+            );
+            assert!(
+                worst_rel <= 1e-4 && worst_abs <= 1e-4,
+                "silu n={n}: rel={worst_rel:.3e} abs={worst_abs:.3e} exceeds the 1e-4 band"
+            );
+        }
+    }
+
     /// Registry of all MatMulQ implementors with formal dual-channel verification.
     ///
     /// When adding a new optimized kernel, add its VerifiedEquivalent impl to
@@ -6111,6 +6812,161 @@ mod tests {
                 reference: "Tl2DirectScalar",
                 error_bound: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<tempura_kernels::tl2::Tl2DirectScalar>>::max_relative_error(),
                 proof: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<tempura_kernels::tl2::Tl2DirectScalar>>::proof_name(),
+                tier: "tested",
+            },
+        ]);
+
+
+        // #34 A3 llama-family rows --------------------------------------------
+        // ONE contiguous append-only block (the parallel w2k1 child adds
+        // other families' rows in its own delimited block; never edit the
+        // rows above). The six families this round brought from zero
+        // impls into the contract: mul_mat (dispatch vs scalar), repack
+        // Q6K (repacked vs strided scalar), repack Q4K/Q4_0 (repacked vs
+        // strided scalar, three GEMM bodies), flash_attn_llama (fused f16
+        // vs the naive reference), vec_llama SIMD arms (vs their
+        // ggml-anchored scalar tails), quants_llama_neon (aarch64 --
+        // PENDING AARCH64 ARM, rides issue #7: the module + these rows
+        // compile only on aarch64; run evidence pending a GB10 window).
+        // All bounds are measured REGRESSION bands (each row's impl doc
+        // derives its class), all tiers Tested -- the dual-pipeline
+        // comparators in this file are the run evidence, EXCEPT the two
+        // recorded pending host arms (avx512vnni GEMM body: needs an
+        // avx512 build host; vec_dot_f32_avx512: same class) and the
+        // neon rows (need aarch64 hardware).
+        rows.extend(vec![
+            Row {
+                kernel: "MulMatQBest",
+                reference: "MulMatQScalar",
+                error_bound: <tempura_kernels::ggml::mul_mat::MulMatQBest as VerifiedEquivalent<tempura_kernels::ggml::mul_mat::MulMatQScalar>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::mul_mat::MulMatQBest as VerifiedEquivalent<tempura_kernels::ggml::mul_mat::MulMatQScalar>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "GgmlGemvQ6Kx8",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::repack_llama::GgmlGemvQ6Kx8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::repack_llama::GgmlGemvQ6Kx8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "GgmlGemmQ6Kx8",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::repack_llama::GgmlGemmQ6Kx8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::repack_llama::GgmlGemmQ6Kx8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "GgmlGemmQ4Kx8",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::repack_llama2::GgmlGemmQ4Kx8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::repack_llama2::GgmlGemmQ4Kx8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "GgmlGemmQ4Kx8AvxVnni",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::repack_llama2::GgmlGemmQ4Kx8AvxVnni as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::repack_llama2::GgmlGemmQ4Kx8AvxVnni as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni"
+            ))]
+            Row {
+                kernel: "GgmlGemmQ4Kx8Avx512Vnni",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::repack_llama2::GgmlGemmQ4Kx8Avx512Vnni as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::repack_llama2::GgmlGemmQ4Kx8Avx512Vnni as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "GgmlGemvQ4_0x8",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::repack_llama2::GgmlGemvQ4_0x8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::repack_llama2::GgmlGemvQ4_0x8 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "FlashAttnExtF16",
+                reference: "CpuAttention",
+                error_bound: <tempura_kernels::ggml::flash_attn_llama::FlashAttnExtF16 as VerifiedEquivalent<tempura_kernels::attention::CpuAttention>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::flash_attn_llama::FlashAttnExtF16 as VerifiedEquivalent<tempura_kernels::attention::CpuAttention>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "VecDotF32Avx2",
+                reference: "VecDotF32Generic",
+                error_bound: <tempura_kernels::ggml::vec_llama::VecDotF32Avx2 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::VecDotF32Generic>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_llama::VecDotF32Avx2 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::VecDotF32Generic>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "VecDotF32Avx512",
+                reference: "VecDotF32Generic",
+                error_bound: <tempura_kernels::ggml::vec_llama::VecDotF32Avx512 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::VecDotF32Generic>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_llama::VecDotF32Avx512 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::VecDotF32Generic>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "SoftMaxF32Avx2",
+                reference: "SoftMaxF32Scalar",
+                error_bound: <tempura_kernels::ggml::vec_llama::SoftMaxF32Avx2 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::SoftMaxF32Scalar>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_llama::SoftMaxF32Avx2 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::SoftMaxF32Scalar>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "SiluF32Avx2",
+                reference: "SiluF32Scalar",
+                error_bound: <tempura_kernels::ggml::vec_llama::SiluF32Avx2 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::SiluF32Scalar>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_llama::SiluF32Avx2 as VerifiedEquivalent<tempura_kernels::ggml::vec_llama::SiluF32Scalar>>::proof_name(),
+                tier: "tested",
+            },
+            // aarch64 rows (PENDING AARCH64 ARM -- issue #7): the module
+            // compiles only on aarch64, so these rows + their run
+            // evidence exist only there; on x86 they compile out and the
+            // table keeps its x86 length (the standing per-row cfg
+            // pattern). The GB10s hold the run.
+            #[cfg(target_arch = "aarch64")]
+            Row {
+                kernel: "NeonVecDotQ4_KQ8_K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ4_KQ8_K as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ4_KQ8_K as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "aarch64")]
+            Row {
+                kernel: "NeonVecDotQ6_KQ8_K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ6_KQ8_K as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ6_KQ8_K as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "aarch64")]
+            Row {
+                kernel: "NeonVecDotQ4_0Q8_0",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ4_0Q8_0 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ4_0Q8_0 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "aarch64")]
+            Row {
+                kernel: "NeonVecDotQ8_0Q8_0",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ8_0Q8_0 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::quants_llama_neon::NeonVecDotQ8_0Q8_0 as VerifiedEquivalent<tempura_kernels::ggml::vec_dot::ScalarVecDotRegistry>>::proof_name(),
                 tier: "tested",
             },
         ]);

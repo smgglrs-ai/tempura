@@ -2771,6 +2771,157 @@ pub fn ggml_gemm_q4_k_8x4_q8_k_generic(
     }
 }
 
+// -- VerifiedEquivalent: the Q4K repacked rows (#34 A3) ----------------------
+//
+// The repack_llama2 family's optimized-vs-reference pairs: the
+// repacked-layout 8x8 GEMM bodies vs the STRIDED scalar reference
+// (mul_mat_q_scalar -> the ScalarVecDotRegistry Q4K/Q4_0 arms,
+// bit-exact-anchored vs ggml's own scalar generics by the
+// ggml_crossval_dot_q4k[_mb] / ggml_crossval_dot_q4_0 C-vectors). The
+// repack (make_block_q4_kx8 at interleave 8 / make_block_q4_0x8) is a
+// lossless byte permutation, and the activations come from the scalar
+// wrappers in repack.rs (quantize_mat_q8k_4x8 -- the same
+// iscale/-127-per-max + nearest_int math as quantize_row_q8_k, a
+// permutation of the same bytes modulo the degenerate clamp class), so
+// the measured class is the GEMM's f32 epilogue grouping vs the
+// per-element scalar fold: both integer stages are exact i32 per
+// group, but the GEMM accumulates per-(m,j) sumf f32 chains across the
+// block loop with per-sub-block i32 partials while the scalar twin
+// folds d*sc*sum sequentially. The bound is the standing 1e-4
+// reassociation REGRESSION band, NOT a worst-case tolerance.
+//
+// Host-reachability of the three GEMM bodies (recorded per the wave-1
+// step-7 discipline): the entry `ggml_gemm_q4_k_8x8_q8_k` runtime-probes
+// avxvnni and dispatches -- on any AVX-VNNI host (the development
+// laptop included) the entry RUNS the avxvnni body, so the plain-AVX2
+// body is reachable only on non-avxvnni AVX2 hosts and carries no
+// laptop-run evidence tonight (the entry row's bound is the class
+// envelope of its bodies; the comparator records which body ran). The
+// avx512vnni body compiles only with the avx512* target features and
+// is a PENDING HOST ARM on this development host (an avx512vnni build
+// host -- fishtank-class -- must run its comparator arm).
+
+/// Optimized-side marker: `ggml_gemm_q4_k_8x8_q8_k` -- the production
+/// ENTRY (runtime avxvnni probe; live via q4k_prefill_gemm_x8_range in
+/// quantized.rs). The row's claim spans the entry's bodies.
+#[cfg(target_arch = "x86_64")]
+pub struct GgmlGemmQ4Kx8;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for GgmlGemmQ4Kx8 {
+    /// Regression band over the entry's bodies, NOT a worst-case
+    /// tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify repack_q4k_gemm_vs_strided_scalar (the entry \
+         comparator; the body exercised on the build host is recorded by \
+         the test) + crossval:ggml_crossval_dot_q4k + \
+         crossval:ggml_crossval_dot_q4k_mb (the reference arm's own \
+         bit-exact anchor) + kani:kernels ggml::repack_llama2 \
+         q4kx8_tile_loop_index_in_bounds + \
+         q4kx8_parallel_accumulator_no_overflow (the tile index + i32 \
+         accumulator safety shared by the vnni bodies)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `ggml_gemm_q4_k_8x8_q8_k_avxvnni` -- the
+/// dpbusd body the entry selects on every avxvnni host (the laptop
+/// class), and the direct target of q4k_prefill_gemm_x8_range's
+/// runtime probe.
+#[cfg(target_arch = "x86_64")]
+pub struct GgmlGemmQ4Kx8AvxVnni;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for GgmlGemmQ4Kx8AvxVnni {
+    /// Regression band, NOT a worst-case tolerance -- see the module
+    /// comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify repack_q4k_gemm_vs_strided_scalar (the direct \
+         avxvnni-body arm) + crossval:ggml_crossval_dot_q4k + \
+         crossval:ggml_crossval_dot_q4k_mb (the reference arm's own \
+         bit-exact anchor) + kani:kernels ggml::repack_llama2 \
+         q4kx8_parallel_accumulator_no_overflow (the dpbusd i32 \
+         accumulator bound)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `ggml_gemm_q4_k_8x8_q8_k_avx512vnni` (the
+/// 512-bit sp1/sp2-packed dpbusd body). PENDING HOST ARM: exists only
+/// on avx512* feature builds; the comparator arm SKIPS on hosts
+/// without the runtime feature -- the recorded follow-up is a run on
+/// an avx512vnni build host.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+pub struct GgmlGemmQ4Kx8Avx512Vnni;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for GgmlGemmQ4Kx8Avx512Vnni {
+    /// Regression band, NOT a worst-case tolerance -- see the module
+    /// comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify repack_q4k_gemm_vs_strided_scalar (the \
+         avx512vnni arm, host-gated) + crossval:ggml_crossval_dot_q4k + \
+         crossval:ggml_crossval_dot_q4k_mb (the reference arm's own \
+         bit-exact anchor) + kani:kernels ggml::repack_llama2 \
+         q4kx8_parallel_accumulator_no_overflow (each 256-bit sp chain \
+         carries the same i32 bound)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `ggml_gemv_q4_0_8x8_q8_0` (the AVX2 LUT GEMV
+/// over BlockQ4_0x8 weights). Translated-but-UNWIRED today (no
+/// production call site -- the Q4_0 decode path runs the row-wise
+/// vec_dot_best arm); the row exists so the family's whole optimized
+/// surface is registry-gated, with the wiring state recorded here.
+#[cfg(target_arch = "x86_64")]
+pub struct GgmlGemvQ4_0x8;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for GgmlGemvQ4_0x8 {
+    /// Regression band (the LUT sign-extension + maddubs lane fold vs
+    /// the sequential scalar fold; both sides share quantize_row_q8_0
+    /// activations), NOT a worst-case tolerance.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify repack_q4_0_gemv_vs_strided_scalar (vs \
+         mul_mat_q_scalar -> the ScalarVecDotRegistry Q4_0 arm) + \
+         crossval:ggml_crossval_dot_q4_0 (the reference arm's own \
+         bit-exact anchor) + unit:kernels ggml::repack_llama2 \
+         test_gemv_q4_0_zero_output"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 // -- Tests ---------------------------------------------------------------------
 
 #[cfg(test)]

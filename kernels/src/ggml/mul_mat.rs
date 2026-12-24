@@ -432,6 +432,57 @@ pub fn mul_mat_q_scalar(
     }
 }
 
+// -- VerifiedEquivalent: the dispatch-vs-scalar row (#34 A3) ------------------
+//
+// The mul_mat family's optimized-vs-reference pair: `mul_mat_q` /
+// `mul_mat_q_preq` (the production dispatching arm -- engine/model.rs,
+// engine/moe.rs, engine/tp.rs) vs `mul_mat_q_scalar` (the scalar-only
+// reference, built for DualPipeline validation). Both sides share the
+// SAME activation quantizer (`quantize_activations`), so the measured
+// class is exactly the dot-arm difference the dispatcher introduces:
+// every format `vec_dot_best` routes to a registered Tier-B SIMD arm
+// (Avx2VecDotQ4_0Q8_0 / Q8_0 / Q4_K / Q6_K, the quants_llama Q5K/Q2K/
+// Q3K/Q5_0 translations -- each carries its own row + pins in
+// vec_dot_avx2.rs / quants_llama.rs), or, where no SIMD arm exists,
+// the SAME ScalarVecDotRegistry fn the reference calls (bit-identical);
+// the IQ4_XS m>=8 seam routes to the registered tiled driver
+// (TiledAvx2GemmIq4xs et al.). The bound is the reassociation-class
+// envelope of the dispatched arms -- the standing 1e-4 regression band,
+// NOT a worst-case tolerance (under adversarial cancellation the
+// relative difference is unbounded; see the vec_dot_avx2 module comment
+// for the class analysis). The kani harnesses below pin the par_run
+// flat-index seam (row = idx/n, col = idx%n and its offsets) -- index
+// safety, not numerics; the numerical evidence is the kernel-verify
+// comparator this row cites.
+
+/// Reference-side marker: `mul_mat_q_scalar` (the per-element loop over
+/// `vec_dot::vec_dot` -- the ScalarVecDotRegistry dispatcher).
+pub struct MulMatQScalar;
+
+/// Optimized-side marker: `mul_mat_q` / `mul_mat_q_preq` (par_run +
+/// `vec_dot_best` runtime SIMD dispatch + the IQ tiled-driver seam).
+pub struct MulMatQBest;
+
+impl crate::VerifiedEquivalent<MulMatQScalar> for MulMatQBest {
+    /// Regression band over the dispatched arms' own measured bands
+    /// (each SIMD arm's row carries its band + pins), NOT a worst-case
+    /// tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify mul_mat_q_dispatch_vs_scalar_reference (the \
+         dispatched formats at decode/prefill shapes; the per-shape \
+         measured band is printed by the test) + kani:kernels \
+         ggml::mul_mat flat_index_decomposition_roundtrip + \
+         par_run_pointer_offsets_in_bounds (the dispatch loop's index \
+         safety) + registry:the dispatched SIMD arms' own Tier-B rows"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
 
