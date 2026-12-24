@@ -1014,6 +1014,85 @@ pub unsafe fn ggml_vec_dot_q5_1_q8_1(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1])
     }
 }
 
+// -- ggml_vec_dot_q2_0_q8_0 -- arm/quants.c ggml_vec_dot_q2_0_q8_0 (NEON+DOTPROD) --
+
+/// NEON + dotprod kernel. Translated from llama.cpp
+/// ggml-cpu/arch/arm/quants.c, `#if defined(__ARM_NEON)` branch of
+/// ggml_vec_dot_q2_0_q8_0 (upstream Q2_0, QK=64, value=(code-1)*d). The
+/// 2-bit codes unpack through a vqtbl1q byte-replication table plus per-lane
+/// NEGATED shift amounts (vshlq with a negative lane = right shift), then a
+/// single -1 bias -- one vsub for the whole 16-lane group.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn ggml_vec_dot_q2_0_q8_0_neon(n: usize, x: &[BlockQ2_0], y: &[BlockQ8_0]) -> f32 {
+    use std::arch::aarch64::*;
+
+    const QK: usize = 64;
+    let nb = n / QK;
+
+    // Replicate pattern: each byte repeated 4 times
+    const TBL_IDX_LO: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+    const TBL_IDX_HI: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
+    // Right-shift amounts: 0,2,4,6 repeated for each group of 4 (negative =
+    // right shift for vshlq)
+    const SHIFT_VALS: [i8; 16] = [0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6];
+
+    let idx_lo = vld1q_u8(TBL_IDX_LO.as_ptr());
+    let idx_hi = vld1q_u8(TBL_IDX_HI.as_ptr());
+    let shifts = vld1q_s8(SHIFT_VALS.as_ptr());
+    let mask2 = vdupq_n_u8(0x03);
+    let one = vdupq_n_s8(1);
+    let mzero = vdupq_n_s32(0);
+
+    let mut sumv = vdupq_n_f32(0.0);
+
+    for i in 0..nb {
+        let d0 = f16_to_f32(x[i].d);
+
+        // one Q2_0 block (64 weights) maps to two Q8_0 blocks
+        for k in 0..2usize {
+            let yb = &y[i * 2 + k];
+            let d1 = f16_to_f32(yb.d);
+
+            let raw = vld1_u8(x[i].qs.as_ptr().add(k * 8));
+            let raw16 = vcombine_u8(raw, raw);
+
+            // first 16 elements: bytes 0..4 replicated, shift, mask, -1
+            let bytes0 = vqtbl1q_u8(raw16, idx_lo);
+            let qv0 = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshlq_u8(bytes0, shifts), mask2)),
+                one,
+            );
+
+            // second 16 elements: bytes 4..8
+            let bytes1 = vqtbl1q_u8(raw16, idx_hi);
+            let qv1 = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshlq_u8(bytes1, shifts), mask2)),
+                one,
+            );
+
+            let y0 = vld1q_s8(yb.qs.as_ptr());
+            let y1 = vld1q_s8(yb.qs.as_ptr().add(16));
+
+            let p0 = vdotq_s32(mzero, qv0, y0);
+            let p1 = vdotq_s32(p0, qv1, y1);
+
+            sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p1), d0 * d1);
+        }
+    }
+
+    vaddvq_f32(sumv)
+}
+
+/// Arch entry point: runtime dotprod detection, generic fallback.
+pub unsafe fn ggml_vec_dot_q2_0_q8_0(n: usize, x: &[BlockQ2_0], y: &[BlockQ8_0]) -> f32 {
+    assert_eq!(n % 64, 0);
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe { ggml_vec_dot_q2_0_q8_0_neon(n, x, y) }
+    } else {
+        super::quants_llama_generic::ggml_vec_dot_q2_0_q8_0_generic(n, x, y)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Correctness tests: NEON vs the scalar generic reference (the ground truth).
 // The vec_dots are integer-exact in the quantized domain; q8_0/q4_0 match
@@ -1023,8 +1102,8 @@ pub unsafe fn ggml_vec_dot_q5_1_q8_1(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1])
 #[cfg(test)]
 mod tests {
     use super::tests_support::{
-        make_q2k, make_q3k, make_q4_0, make_q4_1, make_q4k, make_q5_0, make_q5_1, make_q5k,
-        make_q6k, make_q8_0, make_q8_1, make_q8k, Rng,
+        make_q2_0, make_q2k, make_q3k, make_q4_0, make_q4_1, make_q4k, make_q5_0, make_q5_1,
+        make_q5k, make_q6k, make_q8_0, make_q8_1, make_q8k, Rng,
     };
     use super::*;
 
@@ -1104,6 +1183,22 @@ mod tests {
             let want = super::super::quants_llama_generic::ggml_vec_dot_q5_1_q8_1_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q5_1_q8_1(k, &x, &y) };
             check_close(got, want, 1e-4, &format!("q5_1_q8_1 k={k}"));
+        }
+    }
+
+    #[test]
+    fn test_q2_0_q8_0_neon_matches_generic() {
+        let mut rng = Rng::new(0x20B50);
+        for k in [64usize, 2 * 64, 4096, 11008] {
+            let x: Vec<BlockQ2_0> = (0..k / 64).map(|_| make_q2_0(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+            let want = super::super::quants_llama_generic::ggml_vec_dot_q2_0_q8_0_generic(k, &x, &y);
+            let got = unsafe { ggml_vec_dot_q2_0_q8_0(k, &x, &y) };
+            // 1e-4: the generic does per-Q8-block f32 adds while NEON keeps
+            // one global f32x4 accumulator (measured band <=2.1e-6 over 16
+            // draws incl. |result|~1). Integer-exact in the quantized
+            // domain; a real decode bug is percent-level.
+            check_close(got, want, 1e-4, &format!("q2_0_q8_0 k={k}"));
         }
     }
 
@@ -1259,11 +1354,19 @@ mod neon_bench {
         for k in [4096usize, 11008] {
             let nb = k / 32;
             let mut rng = Rng::new(0xBE_EF0F0);
+            let x20: Vec<BlockQ2_0> = (0..(k / 64)).map(|_| make_q2_0(&mut rng)).collect();
+            let y8: Vec<BlockQ8_0> = (0..nb).map(|_| make_q8_0(&mut rng)).collect();
+            let (t_scalar, want) = bench(
+                || super::super::quants_llama_generic::ggml_vec_dot_q2_0_q8_0_generic(k, &x20, &y8),
+                200,
+            );
+            let (t_neon, got) = bench(|| unsafe { ggml_vec_dot_q2_0_q8_0(k, &x20, &y8) }, 200);
+            report("q2_0_q8_0", k, t_scalar, t_neon, want, got, 18.0 / 64.0);
+
             let x4: Vec<BlockQ4_0> = (0..nb).map(|_| make_q4_0(&mut rng)).collect();
             let x41: Vec<BlockQ4_1> = (0..nb).map(|_| make_q4_1(&mut rng)).collect();
             let y81: Vec<BlockQ8_1> = (0..nb).map(|_| make_q8_1(&mut rng)).collect();
             let x8: Vec<BlockQ8_0> = (0..nb).map(|_| make_q8_0(&mut rng)).collect();
-            let y8: Vec<BlockQ8_0> = (0..nb).map(|_| make_q8_0(&mut rng)).collect();
 
             let (t_scalar, want) = bench(
                 || super::super::quants_llama_generic::ggml_vec_dot_q4_1_q8_1_generic(k, &x41, &y81),
@@ -1329,8 +1432,8 @@ mod neon_bench {
 #[cfg(test)]
 mod tests_support {
     use super::super::blocks::{
-        BlockQ2K, BlockQ3K, BlockQ4_1, BlockQ4K, BlockQ4_0, BlockQ5_0, BlockQ5_1, BlockQ5K,
-        BlockQ6K, BlockQ8_1, BlockQ8K, BlockQ8_0,
+        BlockQ2_0, BlockQ2K, BlockQ3K, BlockQ4_1, BlockQ4K, BlockQ4_0, BlockQ5_0, BlockQ5_1,
+        BlockQ5K, BlockQ6K, BlockQ8_1, BlockQ8K, BlockQ8_0,
     };
 
     pub struct Rng(pub u64);
@@ -1370,6 +1473,13 @@ mod tests_support {
         }
         let d = 0.5 + (rng.next_u64() % 1000) as f32 / 1000.0;
         BlockQ8K { d, qs, bsums }
+    }
+
+    pub fn make_q2_0(rng: &mut Rng) -> BlockQ2_0 {
+        BlockQ2_0 {
+            d: rng.f16_scale(),
+            qs: [(); 16].map(|_| rng.byte()),
+        }
     }
 
     pub fn make_q2k(rng: &mut Rng) -> BlockQ2K {
