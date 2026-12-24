@@ -213,3 +213,125 @@ acceptance_ratio_bounded	engine/src/speculative.rs	generate
 rmsnorm_indices_in_bounds	kernels/src/rmsnorm.rs	
 gpu_rmsnorm_pass_indices_in_bounds	kernels/src/rmsnorm.rs	
 rmsnorm_mul_simd_tail_bounds	kernels/src/rmsnorm.rs	scale_mul_avx512,scale_mul_avx2,rms_norm_mul_rows_forced
+# ---- engine/src/config.rs (issue #37 first-touch seeding, Tier-0 config
+# state: the Gemma-4 KV-slot indirection helpers on ModelConfig; these
+# harnesses predate the manifest contract, rows owed by the growth rule) ----
+gemma4_layer_kv_slot_in_bounds	engine/src/config.rs	layer_kv_slot,kv_cache_slot_count,layer_has_own_kv,layer_is_sliding
+gemma4_kv_cache_head_dims_match	engine/src/config.rs	kv_cache_head_dims,layer_head_dim
+gemma4_layer_helpers_consistent	engine/src/config.rs	layer_is_sliding,layer_head_dim,layer_sliding_window,layer_ffn_size
+gemma4_kv_slot_underflow_boundary	engine/src/config.rs	layer_kv_slot,kv_cache_slot_count
+# ---- engine/src/tp.rs (issue #37 first-touch seeding, Tier-0 TP transfer:
+# the padded-window occupancy core (real_extent/real_count), the
+# group-preserving head-window construction of both validates, and the
+# composed stamp; the validates' format!-String error arms are the
+# documented out-of-class heap shape, the round-28 real_count precedent) ----
+real_count_bounded_prefix	engine/src/tp.rs	real_extent,real_count
+padded_window_construction_bounded	engine/src/tp.rs	real_extent,validate_llama_class_tp,composed_windows,validate_qwen4_composed_tp_ep
+composed_stamp_empty_window_legal	engine/src/tp.rs	composed_windows,real_extent,stamp_rank_composed
+composed_vocab_pad_split_conserves	engine/src/tp.rs	real_extent,validate_llama_class_tp,validate_qwen4_composed_tp_ep
+# ---- kernels/src/activations.rs (issue #37 first-touch seeding: the scalar
+# activation fns + their portable_math chain -- the finiteness properties
+# are precisely about the portable_exp/portable_tanh saturation behavior) ----
+gelu_no_panic	kernels/src/activations.rs	gelu,portable_tanh,portable_exp
+gelu_finite_output	kernels/src/activations.rs	gelu,portable_tanh,portable_exp
+gelu_quick_finite_for_finite_input	kernels/src/activations.rs	gelu_quick,portable_exp
+relu_non_negative	kernels/src/activations.rs	relu
+squared_relu_non_negative	kernels/src/activations.rs	squared_relu,relu
+geglu_no_panic	kernels/src/activations.rs	geglu,gelu,portable_tanh,portable_exp
+reglu_no_panic	kernels/src/activations.rs	reglu,relu
+# ---- kernels/src/ggml/helpers.rs (issue #37 first-touch seeding: the
+# conversion + scale-min helpers, all direct-call no-panic shards) ----
+f16_to_f32_no_panic	kernels/src/ggml/helpers.rs	f16_to_f32
+f32_to_f16_no_panic	kernels/src/ggml/helpers.rs	f32_to_f16
+get_scale_min_k4_no_oob	kernels/src/ggml/helpers.rs	get_scale_min_k4
+nearest_int_no_panic	kernels/src/ggml/helpers.rs	nearest_int
+bf16_to_f32_no_panic	kernels/src/ggml/helpers.rs	bf16_to_f32
+# ---- kernels/src/fused.rs (issue #37 first-touch seeding: pure index/value
+# mirrors of the scalar fused kernels; the avx2 twins are probe-gated
+# machine code outside CBMC -- a change to them falls back to the
+# conservative same-file pull) ----
+fused_rmsnorm_q8snap_index_safety	kernels/src/fused.rs	fused_rmsnorm_q8snap
+fused_residual_rmsnorm_q8snap_index_safety	kernels/src/fused.rs	fused_residual_rmsnorm_q8snap
+fused_sqrelu_mul_index_safety	kernels/src/fused.rs	fused_sqrelu_mul
+fused_sqrelu_output_non_negative	kernels/src/fused.rs	fused_sqrelu_mul
+residual_add_index_safety	kernels/src/fused.rs	residual_add
+# ---- kernels/src/decode_attn_splitk.rs (issue #37 first-touch seeding: the
+# split-K decode tiling + scratch-slot helpers, all direct-call shards) ----
+kani_splits_tile_exactly	kernels/src/decode_attn_splitk.rs	chunk_len,split_range
+kani_no_double_coverage	kernels/src/decode_attn_splitk.rs	split_range
+kani_chunk_at_least_one_when_splits_le_len	kernels/src/decode_attn_splitk.rs	chunk_len,split_range
+kani_slot_base_bounded	kernels/src/decode_attn_splitk.rs	scratch_len,slot_base
+kani_empty_split_identity	kernels/src/decode_attn_splitk.rs	chunk_len,split_range
+# ---- engine/src/gpu_page_pool.rs (issue #37 first-touch seeding, Tier-0
+# allocator class: the PageRunAllocator conservation/well-formedness
+# battery over new/alloc/free/exact-at/plan_compaction) ----
+alloc_free_conservation_and_well_formed	engine/src/gpu_page_pool.rs	new,alloc,free,free_pages,allocated_pages,free_runs
+largest_free_run_bounded_and_allocable	engine/src/gpu_page_pool.rs	new,alloc,free,largest_free_run,free_pages
+free_rejected_out_of_bounds	engine/src/gpu_page_pool.rs	new,alloc,free,free_pages,allocated_pages
+alloc_exact_at_bounds_and_conservation	engine/src/gpu_page_pool.rs	new,alloc_exact_at,free_pages,allocated_pages
+plan_compaction_executable_and_conserving	engine/src/gpu_page_pool.rs	new,plan_compaction,alloc_exact_at,free,largest_free_run,free_pages,allocated_pages
+# ---- kernels/src/sampling.rs (issue #37 first-touch seeding: the k-clamp
+# and cumsum-fallthrough mirrors of apply/sample_fused + the direct-call
+# heap-primitive shards; topk_descending full execution is the recorded
+# out-of-reach class, covered by the unit tests) ----
+sampler_top_k_index_in_bounds	kernels/src/sampling.rs	apply,sample_fused
+sample_token_cumsum_terminates	kernels/src/sampling.rs	sample_token,sample_fused
+topk_heap_sift_down_in_bounds	kernels/src/sampling.rs	sift_down
+topk_heap_sift_up_in_bounds	kernels/src/sampling.rs	sift_up
+# ---- kernels/src/sampler_chain.rs (issue #37 first-touch seeding: the
+# direct-call no-panic/property shards of the LogitProcessor impls; the
+# manifest resolves covers at fn-name level, so any apply change in a
+# changed kani file pulls these) ----
+min_p_no_panic	kernels/src/sampler_chain.rs	apply
+min_p_preserves_max	kernels/src/sampler_chain.rs	apply
+logit_bias_adds_correctly	kernels/src/sampler_chain.rs	apply
+top_n_sigma_no_panic	kernels/src/sampler_chain.rs	apply
+# ---- kernels/src/ggml/repack_llama2.rs (issue #37 first-touch seeding:
+# pure-integer mirrors of the Q4Kx8 tile-kernels' index/accumulator math
+# across the avx2/avxvnni/avx512vnni arms whose outer-loop formulas are
+# identical, + the Q8Kx4 activation quantizer; the vec_llama.rs
+# probe-gated-machine-code precedent) ----
+q4kx8_tile_loop_index_in_bounds	kernels/src/ggml/repack_llama2.rs	ggml_gemm_q4_k_8x8_q8_k,ggml_gemm_q4_k_8x8_q8_k_avxvnni,ggml_gemm_q4_k_8x8_q8_k_avx512vnni
+q4kx8_parallel_accumulator_no_overflow	kernels/src/ggml/repack_llama2.rs	ggml_gemm_q4_k_8x8_q8_k_avxvnni,ggml_gemm_q4_k_8x8_q8_k_avx512vnni
+q4kx8_repack_q8k_index_in_bounds	kernels/src/ggml/repack_llama2.rs	ggml_quantize_mat_q8_k_4x8
+q4kx8_output_index_in_bounds	kernels/src/ggml/repack_llama2.rs	ggml_gemm_q4_k_8x8_q8_k,ggml_gemm_q4_k_8x8_q8_k_avxvnni,ggml_gemm_q4_k_8x8_q8_k_avx512vnni
+# ---- kernels/src/turboquant.rs (issue #37 first-touch seeding: pure-math
+# mirrors of the group-slicing arithmetic of the CpuPolarQuant
+# compress/decompress/compress_append regions) ----
+compress_indices_in_bounds	kernels/src/turboquant.rs	compress
+decompress_indices_in_bounds	kernels/src/turboquant.rs	decompress
+compress_append_indices_in_bounds	kernels/src/turboquant.rs	compress_append
+# ---- kernels/src/deltanet.rs (issue #37 first-touch seeding: the state/
+# qkv index mirrors of the CpuDeltaNet recurrent core; conv1d_index_bounds
+# mirrors the short-conv arithmetic that lives in five production sites
+# across the tree -- gdn_conv_ref (kernels/src/cutile_deltanet.rs),
+# gdn_sublayer (engine/src/deltanet_host.rs), gdn_sublayer_qwen4
+# (engine/src/qwen4.rs), and the inlined copies in engine/src/model.rs's
+# forward_quantized + generate_bitnet_decode) ----
+deltanet_state_indices_in_bounds	kernels/src/deltanet.rs	recurrent_step,forward_recurrent,forward_chunk
+output_is_transposed_state_times_query	kernels/src/deltanet.rs	recurrent_step
+conv1d_index_bounds	kernels/src/deltanet.rs	gdn_conv_ref,gdn_sublayer,gdn_sublayer_qwen4,forward_quantized,generate_bitnet_decode
+# ---- engine/src/deltanet_host.rs (issue #37 first-touch seeding: the three
+# gdn_sublayer region mirrors; the conv-history row names the same five
+# cross-tree conv sites as the kernels/src/deltanet.rs conv row above) ----
+gdn_round_robin_gqa_in_bounds	engine/src/deltanet_host.rs	gdn_sublayer
+gdn_conv1d_history_index_in_bounds	engine/src/deltanet_host.rs	gdn_sublayer,gdn_conv_ref,gdn_sublayer_qwen4,forward_quantized,generate_bitnet_decode
+gdn_in_proj_split_in_bounds	engine/src/deltanet_host.rs	gdn_sublayer
+# ---- kernels/src/sampler_advanced.rs (issue #37 first-touch seeding: the
+# direct-call property shards of the XtcSampler/InfillSampler apply arms;
+# dry/xtc/adaptive_p no-panic full executions are the recorded
+# out-of-reach class, covered by the randomized unit tests) ----
+xtc_probability_zero_is_noop	kernels/src/sampler_advanced.rs	apply
+infill_blocks_tokens	kernels/src/sampler_advanced.rs	apply
+# ---- kernels/src/matmul.rs (issue #37 first-touch seeding: the row-major
+# index mirror named by CpuMatMul::forward's own safety comment, + the
+# 16-tile grid/block decomposition mirror of the three host launch sites
+# of the device tiled GEMM) ----
+matmul_indices_in_bounds	kernels/src/matmul.rs	forward,forward_b_transposed
+gpu_tiled_gemm_smem_index_in_bounds	kernels/src/matmul.rs	launch_gemm,forward_device,forward_bt_device
+# ---- kernels/src/layernorm.rs (issue #37 first-touch seeding: the
+# per-token row-slicing mirror of CpuLayerNorm::forward) ----
+layernorm_indices_in_bounds	kernels/src/layernorm.rs	forward
+# ---- kernels/src/allreduce.rs (issue #37 first-touch seeding: the world-1
+# identity property of CpuAllReduce::sum_in_place) ----
+cpu_allreduce_is_identity	kernels/src/allreduce.rs	sum_in_place
