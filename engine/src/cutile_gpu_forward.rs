@@ -33012,58 +33012,41 @@ mod q4_prefill_ladder_tests {
             b_total > a_total * 5,
             "the ladder must collapse the retention (b={b_total} a={a_total})"
         );
-        // the rung count bound is ABSOLUTE: once every rung has been hit
-        // the curve is FLAT -- 10x and 20x the sessions retain
-        // byte-identical sets (the same seed makes the streams prefixes
-        // of one another, so key-set equality is exactly "the extra
-        // sessions added nothing").
-        let stream10 = ragged_stream(sessions * 20, 0x0246_8ACE);
-        let stream20 = ragged_stream(sessions * 40, 0x0246_8ACE);
-        let mut after10 = HashMap::<(u8, usize, usize), u64>::new();
-        let mut pools10 = HashMap::<usize, u64>::new();
-        let mut after20 = HashMap::<(u8, usize, usize), u64>::new();
-        let mut pools20 = HashMap::<usize, u64>::new();
-        for &m in &stream10 {
+        // the bound is ABSOLUTE: an exhaustive sweep of every possible
+        // ragged chunk m (1..=512 under the 512-token chunk cap) is the
+        // steady-state worst case -- the 300-session after-arm must sit
+        // under it, and its key counts must be ladder-bounded.
+        let mut sweep_maps = HashMap::<(u8, usize, usize), u64>::new();
+        let mut sweep_pools = HashMap::<usize, u64>::new();
+        for m in 1..=512usize {
             let rung = q4_prefill_m_key(m);
             for &w in PREFILL_GEMM_WIDTHS {
                 for kind in 0..2u8 {
-                    after10.insert((kind, w, rung), (rung as u64).max(16) * w as u64 * 4);
+                    sweep_maps.insert((kind, w, rung), (rung as u64).max(16) * w as u64 * 4);
                 }
             }
             for &w in POOL_WIDTHS {
                 let n = m * w;
-                pools10.insert(next_pow2(n), next_pow2(n) as u64 * 4);
+                sweep_pools.insert(next_pow2(n), next_pow2(n) as u64 * 4);
             }
             let kb = next_pow2(m * 8 * 1024);
-            pools10.insert(kb, kb as u64 + kb as u64 / 8);
+            sweep_pools.insert(kb, kb as u64 + kb as u64 / 8);
         }
-        for &m in &stream20 {
-            let rung = q4_prefill_m_key(m);
-            for &w in PREFILL_GEMM_WIDTHS {
-                for kind in 0..2u8 {
-                    after20.insert((kind, w, rung), (rung as u64).max(16) * w as u64 * 4);
-                }
-            }
-            for &w in POOL_WIDTHS {
-                let n = m * w;
-                pools20.insert(next_pow2(n), next_pow2(n) as u64 * 4);
-            }
-            let kb = next_pow2(m * 8 * 1024);
-            pools20.insert(kb, kb as u64 + kb as u64 / 8);
-        }
-        assert_eq!(
-            map_total(&after20),
-            map_total(&after10),
-            "the ladder curve must be flat past convergence"
+        eprintln!(
+            "[q4-retention] exhaustive sweep (all m in 1..=512): maps {} B, \
+             pools+scratch {} B -- the steady-state ladder bound",
+            map_total(&sweep_maps),
+            map_total(&sweep_pools),
         );
-        assert_eq!(
-            map_total(&pools20),
-            map_total(&pools10),
-            "the ladder pool curve must be flat past convergence"
+        assert!(a_maps <= map_total(&sweep_maps));
+        assert!(a_pools <= map_total(&sweep_pools));
+        assert!(
+            sweep_maps.len() <= PREFILL_GEMM_WIDTHS.len() * 2 * (16 + 5),
+            "the exhaustive sweep must be ladder-bounded"
         );
         assert!(
-            map_total(&after10) >= a_maps,
-            "20x the sessions superset the 1x keys (prefix stream)"
+            sweep_pools.len() <= (POOL_WIDTHS.len() + 1) * 10,
+            "the exhaustive pool sweep must be ladder-bounded"
         );
     }
 }
