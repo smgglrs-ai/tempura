@@ -1,3 +1,39 @@
+**STATUS 2026-12-24f (branch debt-audit, issue #21 closed — THE
+VERIFICATION-DEBT BULK AUDIT: docs/status/verification-debt.md is now
+the populated org-policy ledger; every pre-2026-12-23 recorded gap
+re-derived from origin/main @ c76a7b8, grouped in six classes, tracked
+as issues #34-#38; #29's premise RESOLVED along the way).** Docs-only
+(no builds; laptop edit-only). THE COUNTS: (A) registry rows owed — 5
+GPU VerifiedEquivalent impls with zero registry rows + 2 idiomatic
+impls + ~12 CPU families with no impl at all (#34); (B) vacuity — the
+server/batch.rs tautology trio (asserts restate their own assumes,
+BatchScheduler never exercised — re-verified), the mla.rs/weights.rs
+restated index-math pairs (no production call — re-verified), the
+fixed-d unpack family (deliberate soft-float discipline, documented),
+the Fp8SimMatMulQ phantom proptest citation (proof_name cites
+"proptest:e4m3_roundtrip_bounds"; no proptest! block exists in
+fp8_sim.rs — re-verified), the tp-ring fixed-dims instance (#35);
+(C) harnesses never run in CI — server/batch.rs (3) + crates/tp-ring
+(8); kani.yml runs only kernels+engine (#36); (D) manifest rows owed —
+233 pre-contract harnesses across 29 files lack kani_manifest.tsv rows
+(direct enumeration; quantized.rs 51 / dequantize.rs 33 / mxfp4.rs 21 /
+tl2.rs 17 / net_transfer.rs 15 lead) (#37); (E) blind spots — sampler
+distributional semantics, streaming boundaries, long-context >4k,
+MoE-under-preemption (UNVERIFIED, audit-reported), tool-call fuzz,
+tokenizer properties, e4m3/f16 KV proptests (0 e4m3 proptests
+repo-wide, verified) (#38); (F) dormant gates — the kernel-verify
+gpu_tests suite (cutile-gated) runs in NO workflow and NO battery leg.
+THE #29 CORRECTION: the "unlanded GPU DualPipeline tests" premise is
+FALSE on current main — 3d30a47 (same date, same message, same 8
+tests) IS an ancestor of origin/main; the tq2 arm was legitimately
+deleted with the TQ island in b406aab; the LIVE residue is the
+dormant-gate + GPU-registry-rows question, folded into #34 — #29
+closed with the evidence. The ledger is the first batch-proof-round
+planning input: burn-down order suggested by holding-gate weakness
+(manifest rows first, then the batch.rs repair+wire pair).
+
+---
+
 **STATUS 2026-12-24e (branch main, the wave-2 landing session): THE
 IQ/SCAFFOLD STACK IS ON MAIN — the real merge landed (10f7f4d), the GB10
 aarch64 branch-check ran FIRST and forced four honest fixes, the
