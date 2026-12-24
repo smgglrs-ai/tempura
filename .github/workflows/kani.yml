@@ -230,7 +230,39 @@ jobs:
           # holds: everything found by the grep runs unless explicitly listed
           # below with a reason. (Empty as of the #36/C1 wiring: no measured
           # walls on the server suite yet.)
-          SKIP = {}
+          SKIP = {
+              "admit_complete_slot_conservation_fixed_dims":
+                  "MEASURED wall (verif-debt wave-3 fishtank arm, "
+                  "2026-12-25, tree 34694cbe): symex unwinds core::slice::"
+                  "sort::shared::smallsort::insert_tail past iteration "
+                  "1092 at the 240 s probe cap, aborting a path on "
+                  "same_allocation between every step -- the non-uniform-"
+                  "allocation unwind-churn class, reached through "
+                  "PRODUCTION BatchScheduler::admit_new_requests' "
+                  "sort_by_key over InferenceRequest (server/src/"
+                  "batch.rs:142). No VCC count prints; the recipe CUTs "
+                  "before the solve stage. The harness is genuinely "
+                  "fixed-dims (concrete 4-slot scheduler); the wall is "
+                  "in the production path it calls. Property held by "
+                  "the TLA+ BatchScheduler conservation spec + the 13 "
+                  "batch:: unit tests. Candidate levers for a follow-up "
+                  "round: #[kani::unwind] cap over the smallsort, or a "
+                  "cfg(kani) sort shim (the round-4/5 pattern).",
+              "preempt_conserves_requests_fixed_dims":
+                  "same MEASURED wall class as admit_complete_slot_"
+                  "conservation_fixed_dims (same production sort path, "
+                  "same 240 s no-VCC cutoff, same fishtank arm): the "
+                  "preemption property is held by the TLA+ "
+                  "NoDoubleSchedule spec + server/tests/"
+                  "moe_preempt_requeue.rs (preemption-observing engine "
+                  "loop, landed this round).",
+              "swap_tier_accounting_fixed_dims":
+                  "same MEASURED wall class as admit_complete_slot_"
+                  "conservation_fixed_dims (same production sort path, "
+                  "same 240 s no-VCC cutoff, same fishtank arm): the "
+                  "swap-accounting property is held by the TLA+ "
+                  "NoDoubleResident spec + the batch:: unit gates.",
+          }
 
           names = []
           for f in sorted(pathlib.Path('server/src').rglob('*.rs')):
@@ -431,17 +463,19 @@ jobs:
           # property is held by the constant-divisor twin + the fixed-dims
           # family + the exhaustive unit gates (tests/ring.rs).
           SKIP = {
-              "chunk_range_bounds":
-                  "never measured solo; symbolic-WORLD div/mod form is the "
-                  "documented CBMC wall class (alltoall.rs "
-                  "kani_expert_block_partition: '30+ min SAT, 9 GB on the "
-                  "loaded shared box' for the same shape; measured-green "
-                  "kani_own_roundtrip shows the constant-divisor form is "
-                  "the cheap class). The partition property is held by "
-                  "chunk_range_partition_symbolic_elems (constant "
-                  "divisors) + allgather_schedule_fixed_dims_partition + "
-                  "the exhaustive unit gates (tests/ring.rs). Admit after "
-                  "a solo dedicated-arm measurement.",
+              "allgather_schedule_fixed_dims_partition":
+                  "MEASURED wall (verif-debt wave-3 fishtank arm, "
+                  "2026-12-25, tree 34694cbe): symex walls on the "
+                  "checker's own coverage loop (for e in s.elo..s.ehi, "
+                  "schedule.rs:331, ranges derived from schedule "
+                  "outputs) -- 3550 unwindings at the 240 s probe cap, "
+                  "no VCC count, CUT per recipe. The partition "
+                  "property is held by chunk_range_partition_"
+                  "symbolic_elems (MEASURED PASS, 987 VCCs) + the "
+                  "exhaustive unit gates (tests/ring.rs) + the fabric "
+                  "bit-exact gates (TP-WIRE-PIPELINE). Candidate lever "
+                  "for a follow-up round: restructure the checker's "
+                  "coverage loop to a bounded fixed-trip form.",
               "kani_frame_roundtrip_bounded":
                   "MEASURED timeout class: rc=124 at the 1500 s cap on "
                   "fishtank (2026-12-21 round), reproduced IDENTICALLY at "
@@ -550,7 +584,12 @@ jobs:
           ARGS=""
           for h in ${{ matrix.shard }}; do ARGS="$ARGS --harness $h"; done
           echo "shard: $ARGS"
-          cargo kani --package tp-ring -Z unstable-options --ignore-global-asm $ARGS
+          cargo kani --package tp-ring --lib -Z unstable-options --ignore-global-asm $ARGS
+        # --lib: the package's bins carry required-features (nixl/uverbs),
+        # so a featureless whole-package invocation fails cargo target
+        # selection (error: target 'tp-ring' requires the features: 'nixl')
+        # -- measured by the wave-3 fishtank arm; the harnesses live in
+        # the lib, identical proof semantics.
         # Featureless (default) build: the schedule/alltoall harnesses are
         # pure-integer core code with no nixl/uverbs dependency; the
         # transport bins are required-features-gated out of the build.
