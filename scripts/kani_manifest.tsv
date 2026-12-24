@@ -213,3 +213,108 @@ acceptance_ratio_bounded	engine/src/speculative.rs	generate
 rmsnorm_indices_in_bounds	kernels/src/rmsnorm.rs	
 gpu_rmsnorm_pass_indices_in_bounds	kernels/src/rmsnorm.rs	
 rmsnorm_mul_simd_tail_bounds	kernels/src/rmsnorm.rs	scale_mul_avx512,scale_mul_avx2,rms_norm_mul_rows_forced
+# ---- kernels/src/quantized.rs (seeded at first touch, the #37 class-D batch:
+# pre-contract harnesses across the kani_proofs / kani_q2x4_repack /
+# kani_q2_lut mods. Most rows are self-contained pure-integer restatements of
+# the named fns' arithmetic -- the gguf_loader.rs seeding precedent; the
+# equivalence rows name both sides (q4k_dot_block / q6k_dot_block = the
+# reference dot, the q4k_dot_q8_{scalar,avx2,vnni} preq family = the
+# optimized arms whose epilogue and i32/i16 grouping they model). The two f16
+# index harnesses mirror kernels/src/f16_gemv.rs fns and name them so a change
+# there pulls them -- the kv_cache.rs cross-file mirror precedent.
+# mmap_tensor_range_safety names no source fn: no fn in this file holds the
+# mmap tensor-range arithmetic (the register_mmap_* sites in
+# engine/src/weights.rs store (offset,len) without computing them), so a
+# change pulls it via the same-file fallback only) ----
+q4k_block_access_in_bounds	kernels/src/quantized.rs	q4k_dequant_block,q4k_unpack_scales,q4k_nibble,q4k_block_d,q4k_block_dmin
+q4k_dequant_value_bounded	kernels/src/quantized.rs	q4k_dequant_block,q4k_dot_block
+q4k_matmul_index_in_bounds	kernels/src/quantized.rs	forward_b_transposed_q4k
+q4k_nibble_in_range	kernels/src/quantized.rs	q4k_nibble,q4k_dequant_block,q4k_dot_block,q4k_dot_q8_scalar,q4k_dot_q8_avx2,q4k_dot_q8_vnni
+q4k_scale_unpack_in_range	kernels/src/quantized.rs	q4k_unpack_scales
+q4k_dequant_covers_all_256_elements	kernels/src/quantized.rs	q4k_dequant_block,q4k_dot_block
+q4k_scale_unpack_matches_ggml	kernels/src/quantized.rs	q4k_unpack_scales
+q4k_dequant_element_mapping_matches_ggml	kernels/src/quantized.rs	q4k_dequant_block,q4k_dot_block
+q4k_accumulator_no_overflow	kernels/src/quantized.rs	forward_b_transposed_q4k,q4k_dot_block
+int8_dequant_bounded_error	kernels/src/quantized.rs	quantize_row_i8_s,nearest_int
+q4k_monotonicity_within_group	kernels/src/quantized.rs	q4k_dequant_block,q4k_dot_block
+int8_monotonicity	kernels/src/quantized.rs	quantize_row_i8_s
+q4k_group_boundary_safety	kernels/src/quantized.rs	q4k_dequant_block,q4k_dot_block
+i32_accumulator_no_overflow_quantized_matmul	kernels/src/quantized.rs	q4k_dot_q8_scalar,q4k_dot_q8_avx2,q4k_dot_q8_vnni
+q6k_group_boundary_safety	kernels/src/quantized.rs	q6k_dot_block,q6k_dot_block_avx2
+i2s_block_access_in_bounds	kernels/src/quantized.rs	i2s_dequant_block,vec_dot_i2_i8_s
+i2s_decode_value_in_range	kernels/src/quantized.rs	i2s_dequant_block,decode_ternary
+i2s_quantize_i8_range	kernels/src/quantized.rs	quantize_row_i8_s,nearest_int
+i2s_matmul_index_safety	kernels/src/quantized.rs	forward_b_transposed_i2s,forward_i2s_preq
+f16_dot_scalar_index_bounds	kernels/src/quantized.rs	f16_dot_scalar,f16_dot_ggml_scalar
+f16_gemv_row_index_bounds	kernels/src/quantized.rs	f16_gemv,f16_gemv_avx2,f16_prefill_gemm_range,f16_f16_prefill_gemm_range,f16_preq_range
+i2s_gemv_cols_index_bounds	kernels/src/quantized.rs	i2s_gemv_cols,i2s_gemv_cols_f16_inner
+i2s_multi_row_block32_index_bounds	kernels/src/quantized.rs	i2s_gemv_cols_multi_row,i2s_dot_block32
+f16_roundtrip_preserves_finite	kernels/src/quantized.rs	f16_to_f32
+mmap_tensor_range_safety	kernels/src/quantized.rs	
+q4k_nibble_pack_unpack_roundtrip	kernels/src/quantized.rs	q4k_nibble,q4k_dequant_block,q4k_dot_block,q4k_dot_q8_scalar,q4k_dot_q8_avx2,q4k_dot_q8_vnni
+q4k_integer_dot_order_invariant_4	kernels/src/quantized.rs	q4k_dot_q8_scalar,q4k_dot_q8_avx2,q4k_dot_q8_vnni
+q4k_scale_factor_distributes_exactly	kernels/src/quantized.rs	q4k_dot_block,q4k_dot_q8_scalar,q4k_dot_q8_avx2,q4k_dot_q8_vnni
+q4k_min_correction_group_sum_equivalent	kernels/src/quantized.rs	q4k_dot_block,q4k_dot_q8_scalar,q4k_dot_q8_avx2,q4k_dot_q8_vnni
+i2s_trit_pack_unpack_roundtrip	kernels/src/quantized.rs	i2s_dequant_block,decode_ternary,q2_to_i2s_approx,repack_q2_to_i2s_layout
+i2s_byte_dot_order_invariant	kernels/src/quantized.rs	vec_dot_i2_i8_s,vec_dot_i2_i8_s_avx2,vec_dot_i2_i8_s_avx_vnni,vec_dot_i2_i8_s_avx512,i2s_dot_block32,i2s_gemv_cols_multi_row
+i2s_per_byte_dot_no_i16_overflow	kernels/src/quantized.rs	vec_dot_i2_i8_s_avx2,vec_dot_i2_i8_s_avx512,i2s_dot_block32,i2s_gemv_cols_multi_row
+q4k_per_group_32_accumulator_no_overflow	kernels/src/quantized.rs	q4k_dot_q8_scalar,q4k_dot_q8_avx2,q4k_dot_q8_vnni
+q6k_ql_qh_extraction_in_range	kernels/src/quantized.rs	q6k_dot_block,q6k_dot_block_avx2
+q6k_scale_extraction_in_range	kernels/src/quantized.rs	q6k_dot_block,q6k_dot_block_avx2
+q6k_i16_accumulator_no_overflow	kernels/src/quantized.rs	q6k_dot_block,q6k_dot_block_avx2
+q6k_integer_dot_order_invariant	kernels/src/quantized.rs	q6k_dot_block,q6k_dot_block_avx2
+q6k_group_boundary_no_overlap	kernels/src/quantized.rs	q6k_dot_block,q6k_dot_block_avx2
+q4k_dot_q8_scalar_no_panic	kernels/src/quantized.rs	q4k_dot_q8_scalar,q4k_block_d,q4k_block_dmin,q4k_unpack_scales
+q6k_dot_block_no_panic_half0	kernels/src/quantized.rs	q6k_dot_block,f16_to_f32
+q6k_dot_block_no_panic_half1	kernels/src/quantized.rs	q6k_dot_block,f16_to_f32
+q2x4_repack_preserves_values	kernels/src/quantized.rs	repack_q2_to_q2x4
+q2_lut_preprocess_index_safety	kernels/src/quantized.rs	preprocess_into,new_for_k
+q2_lut_repack_source_index_safety	kernels/src/quantized.rs	q2_lut_repack,q2_lut_repack_bm
+q2_lut_repack_dest_index_safety	kernels/src/quantized.rs	q2_lut_repack,q2_lut_repack_bm
+q2_lut_repack_scale_index_safety	kernels/src/quantized.rs	q2_lut_repack,q2_lut_repack_bm
+q2_lut_gemv_weight_load_safety	kernels/src/quantized.rs	q2_lut_gemv_tiled_avx2,q2_lut_gemv_tiled_avx512
+q2_lut_gemv_scale_read_safety	kernels/src/quantized.rs	q2_lut_gemv_tiled_avx2,q2_lut_gemv_tiled_avx512
+q2_lut_gemv_output_store_safety	kernels/src/quantized.rs	q2_lut_gemv_tiled_avx2,q2_lut_gemv_tiled_avx512
+q2_lut_gemv_pair_index_safety	kernels/src/quantized.rs	q2_lut_gemv,q2_lut_gemv_tiled_avx2,q2_lut_gemv_tiled_avx512
+q2_lut_tile_size_deterministic	kernels/src/quantized.rs	q2_lut_tile_size
+# ---- kernels/src/ggml/dequantize.rs (seeded at first touch, the #37 class-D
+# batch: per-format dequant no-panic + decode-range/grid-index harnesses.
+# The no-panic rows pin the block scale CONCRETE (0x3C00) by the recorded
+# 12-20 GB SAT class -- arbitrary-bits scale decode is owned by the
+# ggml/helpers.rs harnesses, so the helpers are named only where a harness
+# drives them directly; the elem-map/scale-unpack rows pin the extracted pure
+# mapping helpers the shipping loops call; get_scale_min_k4_in_range mirrors
+# the ggml/helpers.rs helper it drives -- the cross-file mirror precedent) ----
+dequant_q4_0_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q4_0
+dequant_q8_0_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q8_0
+dequant_q4k_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q4_k
+dequant_q6k_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q6_k
+dequant_tq2_0_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_tq2_0
+dequant_q4_0_nibble_range	kernels/src/ggml/dequantize.rs	dequantize_row_q4_0
+dequant_q6k_6bit_range	kernels/src/ggml/dequantize.rs	dequantize_row_q6_k
+get_scale_min_k4_in_range	kernels/src/ggml/dequantize.rs	get_scale_min_k4,dequantize_row_q4_k,dequantize_row_q5_k
+dequant_q2k_elem_map_in_bounds	kernels/src/ggml/dequantize.rs	q2_k_elem_map,dequantize_row_q2_k
+dequant_q3k_elem_map_in_bounds	kernels/src/ggml/dequantize.rs	q3_k_elem_map,dequantize_row_q3_k
+dequant_q3k_scale_unpack_in_range	kernels/src/ggml/dequantize.rs	q3_k_unpack_scales,bytemuck_aux_to_scales,dequantize_row_q3_k
+dequant_q4_1_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q4_1
+dequant_q5_0_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q5_0
+dequant_q5_0_5bit_range	kernels/src/ggml/dequantize.rs	dequantize_row_q5_0,dequantize_row_q5_1
+dequant_q5_1_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q5_1
+dequant_q2k_2bit_range	kernels/src/ggml/dequantize.rs	dequantize_row_q2_k,q2_k_elem_map,dequantize_row_tq2_0
+dequant_q1_0_bit_value	kernels/src/ggml/dequantize.rs	dequantize_row_q1_0
+dequant_tq1_0_cascade_trit_range	kernels/src/ggml/dequantize.rs	dequantize_row_tq1_0
+dequant_q2k_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q2_k,q2_k_elem_map
+dequant_q3k_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q3_k,q3_k_elem_map,q3_k_unpack_scales,bytemuck_aux_to_scales
+dequant_q5k_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q5_k
+dequant_tq1_0_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_tq1_0
+dequant_q1_0_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_q1_0
+dequant_mxfp4_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_mxfp4
+dequant_nvfp4_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_nvfp4
+dequant_iq4_nl_no_panic	kernels/src/ggml/dequantize.rs	dequantize_row_iq4_nl
+iq2xxs_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq2_xxs
+iq2xs_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq2_xs
+iq2s_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq2_s
+iq3xxs_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq3_xxs
+iq3s_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq3_s
+iq1s_grid_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq1_s
+ksigns_index_bounds	kernels/src/ggml/dequantize.rs	dequantize_row_iq2_xxs,dequantize_row_iq3_xxs
