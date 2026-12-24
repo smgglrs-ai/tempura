@@ -11963,6 +11963,22 @@ impl CutileGpuModel {
         if gemm_trace {
             eprintln!("[q4-gemm-trace] enter m={m} n={n} k={k} {weight_name}");
         }
+        // EPIC-P stall-spike probe (#42): TEMPURA_Q4_QUIESCE_FREE=1 drains
+        // cuda-core's deferred-free retirement worker at both race-window
+        // boundaries of the bridge call (top-of-call before any new alloc/
+        // enqueue, and post-dispatch before the D2H). If the m>=32 wedge
+        // vanishes with this on, the deferred cuMemFree/retirement-thread
+        // interleaving is CAUSAL (the r34 retire-list class generalized to
+        // the per-call activation/pool frees); if it persists, the free
+        // machinery is exonerated. Diagnostic bisect only -- the fix round
+        // owns the real remedy.
+        let quiesce_free = std::env::var("TEMPURA_Q4_QUIESCE_FREE").as_deref() == Ok("1");
+        if quiesce_free {
+            let drained = cuda_core::completion::quiesce(std::time::Duration::from_secs(2));
+            if gemm_trace && !drained {
+                eprintln!("[q4-quiesce] top-of-call quiesce TIMEOUT (freed-items still in flight)");
+            }
+        }
         // TEMPURA_Q4_GEMM_STATS=1: dispatch counters (hit by dtype /
         // fallback), printed every 10k calls -- the bridge's CPU-fallback
         // share is the real wall signal (GPU ~1% busy, host-dominated
@@ -12139,6 +12155,12 @@ impl CutileGpuModel {
                 }
             }
             eprintln!("{probe}");
+        }
+        if quiesce_free {
+            let drained = cuda_core::completion::quiesce(std::time::Duration::from_secs(2));
+            if gemm_trace && !drained {
+                eprintln!("[q4-quiesce] post-dispatch quiesce TIMEOUT (freed-items still in flight)");
+            }
         }
         let host = self.download_device_tensor(&out);
         // The pooled prefill outputs can be LARGER than m*n (grown by an
