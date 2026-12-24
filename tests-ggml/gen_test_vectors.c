@@ -23,6 +23,10 @@ void dequantize_row_iq4_xs(const void *x, float *y, int64_t k);
 // Current ggml-cpu vec_dot ABI (ggml-cpu/quants.h): strides in bytes, nrc=1.
 void ggml_vec_dot_q4_K_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_q6_K_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+// REQUIRED before any ggml-cpu vec_dot call: the modern dispatcher's
+// function-pointer tables start unset and the call SILENTLY returns 0.0f
+// without this (the 2026-12-24 root cause of the all-zero dot vectors).
+void ggml_cpu_init(void);
 
 static void write_file(const char *name, const void *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -40,6 +44,10 @@ static void gen_activations(float *buf, int n, int seed) {
 }
 
 int main() {
+    // Initialize the ggml-cpu dispatcher BEFORE any vec_dot call (see the
+    // declaration comment above): without it the dots silently return 0.
+    ggml_cpu_init();
+
     printf("Generating ggml test vectors...\n");
 
     // -- Q4_0 -----------------------------------------------------------
