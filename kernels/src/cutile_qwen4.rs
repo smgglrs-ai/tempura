@@ -331,8 +331,23 @@ fn err(e: impl std::fmt::Display) -> KernelError {
 /// Host launcher with a size-keyed LIFO buffer pool (the CutileDeltaNet
 /// discipline: single-stream ordering makes pooled reuse safe; the pool
 /// keeps addresses stable across steps).
+///
+/// SIZE CLASSES ARE THE pow2 LADDER of the request (issue #24, the
+/// qwen4oom round's ragged-prefill-m follow-up): a request for n pops a
+/// next_pow2(n)-sized OWNING anchor and hands out a non-owning [n] view
+/// of it (reshape cannot shrink, so the view wraps the anchor's pointer).
+/// Ragged prefill m therefore collapses onto the ladder rungs -- the
+/// retained classes are bounded by the rung count, not the distinct-m
+/// count (the c=40 stress run's ~1 GB per few hundred sessions). The
+/// launch grids come from the [n] views, so numerics are unchanged.
 pub struct CutileQwen4 {
     bufs: RefCell<HashMap<usize, Vec<Tensor<f32>>>>,
+    /// In-flight anchors keyed by the handed-out view's device pointer:
+    /// `ret` recovers the owner and pushes it back onto its class stack.
+    /// A pointer absent here on put is a capture-path raw view (never
+    /// freed, never re-pooled) or a foreign tensor -- dropped either way
+    /// (`ret` is an ownership transfer).
+    in_use: RefCell<HashMap<usize, Tensor<f32>>>,
 }
 
 unsafe impl Send for CutileQwen4 {}
@@ -348,45 +363,66 @@ impl CutileQwen4 {
     pub fn new() -> Self {
         Self {
             bufs: RefCell::new(HashMap::new()),
+            in_use: RefCell::new(HashMap::new()),
         }
     }
 
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
-        if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
-            crate::pool_poison::poison_fill(
-                "q4",
-                "pop",
-                n,
-                t.device_pointer().cu_deviceptr(),
-                stream,
-            );
-            return t.reshape(&[n]).map_err(err);
-        }
-        if crate::q4_capture_active() {
-            // capture-legal raw alloc: plain cuMemAlloc (no stream op,
-            // no DeviceOp execution lock). The pooled scratch is
-            // write-before-read within every step, so the uninitialized
-            // memory is fine; the view is non-owning and the pool
-            // retains it (a bounded permanent scratch buffer).
-            let ctx = stream.context();
-            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
-            crate::pool_poison::poison_fill("q4", "raw", n, ptr, stream);
-            let t: Tensor<f32> = unsafe {
-                Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
-            };
-            return Ok(t);
-        }
+        let class = n.next_power_of_two();
+        let (owner, kind) = match self
+            .bufs
+            .borrow_mut()
+            .get_mut(&class)
+            .and_then(|v| v.pop())
         {
-            let t = api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?;
-            crate::pool_poison::poison_fill(
-                "q4",
-                "fresh",
-                n,
-                t.device_pointer().cu_deviceptr(),
-                stream,
-            );
-            Ok(t)
+            Some(t) => (t, "pop"),
+            None => {
+                if crate::q4_capture_active() {
+                    // capture-legal raw alloc: plain cuMemAlloc (no stream op,
+                    // no DeviceOp execution lock). The pooled scratch is
+                    // write-before-read within every step, so the uninitialized
+                    // memory is fine; the view is non-owning and never
+                    // re-pooled (a bounded permanent scratch buffer).
+                    let ctx = stream.context();
+                    let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
+                    crate::pool_poison::poison_fill("q4", "raw", n, ptr, stream);
+                    let t: Tensor<f32> = unsafe {
+                        Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
+                    };
+                    return Ok(t);
+                }
+                (
+                    api::zeros::<f32>(&[class]).sync_on(stream).map_err(err)?,
+                    "fresh",
+                )
+            }
+        };
+        let ptr = owner.device_pointer().cu_deviceptr();
+        crate::pool_poison::poison_fill("q4", kind, n, ptr, stream);
+        let view = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                ptr,
+                owner.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        };
+        self.in_use.borrow_mut().insert(ptr as usize, owner);
+        Ok(view)
+    }
+
+    fn put_buf(&self, n: usize, t: Tensor<f32>) {
+        let ptr = t.device_pointer().cu_deviceptr() as usize;
+        drop(t);
+        if let Some(owner) = self.in_use.borrow_mut().remove(&ptr) {
+            debug_assert!(owner.size() >= n);
+            let class = owner.size();
+            self.bufs.borrow_mut().entry(class).or_default().push(owner);
         }
+        // No in-flight anchor at this pointer: a capture-path raw view or
+        // a foreign tensor -- `ret` transfers ownership, so dropping is the
+        // contract (the raw capture scratch is reclaimed at context
+        // teardown, as before).
     }
 
     /// An Arc-wrapped pooled output buffer (the qwen4 resident path's
@@ -537,13 +573,11 @@ impl CutileQwen4 {
         Ok(res_p.unpartition())
     }
 
-    fn put_buf(&self, n: usize, t: Tensor<f32>) {
-        debug_assert_eq!(t.size(), n);
-        self.bufs.borrow_mut().entry(n).or_default().push(t);
-    }
-
     /// Instrumentation (TEMPURA_Q4_POOL_STATS): (size classes, pooled
     /// buffers, pooled bytes) currently retained by this LIFO pool.
+    /// The size classes are the pow2 ladder keys (q4_prefill_m_key /
+    /// issue #24); `in_use` buffers (handed out, not yet ret'd) are not
+    /// counted here -- the idle-retention curve.
     pub fn pool_stats(&self) -> (usize, usize, u64) {
         let b = self.bufs.borrow();
         let n: usize = b.values().map(|v| v.len()).sum();
@@ -842,10 +876,12 @@ impl CutileQwen4 {
                 if have >= extra {
                     break;
                 }
+                // Push the fresh anchor DIRECTLY (put_buf recovers owners
+                // by in-flight pointer; a fresh allocation has none).
                 let t = api::zeros::<f32>(&[n])
                     .sync_on(stream)
                     .expect("CutileQwen4::deepen_pool: alloc failed");
-                self.put_buf(n, t);
+                self.bufs.borrow_mut().entry(n).or_default().push(t);
             }
         }
     }
@@ -902,8 +938,11 @@ mod tests {
     fn q4_deepen_pool_is_depth_bounded() {
         let (_d, stream) = dev_stream();
         let p = CutileQwen4::new();
-        // seed one size class the way an eager step would
-        p.ret(api::zeros::<f32>(&[64]).sync_on(&stream).unwrap());
+        // seed one size class the way an eager step would (take + ret --
+        // a foreign tensor's ret is an ownership transfer, not a pool
+        // insert, under the anchor pool)
+        let seed = p.take_buf(&stream, 64).unwrap();
+        p.ret(seed);
         p.deepen_pool(&stream, 6);
         let (classes, bufs, _) = p.pool_stats();
         assert_eq!(classes, 1);
@@ -917,6 +956,62 @@ mod tests {
         p.deepen_pool(&stream, 6);
         let (_, bufs3, _) = p.pool_stats();
         assert_eq!(bufs3, 6);
+    }
+
+    /// Issue #24: the pool's size classes are the pow2 LADDER of the
+    /// request (the ragged-prefill-m collapse). One rung anchor serves
+    /// every request size inside the rung; the handed-out buffer is a
+    /// non-owning [n] view of the anchor (reshape cannot shrink), and
+    /// concurrent takes hand out DISTINCT anchors (LIFO exclusivity).
+    #[test]
+    fn q4_pool_pow2_ladder_collapse() {
+        let (_d, stream) = dev_stream();
+        let p = CutileQwen4::new();
+        // 48 ragged request sizes inside one rung (m*64 for m in 17..=64
+        // spans 1088..4096 elements -- all ladder to class 4096): one
+        // anchor recycles for the whole run.
+        let mut seen_ptrs = std::collections::HashSet::new();
+        for m in 17..=64usize {
+            let n = m * 64;
+            let t = p.take_buf(&stream, n).unwrap();
+            assert_eq!(t.size(), n, "the view carries the requested size");
+            seen_ptrs.insert(t.device_pointer().cu_deviceptr());
+            p.ret(t);
+        }
+        assert_eq!(
+            seen_ptrs.len(),
+            1,
+            "sequential take/ret must recycle one anchor across the rung"
+        );
+        let (classes, bufs, bytes) = p.pool_stats();
+        assert_eq!(classes, 1, "one rung class for the whole ragged run");
+        assert_eq!(bufs, 1, "one anchor serves every size in the rung");
+        assert_eq!(bytes, 4096 * 4);
+
+        // exclusivity: two concurrent takes of the SAME size hand out
+        // distinct anchors.
+        let a = p.take_buf(&stream, 4_096).unwrap();
+        let b = p.take_buf(&stream, 3_100).unwrap();
+        assert_ne!(
+            a.device_pointer().cu_deviceptr(),
+            b.device_pointer().cu_deviceptr(),
+            "concurrent takes must not alias"
+        );
+        // the views stay within their anchors: writing a's full extent
+        // and b's full extent must not race (verified by distinct ptrs).
+        p.ret(a);
+        p.ret(b);
+
+        // a request BELOW the smallest anchor still gets a view of a
+        // fresh rung anchor; ret returns it.
+        let small = p.take_buf(&stream, 100).unwrap();
+        assert_eq!(small.size(), 100);
+        p.ret(small);
+
+        // deepen stays depth-bounded per class under the ladder keys.
+        p.deepen_pool(&stream, 2);
+        let (classes2, _, _) = p.pool_stats();
+        assert_eq!(classes2, 2); // class 4096 + class next_pow2(100)=128
     }
 
     fn sigmoid(x: f32) -> f32 {

@@ -575,12 +575,18 @@ pub mod kernels {
 // Host launchers
 // ---------------------------------------------------------------------------
 
-/// Launcher with a pooled-output buffer pool keyed by EXACT element count
-/// (cutile infers the launch grid from the output partition -- a reused
-/// larger buffer would inflate the grid past the input extent; the
-/// CutileHadamard lesson). Single-stream discipline: a pooled buffer is
-/// reused only after every consumer launch on the shared stream, so
-/// reuse is ordered by the stream (the gemm-slot pattern).
+/// Launcher with a pooled-output buffer pool whose SIZE CLASSES ARE THE
+/// pow2 LADDER of the request (issue #24, the qwen4oom round's
+/// ragged-prefill-m follow-up): a request for n pops a next_pow2(n)-sized
+/// OWNING anchor and hands out a non-owning [n] view of it (cutile infers
+/// the launch grid from the output partition and reshape cannot shrink,
+/// so the view wraps the anchor's pointer -- the grid comes from the [n]
+/// view, never the anchor, preserving the CutileHadamard lesson). Ragged
+/// prefill m collapses onto the ladder rungs: retained classes are
+/// bounded by the rung count, not the distinct-m count. Single-stream
+/// discipline: a pooled buffer is reused only after every consumer
+/// launch on the shared stream, so reuse is ordered by the stream (the
+/// gemm-slot pattern).
 pub struct CutileDeltaNet {
     /// Size-keyed buffer STACK (LIFO). The old single-entry map dropped
     /// same-size puts (insert replaces) -- q/k/v and alpha/beta share sizes,
@@ -588,8 +594,15 @@ pub struct CutileDeltaNet {
     /// across steps (fatal under CUDA-graph capture, which bakes addresses).
     /// A stack keeps every put: the take/put sequence of a deterministic
     /// decode step cycles the same buffer set, so addresses stabilize after
-    /// the first step.
+    /// the first step. The stack entries are the OWNING class-sized
+    /// anchors; the handed-out buffers are [n] views of them.
     bufs: std::cell::RefCell<std::collections::HashMap<usize, Vec<Tensor<f32>>>>,
+    /// In-flight anchors keyed by the handed-out view's device pointer:
+    /// `ret` recovers the owner and pushes it back onto its class stack.
+    /// A pointer absent here on put is a capture-path raw view (never
+    /// freed, never re-pooled) or a foreign tensor -- dropped either way
+    /// (`ret` is an ownership transfer).
+    in_use: std::cell::RefCell<std::collections::HashMap<usize, Tensor<f32>>>,
 }
 
 unsafe impl Send for CutileDeltaNet {}
@@ -605,54 +618,75 @@ impl CutileDeltaNet {
     pub fn new() -> Self {
         Self {
             bufs: std::cell::RefCell::new(std::collections::HashMap::new()),
+            in_use: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
     }
 
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
-        if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
-            // Normalize rank: pooled buffers may come back as reshape views.
-            crate::pool_poison::poison_fill(
-                "gdn",
-                "pop",
-                n,
-                t.device_pointer().cu_deviceptr(),
-                stream,
-            );
-            return t.reshape(&[n]).map_err(err);
-        }
-        if crate::q4_capture_active() {
-            // capture-legal raw alloc: plain cuMemAlloc (no stream op,
-            // no DeviceOp execution lock). The pooled scratch is
-            // write-before-read within every step, so the uninitialized
-            // memory is fine; the view is non-owning and the pool
-            // retains it (a bounded permanent scratch buffer).
-            let ctx = stream.context();
-            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
-            crate::pool_poison::poison_fill("gdn", "raw", n, ptr, stream);
-            let t: Tensor<f32> = unsafe {
-                Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
-            };
-            return Ok(t);
-        }
-        if std::env::var("TEMPURA_GDN_BUF_DEBUG").is_ok() {
-            eprintln!("[gdn-buf] MISS n={n} (stack empty)");
-        }
+        let class = n.next_power_of_two();
+        let (owner, kind) = match self
+            .bufs
+            .borrow_mut()
+            .get_mut(&class)
+            .and_then(|v| v.pop())
         {
-            let t = api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?;
-            crate::pool_poison::poison_fill(
-                "gdn",
-                "fresh",
-                n,
-                t.device_pointer().cu_deviceptr(),
-                stream,
-            );
-            Ok(t)
-        }
+            Some(t) => (t, "pop"),
+            None => {
+                if crate::q4_capture_active() {
+                    // capture-legal raw alloc: plain cuMemAlloc (no stream op,
+                    // no DeviceOp execution lock). The pooled scratch is
+                    // write-before-read within every step, so the uninitialized
+                    // memory is fine; the view is non-owning and never
+                    // re-pooled (a bounded permanent scratch buffer).
+                    let ctx = stream.context();
+                    let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
+                    crate::pool_poison::poison_fill("gdn", "raw", n, ptr, stream);
+                    let t: Tensor<f32> = unsafe {
+                        Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
+                    };
+                    return Ok(t);
+                }
+                if std::env::var("TEMPURA_GDN_BUF_DEBUG").is_ok() {
+                    eprintln!("[gdn-buf] MISS n={n} (stack empty)");
+                }
+                (
+                    api::zeros::<f32>(&[class]).sync_on(stream).map_err(err)?,
+                    "fresh",
+                )
+            }
+        };
+        let ptr = owner.device_pointer().cu_deviceptr();
+        crate::pool_poison::poison_fill("gdn", kind, n, ptr, stream);
+        let view = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                ptr,
+                owner.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        };
+        self.in_use
+            .borrow_mut()
+            .insert(ptr as usize, owner);
+        Ok(view)
     }
 
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
-        debug_assert_eq!(t.size(), n);
-        self.bufs.borrow_mut().entry(n).or_default().push(t);
+        let ptr = t.device_pointer().cu_deviceptr() as usize;
+        drop(t);
+        if let Some(owner) = self.in_use.borrow_mut().remove(&ptr) {
+            debug_assert!(owner.size() >= n);
+            let class = owner.size();
+            self.bufs
+                .borrow_mut()
+                .entry(class)
+                .or_default()
+                .push(owner);
+        }
+        // No in-flight anchor at this pointer: a capture-path raw view or
+        // a foreign tensor -- `ret` transfers ownership, so dropping is the
+        // contract (the raw capture scratch is reclaimed at context
+        // teardown, as before).
     }
 
     /// Instrumentation (TEMPURA_Q4_POOL_STATS): (size classes, pooled
@@ -878,7 +912,7 @@ impl CutileDeltaNet {
     /// Return a pooled output buffer after its consumer launched (the
     /// gemm-slot reuse discipline: single stream, consumed-before-reuse).
     pub fn recurrent_ret(&self, t: Tensor<f32>) {
-        self.bufs.borrow_mut().entry(t.size()).or_default().push(t);
+        self.put_buf(t.size(), t);
     }
 
     /// [`Self::recurrent_ret`] from an Arc the consumer held (best effort:
@@ -886,7 +920,7 @@ impl CutileDeltaNet {
     /// on the next call -- correct, just slower).
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
         if let Ok(t) = Arc::try_unwrap(t) {
-            self.bufs.borrow_mut().entry(t.size()).or_default().push(t);
+            self.put_buf(t.size(), t);
         }
     }
 
@@ -905,10 +939,12 @@ impl CutileDeltaNet {
                 if have >= extra {
                     break;
                 }
+                // Push the fresh anchor DIRECTLY (put_buf recovers owners
+                // by in-flight pointer; a fresh allocation has none).
                 let t = api::zeros::<f32>(&[n])
                     .sync_on(stream)
                     .expect("CutileDeltaNet::deepen_pool: alloc failed");
-                self.put_buf(n, t);
+                self.bufs.borrow_mut().entry(n).or_default().push(t);
             }
         }
     }
@@ -1036,6 +1072,28 @@ fn flat(t: &Arc<Tensor<f32>>) -> Result<Arc<Tensor<f32>>> {
 mod tests {
     use super::*;
     use crate::DeltaNet;
+
+    /// Issue #24: the pool's size classes are the pow2 LADDER of the
+    /// request -- one rung anchor recycles across a ragged take/ret run
+    /// (the CutileQwen4 twin test is the full protocol gate).
+    #[test]
+    fn dn_pool_pow2_ladder_collapse() {
+        let (_d, stream) = dev_stream();
+        let p = CutileDeltaNet::new();
+        let mut seen = std::collections::HashSet::new();
+        for m in 17..=64usize {
+            let n = m * 64;
+            let t = p.take_buf(&stream, n).unwrap();
+            assert_eq!(t.size(), n);
+            seen.insert(t.device_pointer().cu_deviceptr());
+            p.ret_arc(Arc::new(t));
+        }
+        assert_eq!(seen.len(), 1, "one anchor serves the whole rung");
+        let (classes, bufs, bytes) = p.pool_stats();
+        assert_eq!(classes, 1);
+        assert_eq!(bufs, 1);
+        assert_eq!(bytes, 4096 * 4);
+    }
 
     fn dev_stream() -> (Arc<cuda_core::Device>, Arc<Stream>) {
         let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
