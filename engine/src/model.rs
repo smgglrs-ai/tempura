@@ -14738,29 +14738,41 @@ mod tests {
             h
         }
         // The standing scalar-class fingerprint (fnv64 over the hex bit
-        // pattern of the 128-token tiny_test logits, recorded at the
-        // pre-②③ tip 0eb9dc7 on this exact child shape; identical for
-        // the f32 and quantized routes -- same model, same data). The
+        // pattern of the 128-token tiny_test logits; identical for the
+        // f32 and quantized routes -- same model, same data). The
         // powf-ROPE class: conservative children force the rope bisect.
-        // PER-ARCH: the class is libm-bound (powf + the cos/sin of the
-        // progression both ride the host libm, which differs between
-        // glibc-x86_64 and glibc-aarch64) -- the aarch64 value measured
-        // on gx10-9b99 @ 3f94c76 (the wave-2 branch check, 2026-12-24).
+        // HOST-CLASS-BOUND, not arch-bound: the class rides the host
+        // libm (powf + the cos/sin of the progression), and x86_64
+        // alone carries TWO recorded classes (the laptop's and
+        // fishtank's Zen 5 -- the 2026-12-22d entry routed this exact
+        // failure; both recorded here 2026-12-24, wave-2). The
+        // recorded-class SETS keep the pin fail-closed: a real drift or
+        // an unrecorded host class yields a NEW fingerprint and fails.
+        //   x86_64:  0xe9fc70e6d144c2e9 (laptop, recorded at the
+        //            pre-②③ tip 0eb9dc7) + 0x2c13dcd6f1b7cd35 (Zen 5
+        //            fishtank, measured @ 10f7f4d)
+        //   aarch64: 0xc6f477f283c6f2ed (gx10-9b99 @ 3f94c76)
         #[cfg(target_arch = "x86_64")]
-        const STANDING_FP_FNV64: u64 = 0xe9fc_70e6_d144_c2e9;
+        const STANDING_FP_FNV64: &[u64] = &[
+            0xe9fc_70e6_d144_c2e9,
+            0x2c13_dcd6_f1b7_cd35,
+        ];
         #[cfg(target_arch = "aarch64")]
-        const STANDING_FP_FNV64: u64 = 0xc6f4_77f2_83c6_f2ed;
+        const STANDING_FP_FNV64: &[u64] = &[0xc6f4_77f2_83c6_f2ed];
         // The theta-progression ROPE class (SCAFFOLD SIMD R2): recorded
-        // at the R2 tip on this exact child shape. The attention arms
-        // are scalar at this shape (hd=16 degenerates under every SIMD
-        // lane width), but the cos/sin of the progression are libm
-        // calls, so the class is PER-ARCH the same way (aarch64 value
-        // measured on gx10-9b99 @ 3f94c76). The armed-rope fingerprint,
-        // both routes.
+        // per host class the same way (the attention arms are scalar at
+        // this shape -- hd=16 degenerates under every SIMD lane width;
+        // the progression's cos/sin are the libm-bound part).
+        //   x86_64:  0x9f944227bbad4b5 (laptop, the R2 tip)
+        //            + 0x98d485921a8ffebf (Zen 5 fishtank, @ 10f7f4d)
+        //   aarch64: 0x6cd6d19090504114 (gx10-9b99 @ 3f94c76)
         #[cfg(target_arch = "x86_64")]
-        const ROPE_CLASS_FP_FNV64: u64 = 0x9f94_4227_bbad_4b5;
+        const ROPE_CLASS_FP_FNV64: &[u64] = &[
+            0x9f94_4227_bbad_4b5,
+            0x98d4_8592_1a8f_febf,
+        ];
         #[cfg(target_arch = "aarch64")]
-        const ROPE_CLASS_FP_FNV64: u64 = 0x6cd6_d190_9050_4114;
+        const ROPE_CLASS_FP_FNV64: &[u64] = &[0x6cd6_d190_9050_4114];
         // The class band on the logits (the measured rope-class delta
         // at tiny positions is ~1e-6 on cos/sin, the ②③ reassociation
         // ~1e-7; two-plus orders of headroom).
@@ -14850,34 +14862,30 @@ mod tests {
 
         // (a) the scalar-class + powf-rope arms reproduce the STANDING
         // fingerprint (the conservative class, fingerprints reproducible
-        // both ways).
+        // both ways; any recorded host class matches).
         for (i, tag) in [(1usize, "bisected"), (2usize, "lever-bisected")] {
-            assert_eq!(
-                fnv64(&fps[i].0),
-                STANDING_FP_FNV64,
+            assert!(
+                STANDING_FP_FNV64.contains(&fnv64(&fps[i].0)),
                 "{tag} child: f32 fingerprint drifted from the standing scalar class"
             );
-            assert_eq!(
-                fnv64(&fps[i].1),
-                STANDING_FP_FNV64,
+            assert!(
+                STANDING_FP_FNV64.contains(&fnv64(&fps[i].1)),
                 "{tag} child: quant fingerprint drifted from the standing scalar class"
             );
         }
 
-        // (b) the rope-class child: pinned EXACTLY at the recorded
+        // (b) the rope-class child: pinned EXACTLY at a recorded
         // theta-class fingerprint, and MUST differ from the standing
         // powf class -- the value-class change is real (host-independent
         // non-vacuity: no SIMD-lane degeneracy can absorb it).
         for route in 0..2 {
             let rope_fp = if route == 0 { &fps[3].0 } else { &fps[3].1 };
-            assert_eq!(
-                fnv64(rope_fp),
-                ROPE_CLASS_FP_FNV64,
+            assert!(
+                ROPE_CLASS_FP_FNV64.contains(&fnv64(rope_fp)),
                 "rope-class child route {route}: theta-class fingerprint drifted"
             );
-            assert_ne!(
-                fnv64(rope_fp),
-                STANDING_FP_FNV64,
+            assert!(
+                !STANDING_FP_FNV64.contains(&fnv64(rope_fp)),
                 "rope-class child route {route}: theta class collapsed into the powf class -- vacuous"
             );
         }
