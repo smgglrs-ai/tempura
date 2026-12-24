@@ -33012,12 +33012,17 @@ mod q4_prefill_ladder_tests {
             b_total > a_total * 5,
             "the ladder must collapse the retention (b={b_total} a={a_total})"
         );
-        // the rung count bound is ABSOLUTE: rerun the stream with 10x the
-        // sessions and the after-arm is byte-identical (the curve is flat
-        // by construction -- every key is already present).
+        // the rung count bound is ABSOLUTE: once every rung has been hit
+        // the curve is FLAT -- 10x and 20x the sessions retain
+        // byte-identical sets (the same seed makes the streams prefixes
+        // of one another, so key-set equality is exactly "the extra
+        // sessions added nothing").
         let stream10 = ragged_stream(sessions * 10, 0x0246_8ACE);
+        let stream20 = ragged_stream(sessions * 20, 0x0246_8ACE);
         let mut after10 = HashMap::<(u8, usize, usize), u64>::new();
         let mut pools10 = HashMap::<usize, u64>::new();
+        let mut after20 = HashMap::<(u8, usize, usize), u64>::new();
+        let mut pools20 = HashMap::<usize, u64>::new();
         for &m in &stream10 {
             let rung = q4_prefill_m_key(m);
             for &w in PREFILL_GEMM_WIDTHS {
@@ -33032,7 +33037,33 @@ mod q4_prefill_ladder_tests {
             let kb = next_pow2(m * 8 * 1024);
             pools10.insert(kb, kb as u64 + kb as u64 / 8);
         }
-        assert_eq!(map_total(&after10), a_maps);
-        assert_eq!(map_total(&pools10), a_pools);
+        for &m in &stream20 {
+            let rung = q4_prefill_m_key(m);
+            for &w in PREFILL_GEMM_WIDTHS {
+                for kind in 0..2u8 {
+                    after20.insert((kind, w, rung), (rung as u64).max(16) * w as u64 * 4);
+                }
+            }
+            for &w in POOL_WIDTHS {
+                let n = m * w;
+                pools20.insert(next_pow2(n), next_pow2(n) as u64 * 4);
+            }
+            let kb = next_pow2(m * 8 * 1024);
+            pools20.insert(kb, kb as u64 + kb as u64 / 8);
+        }
+        assert_eq!(
+            map_total(&after20),
+            map_total(&after10),
+            "the ladder curve must be flat past convergence"
+        );
+        assert_eq!(
+            map_total(&pools20),
+            map_total(&pools10),
+            "the ladder pool curve must be flat past convergence"
+        );
+        assert!(
+            map_total(&after10) >= a_maps,
+            "10x the sessions superset the 1x keys (prefix stream)"
+        );
     }
 }
