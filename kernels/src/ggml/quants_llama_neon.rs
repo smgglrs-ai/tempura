@@ -306,6 +306,130 @@ pub unsafe fn ggml_vec_dot_q4_0_q8_0(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0])
     }
 }
 
+// -- VerifiedEquivalent: the NEON rows (#34 A3; aarch64 -- rides #7) ---------
+//
+// PENDING AARCH64 ARM: this whole module is cfg(target_arch =
+// "aarch64") and compiles out on the x86_64 development laptop, so the
+// impls + rows below are gated the same way -- the registry is
+// complete in code, and the RUN evidence (the in-file NEON-vs-generic
+// tests cited below + the kernel-verify registry row evaluation) is
+// pending an aarch64 host run (the GB10 cluster; cross-ref issue #7,
+// the aarch64 arm). The bounds are recorded from the in-file measured
+// bands + the class analysis, not re-measured tonight.
+//
+// The family's optimized-vs-reference pairs: the NEON+dotprod kernels
+// vs the scalar generic twins in quants_llama_generic.rs (llama.cpp
+// quants.c's own scalar reference -- the same code the
+// ScalarVecDotRegistry row anchors bit-exact vs ggml's C via the
+// ggml_crossval_dot_q4_0/q8_0/q4k/q6k C-vectors on x86; the generic
+// bodies are arch-neutral, so the anchor carries):
+//  - q4_K / q6_K: a REAL f32 reassociation class (the NEON bodies fold
+//    per-block sums into per-sub-block i32 dot chains scaled into one
+//    f32 add per block-pair, vs the generic's per-sub-block f32
+//    accumulation) -- measured <= 1e-5 rel by the in-file tests at
+//    k up to 11008; the 1e-4 bound is the standing reassociation band
+//    one order above it, NOT a worst-case tolerance;
+//  - q4_0 / q8_0: INTEGER-EXACT in the quantized domain (exact i32
+//    dot-product sums + a single f32 multiply per block -- the
+//    in-file tests assert BIT-EQUALITY vs the generic twin), so the
+//    stronger bit-exact claim is carried by those pins; the bound
+//    stays non-zero per the standing SIMD-row discipline (the
+//    Q4kDotQ8Avx2 precedent: bit-identical arms keep a band, the pins
+//    carry the stronger claim).
+
+/// Optimized-side marker: `ggml_vec_dot_q4_k_q8_k`'s NEON+dotprod
+/// kernel (the aarch64 production arm; live via the quants_llama
+/// re-export).
+pub struct NeonVecDotQ4_KQ8_K;
+
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for NeonVecDotQ4_KQ8_K {
+    /// Regression band one order above the in-file measured <= 1e-5
+    /// band, NOT a worst-case tolerance -- see the module comment
+    /// above. PENDING AARCH64 ARM (issue #7).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "unit:kernels ggml::quants_llama_neon test_q4k_q8k_neon_matches_generic \
+         (k-ladder 256..11008, band 1e-5; PENDING AARCH64 ARM -- issue #7) + \
+         crossval:ggml_crossval_dot_q4k + crossval:ggml_crossval_dot_q4k_mb \
+         (the generic twin's own bit-exact anchor)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `ggml_vec_dot_q6_k_q8_k`'s NEON+dotprod
+/// kernel (the `isum - 32*isum_mins` bias-trick body --
+/// integer-identical to the per-element -32 formulation).
+pub struct NeonVecDotQ6_KQ8_K;
+
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for NeonVecDotQ6_KQ8_K {
+    /// Regression band one order above the in-file measured <= 1e-5
+    /// band, NOT a worst-case tolerance -- see the module comment
+    /// above. PENDING AARCH64 ARM (issue #7).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "unit:kernels ggml::quants_llama_neon test_q6k_q8k_neon_matches_generic \
+         (k-ladder 256..11008, band 1e-5; PENDING AARCH64 ARM -- issue #7) + \
+         crossval:ggml_crossval_dot_q6k + crossval:ggml_crossval_dot_q6k_mb \
+         (the generic twin's own bit-exact anchor)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `ggml_vec_dot_q4_0_q8_0`'s NEON+dotprod
+/// kernel (the folded -8*sum(q8) bias body -- integer-identical to the
+/// scalar (nibble-8)*q8 formulation).
+pub struct NeonVecDotQ4_0Q8_0;
+
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for NeonVecDotQ4_0Q8_0 {
+    /// Non-zero per the standing SIMD-row discipline; the in-file test
+    /// carries the STRONGER bit-exact pin (integer-exact + single f32
+    /// multiply per block) -- see the module comment above. PENDING
+    /// AARCH64 ARM (issue #7).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "unit:kernels ggml::quants_llama_neon test_q4_0_q8_0_neon_matches_generic \
+         (BIT-EXACT assert_eq vs the generic twin, k-ladder 32..11008; \
+         PENDING AARCH64 ARM -- issue #7) + crossval:ggml_crossval_dot_q4_0 \
+         (the generic twin's own bit-exact anchor)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Optimized-side marker: `ggml_vec_dot_q8_0_q8_0`'s NEON+dotprod
+/// kernel (exact i32 SDOT sums + the unchanged single f32 multiply per
+/// block).
+pub struct NeonVecDotQ8_0Q8_0;
+
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for NeonVecDotQ8_0Q8_0 {
+    /// Non-zero per the standing SIMD-row discipline; the in-file test
+    /// carries the STRONGER bit-exact pin -- see the module comment
+    /// above. PENDING AARCH64 ARM (issue #7).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "unit:kernels ggml::quants_llama_neon test_q8_0_q8_0_neon_matches_generic \
+         (BIT-EXACT assert_eq vs the generic twin, k-ladder 32..11008; \
+         PENDING AARCH64 ARM -- issue #7) + crossval:ggml_crossval_dot_q8_0 \
+         (the generic twin's own bit-exact anchor)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Correctness tests: NEON vs the scalar generic reference (the ground truth).
 // The vec_dots are integer-exact in the quantized domain; q8_0/q4_0 match
