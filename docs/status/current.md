@@ -1,3 +1,73 @@
+**STATUS 2026-12-25 (branch `pinned-d2h`, issues #42 closed + #28's
+TOK=32/64 A/B COMPLETE — the overnight fix round): THE m>=32 STALL IS
+FIXED: every live-path bridge download in the cutile forward now lands
+in ONE persistent pinned, pre-faulted `cuda_core::PinnedHostBuffer`
+(byte-typed, grow-only) — DtoHAsync into page-locked memory, sync,
+host copy to `Vec` — and the full gate battery is 10/10 GREEN with
+fp-IDENTITY to every standing fingerprint; #28's blocked A/B legs ran
+clean behind it.**
+
+- **(1) THE FIX (e87100d7, off main 7e21660c).** The #42 spike named
+  the mechanism: at the wedge the stream is provably empty (both q6k
+  chunk kernels executed+drained, cuStreamQuery Ok(true)) and the only
+  enqueued op — the single `cuMemcpyDtoHAsync` into a fresh mmap'd
+  pageable `Vec` (384 pages faulting DURING the copy on GB10's
+  ~458 us/page CUDA-engaged fault path) — never completes;
+  `cuStreamSynchronize` spins forever at 0% SM / 0% CE / dmesg clean.
+  The d33b-class GSP/fault-path family, silent on the D2H side,
+  state-graded (m=24 wedged forward 2 at a call that completed in
+  forward 1). Fix the CLASS, not the site: `download_device_tensor` +
+  `download_last_row_compact`/`download_tensor_ref`/`download_range`
+  (111 call sites), the packed-weight CPU-fallback downloads, the
+  grouped-MoE decode selection downloads, and every greedy-argmax
+  token download now stage through the one pinned buffer
+  (`TEMPURA_PAGEABLE_D2H=1` restores the direct pageable download at
+  every converted site — the A/B bisect). Structurally bit-exact:
+  same bytes, different staging. The buffer allocates once per model
+  lifetime via `cuMemAllocHost` (outside the deferred-free retirement
+  worker). Debug-gated downloads (TEMPURA_DEBUG_NAN/KV-len/pad-audit)
+  keep their pageable paths. OUT OF SCOPE (same disease, ungated
+  paths — convert at main integration under their own gates):
+  `CutileKvCache::append_device`'s host-mirror D2H, the kernels-crate
+  cutile tiled-GEMM `to_host_vec` sites (llama-class), nixl-vram D2H.
+- **(2) THE GATES (a772 mono, `--bench 3`, X925-pinned, trace+stats
+  on, sequential + watchdog-bounded).** a1 TOK=16 PAGEABLE: fp
+  `7ef1ba9b71305857` == standing (tree+instrument validated — the #39
+  merges are fp-neutral for this path). a2 TOK=32 PAGEABLE: **rc=124
+  WEDGE at the byte-identical standing signature** (qkvz_proj m=32,
+  `quant dispatch done, downloading`) — same-binary A/B. Pinned arm:
+  TOK=16 `7ef1ba9b71305857`, TOK=17 `d6b271d8a42be85e`, TOK=24
+  `2d8ec824d22ee215` (the forward-2 state-graded wedge GONE, full
+  bench protocol completes), TOK=32 `d3fa6faaa390abfb`, TOK=64
+  `bb50f90d0aa46cdf` — all == standing, all rc=0, 32/64/16 repeated
+  (state-graded hazard). Honest latency: TOK=64 prefill 8.4 s median
+  vs the r34 completing-day 27-75 s class (the pinned staging also
+  removes the sub-lethal copy-path tax, 3-9x); TOK=16 pays a small
+  tax (3.669→3.836 s, +4.6% — ~50k per-download host copy-outs; a
+  per-size cell pool is the recorded follow-up if it ever matters).
+- **(3) #28's A/B COMPLETE (9b99+a772 composed pair, runs 11-14 +
+  a fresh run902 control, all legs LEG-COMPLETE).** Control: TOK=16
+  fp parity + the standing greedy chain byte-identical on the fixed
+  tree. TOK=32: prefill −28 ms (0.7%, noise-edge), decode −5.2 ms/step
+  same-signed 4/4, ZCP eliminates 58.05/58.10 MB/rank/prefill, fp
+  `d3fa6faaa390abfb` both arms both ranks. TOK=64: prefill −12 ms
+  (flat), decode −2.8 ms/step (3/4 signed), 114.56/114.66 MB
+  eliminated, fp `bb50f90d0aa46cdf`. VERDICT (with Epic B's TOK=16):
+  ZCP buys the decode edge + pure copy-volume elimination (29.8→58.1
+  →114.6 MB/rank/prefill at 16/32/64), NO prefill latency or memory
+  at any shape — the composed forward is GEMM-bound at every TOK;
+  bit-exact everywhere, zero silent fallbacks. The first composed
+  TOK=32/64 completions ever on this stack.
+- **(4) LEDGER.** Branch `pinned-d2h` @ e87100d7 pushed to origin
+  (merge to main pending — master owns the disposition); GB10 sync via
+  `~/git-bundles/pinned-d2h-e87100d7.bundle`; both nodes' `ep_gate`
+  built `--release --features uverbs,cutile` at the fixed tree. Board:
+  #42 gate comment + close, #28 A/B completion comment. Raw:
+  `/tmp/opencode/pinned-gates/` on a772, `/tmp/opencode/zcpab/` on
+  9b99 (Epic B's run1-4 + run901 untouched). Platform ledger entry
+  (pageable-D2H completion loss on GB10 — no XID/GSP log, 0% CE,
+  permanent stream stall) remains reportable-upstream material.
+
 **STATUS 2026-12-24g (branch landing-39 -> main, the epic #39 landing
 session): THE TWO OVERNIGHT BRANCHES LANDED — ignition2 (the #23 qsa
 take-time zero-fill, merge 7124be7) + q4-retention (the #24
