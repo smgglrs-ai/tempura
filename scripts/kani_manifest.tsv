@@ -563,3 +563,19 @@ q8_k_row_quantize_no_panic	kernels/src/ggml/quantize.rs	quantize_row_q8_k
 admit_complete_slot_conservation_fixed_dims	server/src/batch.rs	new,submit,admit_new_requests,allocate_slot,release_slot,complete_sequence,allocated_slot_count,active_count
 preempt_conserves_requests_fixed_dims	server/src/batch.rs	new,submit,admit_new_requests,allocate_slot,release_slot,preempt_lowest_priority,active_count,pending_count,preempted_count,allocated_slot_count
 swap_tier_accounting_fixed_dims	server/src/batch.rs	new,submit,admit_new_requests,allocate_slot,touch,mark_swapped,mark_resident,select_swap_victim,resident_kv_tokens,swapped_count,allocated_slot_count,active_count
+# ---- engine/src/mla.rs (issue #35 class-B2 extract-and-prove: the
+# restated index-math harnesses now prove the extracted pure fns the
+# production loops call -- mla_absorbed_row_width / mla_causal_attend_len /
+# mla_head_row_base / mla_kv_row_base (mla_attention_absorbed) and
+# mla_rope_pair_addr (MlaRope::apply). The covers name the production
+# fns too so a change to either side pulls the shards) ----
+mla_attention_absorbed_index_in_bounds	engine/src/mla.rs	mla_absorbed_row_width,mla_causal_attend_len,mla_head_row_base,mla_kv_row_base,mla_attention_absorbed
+mla_rope_apply_index_in_bounds	engine/src/mla.rs	mla_rope_pair_addr,apply
+mla_causal_attend_bounds	engine/src/mla.rs	mla_causal_attend_len,mla_attention_absorbed
+# ---- engine/src/weights.rs (issue #35 class-B2 extract-and-prove: the
+# restated group-slicing/packed-byte harnesses now prove the extracted
+# pure fns the dequantize_tensor I8/I4 arms call -- dequant_group_range /
+# dequant_i4_byte_index. The covers name dequantize_tensor too so a
+# change to the production arms pulls the shards) ----
+dequant_i8_group_indices_in_bounds	engine/src/weights.rs	dequant_group_range,dequantize_tensor
+dequant_i4_packed_index_in_bounds	engine/src/weights.rs	dequant_group_range,dequant_i4_byte_index,dequantize_tensor
