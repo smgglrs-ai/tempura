@@ -32923,6 +32923,10 @@ mod q4_prefill_ladder_tests {
     /// QSA staging rows, gates m*heads).
     const POOL_WIDTHS: &[usize] = &[16_384, 8_192, 4_096, 2_048, 1_024, 32];
 
+    fn map_total<K: std::hash::Hash + Eq>(m: &HashMap<K, u64>) -> u64 {
+        m.values().sum()
+    }
+
     #[test]
     fn ragged_prefill_retention_curve() {
         let sessions = 300;
@@ -32961,11 +32965,10 @@ mod q4_prefill_ladder_tests {
             pools_after.insert(kb, kb as u64 + kb as u64 / 8);
         }
 
-        let sum = |m: &HashMap<_, u64>| m.values().sum::<u64>();
-        let b_maps = sum(&before);
-        let a_maps = sum(&after);
-        let b_pools = sum(&pools_before);
-        let a_pools = sum(&pools_after);
+        let b_maps = map_total(&before);
+        let a_maps = map_total(&after);
+        let b_pools = map_total(&pools_before);
+        let a_pools = map_total(&pools_after);
         let b_total = b_maps + b_pools;
         let a_total = a_maps + a_pools;
 
@@ -33029,7 +33032,7 @@ mod q4_prefill_ladder_tests {
             let kb = next_pow2(m * 8 * 1024);
             pools10.insert(kb, kb as u64 + kb as u64 / 8);
         }
-        assert_eq!(sum(&after10), a_maps);
-        assert_eq!(sum(&pools10), a_pools);
+        assert_eq!(map_total(&after10), a_maps);
+        assert_eq!(map_total(&pools10), a_pools);
     }
 }
