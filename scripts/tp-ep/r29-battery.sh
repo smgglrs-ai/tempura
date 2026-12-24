@@ -6,8 +6,8 @@
 #   2. cargo test --workspace --exclude tempura-bench-gpu
 #   3. tp-ring default + nixl + uverbs unit tests + combined build
 #   4. engine nixl + server nixl test batteries
-#   5. pd-quality BOTH anchors (gemma 14548.260667 bits 40cc6a215d8c1ec1,
-#      qwen3 16-chunk nll 13156.103714 bits 40c9b20d467fc76c)
+#   5. pd-quality BOTH anchors (gemma 14536.398604 bits 40cc64330577bdf9,
+#      qwen3 16-chunk nll 13160.893604 bits 40c9b47261a060f3)
 #   6. tp-server-equivalence (must not regress)
 #   7. Kani DIFF-SCOPED — the round-modified code's harnesses only (the
 #      a2a sub-harness set), tightened per-property forms
@@ -48,14 +48,14 @@ cargo test -q -p tempura-server --features nixl 2>&1 | tail -3; check ${PIPESTAT
 
 step "5: pd-quality both anchors"
 bash scripts/pd-quality.sh 2>&1 | tail -6
-if grep -q "nll 14548.260667" "$LOG" && grep -q "bits 40cc6a215d8c1ec1" "$LOG"; then
+if grep -q "nll 14536.398604" "$LOG" && grep -q "bits 40cc64330577bdf9" "$LOG"; then
     echo "OK: pd-quality gemma anchor BIT-EXACT"
 else
     echo "BATTERY FAIL: pd-quality gemma anchor"; fail=1
 fi
 MODEL="$HOME/.cache/tempura/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf" CHUNKS=16 \
     bash scripts/pd-quality.sh 2>&1 | tail -6
-if grep -q "nll 13156.103714" "$LOG" && grep -q "bits 40c9b20d467fc76c" "$LOG"; then
+if grep -q "nll 13160.893604" "$LOG" && grep -q "bits 40c9b47261a060f3" "$LOG"; then
     echo "OK: pd-quality qwen3 anchor BIT-EXACT"
 else
     echo "BATTERY FAIL: pd-quality qwen3 anchor"; fail=1

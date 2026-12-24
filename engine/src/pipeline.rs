@@ -13,7 +13,7 @@ pub struct KernelPipeline<A, N, R, M, S, AR = tempura_kernels::allreduce::CpuAll
 
 impl
     KernelPipeline<
-        tempura_kernels::attention::CpuAttention,
+        tempura_kernels::attention::CpuAttentionPrefillTwin,
         tempura_kernels::rmsnorm::CpuRMSNorm,
         tempura_kernels::rope::CpuRoPE,
         tempura_kernels::matmul::CpuMatMul,
@@ -22,14 +22,18 @@ impl
 {
     pub fn cpu_verified() -> Self {
         use tempura_kernels::allreduce::CpuAllReduce;
-        use tempura_kernels::attention::CpuAttention;
+        use tempura_kernels::attention::CpuAttentionPrefillTwin;
         use tempura_kernels::matmul::CpuMatMul;
         use tempura_kernels::rmsnorm::CpuRMSNorm;
         use tempura_kernels::rope::CpuRoPE;
         use tempura_kernels::sampling::CpuSampler;
 
         Self {
-            attention: CpuAttention,
+            // The R1.5 runtime selector (SCAFFOLD SIMD): the plain
+            // seq>1 forward arms the par-prefill twin behind
+            // TEMPURA_NO_PAR_PREFILL; every other shape delegates to
+            // CpuAttention's bodies verbatim.
+            attention: CpuAttentionPrefillTwin,
             rmsnorm: CpuRMSNorm,
             rope: CpuRoPE,
             matmul: CpuMatMul,

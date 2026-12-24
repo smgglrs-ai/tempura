@@ -72,7 +72,6 @@ proof fn rope_indices_in_bounds(
 // ============================================================================
 // Proof: GPU RoPE thread decomposition -- flat index decomposes into valid (s,h,d)
 // ============================================================================
-
 proof fn gpu_rope_thread_decomposition_in_bounds(
     seq_len: nat,
     num_heads: nat,
@@ -111,6 +110,36 @@ proof fn gpu_rope_thread_decomposition_in_bounds(
     assert(i == (i / hd / num_heads * num_heads + (i / hd) % num_heads) * hd + i % hd)
         by (nonlinear_arith)
         requires hd >= 1, num_heads >= 1;
+}
+
+// ============================================================================
+// Proof: SCAFFOLD SIMD R2 -- the theta-progression cache-index decomposition
+// ============================================================================
+// The armed CpuRoPE arm builds ONE cos/sin slot per (pair, token) into a
+// half_dim-sized buffer and reads cache[d] for every head (the
+// reuse-across-heads property). The x addressing is UNCHANGED from the
+// powf arm (rope_indices_in_bounds above covers it); the new integer
+// content is the cache bound: every read index d lands inside the
+// half_dim-sized buffers for ALL head_dim, unbounded.
+
+proof fn rope_theta_cache_index_in_bounds(
+    head_dim: nat,
+    d: nat,
+)
+    requires
+        head_dim >= 2,
+        head_dim % 2 == 0,
+        d < head_dim / 2,
+    ensures ({
+        let half_dim = head_dim / 2;
+        &&& d < half_dim              // cos_cache[d] / sin_cache[d] in bounds
+        &&& d + half_dim < head_dim   // the paired x read stays inside the head
+    }),
+{
+    let half_dim = head_dim / 2;
+    assert(d + half_dim < head_dim)
+        by (nonlinear_arith)
+        requires d < half_dim, half_dim == head_dim / 2, head_dim % 2 == 0;
 }
 
 fn main() {}

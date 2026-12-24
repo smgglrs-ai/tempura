@@ -7,6 +7,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <immintrin.h>
 
 // ggml graph-compute API (the IQ-0 C-tiled-output probe drives a REAL
 // mul_mat through the CPU backend so the tiled path and the stock
@@ -14,7 +15,6 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
-
 
 // Direct function declarations from ggml-quants.h
 void quantize_row_q8_0_ref(const float *x, void *y, int64_t k);
@@ -83,10 +83,36 @@ void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float *s, size_t bs, const void *vx
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_nl_q8_0(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+// IQ-3 (2026-12-22): the grid-family vec_dot oracles -- the coverage gap
+// that let the registry's iq2_xxs aux8 bug live (no C dot vector gated
+// any grid format's REGISTRY row; the IQ-0 tile proptest had pinned the
+// tile against the _generic only). The generic symbols are the bit-exact
+// admission for the Rust scalar registry arms; the ARCH symbols carry
+// the pin build's SIMD fold. iq2_s/iq3_xxs/iq3_s have exported
+// quantize_row_*_ref; iq2_xxs/iq2_xs ride the internal quantize_iq2_*
+// entries (all-ones imatrix -- the pin REQUIRES quant_weights) -- non-static
+// in libggml-base, declared locally
+// like the vec_dots above.
+void ggml_vec_dot_iq2_xxs_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq2_xs_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq2_s_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq3_xxs_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq3_s_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq2_xxs_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq2_xs_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq2_s_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq3_xxs_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq3_s_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 
 // ggml's CPU backend requires one-time init before its vec_dot kernels
 // produce values (without it they silently return 0 — found 2026-12-09).
 void ggml_cpu_init(void);
+
+// ggml's own f32 dot (ggml-cpu/vec.cpp:11 at the pin): the ARCH arm of
+// the SCAFFOLD SIMD R1-2 f32dot dump pair -- the SIMD fold the pinned
+// build compiled (the generic #else branch has NO exported symbol, so
+// the generator replicates it inline; see the f32dot section in main).
+void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 
 // ggml's own vec_dot kernels (the SCALAR generic forms, from
 // ggml-cpu/quants.c -- the numerics oracle for the Rust translation).
@@ -120,6 +146,36 @@ static void gen_activations(float *buf, int n, int seed) {
         float phase = (float)(i + seed) * 0.1f;
         buf[i] = sinf(phase) * 0.5f + 0.1f;
     }
+}
+
+// The pin's AVX-512 ggml_vec_dot_f32 arm, transcribed verbatim from
+// ggml/src/ggml-cpu/vec.cpp (the x86 GGML_SIMD #else branch) with
+// simd-mappings.h's GGML_F32x16 macros expanded: GGML_F32_STEP 64,
+// GGML_F32_EPR 16, GGML_F32_ARR 4; GGML_F32x16_FMA(a,b,c) =
+// _mm512_fmadd_ps(b,c,a); GGML_F32x16_REDUCE = the offset-halving fold
+// (x[0]+=x[2], x[1]+=x[3], x[0]+=x[1]) + _mm512_reduce_add_ps(x[0]);
+// leftovers accumulate into the f32 sumf exactly as the GGML_SIMD arm
+// does. Call ONLY behind __builtin_cpu_supports("avx512f").
+__attribute__((target("avx512f")))
+static float f32_dot_avx512_transcription(int n, const float * x, const float * y) {
+    const int np = (n & ~(64 - 1));
+    __m512 sum[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(),
+                      _mm512_setzero_ps(), _mm512_setzero_ps() };
+    for (int i = 0; i < np; i += 64) {
+        for (int j = 0; j < 4; j++) {
+            __m512 ax = _mm512_loadu_ps(x + i + j*16);
+            __m512 ay = _mm512_loadu_ps(y + i + j*16);
+            sum[j] = _mm512_fmadd_ps(ax, ay, sum[j]);
+        }
+    }
+    sum[0] = _mm512_add_ps(sum[0], sum[2]);
+    sum[1] = _mm512_add_ps(sum[1], sum[3]);
+    sum[0] = _mm512_add_ps(sum[0], sum[1]);
+    float sumf = _mm512_reduce_add_ps(sum[0]);
+    for (int i = np; i < n; ++i) {
+        sumf += x[i]*y[i];
+    }
+    return sumf;
 }
 
 // The tiled-probe graph: mul_mat(f32[m,k] x IQ4_XS[n,k]) through the CPU
@@ -624,6 +680,11 @@ int main() {
     // -- Multi-block arms (k = 1024; catches block-stride bugs) ---------
     {
         const int k = 1024;
+        // the iq2_xxs/iq2_xs quantize entries REQUIRE an imatrix at this
+        // pin (GGML_ASSERT(quant_weights)); the all-ones identity matrix
+        // is the standard no-imatrix stand-in upstream's own callers use
+        float imatrix[1024];
+        for (int i = 0; i < 1024; i++) imatrix[i] = 1.0f;
         float src[1024], act[1024];
         gen_activations(src, k, 101);
         gen_activations(act, k, 202);
@@ -831,6 +892,109 @@ int main() {
             printf("  IQ4_XS mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
             free(w); free(a);
         }
+        // IQ-3 (2026-12-22): the grid-family DOT vectors -- one 4-block
+        // arm per format, both inputs + BOTH ggml dot forms dumped (the
+        // iq4xs_mb pattern). These close the REGISTRY-row oracle gap that
+        // let the vec_dot_iq2_xxs_q8_k aux8 bug live undetected. WEIGHTS
+        // are the IQ-0 section's deterministic hand-built payloads (the
+        // pin's iq2 quantize grid-search ABORTS on generator data -- the
+        // 'Oops: found point not on grid' GGML_ABORT, the fragility the
+        // IQ-0 dequant section avoided; the dot oracle is byte-driven so
+        // quantize realism is irrelevant). ACTIVATIONS ride the exported
+        // quantize_row_q8_K_ref on the same src.
+        {
+            // layouts byte-identical to ggml-common.h (the IQ-0 section's
+            // static-asserted pattern, extended to 4 blocks)
+            typedef struct { uint16_t d; uint16_t qs[32]; } P_iq2xxs;
+            typedef struct { uint16_t d; uint16_t qs[32]; uint8_t scales[8]; } P_iq2xs;
+            typedef struct { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t scales[8]; } P_iq2s;
+            typedef struct { uint16_t d; uint8_t qs[96]; } P_iq3xxs;
+            typedef struct { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t signs[32]; uint8_t scales[4]; } P_iq3s;
+
+            P_iq2xxs w2xxs[4]; P_iq2xs w2xs[4]; P_iq2s w2s[4]; P_iq3xxs w3xxs[4]; P_iq3s w3s[4];
+            memset(w2xxs, 0, sizeof(w2xxs)); memset(w2xs, 0, sizeof(w2xs));
+            memset(w2s, 0, sizeof(w2s)); memset(w3xxs, 0, sizeof(w3xxs)); memset(w3s, 0, sizeof(w3s));
+            for (int j = 0; j < 4; j++) {
+                w2xxs[j].d = ggml_fp32_to_fp16(0.25f + 0.125f * j);
+                w2xs[j].d  = ggml_fp32_to_fp16(0.25f + 0.125f * j);
+                w2s[j].d   = ggml_fp32_to_fp16(0.25f + 0.125f * j);
+                w3xxs[j].d = ggml_fp32_to_fp16(0.25f + 0.125f * j);
+                w3s[j].d   = ggml_fp32_to_fp16(0.25f + 0.125f * j);
+                for (int i = 0; i < 32; i++) {
+                    w2xxs[j].qs[i] = (uint16_t)((17 * i + 53 * j) * (i + 1) + j);
+                    w2xs[j].qs[i]  = (uint16_t)((29 * i + 91 * j) * (i + 3) + 5 * j);
+                }
+                for (int i = 0; i < 64; i++) {
+                    w2s[j].qs[i]   = (uint8_t)(i * 43 + 7 * j + i / 3);
+                    w3s[j].qs[i]   = (uint8_t)(i * 59 + 13 * j + i / 5);
+                }
+                for (int i = 0; i < 96; i++) {
+                    w3xxs[j].qs[i] = (uint8_t)(i * 31 + 11 * j + i / 7);
+                }
+                for (int i = 0; i < 8; i++) {
+                    w2xs[j].scales[i] = (uint8_t)(i * 29 + 5 * j);
+                    w2s[j].scales[i]  = (uint8_t)(i * 37 + 3 * j);
+                    w2s[j].qh[i]      = (uint8_t)(i * 71 + 17 * j);
+                    w3s[j].qh[i]      = (uint8_t)(i * 83 + 19 * j);
+                }
+                for (int i = 0; i < 32; i++) {
+                    w3s[j].signs[i] = (uint8_t)(i * 61 + 23 * j);
+                }
+                for (int i = 0; i < 4; i++) {
+                    w3s[j].scales[i] = (uint8_t)(i * 67 + 29 * j);
+                }
+            }
+
+            size_t a_bytes = 4 * 292;
+            void *a = calloc(1, a_bytes);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f, dot_arch = 0.0f;
+
+            ggml_vec_dot_iq2_xxs_q8_K_generic(k, &dot, sizeof(float), w2xxs, 66, a, 292, 1);
+            ggml_vec_dot_iq2_xxs_q8_K(k, &dot_arch, sizeof(float), w2xxs, 66, a, 292, 1);
+            write_file("iq2xxs_mb_weights.bin", w2xxs, sizeof(w2xxs));
+            write_file("iq2xxs_mb_activations.bin", a, a_bytes);
+            write_file("iq2xxs_mb_ggml_dot.bin", &dot, sizeof(float));
+            write_file("iq2xxs_mb_ggml_avx_dot.bin", &dot_arch, sizeof(float));
+            printf("  IQ2_XXS mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
+
+            dot = 0.0f; dot_arch = 0.0f;
+            ggml_vec_dot_iq2_xs_q8_K_generic(k, &dot, sizeof(float), w2xs, 74, a, 292, 1);
+            ggml_vec_dot_iq2_xs_q8_K(k, &dot_arch, sizeof(float), w2xs, 74, a, 292, 1);
+            write_file("iq2xs_mb_weights.bin", w2xs, sizeof(w2xs));
+            write_file("iq2xs_mb_activations.bin", a, a_bytes);
+            write_file("iq2xs_mb_ggml_dot.bin", &dot, sizeof(float));
+            write_file("iq2xs_mb_ggml_avx_dot.bin", &dot_arch, sizeof(float));
+            printf("  IQ2_XS mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
+
+            dot = 0.0f; dot_arch = 0.0f;
+            ggml_vec_dot_iq2_s_q8_K_generic(k, &dot, sizeof(float), w2s, 82, a, 292, 1);
+            ggml_vec_dot_iq2_s_q8_K(k, &dot_arch, sizeof(float), w2s, 82, a, 292, 1);
+            write_file("iq2s_mb_weights.bin", w2s, sizeof(w2s));
+            write_file("iq2s_mb_activations.bin", a, a_bytes);
+            write_file("iq2s_mb_ggml_dot.bin", &dot, sizeof(float));
+            write_file("iq2s_mb_ggml_avx_dot.bin", &dot_arch, sizeof(float));
+            printf("  IQ2_S mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
+
+            dot = 0.0f; dot_arch = 0.0f;
+            ggml_vec_dot_iq3_xxs_q8_K_generic(k, &dot, sizeof(float), w3xxs, 98, a, 292, 1);
+            ggml_vec_dot_iq3_xxs_q8_K(k, &dot_arch, sizeof(float), w3xxs, 98, a, 292, 1);
+            write_file("iq3xxs_mb_weights.bin", w3xxs, sizeof(w3xxs));
+            write_file("iq3xxs_mb_activations.bin", a, a_bytes);
+            write_file("iq3xxs_mb_ggml_dot.bin", &dot, sizeof(float));
+            write_file("iq3xxs_mb_ggml_avx_dot.bin", &dot_arch, sizeof(float));
+            printf("  IQ3_XXS mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
+
+            dot = 0.0f; dot_arch = 0.0f;
+            ggml_vec_dot_iq3_s_q8_K_generic(k, &dot, sizeof(float), w3s, 110, a, 292, 1);
+            ggml_vec_dot_iq3_s_q8_K(k, &dot_arch, sizeof(float), w3s, 110, a, 292, 1);
+            write_file("iq3s_mb_weights.bin", w3s, sizeof(w3s));
+            write_file("iq3s_mb_activations.bin", a, a_bytes);
+            write_file("iq3s_mb_ggml_dot.bin", &dot, sizeof(float));
+            write_file("iq3s_mb_ggml_avx_dot.bin", &dot_arch, sizeof(float));
+            printf("  IQ3_S mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
+            free(a);
+        }
     }
 
     // -- IQ4_NL ---------------------------------------------------------
@@ -930,6 +1094,54 @@ int main() {
         write_file("rope_cos_ref.bin", rope_cos, sizeof(rope_cos));
         write_file("rope_sin_ref.bin", rope_sin, sizeof(rope_sin));
         printf("  RoPE reference (n_pos=%d, head_dim=%d, base=%.0f)\n", n_pos, head_dim, base);
+    }
+
+    // -- RoPE cache-init reference (SCAFFOLD SIMD R2) ---------------------
+    // ggml's OWN rope_cache_init theta progression, transcribed from
+    // ggml-cpu/ops.cpp (the pin 279ba5e9): theta starts at the position
+    // and multiplies by theta_scale per pair (`theta *= theta_scale`),
+    // ONE cosf/sinf per (pair, position) -- upstream computes this
+    // per-position cache once and serves every head from it. This is a
+    // DIFFERENT VALUE CLASS from the powf section above (progressive
+    // multiplication rounds differently than per-pair powf); the armed
+    // CpuRoPE arm is pinned BIT-EXACT against THESE vectors, while the
+    // powf vectors above stay the reference for the bisected arm.
+    //
+    // Standard config: freq_scale=1, no freq_factors, ext_factor=0,
+    // mscale=1 (rope_yarn degenerates to cosf(theta)/sinf(theta) -- the
+    // ff division by 1.0f and the freq_scale multiply by 1.0f are exact
+    // f32 identities, folded here with the arithmetic shown).
+    {
+        const int head_dim = 64;
+        const float base = 10000.0f;
+        // Positions spanning the serving domain: tiny through 256K
+        // context (the class gap grows with the angle -- at pos<=7 it
+        // is ~1e-6, at 4096+ it is unambiguous).
+        const int n_pos = 8;
+        const int positions_r2[8] = {0, 1, 7, 63, 512, 4096, 32768, 262144};
+        float rope_cos[8 * 64], rope_sin[8 * 64];
+        const int half_dim = head_dim / 2;
+        // ops.cpp: const float theta_scale = powf(freq_base, -2.0f/n_dims);
+        const float theta_scale = powf(base, -2.0f / (float)head_dim);
+        for (int pi = 0; pi < n_pos; pi++) {
+            // ggml_rope_cache_init: float theta = theta_base (= position);
+            float theta = (float)positions_r2[pi];
+            for (int i = 0; i < half_dim; i++) {
+                // rope_yarn(theta/1.0f, 1.0f, ..., ext=0, mscale=1):
+                //   cos_theta = cosf(theta) * 1.0f; sin likewise.
+                float c = cosf(theta), s = sinf(theta);
+                rope_cos[pi * head_dim + i]            = c;
+                rope_cos[pi * head_dim + i + half_dim] = c;
+                rope_sin[pi * head_dim + i]            = s;
+                rope_sin[pi * head_dim + i + half_dim] = s;
+                // ggml_rope_cache_init: theta *= theta_scale;
+                theta *= theta_scale;
+            }
+        }
+        write_file("rope_cache_init_cos_ref.bin", rope_cos, sizeof(rope_cos));
+        write_file("rope_cache_init_sin_ref.bin", rope_sin, sizeof(rope_sin));
+        printf("  RoPE cache-init reference (head_dim=%d, base=%.0f, positions 0..262144)\n",
+               head_dim, base);
     }
 
     // -- IQ-0 (2026-12-10j): grid-family dequant vectors ------------------
@@ -1095,6 +1307,66 @@ int main() {
         free(dst);
         free(wdq);
         printf("  IQ4_XS tiled-output probe written (weights/activations/dequant + dst ON/OFF pair)\n");
+    }
+
+    // -- F32 dot (SCAFFOLD SIMD R1-2: the oracle gap the design doc names) --
+    // No f32-dot C-vector existed; the prefill-attention dot swap needs a
+    // generic-vs-arch dump pair for ggml_vec_dot_f32 at the pin. UPSTREAM
+    // EXPORTS NO _generic SYMBOL for the f32 dot (unlike the quant
+    // kernels): the generic scalar form is the #else branch of
+    // ggml-cpu/vec.cpp:11 (accumulates into ggml_float = DOUBLE,
+    // vec.cpp:127-133 at the pin) -- replicated verbatim below; the ARCH
+    // arm is the pinned build's compiled ggml_vec_dot_f32 (the SIMD fold
+    // the host build selected -- this GGML_NATIVE build picks the
+    // AVX2+FMA 4x8-unroll fold of simd-mappings.h:608-640 on AVX2 hosts).
+    // x/y ride one 1024-f32 buffer each (gen_activations determinism);
+    // the k-ladder probes PREFIXES: 1 (scalar tail only), 100 (np=96 +
+    // 4-element tail), 128 (head_dim class), 256 (block class), 1024
+    // (STEP-multiple full buffer).
+    {
+        const int N_MAX = 1024;
+        const int KS[] = {1, 100, 128, 256, 1024};
+        const int NKS = (int)(sizeof(KS) / sizeof(KS[0]));
+        static float x[1024], y[1024];
+        gen_activations(x, N_MAX, 4242);
+        gen_activations(y, N_MAX, 9797);
+        write_file("f32dot_x.bin", x, sizeof(x));
+        write_file("f32dot_y.bin", y, sizeof(y));
+
+        float generic_out[5], arch_out[5];
+        for (int i = 0; i < NKS; i++) {
+            const int k = KS[i];
+            // generic: upstream vec.cpp #else branch, verbatim (DOUBLE
+            // accumulation of the f32 products, cast once at the end)
+            double sumf = 0.0;
+            for (int j = 0; j < k; j++) {
+                sumf += (double)(x[j] * y[j]);
+            }
+            generic_out[i] = (float)sumf;
+            // arch: the pinned build's own compiled kernel
+            ggml_vec_dot_f32(k, &arch_out[i], sizeof(float), x, 0, y, 0, 1);
+            printf("  f32dot k=%d generic=%.9g arch=%.9g\n", k, generic_out[i], arch_out[i]);
+        }
+        write_file("f32dot_ggml_generic.bin", generic_out, sizeof(generic_out));
+        write_file("f32dot_ggml_arch.bin", arch_out, sizeof(arch_out));
+        printf("  F32 dot generic-vs-arch pair written (x/y + %d k-ladder results)\n", NKS);
+
+        // SCAFFOLD SIMD R1-② (2026-12-21c): the AVX-512 arm of the SAME
+        // pair -- the pin's GGML_F32x16 arm transcribed verbatim
+        // (f32_dot_avx512_transcription above), dumped ONLY on hosts with
+        // avx512f (the laptop is AVX2-only; fishtank is Zen 5). The Rust
+        // x16 translation is pinned BIT-EXACT against this file wherever
+        // both the host and the vector exist.
+        if (__builtin_cpu_supports("avx512f")) {
+            float avx512_out[5];
+            for (int i = 0; i < NKS; i++) {
+                avx512_out[i] = f32_dot_avx512_transcription(KS[i], x, y);
+                printf("  f32dot k=%d avx512=%.9g\n", KS[i], avx512_out[i]);
+            }
+            write_file("f32dot_ggml_avx512.bin", avx512_out, sizeof(avx512_out));
+        } else {
+            printf("  f32dot avx512 arm SKIPPED (host lacks avx512f)\n");
+        }
     }
 
     printf("Done.\n");

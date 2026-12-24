@@ -2608,6 +2608,23 @@ impl GgufLoader {
                     | GgmlType::IQ4XS
                     | GgmlType::IQ1S
                     | GgmlType::IQ1M
+                    // the grid-majority formats (the 2026-12-23b grid-mix
+                    // A/B finding: these were LEFT OFF the typed path, so
+                    // a converted iq2_xs model force-dequantized all 188
+                    // IQ2XS tensors to f32 in RAM and BOTH A/B arms ran
+                    // identical f32 GEMMs -- the tiled seam never engaged;
+                    // the registry + the tiled driver cover all five)
+                    | GgmlType::IQ2XXS
+                    | GgmlType::IQ2XS
+                    | GgmlType::IQ3XXS
+                    // the format-coverage audit (2026-12-23c): the
+                    // legacy-quant pair with WIRED AVX2 bodies joins the
+                    // typed path (the registry covers both; Q4_1/Q5_1
+                    // stay dequant -- their registry arms are scalar-only
+                    // and the f32-gemm dequant path beats them at prefill;
+                    // Q1_0 stays dequant -- rare, unused by Bonsai 2)
+                    | GgmlType::Q4_0
+                    | GgmlType::Q5_0
             );
             // I2S/TL1 keep their special dequant routes below.
             let force_dequant = !has_typed_path
@@ -2702,7 +2719,20 @@ impl GgufLoader {
                         // I2S/TL2 embed/norm should not appear -- fall back to zeros
                         vec![0.0f32; ne]
                     }
-                    // Types with no dequant kernel yet
+                    // The ggml IQ family + Prism/NVFP4 (and the
+                    // activation-only Q8_1/Q8K, which fail loudly in the
+                    // registry): dequant through the kernels ggml rows --
+                    // the SAME scalar registry the typed-embedding path
+                    // uses (C-vector crossval'd bit-exact). These dtypes
+                    // ride the mmap-typed path for projection weights, but
+                    // the SAME dtype in embed_tokens/norm tensors lands
+                    // HERE (the keep_raw name exclusion) -- the old
+                    // silent-zeros fallback zeroed the whole embedding
+                    // table and made the model e2e-garbage with EXACTLY
+                    // uniform logits: the IQ4_XS-8B finding (nll = scored *
+                    // ln(vocab) = 510 * ln(128256) = 5998.5096, ppl
+                    // literally 128256, while llama-perplexity PASSED at
+                    // ppl 8.19 on the same file; found 2026-12-21).
                     GgmlType::Q8_1
                     | GgmlType::Q8K
                     | GgmlType::IQ2XXS
@@ -2715,7 +2745,16 @@ impl GgufLoader {
                     | GgmlType::IQ4XS
                     | GgmlType::IQ1M
                     | GgmlType::NVFP4
-                    | GgmlType::Q1_0 => vec![0.0f32; ne],
+                    | GgmlType::Q1_0 => {
+                        let mut out = vec![0.0f32; ne];
+                        tempura_kernels::ggml::dequantize::dequantize_row(
+                            tensor_data,
+                            &mut out,
+                            convert_ggml_type(tv.dtype),
+                            ne,
+                        );
+                        out
+                    }
                 };
                 tensors.insert(mapped_name.clone(), floats);
             } else if !use_mmap && !skip_f32 {
@@ -2962,7 +3001,12 @@ impl GgufLoader {
                 GgmlType::TQ1_0 => dequant_tq1(tensor_data, ne),
                 GgmlType::TL1 => dequant_tl1(tensor_data, ne),
                 GgmlType::I2S => vec![0.0f32; ne],
-                // Types with no dequant kernel yet -- load raw bytes, return zeros for f32 path
+                // The ggml IQ family + Prism/NVFP4 (and activation-only
+                // Q8_1/Q8K, which fail loudly in the registry): the kernels
+                // ggml dequant rows, C-vector crossval'd bit-exact -- the
+                // from_bytes twin of the mmap loader's arm (the old zeros
+                // fallback silently zeroed whole tensors; the IQ4_XS-8B
+                // e2e-garbage finding, 2026-12-21).
                 GgmlType::Q8_1
                 | GgmlType::Q8K
                 | GgmlType::IQ2XXS
@@ -2975,7 +3019,16 @@ impl GgufLoader {
                 | GgmlType::IQ4XS
                 | GgmlType::IQ1M
                 | GgmlType::NVFP4
-                | GgmlType::Q1_0 => vec![0.0f32; ne],
+                | GgmlType::Q1_0 => {
+                    let mut out = vec![0.0f32; ne];
+                    tempura_kernels::ggml::dequantize::dequantize_row(
+                        tensor_data,
+                        &mut out,
+                        convert_ggml_type(info.dtype),
+                        ne,
+                    );
+                    out
+                }
             };
 
             let mapped_name =
@@ -3890,6 +3943,65 @@ mod tests {
 
     fn u32_metadata_bytes(v: u32) -> Vec<u8> {
         v.to_le_bytes().to_vec()
+    }
+
+    /// THE IQ4_XS-8B e2e-garbage regression pin (2026-12-21): a GGUF whose
+    /// token_embd.weight is IQ4_XS must dequant through the kernels ggml
+    /// registry at load. The old zeros fallback silently zeroed every
+    /// embedding row, so every logits row came out EXACTLY uniform (nll =
+    /// scored * ln(vocab): the 8B measured 5998.5096 over 510 scored
+    /// positions = 510 * ln(128256), ppl literally 128256) while
+    /// llama-perplexity passed at 8.19 on the same file.
+    #[test]
+    fn test_iq4xs_embed_tokens_dequants_not_zeros() {
+        let hidden: u64 = 512;
+        let vocab: u64 = 2;
+        let ne = (hidden * vocab) as usize;
+        let n_blocks = ne / 256;
+        // BlockIQ4XS: f16 d + scales_h + scales_l[4] + qs[128] = 136 B
+        let mut tbytes = Vec::with_capacity(n_blocks * 136);
+        for b in 0..n_blocks {
+            tbytes.extend_from_slice(&0x3C00u16.to_le_bytes()); // f16 d = 0.5
+            tbytes.extend_from_slice(&(((b as u16) + 1) << 8).to_le_bytes()); // scales_h
+            tbytes.extend_from_slice(&[1u8, 3, 3, 7]); // scales_l[4]
+            for i in 0..128 {
+                tbytes.push(((b * 13 + i * 5) % 256) as u8); // qs nibbles
+            }
+        }
+        let hs = u32_metadata_bytes(hidden as u32);
+        let is = u32_metadata_bytes(128);
+        let hc = u32_metadata_bytes(4);
+        let hckv = u32_metadata_bytes(4);
+        let bc = u32_metadata_bytes(2);
+        let metadata: Vec<(&str, u32, &[u8])> = vec![
+            ("llama.embedding_length", 4, &hs),
+            ("llama.feed_forward_length", 4, &is),
+            ("llama.attention.head_count", 4, &hc),
+            ("llama.attention.head_count_kv", 4, &hckv),
+            ("llama.block_count", 4, &bc),
+        ];
+        // GGUF dtype 23 = IQ4_XS
+        let shape = [vocab, hidden];
+        let tensor_infos = vec![("token_embd.weight", shape.as_slice(), 23u32, 0u64)];
+        let data = build_minimal_gguf(&metadata, &tensor_infos, &tbytes);
+        let loader = GgufLoader::from_bytes(&data).unwrap();
+
+        let loaded = loader.load_tensor("model.embed_tokens.weight").unwrap();
+        assert_eq!(loaded.len(), ne);
+        // bit-exact vs the kernels registry rows (the same crossval'd
+        // scalar dequant the typed-embedding path dispatches)
+        let mut expect = vec![0.0f32; ne];
+        tempura_kernels::ggml::dequantize::dequantize_row(
+            &tbytes,
+            &mut expect,
+            tempura_kernels::ggml::GgmlType::IQ4XS,
+            ne,
+        );
+        assert!(
+            expect.iter().any(|v| *v != 0.0),
+            "fixture must dequant to non-zero rows"
+        );
+        assert_eq!(loaded, expect, "IQ4_XS embed_tokens must dequant, not zero");
     }
 
     #[test]

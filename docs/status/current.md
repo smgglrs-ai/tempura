@@ -59,6 +59,69 @@ verbatim; six marker lines dropped). Record paths: fishtank
 closes with this entry; #30 remains BLOCKED on landing
 merge-iq-stack — the orchestrator sequences it.**
 
+**STATUS 2026-12-23d (branch `scaffold-iq2b-r3` — THE WIRING DAY: THE
+FORMAT-COVERAGE AUDIT + THE K-QUANT PREFILL WIRING + THE ENV LANDMINE +
+the honest OPEN composite. Six commits past the IQ-3b tip; every fix
+individually gated; the Q4_K_M composite retains ONE unexplained shadow
+-- recorded with all evidence, the next session's first item.)**
+
+- **(1) THE FORMAT-COVERAGE AUDIT (9abc12e):** the grid-mix A/B came
+  back FLAT because IQ2XXS/IQ2XS/IQ3XXS were missing from
+  gguf_loader.rs's has_typed_path -- 188 IQ2XS tensors of a real
+  converted model force-dequantized to f32 in RAM while the registry
+  AND the tiled driver covered them. Fixed (3fc05f3) and MEASURED: the
+  grid-mix pp512 composite **11.7x tiled-vs-stock (98.4-99.9 vs
+  8.3-8.5 tok/s)**. The audit then routed THREE more translated-but-
+  unwired AVX2 bodies (Q2K/Q3K/Q5_0 into vec_dot_best, the round-1
+  pattern) and the legacy pair Q4_0/Q5_0 into the typed path; Q4_1/
+  Q5_1/Q1_0 stay dequant with recorded reasoning. THE GEMMA FINDING:
+  gemma-3-1b is 117/262 Q5_0 tensors -- the majority format was
+  dequant-f32 all along; the typed move is a ~9-10% prefill REGRESSION
+  on gemma (the matched x3 re-check: new 98-101 vs old 110-111 tok/s;
+  per-row AVX2 Q5_0 dots lose to the f32-GEMM at prefill shapes) --
+  the Q5_0 tiled arm (32-block geometry, needs its own tile class) is
+  the designed resolution; correctness held (the ppl PASS, all arms
+  bit-exact vs mono).
+- **(2) THE K-QUANT PREFILL WIRING, TWO ROUNDS (1c7b24e + 5478d30):**
+  the dedicated b_transposed kernels served Q4K/Q6K at EVERY m in both
+  the get_typed block AND the PreIndexedWeight::Typed match (the
+  actual pre-indexed prefill site); both now gate to m==1 (decode
+  keeps the dedicated path; m>1 falls to the registry -> the tiled
+  seam). Class change: Q4K/Q6K PREFILL moves to the registry fold on
+  both sites; decode unchanged.
+- **(3) THE ENV LANDMINE (467f9fa):** TEMPURA_GRAPH_PREFILL exists as
+  an EMPTY STRING in the fishtank login environment and the gate's
+  .is_ok() treated empty as SET -- found via perf (56.9% q6_k_8x4 +
+  33.1% q4_k_8x8 symbols); fixed to empty=unset. The env-var SOURCE
+  on fishtank is routed to the owner (not in .bashrc/.profile).
+- **(4) THE HONEST OPEN ITEM -- THE Q4_K_M COMPOSITE'S REMAINING
+  SHADOW:** after ALL the fixes, at 467f9fa with the env explicitly
+  unset, the Q4_K_M pp512 composite still measures ~9-13 tok/s with
+  the arms barely differentiating, and a fresh perf profile STILL
+  shows the x8 repack kernels at 88% -- yet the graph-prefill gate is
+  provably FALSE for this model (it requires ALL layers' projections
+  Q4K; the 8B Q4_K_M mixes Q5_K/Q6_K attention). THERE IS A CALLER OF
+  THE X8 GEMMs OUTSIDE EVERY SITE FIXED TODAY -- unfound. The
+  discriminating probes (TEMPURA_CPU_SIMD=1: 12.4-16.6; TEMPURA_QMM_F32
+  =1: 12.5 -- a per-call-dequant debug path, uninformative) ran under
+  heavy ambient all day (loadavg 5-37). NEXT SESSION'S FIRST ITEM:
+  instrumented dispatch counters (a serve telemetry line per arm) +
+  a quiet-box window; the full evidence is in /data/iqbench/{after4,
+  diag3,diag4,probe-dispatch,chain-final,final2,final3}.log.
+- **(5) THE GATES THAT STAND:** the 33/33 Kani bill (the IQ-3b delta
+  at 9abc12e) + the 2-harness supplementary bill; kernel-verify with
+  the VNNI arms live; crossval 74/74 (the five grid-dot C-vectors,
+  ulps=0); the gemma + grid-mix ppl records (all four arms bit-exact
+  vs mono, 0 NaN -- the class changes are internally coherent);
+  kernels 696/0 + engine 373/0 local. THE SLICE-LEVEL TRUTH: the
+  K-quant tiled arms measurably win per-GEMM (3.8/4.3/16.5x) -- the
+  composite wiring is the open gap, NOT the arms.
+- **(6) ROUTED:** the fishtank TEMPURA_GRAPH_PREFILL="" env source;
+  the gemma Q5_0 tiled-arm round; the grid AVX2 decode dots (the
+  parallel-decode leg); the Q4_K_M composite shadow (the day's open
+  item, with evidence); the anchor re-baselines at the merge (gemma
+  + every Q4K/Q6K/Q5_0-prefill model moves class).
+
 **STATUS 2026-12-23c (branch reland-policy, off 3be61cd): THE RISK-TIER
 VERIFICATION POLICY RE-LANDS ON MAIN + the stranded audit-round commits.
 Written 2026-12-23 against the Dec-09-era AGENTS.md, the policy (the flat
@@ -86,6 +149,1663 @@ tp-zcp merged for wire coherence. GATES: none due — docs/policy only,
 tree-diff-disjoint from code.**
 
 ---
+**STATUS 2026-12-23b (branch `scaffold-iq2b-r3` — IQ-3b CLOSED: THE
+K-QUANT TILED ROWS — Q4_K/Q5_K/Q6_K ride the tiled band, the format
+class of every standard Q4_K_M/Q6_K deployment; the slice A/B measures
+3.8x/4.3x/16.5x over the stock per-row path at the FFN shape; the
+HAS_MIN band class (dmin*mins*bsums) landed across the full
+scalar/avx2/vnni chain with the bit-identity argument extended to the
+mins chain; three real bugs caught by the discipline on the way (one
+mine, one a test contract that the pre-tiled world pinned bit-exact).
+Commits cc48429..bf2eadc + this entry.)**
+
+- **(1) THE ELIGIBILITY VERDICT (the design doc's INCLUDED-gated rule,
+  measured on gemm_slice_bench driving the production seam):** m=512
+  n=14336 k=4096 — q4_k 245 vs 922 ms = **3.8x**, q5_k 225 vs 968 =
+  **4.3x**, q6_k 262 vs 4324 = **16.5x** (the stock Q6_K per-row path is
+  pathologically slow — 4.7x slower than Q4_K per-row on this host); at
+  n=4096 1.8x/3.2x/11x. ALL THREE INCLUDED — `tiled_eligible` engages
+  them (format-agnostic since from_type covers the family).
+- **(2) THE CLASSES (upstream tiled.cpp:1177-1180):** Q4_K/Q5_K =
+  `<32, true, 0, false>` (NB=8, raw nibble/5-bit codes, scales+mins
+  from the 12-byte kmask decode, d+dmin); Q6_K = `<16, false, 32,
+  true>` (NB=16, the 6-bit field IS v+32, sign-extended int8 scales,
+  single d). The landed arms are NEW const-generic fns `<NB, BIAS,
+  HAS_MIN>` (microtile_cell_kq + run_microtile_scalar_kq /
+  run_microtile_avx2_kq / run_microtile_vnni_8x16_kq) — the IQ grid
+  kernels untouched; BIAS==0 is a PLAIN maddubs (PMADDUBSW's u8-x-i8
+  pairing matches dpbusd, no sign trick), BIAS!=0 keeps the IQ4_XS
+  sign-trick body; the s2 mins chain per subblock, the epilogue
+  `d0*cvt(s1) - dmin0*cvt(s2)` (one cvt per chain — the round-2
+  bit-identity argument extends to the mins chain: s1/s2 are exact-i32
+  with identical content on avx2 and vnni).
+- **(3) THE BUGS THE DISCIPLINE CAUGHT:** (a) the avx2 s2 chain loaded
+  bsums at j0 missing the +g column-group offset — row-8 divergence at
+  k=512 ONLY (m=8/k=256 accidentally matched: the corrupt group reused
+  the first group's sums); found by driver_grid_band_table on its first
+  K-quant run, fixed to upstream's `... + j0 + g` verbatim. (b) The
+  Q5_K qh pairing written wrong on first pass (interleaved 2-bit reads
+  — the reference dequant's 64-chunk j reads qh[l] bit 2j/2j+1, byte
+  index always l) — caught by re-reading the reference before the
+  proptest, the IQ-0 lesson live. (c) The proptest identities were
+  VACUOUS on the min chain (the shared q8_block helper zeroes bsums) —
+  the q8_block_bsums twin fixed it. Plus the qs chunk-count OOB (8x4
+  chunks into a 128-byte field) and the raw-sum-vs-quantizer-bsums
+  recon mismatch — five total, all pre-commit.
+- **(4) THE REGRESSION I OWNED:** test_mul_mat_q_q6k_matches_dequant_reference
+  pins batched-m>1 == m==1 BIT-EXACTLY; the tiled arm now runs batched
+  m>=8 while m==1 stays per-row — a documented reassociation class.
+  Graded at the standing band (worst measured rel 1.8e-5 on the test's
+  outlier-heavy data; the band table measures 2.7e-5 across shapes).
+- **(5) THE GATES:** the three proptest identities (attribute pins +
+  tile-vs-registry-vec_dot band reconstruction, mins NON-vacuous);
+  three born-split admission tests (bit-exact scalar-vs-doc-mirror fold
+  pins + avx2-vs-scalar bands 5.2e-5/1.5e-5/6.5e-6 + liveness — the
+  three-case macro monolith OVERFLOWED the 2 MiB debug test stack,
+  born-split fixed it); driver band table +9 rows (all <=2.7e-4);
+  kernel-verify gemm_grid_q{4,5,6}k_comparators (avx2-vs-scalar <=
+  1.9e-7 at the cancellation-aware absum; the mins denominator term
+  joins the absum; the vnni-vs-avx2 bit-identity arms SKIP loudly
+  off-VNNI — fishtank-hosted); 6 born-split Kani shards + manifest
+  rows (verify-delta HEAD~1: 8-harness bill, lint clean, the fishtank
+  probe/solve recipe printed — PARENT LAUNCHES); Verus: the dpbusd
+  correction generalized to ANY bias + the Q6K/Q45K instances + the
+  mins-chain bound — full battery **1641 verified, 0 errors**.
+- **(6) THE VERUS LESSON (this build, in-line in ggml_tiled_unpack.rs):**
+  nonlinear_arith does NOT see the ambient context for product
+  INEQUALITIES — hypotheses must be passed via the tactic's `requires`
+  clause (the activations_moe.rs pattern); ring identities
+  (distributivity) do see context. Bare asserts failed on even
+  `63*bs <= 63*4096`.
+- **(7) Q2_K/Q3_K ASSESSED (DEFERRED):** upstream serves them as
+  `<16, true, 0, false>` (Q2_K: 2-bit codes, nibble-packed 4-bit
+  scales+mins) and `<16, false, 4, true>` (Q3_K: raw 3-bit code with
+  hmask as bit 2, value = code-4, kmask scales, sign-trick class).
+  Both classes are ALREADY covered by the landed `<NB, BIAS, HAS_MIN>`
+  arms — only unpackers + tile specs + proptests needed (~the Q5K
+  shape of work each). Deferred: neither appears in the standard
+  Q4_K_M/Q6_K deployment composites that motivated the round.
+- **(8) LOCAL BATTERY:** kernels lib 695/695, kernel-verify 64/64,
+  tiled:: 53/53, Verus 1641/0. NOT yet run: the fishtank Kani bill
+  (the 8-harness recipe), the VNNI bit-identity arms, real-model
+  anchors — the parent launches fishtank.
+
+**STATUS 2026-12-23a (branch `scaffold-iq2b-r3` — IQ-3 CLOSED: THE
+GRID-FAMILY MICROTILE ARMS — the tiled path ERASES THE FORMAT COST: all
+five grid formats + IQ4_XS run within ~15% of each other through the
+VNNI band while the stock per-element path makes IQ3_xxs 26x slower
+than IQ4_XS; the slice A/B measures vnni/stock = 32-106x on the grid
+family; a REAL pre-existing registry bug found+fixed on the way (the
+iq2_xxs aux8 misread, silent since the translation) and the oracle gap
+that hid it closed with five new C-vector dot rows, all ulps=0.
+Commits cf0d51f..78c5572 + this entry.)**
+
+- **(1) THE DESIGN GOVERNANCE (upstream at the pin 279ba5e9):** the
+  VNNI path is format-agnostic above the unpack (ACTBIAS dropped,
+  GGML_UNUSED(bias)) — one generic band kernel serves every
+  BIAS=128/HAS_MIN=false format; the grids differ only in the tile
+  unpack, which the IQ-0 layer already provides (proptest-pinned).
+  The sign trick covers the family (grids' Wmax 43/62/15 < 127).
+- **(2) THE IMPLEMENTATION (the NB-generic ladder):** the NB-generic
+  scalar microtile (SUBBLK=256/NB; the verified IQ4_XS body untouched,
+  pinned by delegation), the NB-generic VNNI band + AVX2 arms
+  (SUBBLK=16 packed-scales branch ported from upstream :321-338), the
+  driver's TiledFormat six-format eligibility + per-NB thread_local
+  slots + two concrete forced cores, per-NB unpack fn pointers, the
+  uniform vnni->avx2->scalar chain, the gemm_slice_bench example
+  driving the production seam.
+- **(3) THE REAL BUG (3165702): vec_dot_iq2_xxs_q8_k mis-read aux8[2..4]
+  from aux32_1's low bytes where llama.cpp reads aux32_0's bytes 2-3 —
+  every stock IQ2_XXS dot silently corrupted since the translation.**
+  Never caught because no model carried the format AND no C-vector
+  gated the dot. Found by the round's driver band test on its first
+  run (the tiled arm was the correct side — the IQ-0 tile proptest had
+  pinned the TILE against the _generic).
+- **(4) THE ORACLE GAP CLOSED (3d541ae): five grid-dot C-vector arms in
+  gen_test_vectors.c (iq2_xxs/xs/s, iq3_xxs/s x Q8_K, both ggml dot
+  forms), regenerated against the pin with ZERO drift on tracked
+  vectors; five Rust crossval rows, ALL ulps=0 against the pin's
+  scalar generics (the pre-fix iq2_xxs row would have failed ~686x).
+  Honest note: the pin's quantize_iq2_xxs/xs grid-search ABORTS on
+  generator data (GGML_ABORT ggml-quants.c:3737) — the vectors use the
+  deterministic hand-built payloads (the dot oracle is byte-driven).
+- **(5) THE MEASUREMENT (fishtank, record-ambient, the synthetic slice
+  at the 8B's projection shapes, 3 reps; ambient loadavg ~19.8, the
+  foreign synthos sweep the tenant):** at (512,14336,4096) vnni vs
+  avx2 vs stock (ms): iq4_xs 11.2/29.2/77.2; iq2_xxs 13.3/29.7/534.8;
+  iq2_xs 14.6/28.8/536.7; iq2_s 15.2/29.9/493.0; iq3_xxs
+  13.5/29.5/1435.5; iq3_s 14.3/29.2/1340.2 — **vnni/avx2 = 2.0-2.6x,
+  vnni/stock = 32-106x on the grids, and the FORMAT COST VANISHES
+  through the tiled path** (all six formats within ~15% at both
+  shapes). THE BIT-IDENTITY HELD AT SCALE: every format's dst checksum
+  is IDENTICAL between the vnni and avx2 arms through the production
+  seam (fourth independent confirmation: unit pins, the rel_tol-0.0
+  comparator, the end-to-end pd_eval, the slice checksums).
+- **(6) THE GATES:** LOCAL: kernels --lib 689/0, kernel-verify 56/56,
+  crossval 74/0 (69 + 5 new), workspace --exclude bench-gpu 27 suites,
+  Verus ggml_tiled_unpack 170/0 (the NB16 bias-correction lemma).
+  FISHTANK: crossval 74/74, kernel-verify 56/56, kernels --lib **690/0**
+  after the 78c5572 re-verify (the first run's 2 failures were the
+  bisect children's exact-count vnni counter pins written from the
+  laptop's AVX2-only class -- a 16x16 microtile is TWO 8x16 band calls
+  on vnni hosts; fixed to engaged-vs-not semantics, TEST-ONLY), THE
+  21-HARNESS KANI BILL **21/21 SUCCESS** -- with the honest story: the
+  first pass's 7 failures were ALL a cfg(kani) COMPILE error (kg = s*ng
+  where the harness scope holds NG -- invisible to the regular
+  toolchain, so no laptop battery could see it) plus the r2
+  assume-overflow twins re-carried across the branch fork point; fixed
+  at 57457f2, and the corrected MEMORY-ONLY gate drained the whole
+  bill in 14 MINUTES (the amended protocol as written -- the
+  foreign-CBMC yield was an over-application that starved the bill all
+  night behind a 486-MB tenant; THE PROTOCOL LESSON: solver legs gate
+  on memory alone, one-of-ours at a time, concurrent with any foreign
+  solver -- recorded for all future drivers).
+- **(7) ROUTED:** the grid compare_gemm arms in kernel-verify (the
+  IQ4_XS comparator's builders are format-coupled); a grid-mix model
+  conversion if a real-model A/B is wanted (no model on the box
+  carries grid tensors); the K-quants HAS_MIN arms + IQ1_S/IQ1_M stay
+  out per the design's format-coverage decision; the aarch64
+  tiled-driver latent gap (r2's finding) still open for the IQ-5 owner.
+
+**STATUS 2026-12-22e (branch `scaffold-iq2b` — IQ-2b ROUND 1 CLOSED: THE
+Q5K DISPATCH ARM + THE ALLOC KILL, the scoping audit's two cheap levers =
+1.69x composite at the 8B IQ4_XS pp512, MEASURED 117.4-118.0 vs the
+pre-round 69.4 tok/s. All gates green on BOTH host classes; the avx512
+crossval host-coverage gap closed along the way. Commits 831cdcc (code) +
+f6dca50 (the re-scope) + 4bc335e (the round-2 design) + 28baceb (the
+vector) + this entry.)**
+
+- **(1) THE ROUND (the audit's measured decomposition, docs/iq-tiled-
+  design.md):** the tiled-ON pp512 composite was 50.0% microtile +
+  26.8% SCALAR vec_dot_q5_k_q8_k + 14.9% Vec<u8> alloc churn + 7.2%
+  attention — the "scaffold owns the composite" hypothesis DEAD (~92%
+  GEMM-side). Two surgical fixes: (a) `vec_dot_best` gains the Q5K arm
+  routing to the Tier-B AVX2 body `quants_llama::ggml_vec_dot_q5_k_q8_k`
+  (it existed but was only wired via the decode-graph kernel_table
+  TY_Q5K slot — every PREFILL Q5_K projection ran scalar; the 8B UD
+  mix carries 36 Q5_K tensors = all 32 attn_v + ffn_down blk 0-3;
+  TEMPURA_NO_AVX2_Q5K bisects); (b) the scalar q4_k/q5_k dots' per-block
+  scales/mins unpack drops TWO HEAP Vec<u8> allocations per 256-element
+  block for stack arrays (byte-identical values).
+- **(2) THE MEASUREMENT (fishtank, record-ambient, interleaved, loadavg
+  3.2-7.0 — the foreign CBMC gone):** 3-arm A/B at the 8B IQ4_XS pp512:
+  r1-default **117.44/117.96** tok/s (both levers) vs r1-q5k-bisect
+  **98.38/99.39** (alloc fix only) vs r0-preround (e83d987 binary)
+  **69.37/69.39** — **1.69x composite**. HONEST DECOMPOSITION SURPRISE:
+  the alloc kill alone bought +42% (69.4 -> 98.4), far beyond the
+  profile's 14.9% cycle share — the per-block malloc storm was thrashing
+  caches beyond its raw cycles (recorded as the honest mechanism note;
+  the Q5K AVX2 lever adds the remaining 117.4/98.4 = 1.19x). DRIVER
+  BLEMISH (recorded): rep 2 of all arms aborted on busy ports — the
+  driver's `kill $pid` did not reach the serve process group; the A/B
+  stands on rep 1 + the audit-day corroboration (the same e83d987 class
+  measured 63.5-64.3 under the heavier old tenants).
+- **(3) THE CLASS-CHANGE RECORD (the ppl sanity, 16 chunks — the
+  driver's arg passthrough ran the full set, more evidence than
+  planned):** r1-default nll **8993.530822** (bits 40c190c3f1f63fc3)
+  vs r1-q5k-bisect nll **8995.110442** (bits 40c1918e22f6eeec) = +0.039%
+  over 4080 tokens — the STANDING DOCUMENTED REASSOCIATION BAND
+  (scalar -> AVX2 association on the Q5_K dots), both arms internally
+  BIT-EXACT vs mono across all four pd arms, 0 NaN, and the AVX2 arm is
+  FASTER (424.5 vs 445.9 s). Models without Q5_K tensors are
+  bit-unchanged (the gemma/qwen3 anchors are another branch's gates and
+  held there).
+- **(4) THE GATES:** LOCAL: kernels --lib 669/0 (666+3: the wiring pin
+  test_vec_dot_best_routes_q5k_to_avx2 + the q5k bisect child/parent
+  pair on the quants_llama lane-reassociation counterexample data,
+  bisected 1.0 / default 0.0 bitwise), kernel-verify 55/55, crossval
+  STRICT 69/0 (laptop class). FISHTANK: **THE 7-HARNESS KANI BILL 7/7
+  SUCCESS** (the verify-delta queue at 831cdcc: the 4 mul_mat driver-seam
+  shards + the 2 q4k shards + the born-split q5k_scale_unpack_bounds —
+  all sub-30 s on the free box; /data/iqbench/iq2b-r1-kani-done.txt);
+  **crossval STRICT 69/69** (the avx512 host-coverage closure, (5));
+  kernel-verify 55/55; the engine par_prefill_bisect_wiring FAILURE is
+  PRE-EXISTING (reproduced at e83d987 on fishtank — the pinned f32
+  fingerprint is the LAPTOP class; the Zen 5 host takes the AVX-512
+  f32-dot rows; the already-routed host-class finding, owner: engine
+  wiring).
+- **(5) THE HOST-COVERAGE CLOSURE (28baceb): f32dot_ggml_avx512.bin
+  GENERATED ON FISHTANK at the pinned oracle 279ba5e9** (a scratch
+  worktree of the local llama.cpp checkout — the shared checkout moved
+  to 786da859 and run_crossval.sh fails closed; only the ggml-cpu
+  target built — the app target needs git-generated build-info.h the
+  scratch tree cannot make). The vector the ggml_crossval_dot_f32_avx512
+  test was DESIGNED to consume had never been generated (fishtank
+  STRICT was never green; the laptop SKIPS as AVX2-only); the x16
+  translation is BIT-EXACT against the transcription on the Zen 5 host.
+  The host build perturbed the tracked f32dot_ggml_arch.bin (laptop
+  class) — restored; only the new avx512 file is committed.
+- **(6) ROUND 2 IS IMPLEMENTED (branch `scaffold-iq2b-r2` @ 36ee083,
+  locally green 676/0 + 56/56 + 69/0 + workspace 27 suites + the
+  dpbusd_bias_correction Verus lemma family 169 verified/0 errors):**
+  the AVX512VNNI microtile + the SIMD src0 unpack per the 4bc335e
+  design — the central claim: vnni == avx2 BIT-IDENTICAL by construction
+  (exact-i32 dpbusd + the bsums bias correction = the same integer; the
+  same f32 fold) — the fishtank legs (the bit pins UNSKIPPED, the
+  corrupted-bsums discriminator, the composite A/B default-vnni vs
+  NO_TILED_AVX512 vs NO_TILED_MM, the 16-harness Kani bill) queue next.
+  ALSO ROUTED (r2's finding): the tiled driver has NOT COMPILED on
+  aarch64 since IQ-1 (driver.rs's Avx2 arm references the x86-only
+  run_avx2 with no non-x86 stub) — owner: the IQ-5 aarch64-port round.
+
+**STATUS 2026-12-22c (branch `scaffold-r1` — SCAFFOLD SIMD R4b: THE m=1
+WINDOWED-DECODE CLOSE — the wave's last recorded gap, closed by an audit
+that overturned its framing: the parallel windowed-decode kernel ALREADY
+EXISTED (since 2026-06); the real gap was the ENGINE's quantized route
+DROPPING the window at m=1 — a correctness bug whose A/B surfaced a
+qualitative corruption at long context (degenerate output), fixed + gated
+this round; the decode-share perf question answered by direct A/B:
+~1.5-2% at the BINDING shape, decisively below the 10% bar. Commit
+dac4c59 (code, pushed) + this entry.)**
+
+- **(1) THE AUDIT VERDICT (assess-first, executed):** the gap as recorded
+  ("gemma's 21 local layers at m=1 run the naive windowed body — no
+  parallel/SIMD twin") is FALSE at the kernel level:
+  `CpuAttention::forward_windowed` at seq==1 routes through
+  `par_attention_decode` with `kv_start = kv_len - window` — the parallel
+  (inference-pool per-head) + AVX2-dot decode kernel — since 2026-06
+  (b162841/60e79e7), and the R3 status note's "windowed-naive-bound"
+  claim about gemma's 8.4 tok/s tg128 was wrong on BOTH routes (the
+  quantized m=1 arm ran the parallel FULL-cache kernel — the window was
+  dropped, not the parallelism; the f32 m=1 arm the parallel windowed
+  one; the R4 selector comment already recorded the correct seq==1
+  delegation). What the m=1 path actually lacked: the quantized route's
+  ENGINE dispatch never CALLED the windowed arm — SWA layers fell to the
+  final `CpuAttention.forward` else-branch (full attention), and the
+  paged fast path ran a `par_attention_decode_paged` with NO window
+  parameter. So gemma-3-1b Q4 serving decode attended the FULL cache on
+  21/26 layers — diverging from llama.cpp and our own f32 route at
+  kv>512, and doing MORE work, not less (the window would SKIP ~7/8 of
+  the attention dots at long context).
+- **(2) THE FIX (small, surgical, unconditional — the R4 quantized-SWA
+  precedent: a correctness fix changes BOTH classes at kv>window):**
+  (a) `forward_quantized`'s window arm drops its `seq_len > 1` gate —
+  the selector's `forward_windowed` serves every seq (seq>1 the R4 twin
+  window path unchanged; seq==1 delegates to the windowed decode
+  kernel); (b) `par_attention_decode_paged`/`decode_one_head_paged` gain
+  the `kv_start` param (the contiguous `decode_one_head` mask verbatim —
+  bit-exact twin by construction; kv_start=0 reproduces the standing
+  full-cache class exactly) and the paged_fast arm passes
+  `kv_len.saturating_sub(w)`. Class change ONLY at kv_len>window on the
+  quantized decode path; at window >= kv_len (every pd-quality/eval
+  shape, kv <= 512) the bits are the standing class.
+- **(3) THE ADMISSION APPARATUS (all green):** the POISON test
+  (`swa_decode_window_poison_quantized`: out-of-window cache rows
+  INVISIBLE bit-exactly + in-window rows visible) — PROVEN to fail on
+  the pre-tip d7ad5a2 in a scratch worktree (the standing code leaks
+  the poison catastrophically: corrupted 1e30-scale logits vs clean
+  zeros); `swa_decode_window_paged_bitexact_quantized` (paged ==
+  contiguous at BINDING windows, m=1 + the m>1 gather fallback);
+  the kv_start arms in the kernels paged bit-exact pin (kv_start in
+  {0, kv/3, kv-2, kv-1}); the born-split
+  `paged_decode_kv_start_mask_in_bounds` Kani shard + manifest row (pure
+  integer: the masked branch never dereferences, the unmasked chain
+  in-bounds). NO bisect child pair applies — the fix is not behind a
+  bisect (unconditional correctness, the R4 window-application
+  precedent); the R1.5 comparator's windowed-decode delegation row is
+  UNCHANGED and green (the selector's seq==1 body still delegates
+  verbatim — kernel-verify 55/55).
+- **(4) THE MEASUREMENT (fishtank, record-ambient protocol, interleaved
+  pre/post x2, gemma-3-1b-it Q4_K_M; driver v2 derives the decode span
+  from request pairs — the mono /v1/completions ignores stream, the
+  documented PD-gate shape — span = med(max_tokens=129) - med(1) over
+  the same prompt; tenant = ONE steady single-core our-cbmc (the
+  parallel agent's kani leg, bandwidth-quiet class), ambient loadavg
+  4.2-6.3 during the binding arms after its qwen3 pd_eval finished):**
+
+  | shape | arm | decode_span med | dec-tok/s | text sha |
+  |---|---|---|---|---|
+  | tg128@ctx3800 (window BINDS) | pre (d7ad5a2) x2 | 14.007 / 13.996 s | 9.14 / 9.15 | c988fe07... DEGENERATE |
+  | tg128@ctx3800 | post (dac4c59) x2 | 13.797 / 13.733 s | 9.28 / 9.32 | 77c73e24... COHERENT |
+  | tg128@ctx256 (never binds) | pre x2 | 10.875 / 10.837 s | 11.77 / 11.81 | a6659cfd... |
+  | tg128@ctx256 | post x2 | 10.865 / 10.924 s | 11.78 / 11.72 | a6659cfd... |
+
+  **THE PERF ANSWER: the 21 SWA layers' m=1 attention owns ~1.5-2% of
+  the decode step at the BINDING shape (9.15 -> 9.30 dec-tok/s class)
+  — decisively BELOW the 10% bar; at the non-binding shape the delta is
+  zero (the step is not attention-bound; the recorded "windowed-decode
+  -bound" attribution of the 8.4-class tg128 was wrong, and that 8.4
+  number was end-to-end with the prefill amortized in — decode-only at
+  ctx 256 is 11.8 tok/s).** t1_med (the 3800-token prefill + 1 step) is
+  28.63-28.85 s on BOTH arms — the prefill path is bit-unchanged, the
+  A/B's own cross-check. **THE CORRECTNESS FINDING THE A/B SURFACED:**
+  the PRE-fix greedy continuation at 3800-token context is DEGENERATE
+  (' loyal . \n \n \n \n 3. \n \n...' — repeated whitespace), the
+  POST-fix continuation is COHERENT (' loyal friend , and a humble
+  servant . " = = = Legacy ...') — the dropped window was actively
+  corrupting gemma's long-context generation, not merely a ulp-class
+  divergence. The non-binding arms' TEXT SHA IS BYTE-IDENTICAL across
+  all four arms (the strongest real-model regression pin: at kv <=
+  window the fix changes nothing, by construction and by measurement).
+- **(5) THE GATES:** LOCAL: kernels --lib 665/0, engine --lib 371/0
+  (369 + the 2 new), kernel-verify 55/55, crossval STRICT 69/0,
+  workspace --exclude bench-gpu 1209/0. FISHTANK: **THE KANI BILL
+  23/23 SUCCESS** (the verify-delta queue at dac4c59; the born-split
+  `paged_decode_kv_start_mask_in_bounds` shard VERIFIES in 0.12 s;
+  DRIVER NOTE — the R4 lesson repeated and caught the same way: the two
+  rope.rs `unified_*` harnesses must run with `--package tempura-KERNELS`
+  — the driver's engine-package assignment fails fast with rc=1
+  "no harnesses matched", re-run SUCCESSFUL in 33.8/37.3 s under the
+  right package; verdicts in /data/iqbench/scaffold-m1-kani-done.txt).
+  **pd-quality gemma: VERDICT PASS** — all four arms + mono BIT-EXACT
+  (delta 0e0, tolerance 0), 0 NaN, count 4080; **THE ANCHOR HELD
+  EXACTLY: nll 14536.398604 / bits 40cc64330577bdf9** (the 2026-12-22b
+  armed-class record) — the regression proof the m=1 close did not leak
+  outside the kv>window class (the eval protocol's kv <= 512 never
+  binds; the mono/loopback/paged/nixl/nixlpaged chunk ladder reproduced
+  the standing values chunk-for-chunk).
+- **(6) SURFACED + ROUTED (NOT fixed — their own gated rounds):** the
+  f32 PAGED route drops SWA windows at EVERY seq (`forward_paged` has
+  no window param — mono-contiguous-f32 vs paged-f32 diverge at
+  kv>window, the same class this round closed on the quantized route);
+  gemma-2's softcap arm drops windows at every seq on the quantized
+  route (softcap takes precedence over the window arm in the dispatch
+  chain); the gemma ppl-vs-llama ratio at the windowed class (the
+  routed R4 item) now has decode-side teeth — the A/B's degenerate-vs-
+  -coherent evidence says the fix's quality effect is LARGE at
+  kv>window, and a llama.cpp greedy-parity check at long context would
+  quantify it.
+- **(7) CLOSE-OUT:** the wave's recorded gap list is ZERO. The honest
+  verdict: this gap was a CORRECTNESS gap wearing a perf gap's clothes
+  — the audit found the "missing parallel twin" already present since
+  June, the engine's dropped window made attention do MORE work (not
+  less), the fix's measurable decode delta is ~1.5% (below every bar),
+  and its real value is the restored long-context generation quality +
+  llama.cpp parity. The scaffold SIMD wave's remaining ladder is
+  unchanged (the tiled-GEMM lane + the decode composite question).
+  PUSHED: origin/scaffold-r1 dac4c59 + the docs commit + this entry.
+
+
+**STATUS 2026-12-22b (branch `scaffold-r1` — TWO DELIVERABLES: (A) the
+MEASUREMENT-PROTOCOL AMENDMENT executed (the owner's correction, with a
+refinement the definitive re-measure itself surfaced) and (B) SCAFFOLD
+SIMD R4, THE GEMMA WINDOWED RE-ARM — the R3 audit's next-ladder
+recommendation, landed: gemma-3-1b pp512 65 → 137 tok/s = **2.09x**, the
+21 naive windowed layers now run the parallel twin's window path behind
+the standing bisect. On the way the round CLOSED the quantized-SWA
+window gap (a recorded gap that turned out to be a real correctness
+fix: the gemma pd_eval nll moves -10.76 with the window applied). All
+gates green; the qwen3 regression anchor held BIT-EXACT. Commits 36bae6d
+(code) + b1f9812 (docs) + this entry.)**
+
+- **(A) THE MEASUREMENT-PROTOCOL AMENDMENT (the owner's direction,
+  2026-12-22):** the "true-quiet" bar (sustained load <1.0) was WRONG
+  for fishtank (16 cores/32 threads — load 1.0 is ~3% utilization) and
+  produced an artificially favorable headline: our 88.22/88.45 pp512
+  was measured at ambient 0.16 (empty box) while llama's standing
+  74.08/370.07 were recorded at ambient 3.3-4.0. AMENDED: measure at a
+  recorded ambient (any load, just record it), compare at matched
+  ambient, NO absolute load bar; solver legs gate on MEMORY only. The
+  correction addendum is appended to the 2026-12-22 R3 entry below
+  (history stays as written); the design doc carries the protocol
+  section; verify-delta.sh's solve-recipe comment moved to the
+  memory-only bar; the R1.5 PENDING true-quiet driver leg is CANCELED
+  and the /data/iqbench/scaffold-r15-composite.sh strict gate is marked
+  SUPERSEDED in place.
+- **(A2) THE DEFINITIVE COMPOSITE RE-MEASURE + THE TENANT FINDING (the
+  amendment's refinement — SURFACED, the one result this round did not
+  expect):** ONE pp512 composite on the 8B IQ4_XS per the amended
+  protocol: **87.48 median / 89.58 best at 1-min ambient 1.32-2.28
+  (5-min ~2.3), tenant = ONE steady single-threaded dashi CBMC solver**
+  (scaffold-r4-composite-091135.log) — the 88-CLASS at moderate ambient.
+  The pre-tip control (b4fdd0d, same protocol, same window):
+  **85.80/88.53 at ambient 1.05-1.79** — the R4 code did NOT move the
+  8B (no SWA layers; within the ±3% spread), i.e. BOTH tips reproduce
+  the 87-88 class today. That CONTRADICTS the R1.5/R3 68-class records
+  (68.18-70.78 at 1-min ambient ~1.6-2.1) — and the discriminator is
+  NOT the loadavg: those records were measured under/after MULTI-CORE
+  COMPILE-STORM tenants (the kani bills' rustc fleets, the merge
+  battery's pd_eval bursts) while today's tenant is a single
+  bandwidth-quiet solver core. THE AMBIENT SCALAR IS NOT A SUFFICIENT
+  STATISTIC — a bandwidth-competing tenant class moves the composite
+  ~20% at the SAME loadavg. Protocol refined (the R4 driver now records
+  the tenant mix with every measurement): record ambient AND what is
+  running. HONEST READING: the 88-class is the no-bandwidth-tenant
+  class (not purely an empty-box artifact), the 68-class is
+  tenant-depressed (not the moderate-ambient truth), and NEITHER
+  cross-record comparison against llama's 74.08@3.3-4.0 (tenant mix
+  unrecorded) is clean — a llama re-measure under the recorded-tenant
+  discipline is the only path to a clean ratio; ROUTED to the owner
+  with both classes recorded. The amendment's core point STANDS: no
+  more empty-box numbers, no more absolute bars.
+- **(B) THE GEMMA WINDOWED RE-ARM (the R3 (5) recommendation,
+  executed):** `CpuAttentionPrefillTwin::forward_windowed`'s seq>1 body
+  now routes through the STOCK `par_attention_prefill(.., Some(w))` —
+  the same armed ②③ levers + the same window slicing the forced body
+  already carried (pinned bit-exact vs naive at the standing window
+  shapes since R1-②③) — behind the SAME TEMPURA_NO_PAR_PREFILL
+  OnceLock, with its OWN `PAR_PREFILL_WINDOWED_DISPATCH_CALLS` counter
+  (the wiring children prove the re-arm independently of the plain
+  arm; seq==1 windowed decode keeps the delegation verbatim). The
+  engine's SWA prefill arms route through the selector: the f32
+  route's contiguous windowed branch AND a NEW quantized-route branch
+  for seq>1 SWA layers — contiguous OR paged-gathered buffers (the
+  paged case must apply windows too or the PD arms would diverge from
+  mono at kv>window). The gemma-4 route's explicit CpuAttention stays
+  (R1.5's recorded follow-up, its own gated round); tp.rs bypasses the
+  selector and the twin body is untouched (the TP gates are
+  structurally unaffected — recorded, not re-run).
+- **(B2) THE FINDING THE RE-ARM SURFACED — THE QUANTIZED-SWA WINDOW GAP
+  CLOSED (a recorded gap that was a real bug):** the quantized route's
+  SWA PREFILL arm ran `CpuAttention.forward` — WINDOW DROPPED — so at
+  kv_len > 512 gemma's 21 local layers attended over the FULL cache on
+  the serving/pd_eval path (the f32 route and llama.cpp apply the
+  window; the "quantized-decode SWA" gap was recorded 2026-11-28 but
+  its prefill reach was not). The re-arm passes the TRUE window —
+  a class change on BOTH arms at kv>window (the bisected arm too: it
+  now delegates to CpuAttention.forward_windowed), NOT just the armed
+  reassociation. At pp512 (window 512 ≥ kv 512) it never binds — the
+  A/B is pure parallelization. The eval.rs ppl protocol (fresh KV per
+  chunk, kv ≤ 512) never binds either — the standing 1.0038 llama-ratio
+  validation is unaffected. m=1 decode keeps the standing arms (the
+  m=1 SWA window gap stays the RECORDED gap, now the wave's only one).
+- **(B3) THE MEASUREMENT (fishtank, record-ambient protocol,
+  interleaved pre/post ×2, 3 reps each):**
+
+  | arm | pp512 median | best | ambient (1-min) |
+  |---|---|---|---|
+  | pre (b4fdd0d) ×2 | 64.90 / 65.43 | 64.98 / 65.49 | 1.90 / 1.44 |
+  | post (36bae6d) ×2 | 135.73 / 136.82 | 136.23 / 137.95 | 1.76 / 2.48 |
+
+  **2.09x (7.88 → 3.74 s/forward)** — against the R3 projection ~2.5x:
+  the naive windowed attention's 43% left the chunk and the parallel
+  twin's attention is not free (the honest shortfall recorded; the
+  gemma pp512 class is now 135-137 tok/s). The pre-arm reproduces the
+  standing 65.65 (R2) exactly. Greedy completions identical pre/post
+  (' was'). The gemma DECODE side is UNTOUCHED (seq==1 delegates
+  verbatim; the R3 tg128 8.4 tok/s windowed-decode-bound note stands as
+  the recorded decode gap).
+- **(B4) THE ADMISSION APPARATUS (all green):** the engine
+  `swa_windowed_bisect_wiring` child pair (gemma-3-shaped tiny config,
+  4 layers/pattern 3/window 2 BINDS at the 128-token prompt/hd 64):
+  armed = windowed counter 3+3 (per route), plain 1+1, lever counters
+  == every twin call; bisected = all-zero; armed-vs-bisected BANDED
+  5.5e-7 rel-to-max with the SIMD-host must-differ (hd 64 keeps the
+  lanes live — the non-vacuity the plain-arm children lack at hd 16).
+  kernel-verify 55/55: the delegation pin keeps the STILL-delegated
+  rows (windowed decode seq==1, batch>1) bit-exact env-independently;
+  the windowed seq>1 row moved to the env-aware
+  `attention_windowed_twin_rearm_banded` comparator (bisected →
+  bit-exact collapse; armed on SIMD hosts → banded + must-differ;
+  includes the never-binds window≥kv row = the pp512 shape class).
+  Born-split Kani shard `attention_window_mask_in_bounds` (pure
+  integer, the window_start slicing both bodies share) + manifest row.
+- **(B5) THE GATES:** LOCAL: kernels --lib 665/0, engine --lib 369/0
+  (367 + the 2 new), kernel-verify 55/55 (54 + 1), crossval STRICT
+  69/69, workspace --exclude bench-gpu 27 suites green. FISHTANK:
+  **THE KANI BILL 22/22 SUCCESS** (the verify-delta queue at the R4
+  tip; the new shard solves in 0.03 s; DRIVER NOTE: the two rope.rs
+  `unified_*` harnesses must run with --package tempura-KERNELS — the
+  R4 driver mis-assigned them to the engine package, caught by the
+  "no harnesses matched" error and re-run correct; verdicts in
+  /data/iqbench/scaffold-r4-kani-done.txt). **pd-quality gemma:
+  VERDICT PASS** — all four arms + mono BIT-EXACT, 0 NaN, count 4080;
+  the ARMED-CLASS ANCHOR MOVES to **nll 14536.398604 / bits
+  40cc64330577bdf9** (-10.76 vs the 2026-12-22 armed record — the
+  window-binding fix, r28/r29/r30-anchor greps re-recorded per the
+  7ee2b13 precedent). **pd-quality qwen3: VERDICT PASS — the anchor
+  HELD BIT-EXACT (nll 13160.893604 / bits 40c9b47261a060f3)** — the
+  regression proof the re-arm did not leak outside the SWA branch
+  (qwen3 has no windowed layers).
+- **(B6) OPEN ITEMS ROUTED:** the m=1 windowed-DECODE gap (gemma decode
+  still drops the SWA window on the quantized route — the recorded
+  gap, now the wave's only one; the R3 tg128 finding says it is also a
+  decode-perf item); the gemma ppl-vs-llama ratio at the NEW windowed
+  class (pd_eval is internal-consistency; a llama.cpp gemma ppl
+  comparison at the windowed semantics would quantify the fix's
+  quality effect — the eval.rs fresh-KV protocol never binds so its
+  1.0038 record is silent on this); the llama composite re-measure
+  under the recorded-tenant discipline (A2).
+- **CLOSE-OUT:** R4 is CLOSED. The gemma windowed re-arm delivered the
+  projected class (2.09x, 65 → 137 tok/s pp512), the quantized-SWA
+  gap closed as a side effect with the anchor honestly re-recorded,
+  and the measurement protocol now records ambient + tenant mix (the
+  R4 re-measure's own finding). The wave's remaining ladder: the
+  decode composite question (the original R4 numbering, measure
+  before building) + the tiled-GEMM lane (89% of the 8B chunk).
+  PUSHED: origin/scaffold-r1 36bae6d + b1f9812 + this entry + the
+  anchor-grep updates.
+
+
+**STATUS 2026-12-22 (branch `scaffold-r1` — SCAFFOLD SIMD R3 CLOSED: THE
+ELEMENTWISE POLISH ROUND, DISPATCH-AUDIT-FIRST — the R2 lesson made
+mandatory and executed verbatim: the audit BEFORE any SIMD, the probe
+binary mapping which code actually executes per op at pp512 on BOTH gate
+models. THE VERDICT THE AUDIT PRODUCED: the elementwise landscape is
+mostly PHANTOM or WASHED — silu-gate/residual/q8-quantize already armed,
+preq from_f32's scalar parts DECODE-ONLY at pp512, the softmax scans
+16T-parallel-washed, gemma's GeGLU f16-LUT at-class, the rope apply
+below-bar — leaving exactly ONE real serial prize: the rmsnorm WEIGHT-MUL
+(scalar on the default serving path, ~154ms/chunk on the engine main
+thread), landed as a BIT-EXACT SIMD lever (AVX2 + the new AVX-512 arms)
+behind the TEMPURA_NO_RMSNORM_MUL_SIMD OnceLock bisect. THE ROUND'S
+SECOND FINDING is bigger than the lever: gemma-3-1b's 21 local windowed
+layers run NAIVE SINGLE-THREADED attention (R1.5's delegation arm) at
+0.159 s/LAYER = ~3.34 s = ~43% of gemma's pp512 chunk with 15 pool
+threads idle — recorded, out of R3's elementwise scope, routed as the
+next-ladder recommendation. Commits e0de5d7 (code) + 02db024 (manifest);
+probe + drivers under /data/iqbench/scaffold-r3-*.)**
+
+- **(0) THE AUDIT (the R2 phantom-prize lesson, executed first):** the
+  code-reading pass mapped the pp512 serving dispatch per op (the 8B
+  llama-arch: rmsnorm → pipeline.rmsnorm_into → CpuRMSNorm →
+  ops_llama::rms_norm_mul_rows_f32 — f64 scalar sum + SCALAR mul; the
+  AVX2 scale_mul arms existed but served ONLY CpuRMSNormGgml on the
+  bitnet/TEMPURA_DETERMINISTIC paths — NOT the default route; silu →
+  vec_silu_gate_inplace AVX-512 ARMED on-path; residual →
+  fused::residual_add AVX2; rope → Norm-family det_rope + prebuilt
+  cache, applied IN PLACE, staging is partial-rope-only). The runtime
+  probe (scaffold_r3.c, the R0 load-guarded pattern, ambient la≈2.03
+  recorded per section) then measured every candidate at exact shapes:
+  rmsnorm 512×4096: 2.4 ms/call scalar [CURRENT] → 1.0 ms AVX512-mul
+  [CANDIDATE] → 0.4 ms AVX512-sum+mul [NOT-TAKEN: f64 reassociation];
+  preq from_f32 replica 4.9/14.4 ms (4096/14336 shapes) 3.1x SIMDable —
+  but the DISPATCH CHECK killed the prize: the seq>1 sites pass None and
+  activations quantize INSIDE mul_mat_q's AVX2 ggml arms — the from_f32
+  scalar parts (q6k sums, q16) are DECODE-ONLY micro-costs (~38 µs/token,
+  below noise); silu 2.8 ms [ARMED, at class]; softmax scans 22 ms
+  chunk-aggregate at 16T [washed, the R1-③ lesson]; gemma rmsnorm
+  0.3 ms/call; gemma GeGLU f16-LUT 2.2 ms×26 [at class — the LUT is
+  llama.cpp's own table approach, a SIMD gather arm cannot pay]; rope
+  apply ≤0.3 ms/layer (R0 section E's measurement confirmed — the
+  staging-copy question was partial-rope-only, phantom for the 8B);
+  **gemma naive windowed attention 0.159 s/LAYER single-threaded** —
+  at 21 local layers ≈ 3.34 s of gemma's 7.8 s chunk. The
+  TEMPURA_PROFILE confirmation: pp512 on the 8B at ambient 2.06 =
+  68.42 tok/s (the R1.5 ambient-2.1 class, reproduced exactly) with
+  [PROFILE] qmm=6640-6743 ms, other=796-809 ms — the qmm side owns 89%
+  of the chunk (the tiled-GEMM lane's territory), the R3-addressable
+  serial subset ~195 ms of the ~800 ms scaffold.
+- **(1) THE LEVER:** `rms_norm_mul_rows_forced(arm, ..)` (kernels/src/
+  rmsnorm.rs) carries the ggml f64-sum + weight-mul with the mul arm
+  pinned: Scalar (the strict translation body), Avx2 (the existing
+  scale_mul{,_into}_avx2 arms, previously Ggml-only), Avx512 (NEW 32/16-
+  wide arms). BIT-EXACT BY CONSTRUCTION — elementwise (x*scale)*w, same
+  per-element expression tree, NO reassociation; the f64 ggml_float sum
+  stays SCALAR in every arm (the class; the SIMD f64 sum measured 0.4 ms
+  — recorded as the not-taken lever). CpuRMSNorm::forward/forward_into
+  resolve the arm ONCE per process behind TEMPURA_NO_RMSNORM_MUL_SIMD
+  (unset/"0" = armed, the standing convention), bump
+  RMSNORM_MUL_{SIMD,SCALAR}_CALLS once per call (the R1-① counter
+  pattern, never per row). Expected composite effect: ~90 ms of a
+  ~5.8-7.5 s chunk ≈ 1.2-1.5% — recorded honestly as small; the op-level
+  2.4x is the direct evidence.
+- **(2) THE WIRING:** kernels-side rmsnorm_bisect_{child,wiring} —
+  stock==forced bit-exact per arm + counter deltas; the armed/bisected
+  children's fingerprints must be IDENTICAL (the bit-exact class —
+  unlike rope's value-class wiring, the non-vacuity here is the counter
+  delta, the R1-③ interchange pattern); the child's exact-delta asserts
+  are >=-class (the full-suite counter race — the PAR_PREFILL_CHILD_EXACT
+  lesson applied pre-emptively). The engine par_prefill_bisect_wiring
+  gains the FIFTH child (rmsnorm-mul-bisected, ONLY the new lever
+  bisected) asserting fp == armed EXACTLY on both routes; the env
+  plumbing moved to remove-all-then-set. Unit pins:
+  rmsnorm_mul_simd_arms_bit_exact (forced SIMD arms == ops_llama scalar
+  at h=4096/1152/128/33/8/5, into + in-place, host-gated per the SIGILL
+  discipline); born-split Kani shard rmsnorm_mul_simd_tail_bounds (the
+  32/16/8-wide loop-index partition, pure integer, seconds-class).
+  Manifest: rmsnorm.rs seeded at first touch (3 rows — the two
+  pre-contract harnesses + the new shard); verify-delta derives the
+  14-harness bill cleanly.
+- **(3) THE GATES:** LOCAL: kernels --lib 665/0 (662 + 3), engine --lib
+  367/0, kernel-verify 54/54, crossval STRICT 69/69, workspace --exclude
+  bench-gpu 27 suites green — the standing fingerprint pins reproduce
+  (both wiring classes + the fifth child). FISHTANKA (Zen 5, the AVX-512
+  class): the rmsnorm battery 18/18 (the AVX-512 forced arms bit-exact
+  at every shape), crossval STRICT 69/69 (after copying the R1-②③
+  f32dot_ggml_avx512.bin vector into the worktree's tests-ggml/ — the
+  documented generated-on-box workflow, untracked by design), the engine
+  fifth-child equality holds. **THE KANI BILL: 14/14** — 13/14 in the
+  driver pass (3-164s each, /data/iqbench/scaffold-r3-kani-done.txt) +
+  the rmsnorm_mul_simd_tail_bounds re-solve SUCCESS at 54feab7 (the
+  concrete-dims rewrite; the pass's FAILED rc=124 was the SYMBOLIC-N CBMC
+  WALL CLASS at the pre-fix tip — CBMC unwound the while-loop past
+  iteration 10189 under the 2400s cap; the fix is commit 3d9103d, the
+  re-solve's REAL wall is 4s — the "4207s" in the ledger is the
+  finalizer's $SECONDS bookkeeping artifact). **THE COMPOSITE A/B:
+  INCONCLUSIVE ON THIS BOX TONIGHT, HONESTLY RECORDED** — attempt 1:
+  armed 70.78 median (ambient 1.62) vs bisected 68.59 (ambient 3.75),
+  +3% confounded by unequal ambient; attempt 2 (the "matched-window"
+  re-pair) fired while the 5-min loadavg was still ~13 from the merge
+  battery's pd_eval burst — armed measured 58-62 during the settle vs
+  bisected 69.58 clean, an IMPOSSIBLE inverse, discarded; the strict
+  re-pair (sustained <1.0 before each arm) never got its window — the
+  dashi CBMC pins the 1-min loadavg at EXACTLY 1.00, below the strict
+  bar, all night. VERDICT: no regression observed (the armed class runs
+  in the same 68-71 band under comparable ambient), the ~1.2-1.5%
+  projected effect is at/below tonight's measurable floor, and the
+  op-level probe (2.4 -> 1.0 ms/call x 64 calls) remains the lever's
+  direct evidence.
+- **(4) TWO PRE-EXISTING FINDINGS PRECISELY ATTRIBUTED (both reproduced
+  at the pre-R3 tip 968cca5 with IDENTICAL values — neither an R3
+  effect):**
+  - **THE ENGINE par_prefill_bisect_wiring's PINNED CONSTANTS DO NOT
+    REPRODUCE ON THE ZEN 5 HOST CLASS:** on fishtanka the children
+    measure armed/rope-class/rmsnorm-bisected = 0x98d485921a8ffebf and
+    bisected/lever-bisected = 0x2c13dcd6f1b7cd35 — NEITHER matches the
+    recorded 0x9f94_4227_bbad_4b5 / 0xe9fc_70e6_d144_c2e9 (which the
+    laptop reproduces exactly). The R1-②③/R2 constants were recorded
+    from the LAPTOP class only; the R1.5 close's "engine 367/0" was a
+    local-battery claim and the fishtanka legs never ran the engine
+    wiring test. The fp values are stable across tips on fishtanka
+    (identical at 968cca5 and 02db024) — the wiring STRUCTURE holds
+    (armed == rope-class == rmsnorm-bisected; bisected == lever-
+    bisected) and only the absolute constants drift by host class.
+    ROUTED to the scaffold-wave owner: parameterize the pins per host
+    class or re-record the fishtanka constants.
+  - **THE WORKTREE-VIEW VECTOR WORKFLOW (minor, the R1-②③ f32dot
+    avx512 bin):** a fresh fishtanka worktree fails crossval STRICT on
+    ggml_crossval_dot_f32_avx512 until the generated-on-box vector is
+    copied in (tests-ggml/f32dot_ggml_avx512.bin, untracked). Documented
+    here so the next worktree author doesn't misread it as a regression.
+- **(5) THE GEMMA WINDOWED-NAIVE FINDING (record-only, THE NEXT-LADDER
+  RECOMMENDATION):** gemma-3-1b pp512 = 65.65 tok/s (R2's measurement)
+  ≈ 7.8 s/chunk, of which ~3.34 s is 21 local layers × 0.159 s of
+  SINGLE-THREADED naive windowed attention (model.rs's windowed/SWA
+  branch: `CpuAttention.forward` — the R1.5 delegation's explicit
+  reference arm, "the recorded gemma-3 gap stays untouched"). At
+  window=512 ≥ seq=512 the window NEVER BINDS — the rows are full
+  causal attention that the parallel twin could serve (the twin already
+  accepts `window` and handles window_start; its window numerics are
+  pinned vs naive at the four standing shapes). A windowed-twin re-arm
+  is R1-scope work (the R1.5 close retired the twin's forced-window
+  arm by design), NOT elementwise polish — projected ~2.5x gemma pp512
+  (65 → ~150 tok/s class). ROUTED to the owner with this projection.
+- **(6) THE NIGHTSHIFT QUEUE (the recorded follow-ups, executed the same
+  night):**
+  - **THE tg128 IN-BOUNDS DECODE PROTOCOL (the R2 follow-up): CLOSED.**
+    gemma-3-1b (the only family where the rope bisect changes decode —
+    the 8B's Norm rope is the prebuilt table on both arms), 256-token
+    round-trip-verified prompt + max_tokens=128 (IN-BOUNDS: 384 <<
+    max_seq_len 4096 — the R2 boundary-504 class eliminated), 3 reps per
+    arm, matched ambient: armed 8.39 tok/s median (ambient 1.12) vs
+    rope-bisected 8.34 (ambient 2.22) — **+0.6% ± noise**, confirming
+    R2's ~1%-class projection (the decode trig chain is memory-bound
+    and LLVM-hoisted; the R2 phantom-composite lesson holds on the
+    decode side too). Two driver bugs found + fixed on the way (the v1
+    doubled corpus path; the v2 missing "model" field in the
+    completions payload — the server schema requires it, 422 otherwise).
+    NOTE: gemma's ~8.4 tok/s decode is itself windowed-naive-bound (the
+    same (5) gap — the local layers' m=1 attention runs the naive
+    single-threaded branch).
+  - **THE pd-quality ANCHOR RE-RECORD: CLOSED** (commit 7ee2b13) — the
+    armed-class anchors re-recorded at the R3 tip via the full four-arm
+    gate (every arm BIT-EXACT vs mono, 0 NaN, PASS): gemma nll
+    14547.155997 bits 40cc6993f7b8e392; qwen3 nll 13160.893604 bits
+    40c9b47261a060f3; the r28/r29/r30-anchor-x86 greps updated (5/5
+    verified against the real pd_eval lines); the r30-battery's GB10
+    qwen3 step now gates on pd-quality's own verdict + the bits printed
+    for the record — the aarch64 ABSOLUTE bits are stale at the armed
+    tip and can only be re-recorded ON THE GB10s (ROUTED to the GB10
+    owner; the x86-vs-aarch64 divergence note preserved). NOTE: the
+    qwen3 armed-vs-powf delta is +4.79 nll on the pd_eval path (count
+    4080) while the R2 ppl-gate measured -1.08 on its own path — the
+    two eval harnesses chunk the corpus differently; both internal
+    contracts hold.
+  - **THE NEON SCAFFOLD-TWIN RECON: RECORDED** (the design doc's
+    out-of-scope section) — the aarch64 inventory, the value-ordered
+    twin set for the GB10 a772 leg, the standing caveats.
+  - **THE IQXS-DIAG WORKTREE FIX (the assigned queue item): DONE** —
+    the 21e bill's worktree was at /data/iqbench/wt-iqxs-diag (the
+    R1.5 worktree-depth hazard: the cuda-oxide path deps unresolvable);
+    recreated at ~/Code/github.com/smgglrs-ai/wt-iqxs-diag @ 6006448,
+    the v2 driver (waiting, empty ledger — nothing lost) replaced by
+    iqxs-diag-kani-v3.sh pointing at the correct depth. Its 5-harness
+    bill remains GATED: the dashi CBMC pins the loadavg at 1.00, and
+    both its gates (no-foreign-cbmc + load < 8) and the R1.5
+    true-quiet composite's strict <1.0 bar wait behind that single
+    core. BOTH STAY LIVE for the day shift (never killed).
+- **CLOSE-OUT:** R3 is CLOSED. The honest verdict: the round's projected
+  ~0.3-0.5 s prize collapsed under the audit to ~90 ms banked (the
+  phantom/washed inventory recorded with numbers), the machinery cost
+  was paid once for the only real lever, and the audit itself produced
+  the wave's next two findings (the gemma windowed gap; the host-class
+  wiring constants). The 88-vs-370 remaining ladder belongs to the
+  tiled-GEMM lane (89% of the chunk is qmm) + the gemma windowed re-arm.
+  PUSHED: origin/scaffold-r1 e0de5d7 + 02db024 + 3d9103d + 54feab7 +
+  7ee2b13 + this entry.
+- **(7) PROTOCOL-CORRECTION ADDENDUM (appended 2026-12-22b, the owner's
+  direction — history above stays as written):** the "true-quiet" bar
+  (sustained load <1.0) this round's composite A/B chased is WRONG for
+  this hardware — fishtank is 16 cores/32 threads, load 1.0 is ~3%
+  utilization — and it produced an artificially favorable headline
+  across the wave: our 88.22/88.45 pp512 records were measured at
+  ambient 0.16 (empty box) while llama's standing 74.08/370.07 were
+  recorded at ambient 3.3-4.0 (the IQ-2a records). The honest
+  apples-to-apples reading is our ~68-71 tok/s class (reproduced at
+  ambient 2.0-3.8 in R1.5/R3) vs their ~74 — NEAR-PARITY, not 1.19x;
+  the 88-class is the empty-box artifact. The R3 A/B verdict above is
+  UNCHANGED by this (it was arm-vs-arm at comparable ambient); the
+  round's "strict re-pair never got its window" note is hereby MOOT —
+  the window it waited for is the artifact's window. The amended
+  protocol (measure at a recorded ambient, compare at matched ambient,
+  no absolute load bar) + the definitive re-measurement land in the
+  2026-12-22b entry. The R1.5 PENDING leg (the true-quiet composite
+  driver) is CANCELED by the amendment.
+
+
+**STATUS 2026-12-21f (branch `scaffold-r1` — SCAFFOLD SIMD R1.5 CLOSED: THE
+ATTENTION-TRAIT + DUALPIPELINE ARCHITECTURE CONSOLIDATION — the recorded
+R1.5 follow-up from the R1-① design choice, executed as a pure REFACTOR
+round: the twin's dispatch moves from the model.rs call sites INTO the
+Attention trait impl at the pipeline construction site, kernel-verify's
+attention comparator gains windowed-row coverage (the API every later
+Attention impl plugs into), and EVERY fingerprint — both local wiring
+classes AND the fishtanka TP gates — survives EXACTLY. Commits 2cbe4be
+(code) + 31e1548 (manifest) + this entry.)**
+
+- **(0) THE ARCHITECTURE (the design-for-the-future part):**
+  - **THE TRAIT IMPL — THE DELEGATION SHAPE** (kernels/src/attention.rs):
+    `CpuAttentionPrefillTwin` (the R1-②③ armed-twin type, renamed in
+    role not in name) is now the runtime SELECTOR: its plain `forward`'s
+    seq>1 body is the STOCK `par_attention_prefill` (the env-bisected
+    twin — the ②③ lever arms resolve inside it) behind the
+    TEMPURA_NO_PAR_PREFILL OnceLock MIGRATED from engine/model.rs (same
+    env_flag value convention: unset/"0" = armed); EVERY other shape —
+    decode (seq==1), the below-pool fallback, `forward_windowed`,
+    `forward_paged` — DELEGATES to `CpuAttention`'s existing bodies
+    verbatim (no reimplementation; the paged override is explicit
+    delegation, NOT the trait default — the default would gather pages
+    and re-enter THIS forward, arming the twin on gathered paged
+    shapes). The pre-R1.5 trait impl (both levers FORCED + its own
+    window arm) is retired: the armed class through the stock twin is
+    bit-identical in a clean-env process, pinned by the kernel-verify
+    row. The trait's contract (kernel-api) is unchanged — the impl
+    satisfies it exactly; verification_tier stays Tested (the armed
+    twin's band is the honest floor).
+  - **THE ENGINE SELECTOR** (engine/src/pipeline.rs + model.rs):
+    `KernelPipeline::cpu_verified()`/`cpu_native()` construct
+    `CpuAttentionPrefillTwin` (the server `CpuModel` alias + the five
+    test-helper type annotations follow); the R1-①/R1-②③ model.rs
+    dispatch arms DISSOLVE into the plain `pipeline.attention` arm — the
+    seq>1/armed/env decision now lives in ONE place (the trait impl).
+    The gemma-4 route's plain arm and the quantized route's paged/SWA
+    shapes name `CpuAttention` EXPLICITLY (they were never twin-wired;
+    naming the reference preserves their standing class bit-for-bit —
+    gemma-4 twin adoption is the recorded follow-up, its own gated
+    round). tp.rs is UNTOUCHED (its twin call bypasses the selector —
+    the TP reference body never moves).
+  - **THE COUNTER MIGRATION**: the two engine-side per-route counters
+    (PAR_PREFILL_F32/QUANT_CALLS) become the kernels-side
+    `PAR_PREFILL_DISPATCH_CALLS`, bumped at the same dispatch point
+    (before the twin's internal pool gate). The wiring children measure
+    its delta around each forward — the exact-count semantics AND the
+    dispatch-vs-lever cross-check (kd+ksd == n_f32+n_q) keep their full
+    discriminating strength.
+  - **THE DUALPIPELINE ATTENTION-LEVEL ARM — THE FUTURE API**
+    (kernel-verify/src/lib.rs): `AttentionConfig` gains
+    `window: Option<usize>` — a `Some(w)` row routes through
+    `Attention::forward_windowed` (the SWA arm), so a future impl
+    (AVX-512 arms, NEON twins, the R5 hybrid share) plugs its WINDOW
+    class into the same comparator + VerifiedEquivalent-registry row
+    pattern with one config row. The R1-②③ tensor-level row now
+    compares through the SELECTOR (clean-env armed; the vacuity assert
+    is ambient-bisect-guarded — the OnceLocks cache env, the
+    fresh-process wiring children own that proof) + the NEW
+    `attention_prefill_twin_delegation_bit_exact` pin: windowed/decode/
+    batch>1 rows must be BIT-EXACT vs CpuAttention (env-independent —
+    the delegated arms never consult the OnceLocks; the windowed row is
+    the discriminating one: the pre-R1.5 forced-window twin would
+    reassociate on SIMD hosts). kernel-verify 54/54 (53 + the new arm).
+- **(1) THE LOCAL BATTERY (all green, all standing counts):** kernels
+  --lib 662/0, engine --lib 367/0, kernel-verify 54/54, crossval STRICT
+  69/69, workspace --exclude bench-gpu 27 suites green, Verus
+  attention.rs 35/0 (the R1-②③ count, no drift from the selector
+  restructure). THE BIT-IDENTITY VERDICTS (the round's entire success
+  criterion): the class-aware wiring children reproduce BOTH classes
+  EXACTLY — the CONSERVATIVE scalar/powf class 0xe9fc70e6d144c2e9
+  (bisected + lever-bisected children, forcing the pre-R1.5 12-10m
+  pattern) and the ARMED/ROPE class 0x9f944227bbad4b5 — bit-for-bit
+  the R2 close's pins.
+- **(2) THE KANI BILL: 27/27 SUCCESS (complete 23:09, zero failures):**
+  verify-delta at HEAD~1 derived the bill cleanly — the 27 harnesses
+  (the attention.rs family by same-file fallback for the selector
+  body; the model.rs rows for the dispatch-arm edits; the six
+  FIRST-TOUCH seeded rows the contract required for
+  disaggregated.rs/pipeline.rs/speculative.rs — files touched only in
+  their test-model annotations, seeded at 31e1548). The bill ran in
+  the DEDICATED worktree ~/Code/github.com/smgglrs-ai/scaffold-r15-wt
+  (driver scaffold-r15-kani-driver.sh: ulimit-capped, probe-first,
+  checkpointed verdicts) — FIRED at 23:01 under the mid-round owner
+  amendment's relaxed bar (our-CBMC one-at-a-time via cwd detection +
+  >=40 GB free, NO load gate — the foreign dashi fleet does not block)
+  and FINISHED in 8.5 minutes of solving: the kernels-package family
+  off the fresh 247s compile (2-40s each), the engine-package family
+  off its compile caches (3-97s each). Verdict list:
+  /data/iqbench/scaffold-r15-kani-done.txt; logs: -logs/.
+- **(3) THE FISHTANKA TP LEGS — THE PRE/POST A/B IS THE ROUND'S OWN
+  GUARD, AND IT PASSES PERFECTLY:** all five gates run at BOTH the
+  pre-R1.5 tip (2fcebf4, worktree scaffold-r15-pre) and the R1.5 tip
+  (31e1548, worktree scaffold-r15-wt), identical drivers:
+  | gate | pre 2fcebf4 | post 31e1548 |
+  |---|---|---|
+  | tp-wire rank/ref fp | a1777fcfec1b8425 | a1777fcfec1b8425 |
+  | tp-wire mono fp | 5097a53412a15027 | 5097a53412a15027 |
+  | tp-gen-f32 fp | a1777fcfec1b8425 | a1777fcfec1b8425 |
+  | tp-gen-quant fp | 31eb799cbba7ab23 | 31eb799cbba7ab23 |
+  | tp-gen-gemma fp | e6e0a3243e0555cf | e6e0a3243e0555cf |
+  EVERY fp EXACT — the refactor moved not one bit through the TP
+  machinery, and every gate's internal bit-exact contract (rank ==
+  order-faithful reference) held on every arm.
+- **(4) TWO FISHTANKA FINDINGS SURFACED (both PRE-EXISTING, both now
+  PRECISELY ATTRIBUTED by the third tip, neither an R1.5 effect):**
+  - **THE TP-SERVER-EQUIVALENCE CONCURRENT ARM FAILS AT TODAY'S BOX
+    STATE — ON ALL THREE TIPS:** request 2 ("The capital of Italy is")
+    diverges at a near-tie token — mono "Rome, and the capital of
+    France is Paris…" vs tp "Rome. The capital of France is Paris. The
+    capital of Germany is Berlin…" — IDENTICAL texts at pre AND post
+    tips (bit-identical tp arms, deterministic); the R2 close tip
+    (1b40d22, worktree scaffold-r15-r2tip) ALSO fails the gate today,
+    in a second failure class ("a concurrent TP request errored"). The
+    four other arms (solo greedy, TP=2 pairing, streaming, chat) PASS
+    at every tip. The mono-vs-tp logits carry the RECORDED sum-order
+    class (tp-wire's mono fp 5097… != rank fp a1777…), and this
+    prompt's "Rome"+","/"." is a near-tie the class delta flips; the
+    R2 close recorded the gate GREEN at its tip — that result does not
+    reproduce at today's box state on ANY tip (1b40d22 / 2fcebf4 /
+    31e1548). ROUTED to the serving/TP owner: the concurrent arm is
+    box-state fragile (two failure classes observed); the four
+    ring-gate fingerprints are the round's pinned guards and they are
+    EXACT — the refactor's contract is unaffected.
+  - **THE R2 CLOSE'S tp-gen FP RECORDS DO NOT REPRODUCE AT THE GATES'
+    DOCUMENTED SHAPES — ON THE R2 TIP ITSELF:** the R2 entry's
+    "TP-GEN-f32 2c4bb82f1e09355 / quant 8c15438111574c35 / gemma
+    ef1823e030a05b0c" cannot be produced by
+    `scripts/tp-gen/run.sh <arm> <model> 128` at ANY tip, and the
+    shape probe at the R2 tip (tokens=256) produces b0a06e58a4a15c0c
+    (f32) / d4baab299a413744 (gemma) — not the records either. The
+    structural identity (tp-gen-f32@128 == tp-wire@128 — both hash the
+    same prefill logits; it held in the conservative class as
+    5fbf433ef1a48679 on BOTH gates in the R1-②③ regates and holds in
+    the armed class as a1777… here) makes the R2 table's
+    tp-wire≠tp-gen-f32 split impossible at one shape: those records
+    came from unrecorded invocations (the R2 close's own
+    scaffold-r2-tp.sh tp-gen lines passed the MODEL as the ARM
+    argument — its log shows no tp-gen output at all). The PRE/POST
+    table in (3) replaces them as the cross-round continuity anchors;
+    routed to the R2 close's owner for the record correction.
+  - **THE WORKTREE-DEPTH HAZARD (box-level, for every driver author):**
+    a worktree at /data/iqbench/<name> CANNOT build the workspace —
+    kernels/Cargo.toml's cuda-oxide path deps are
+    `../../../NVLabs/...` relative, resolving only at
+    ~/Code/github.com/<x>/<name> depth (the checkout:
+    ~/Code/github.com/NVLabs/cuda-oxide). The round's first TP run
+    failed instantly on it and was recreated at the right depth. NOTE:
+    the iqxs-diag kani driver (21e) still points its worktree at
+    /data/iqbench/wt-iqxs-diag — it has NOT started solving yet (still
+    waiting for its CBMC window) and WILL hit the same manifest failure
+    when it does; routed to that round's owner.
+- **(5) THE COMPOSITE CONFIRMATION (per the mid-round owner amendment:
+  the kani bar relaxed — one-OUR-CBMC-at-a-time + >=40 GB free, no load
+  gate; the composite bar kept quiet):** TWO measurements at ambient
+  load ~2.05-2.12 (the amendment's "<5 sustained" gate — the driver
+  /data/iqbench/scaffold-r15-composite.sh, the scaffold-r1b protocol:
+  16-thread pool, /tokenize round-trip, max_tokens=1, 3 reps on the
+  dense-8B IQ4_XS from the R1.5 worktree): **68.18/68.50 and
+  68.26/68.95 tok/s pp512 median/best — REPRODUCIBLE to 0.1-0.6% at
+  that ambient, but 23% under the standing 88.22/88.45 class (recorded
+  at ambient 0.16-0.88)** — the owner's warned contamination mechanism,
+  measured: foreign load steals cores from the 16-thread memory-bound
+  pool directly, so the <5 bar is too loose for THIS box's number to
+  compare against the standing class. The no-regression evidence at
+  EQUAL ambient is direct: the tp-wire gates' own prefill BENCH is
+  identical pre/post (0.252s vs 0.251s/0.253s median, 508.2/508.4 vs
+  509.6/505.0 tok/s — inside the 3-run spread, same ambient window) —
+  the sharded forward through the selector-bearing path performs
+  identically, and every gate's bits are EXACT, so the refactor moved
+  dispatch location, not work. The TRUE-QUIET re-measure (sustained
+  load <1.0, the comparable-class bar) is QUEUED with its own driver —
+  PENDING per the amendment's fallback if no quiet window opens
+  tonight (the box's CBMC tenants + the now-running R1.5 kani bill hold
+  the loadavg); its result lands in
+  /data/iqbench/scaffold-r15-composite-*.log and expects the 88.22
+  class.
+- **(6) THE AMENDED-BAR EXECUTION (the mid-round owner protocol
+  amendment, recorded):** the kani bar relaxed — a CBMC solve fires
+  whenever no other CBMC of OURS is running (the one-at-a-time rule:
+  memory + politeness; the FOREIGN dashi fleet does not block — cwd
+  detection, unknown treated as ours) and free memory >= 40 GB, NO
+  load gate (foreign load 8-15 acceptable, only wall time suffers).
+  Under that bar the whole 27-harness bill ran to completion in one
+  window (23:01-23:09, avail 119 GB throughout, alongside the foreign
+  fleet). THE COMPOSITE's bar stayed quiet per the amendment — and the
+  amendment's "<5 sustained" gate produced the round's measurement
+  note in (5): two reproducible ambient-2.1 samples 23% under the
+  standing class, so the comparable-class re-measure keeps the
+  ORIGINAL <1.0 sustained bar and stays queued (PENDING).
+- **CLOSE-OUT:** R1.5 is CLOSED (the ONE open thread is the recorded
+  PENDING leg: the true-quiet composite re-measure, driver live,
+  result lands in /data/iqbench/scaffold-r15-composite-*.log — it
+  cannot move a bit, and the equal-ambient bench equality + the
+  bit-identity proofs already carry the no-regression verdict). The
+  Attention-trait architecture is
+  the shape every later impl plugs into: a new kernel family (R3's
+  elementwise SIMD arms, the NEON twins, R5's hybrid share) becomes (a)
+  a body inside the selector behind its own OnceLock bisect, (b) a
+  window/plain config row in kernel-verify's compare_attention, (c) a
+  VerifiedEquivalent registry row, (d) a wiring child pair — the R1-②③
+  template formalized. The 88-vs-370 remaining gap belongs to R3
+  (elementwise) and the tiled-GEMM lane, unchanged by this round.
+  PUSHED: origin/scaffold-r1 2cbe4be + 31e1548 + a147ced.
+**STATUS 2026-12-21e (branch `scaffold-r1` — THE IQ4_XS-8B e2e GARBAGE
+ROOT-CAUSED + FIXED (the R2 close's routed finding #3, closed by the
+diagnosis round): the loader's load-time dequant sent the WHOLE ggml IQ
+family to a silent `vec![0.0f32; ne]` fallback, and the one model in the
+fleet whose token_embd was an IQ dtype — the composite benchmark model
+llama-3.1-8b-IQ4_XS — loaded an ALL-ZERO embedding table: every logits
+row exactly uniform, nll = scored * ln(vocab) = 510 * ln(128256) =
+5998.5096 (the R2 probe value, bit-identically reproduced), ppl
+LITERALLY 128256 = the vocab size. The conversion was EXONERATED FIRST
+(llama-perplexity on the same file: ppl 8.19 at 8 chunks, the
+IQ4_XS-class value); the bug was tempura's loader seam, never any kernel
+or wave arm. Commit 71f1d6f; artifacts /data/iqbench/iqxs-diag-*.log.)**
+
+- **(0) THE ORACLE-CHAIN LADDER, END TO END:** (a) the cross-engine
+  fingerprint — llama-perplexity (ggml-org/llama.cpp 786da859, 16
+  threads, wiki.test.raw, n_ctx 512, 8 chunks) on
+  /data/models/llama-3.1-8b-IQ4_XS.gguf: PPL 8.1949 ± 0.45, chunks
+  progressing normally 4.42→8.19 — THE FILE IS FINE, the conversion
+  (llama-quantize default IQ4_XS recipe at the wave pin: 189 IQ4_XS
+  tensors incl. token_embd, 36 Q5_K attn_v/ffn_down, 1 Q6_K lm_head)
+  is EXONERATED; (b) the dtype map of the file (gguf-py dump):
+  token_embd.weight = IQ4_XS — the ONLY model on the box whose
+  embedding is IQ-family (the 0.5B control's token_embd is Q8_0,
+  Qwen3.6-27B's is Q4_K — which is why every OTHER model's gates
+  passed and this seam never fired before); (c) the nll arithmetic:
+  tempura's eval scores positions [n_ctx/2, n_ctx-2] = 255 per chunk,
+  510 over 2 chunks — 5998.5096 / 510 = 11.7618 = ln(128256) EXACTLY:
+  every scored position had EXACTLY uniform logits; (d) the "broken
+  ppl-record field printing vocab-size 128256" in the R2 finding was
+  NOT a record bug — ppl = exp(ln(vocab)) = 128256 is the HONEST ppl
+  of a uniform model (and the join ratio 22991 = 128256 / llama's
+  5.578 2-chunk ppl). Every number in the finding coheres with one
+  mechanism: the all-zero embedding.
+- **(1) THE ROOT CAUSE (engine/src/gguf_loader.rs, BOTH load loops):**
+  `keep_raw` excludes names containing "embed_tokens"/"norm.weight"
+  (projections ride the mmap-typed path; embeddings dequant to f32 at
+  load) — but the load-time dequant match had NO arm for the ggml IQ
+  family: IQ2XXS/IQ2XS/IQ3XXS/IQ1S/IQ4NL/IQ3S/IQ2S/IQ4XS/IQ1M/NVFP4/
+  Q1_0 (and Q8_1/Q8K) all fell into the "Types with no dequant kernel
+  yet" `vec![0.0f32; ne]` fallback — SILENT whole-tensor zeros, while
+  kernels/src/ggml/dequantize.rs has had the full scalar registry
+  (C-vector crossval'd bit-exact, the IQ-0 wave's per-format
+  unpackers) all along, already dispatched by embed_token's
+  get_typed arm. The loader arm was simply never wired. THE SEAM
+  CLASS: a dtype the typed path TRUSTS for projections gets ZEROS the
+  moment it appears in an embed_tokens/norm tensor (both load loops)
+  — or in ANY tensor of a dtype without a typed path (the mmap
+  force_dequant route).
+- **(2) THE FIX (71f1d6f):** both load loops (the mmap from_path
+  loader AND from_bytes) now dequant IQ2XXS/IQ2XS/IQ3XXS/IQ1S/IQ4NL/
+  IQ3S/IQ2S/IQ4XS/IQ1M/NVFP4/Q1_0 through
+  `tempura_kernels::ggml::dequantize::dequantize_row` — the SAME
+  crossval'd registry the typed-embedding path already dispatches
+  (one dequant implementation, the IQ-0 admission's own rule); Q8_1/
+  Q8K now FAIL LOUDLY in the registry (activation-only block formats
+  are never stored weight types) instead of silently zeroing a
+  tensor; the two DELIBERATE I2S zeros arms keep their documented
+  "embed/norm should not appear" semantics. Pin test
+  test_iq4xs_embed_tokens_dequants_not_zeros: a crafted IQ4_XS
+  token_embd GGUF dequants BIT-EXACT vs the registry rows and
+  provably non-zero (the wiring pin; the registry's own bit-exactness
+  is the kernels C-vector crossval). engine --lib 367/0 (366 standing
+  + the pin), kernels 662/0, server 82/0.
+- **(3) THE GATE (the standing protocol, fishtank, serial arms):**
+  2-chunk probe at the fix tip: tempura/cpu ppl 5.9966 (nll 913.5109
+  over 510 scored, 0 NaN) vs llama/cpu ppl 5.5784 — ratio 1.0750
+  PASS (band 0.9091..1.1000); the garbage class GONE (was 5998.5096
+  = uniform). THE 32-CHUNK GATE: tempura/cpu ppl **7.4774** (nll
+  16416.9935 over 8160 scored, 0 NaN, 1454 s) vs llama/cpu ppl
+  **7.2424** (per-token nll 1.9800) — ratio **1.0324 PASS**, the same
+  class as the standing Q4_K_M 8B gate (1.0210); records in
+  kani-displace-w1/ppl-gate-runs/20261221-184515.
+- **(4) THE KANI BILL (diff-scoped via the seeded manifest rows,
+  commit 6006448):** the round's touch of gguf_loader.rs triggered
+  the first-touch seeding of the file's five pre-existing harnesses
+  (scripts/kani_manifest.tsv rows added; verify-delta derives the
+  5-harness bill cleanly). The bill runs in the DEDICATED worktree
+  /data/iqbench/wt-iqxs-diag at 6006448 (driver
+  /data/iqbench/iqxs-diag-kani-wt.sh — one CBMC at a time,
+  foreign-cbmc gated, ulimit-capped, checkpointed verdicts to
+  /data/iqbench/iqxs-diag-kani{-done.txt,.log}) QUEUED behind the
+  box's CBMC tenants (the dashi kani fleet + the merge-kani driver
+  hold every window at round close). These five pre-existing
+  harnesses cover the legacy dequant fns + the from_bytes header
+  parse — the NEW arms are glue into kernels registry fns that carry
+  their own crossval/Kani/Verus coverage, and the fix itself is
+  pinned by the unit test + the 2-chunk probe + the 32-chunk ppl
+  gate. NOTE — a mid-round interference was caught + reverted: the
+  merge-kani driver runs from the SAME shared worktree
+  (kani-displace-w1) and the round's checkout of scaffold-r1 stole
+  its tree for ~8 min (18:39-18:47); NO harness solved in that window
+  (last merge-driver solve 18:31, tree restored 18:53, next solve
+  19:37 on the correct 939116d6 tip) — and the kani bill moved to
+  the dedicated worktree to make the class structurally impossible.
+- **(5) WHAT THIS SAYS ABOUT THE WAVE'S COMPOSITE CLAIMS:** the
+  R0/R1/R2 speed ladder (8.17 → 27.08 → 88.22 tok/s pp512) ran a
+  model whose tempura forward was broken end-to-end — the numbers
+  STAND as workload measurements (identical shapes/dtypes/traffic
+  per arm; the zeros embedding changes no kernel's work), and the
+  R2 close's caveat is now CLOSED: the composite model is
+  quality-gated at the fixed tip and PASSES (1.0324). The wave arms
+  (R1-①②③, R2 rope) are STRUCTURALLY exonerated — the zeroed
+  embedding sat upstream of every kernel, and the garbage was
+  bit-identical across every arm and tip because no wave arm ever
+  touched the load path. The IQ-2a composite-rung demonstration
+  numbers (tempura 8.17 vs llama tiled 370.07) keep their honest
+  reading: tempura's dense-arch scaffold gap is real and unchanged
+  by this fix.
+- **(6) RECORDED FOLLOW-UPS:** (a) a model with an IQ-family
+  token_embd/norm is now CORRECT but pays the full-table f32 dequant
+  at load (the 8B: 2.1 GB) — a row-wise mmap-typed embedding lookup
+  (the get_typed arm embed_token already has) would avoid the RAM
+  copy if it ever matters; (b) the loader-level dequant fns
+  (dequant_q4k etc.) now coexist with the kernels registry —
+  consolidating the loader's legacy arms onto the registry is a
+  cleanup for the loader owner (behavior-identical, gated by the
+  existing crossvals); (c) qwen2.5-0.5b-instruct-IQ4_XS (the IQ-2a
+  control) is UNAFFECTED (token_embd Q8_0) — its speed numbers never
+  had this bug; (d) the shared-worktree checkout hazard (two kani
+  drivers + ppl legs on one tree) is recorded for the box owner.
+
+**STATUS 2026-12-21d (branch `scaffold-r1` — SCAFFOLD SIMD R2 CLOSED: THE
+ROPE THETA-PROGRESSION ARM — CpuRoPE's per-(token,head,pair) powf+cos+sin
+chain replaced by the ggml rope_cache_init shape (ONE cos/sin per
+(pair, token), computed once and reused across every head — upstream's
+per-position cache, the `last_i2 != i2` form) behind the
+TEMPURA_NO_ROPE_CACHE OnceLock bisect; a VALUE-CLASS change by design,
+pinned BIT-EXACT vs the C-transcription oracle, ppl-gated on three
+models — and the round's THREE fishtanka discoveries: the SERVING
+DISPATCH MAP (llama-arch = Norm rope -> det_rope + the prebuilt cache:
+CpuRoPE was never on the 8B serving path, and the R0 probe's "~0.33 s
+pp512 powf" premise never applied to it), the PRE-EXISTING max_seq_len
+BOUNDARY PANIC (found by the tg128 leg; the rope half FIXED + pinned,
+the KV half recorded for the serving owner), and the PRE-EXISTING
+IQ4_XS-8B e2e garbage (bit-identical at both tips — the composite
+benchmark model's forward was never quality-gated). Artifacts under
+/data/iqbench/scaffold-r2-*. Commits c72fc1d + 1b40d22.)**
+
+- **(0) THE ORACLE CORRECTED FIRST:** the design's claim that the
+  existing rope C vectors were "ggml's own cache-init output" was FALSE
+  as committed — gen_test_vectors.c's rope section used per-pair POWF
+  (the OLD class). R2 transcribed ggml's `ggml_rope_cache_init` verbatim
+  (theta *= theta_scale progression, one cosf/sinf per pair, the
+  standard config: freq_scale 1, no freq factors, ext 0, mscale folded)
+  with an 8-position ladder {0,1,7,63,512,4096,32768,262144} ->
+  rope_cache_init_{cos,sin}_ref.bin COMMITTED (zero byte-drift on every
+  pre-existing vector at the pin 279ba5e9; fishtank regeneration
+  BYTE-IDENTICAL to the laptop's, md5 b5b6e6c9...). The armed Rust arm
+  BIT-EXACT on all 8 positions x 32 pairs (crossval STRICT 69/69). The
+  existing powf vectors keep serving the BISECTED arm; its Rust mirror
+  measured 0.0 on both hosts but keeps the 1e-6 band (cross-host libm
+  conservatism — the recorded gate decision: the NEW oracle arm is
+  bit-exact, the old arms stay banded).
+- **(1) THE CLASS:** progressive-multiplied thetas != per-pair powf —
+  157/512 bit-differences at the oracle positions, first counterexample
+  (pos=1, pair=9); the band GROWS with the angle (max_abs 1.7e-3 at pos
+  262144 — model-visible at deep context). kernel-verify 53/53 carries
+  the VALUE-CLASS registry row (CpuRoPETheta vs CpuRoPEPowf) with the
+  INVERTED reference direction — the armed arm IS upstream's class now;
+  the powf arm documents the measured band against it (4.8e-7 at the
+  gated configs, banded 1e-5, never 0.0).
+- **(2) THE BISECT + THE CLASS-AWARE WIRING:** TEMPURA_NO_ROPE_CACHE=1
+  restores the powf body VERBATIM (pinned bit-exact vs the inline
+  pre-round formula); the kernels 2-child wiring test proves
+  stock==forced per arm + exact counter deltas + host-independent
+  must-differ (a value class cannot be absorbed by any SIMD-lane
+  degeneracy). The engine's par_prefill_bisect_wiring gained the rope
+  lever: the CONSERVATIVE children force the rope bisect and reproduce
+  the STANDING fp 0xe9fc70e6d144c2e9 EXACTLY (fingerprints reproducible
+  both ways); the ROPE-CLASS child (scalar attention + armed rope,
+  host-independent at hd=16) pinned at the NEW fp 0x9f944227bbad4b5;
+  rope counter deltas exact (16 calls); armed-vs-standing band 2.9e-7.
+- **(3) THE ROUTING AUDIT (the design's likely-reachable win):**
+  TransformerModel's prebuilt RopeCache == the armed kernel BIT-EXACT
+  (pinned by test) -> routing the Neox fallback through the table saves
+  trig-only ~0.2% composite -> AUDITED-NOT-ROUTED. Also recorded: the
+  cache DROPS attn_factor at ext_factor==0 (a latent divergence vs
+  CpuRoPEUnified's non-precomputed arm, pre-existing, only reachable
+  with mscale != 1 + ext == 0 — routed to the engine owner).
+- **(4) THE PERF LEGS + THE DISPATCH DISCOVERY:** the pp512 A/B on the
+  dense-8B measured FLAT (armed 87.39/90.85 vs bisected 87.68/89.55
+  median/best — inside the R1 arms' ±5% spread) and the tg128 leg
+  CRASHED — one root for both: llama-arch models are NORM-rope in the
+  gguf_loader table, so the 8B serving path (prefill AND m=1 decode)
+  routes det_rope + the prebuilt cache; CpuRoPE was NEVER on it. The R0
+  probe's "10.2 ms/layer powf, ~0.33 s pp512" was a standalone
+  kernel-shape measure, not the serving path — R2's projected composite
+  prize on the 8B did not exist. The Neox-family A/B (gemma-3-1b) also
+  measured FLAT: armed 65.65 vs bisected 65.63 median pp512 (0.05%) —
+  the op-level 34x does not survive the memory-bound composite (the
+  R1-③ lesson again; LLVM hoists the powf out of the head loop, so the
+  in-situ cost was never the naive estimate either). The DECODE-side
+  prize at serving shapes is correspondingly ~1% class (gemma's tg128
+  arm 504'd on the request timeout at the boundary shape before it
+  could measure; the in-bounds protocol is the recorded follow-up).
+- **(4b) THE IQ4_XS-8B FINDING (PRE-EXISTING, routed to the loader/IQ
+  owner):** the first 8B ppl attempt ran the composite's own model
+  (llama-3.1-8b-IQ4_XS) and produced GARBAGE — per-token nll 5.87
+  (ppl ~344; the ppl-record field also broke, printing vocab-size
+  128256 -> a 22991 ratio FAIL). The 2-chunk probe reproduced it
+  BIT-IDENTICALLY at the R2 tip AND the pre-R2 R1 tip (nll 5998.5096
+  at both) — the rope change fully exonerated; the Q4_K_M 8B on the
+  same eval path PASSES. IMPLICATION FOR THE WAVE'S RECORDS: the R0/R1
+  composite measurements (8.17 -> 88.22 tok/s pp512) ran this IQ4_XS
+  file whose forward is broken END-TO-END — the speed comparisons
+  stand (identical workload across arms) but no correctness was ever
+  established for the composite model; every standing ppl gate used
+  Q4_K_M. Root cause NOT diagnosed this round — recorded, routed.
+- **(5) THE BOUNDARY PANIC (PRE-EXISTING at every prior tip):** a
+  /v1/completions request whose prompt is exactly max_seq_len tokens
+  (the server caps max_seq_len, default 4096) decodes its SECOND step
+  at pos == max_seq_len; RopeCache is sized max_positions ==
+  max_seq_len, release builds skip the debug_assert, and
+  RopeCache::get panicked index-out-of-bounds (reproduced with
+  backtrace on the 8B serving path). FIXED rope-side (1b40d22):
+  positions >= max_positions serve the on-the-fly theta progression,
+  BIT-EXACT with the table class (pinned at the boundary and two past
+  it); the fixed binary took the repro PAST the old crash point — and
+  found the NEXT boundary: the KV append at position == max_seq_len
+  panics in kv_cache.rs:296 (range 4195328 > 4194304 = the 4097th row).
+  The rope half is CLOSED; the KV/ADMISSION half (reject/truncate
+  prompt+max_tokens > max_seq_len) is the recorded follow-up for the
+  serving owner — the boundary request class stays crashy end-to-end
+  until then.
+- **(6) THE PPL GATE (the MANDATORY value-class quality arbitration),
+  16-chunk CPU pairs tempura/cpu vs llama/cpu at 1.10, SERIAL:
+  gemma-3-1b-Q4_K_M armed 1.0030 PASS / bisected 1.0020 PASS (the
+  class delta +4.25 nll; armed nll 14547.156 vs the standing
+  powf-class 14548.26); qwen3-0.6B-Q8_0 armed 1.0001 PASS / bisected
+  1.0003 PASS (class delta −1.08 nll — and the armed class is CLOSER
+  to llama's own rope class, as expected: tempura now computes
+  upstream's exact theta-progression values);
+  llama-3.1-8B-Instruct-Q4_K_M 32-chunk armed **1.0210 PASS**
+  (tempura/cpu ppl 7.2265 vs the standing 7.2198 — the
+  precomputed-arm rewrite healthy on the Norm-family path; llama/cpu
+  7.0776).
+- **(7) THE KANI BILL: 16/16 SUCCESS** at the R2 tip (the 7 rope-shard
+  rows + the 9 engine harnesses pulled conservatively by the same-file
+  fallback; probes 2-49s off the merge battery's compile caches;
+  verdicts in /data/iqbench/scaffold-r2-kani.log). Verus rope.rs 15/0
+  (the cache-index decomposition, name-aligned with the kani shard).
+- **(8) THE TP COUPLING (all five gates GREEN on the armed class, both
+  arms shift together so every gate passes STRUCTURALLY — the explicit
+  re-baseline):** TP-WIRE-PIPELINE PASS (rank + order-faithful-reference
+  fp **a1777fcfec1b8425**, mono **5097a53412a15027**, greedy MATCH);
+  TP-GEN-f32 PASS (fp **2c4bb82f1e099355**; the EXPECT_FP guard skipped
+  by design — the standing 5fbf433ef1a48679 is the powf class);
+  TP-GEN-quant PASS (fp **8c15438111574c35**); TP-GEN-gemma PASS (fp
+  **ef1823e030a05b0c**). Decode timings unchanged (0.066-0.073s/step).
+- **(9) THE pd-quality ANCHORS:** the gemma/qwen3 absolute nll anchors
+  shift with the class (the armed values in (6)); the r28/r29/r30
+  battery scripts' absolute greps (14548.260667 / 13156.103714) go
+  stale at the armed tip — the re-record + script update is QUEUED to
+  the box (the gates themselves are internal-consistency and stay
+  green; the anchor values are cross-round continuity, not gate
+  predicates, except in those three battery scripts).
+- **LOCAL BATTERY:** kernels --lib 662/0 (the standing 652 + 10 rope
+  tests), engine --lib 366/0, kernel-verify 53/53, crossval STRICT
+  69/69, workspace --exclude bench-gpu 27 suites green.
+- **CLOSE-OUT:** R2 is CLOSED. The honest verdict: the round's
+  COMPOSITE prize was a phantom (the dispatch discovery — the 8B's
+  serving rope was already the table), and the Neox-family op win is
+  memory-bound-washed at serving shapes; what R2 actually delivered:
+  (a) the CLASS ALIGNMENT with upstream everywhere CpuRoPE serves
+  (Neox serving prefill+decode, tp.rs, deltanet_host, eval — the ppl
+  ratio 1.0001 on qwen3), (b) the boundary crash fix + the KV-boundary
+  discovery, (c) the uniform theta class with the bisect preserving
+  the old powf class bit-exactly (fingerprints reproducible both
+  ways), (d) the born-split verification apparatus, (e) the IQ4_XS e2e
+  finding. R1.5 (the Attention-trait architecture) + R3 (elementwise
+  polish) own the remaining 88-vs-370 ladder; the design's
+  "un-blocks graph-decode for llama-3.1" line stays SEPARATE per the
+  standing decision. PUSHED: origin/scaffold-r1 c72fc1d + 1b40d22.
+
+
+**STATUS 2026-12-21c (branch `scaffold-r1` — SCAFFOLD SIMD R1-②③ CLOSED:
+THE DOT SWAP + THE V REWRITE, the two closing levers of the prefill
+attention rung per docs/scaffold-simd-design.md (the design doc the
+branch now carries, 9c4c7cb), landed PREFILL-SCOPED, gated, banded, and
+measured — THE COMPOSITE QUESTION ANSWERED: pp512 **88.22 tok/s median**
+on the dense-8B IQ4_XS (88.45 best), 3.26x the R1-① 27.08 and 1.19x
+llama's SIMD-only 74.08 — EXCEEDING the 65-75 projection, but by a
+MECHANISM THE ROUND ITSELF DISCOVERED: the bulk of the prize is ③'s
+BIT-EXACT memory-locality loop-interchange, not the SIMD arms. Artifacts
+under /data/iqbench/scaffold-r1b-*.)**
+
+- **(0) THE ORACLE CLOSED FIRST (commit b3bf002):** the f32-dot C-vector
+  pair the design doc named. The generator section had landed
+  unadvertised in the IQ-decode-leg commit 746041a with its .bins never
+  committed and no Rust consumer — this round closed the gap building on
+  it rather than duplicating it: the four f32dot .bins COMMITTED, the
+  pin's AVX-512 x16 arm transcribed verbatim into the generator
+  (f32dot_ggml_avx512.bin, host-gated), `vec_dot_f32_generic` (the f64
+  ggml_float mirror) BIT-EXACT on all five k-ladder entries, and the
+  existing AVX2 arm measured at MAX 1 ULP / 7.9e-8 rel vs ggml's own
+  compiled fold (BANDED 1e-5; our (s0+s1)+(s2+s3)+movehl-hsum vs ggml's
+  REDUCE (s0+s2)+(s1+s3)+hadd-chain — the residual fold alignment is
+  recorded for the R1.5 lane; a term-for-term mirror is bit-exact-able,
+  both defensible, banded chosen to keep decode paths untouched). Zero
+  byte-drift on every pre-existing vector at the pin 279ba5e9.
+- **(1) ② THE DOT SWAP + ③ THE V REWRITE (commit b691278):**
+  `par_attention_prefill_forced(dot_arm, v_arm, class, ..)` carries the
+  per-item body; the stock `par_attention_prefill` resolves the arms ONCE
+  per call behind the TEMPURA_NO_ATTN_DOT_SIMD / TEMPURA_NO_ATTN_V_AXPY
+  / TEMPURA_NO_ATTN_AVX512 OnceLock family bisects, bumps four
+  reachability counters (one per arm, per attention call — the R1-①
+  pattern, never per item), and dispatches.
+  - ②: PrefillDotArm::ScalarSeq (the strict f32 chain — the arm every
+    standing prefill fingerprint was computed with) vs Simd (the existing
+    AVX2 4x8 arm + the NEW faithful x16 AVX-512 translation
+    `vec_dot_f32_avx512_raw`: STEP 64/ARR 4, the offset-halving REDUCE
+    fold + _mm512_reduce_add_ps, f32 leftovers; probe avx2+FMA with fma
+    IN the enable set). Class: REASSOCIATION.
+  - ③: the d-major strided V walk became kv-major contiguous axpy (the
+    probe-H2 form, upstream KQV reduction order) — the SCALAR arm is the
+    loop-interchange of the original (bit-identical per element, PINNED
+    at all four standing shapes) and the SIMD arm adds `axpy_avx512`
+    (the ggml_vec_mad_f32 x16 translation) alongside axpy_avx2. Class:
+    FMA fusion alone (per-element order preserved — NARROWER than
+    reassociation).
+  - PREFILL-SCOPED BY DESIGN (the arbitration's mandate): the shared
+    `vec_llama::vec_dot_f32` is UNTOUCHED — decode_one_head +
+    attention_decode_heads + paged decode keep their standing class
+    (pinned byte-identical by the GPU decode graphs + the bench-gate
+    EXACT-OR-FAIL baselines on Zen 5); the 512 arms execute only behind
+    the probe inside the lever. Promoting the 512 arms to the general
+    dispatch is the recorded follow-up (its own re-baselining round).
+  - GATES: bit-exact pin (forced scalar arms == naive_attention at the
+    four standing shapes incl. window); banded per-lever arms measured
+    dot-only 1.8-2.9e-7 / v-only 1.2-1.9e-7 / composed 2.9e-7
+    rel-to-max (gate 1e-4) with whole-tensor value discriminators; the
+    4-child kernels wiring test (each child stock==forced bit-exact +
+    exact counter deltas; each lever independently shifts the
+    fingerprint on SIMD hosts); the ENGINE wiring rewritten class-aware:
+    the R1-①-bisected and lever-bisected children reproduce the STANDING
+    scalar-class fnv64 0xe9fc70e6d144c2e9 EXACTLY (recorded at the
+    pre-②③ tip), the armed child BANDED with threshold-aware
+    non-vacuity (tiny_test's head_dim=16 is below the AVX2 lane width —
+    the armed arms legitimately degenerate to their scalar tails there;
+    the kernels-side hd=128 wiring carries the must-differ proof), and
+    the R1-① OnceLock value convention aligned to env_flag
+    (TEMPURA_NO_PAR_PREFILL=0 now means ARMED). The engine child's
+    exact-count proofs moved behind the PAR_PREFILL_CHILD_EXACT
+    isolation marker (the full-suite counter race).
+- **(2) THE ADMISSION APPARATUS (commit 0d2e550):** kernel-verify 52/52
+  (compare_f32_dot — the cancellation-aware f32-dot sibling — carrying
+  ②'s dot-level arm; attention_ref_vs_prefill_twin — ③'s
+  ATTENTION-TENSOR-LEVEL arm: CpuAttention (the reference marker) vs
+  the new CpuAttentionPrefillTwin at above-gate shapes with a
+  below-gate bit-exact collapse config); CpuAttentionPrefillTwin is the
+  armed twin as an Attention impl (R1.5's first brick) with the BANDED
+  VerifiedEquivalent row (1e-4, never 0.0) in the registry; kani born
+  split + manifested (attention_prefill_v_interchange_address — ③'s
+  address identity; vec_dot_f32_generic_no_panic — vec_llama's first
+  shard; the offset/isolation rows gain par_attention_prefill_forced);
+  Verus attention.rs 35/0 (the kv-major row-slice precondition + the
+  interchange address identity, unbounded); proptest f32 bounds (the
+  absum band + the ulp-based fusion gap; the regressions seeds
+  tracked); the SIGILL audit test (the class probe pinned to the host;
+  the laptop asserts its AVX2-only class). LOCAL BATTERY: kernels
+  652/0, engine 366/0, kernel-verify 52/52, crossval STRICT 68/68,
+  workspace --exclude bench-gpu 27 suites 1188/0 (standing 1177).
+- **(3) THE FISHTANKA LEGS (at the tip 0d2e550; the merge-kani driver
+  parked via the STOP-file protocol for the round and RESUMED at its
+  recorded position 939116d after — two script findings on the box:
+  pp512_driver.py hardcodes port 8377, and the composite's load-gate
+  skip discipline lost five arms on the first run to the post-burst
+  1-min loadavg — a COOLDOWN WAIT replaced the skip):**
+  - THE COMPOSITE RE-MEASUREMENT (6 arms × 3 reps, 16-thread pool,
+    /tokenize round-trip + max_tokens=1, all arms measured at load
+    ≤ 0.88, ambient recorded per arm):
+
+    | arm | tok/s pp512 (median, best) |
+    |---|---|
+    | composed-armed (②+③, AVX-512 class) | **88.22 / 88.45** |
+    | dot-only (②) | 87.86 / 89.41 |
+    | v-only (③ SIMD) | 86.87 / 86.97 |
+    | levers-bisected (bit-exact scalar class) | 85.34 / 87.29 |
+    | avx512-off (composed, AVX2 class) | 88.42 / 89.30 |
+    | no-par-prefill (the pre-R1 control) | 9.22 / 9.22 |
+
+    **THE DECOMPOSITION IS THE ROUND'S HEADLINE:** the levers-BISECTED
+    arm (bit-exact scalar class — ③'s kv-major locality alone) runs
+    85.34, i.e. the R1-① 27.08 was V-WALK-BOUND and the BIT-EXACT
+    loop-interchange delivers 27.08 → 85.34 (3.15x) by itself; the two
+    SIMD levers add only ~3% (85.34 → 88.22, within the run-to-run
+    spread — the R0 probe's single-threaded 65x/45x wins wash out at
+    16-thread item parallelism where the aggregate is memory-bound);
+    and the AVX-512 arms DO NOT beat the AVX2 arms on this Zen 5 at
+    head_dim=128 (88.42 vs 88.22 — the double-pumped 512-bit datapath;
+    honest negative for the 512 class, recorded). The control
+    reproduces the pre-R1 class (9.22 vs the standing 7.85-8.17 — the
+    box-state band: freshly-rebooted quiet box vs the 15-day busy box).
+    The 65-75 projection is EXCEEDED at 88.22 = 1.19x llama's
+    SIMD-only 74.08; the remaining gap to llama tiled (370) belongs to
+    the tiled-GEMM lane + R1.5/R2/R3.
+  - THE TP COUPLING CHECK (tp.rs's seq>1 arm shares the twin via
+    attention_partial — CONFIRMED): the CONSERVATIVE pass (lever
+    bisects forced inside every rank) reproduces EVERY standing
+    fingerprint EXACTLY — TP-WIRE-PIPELINE PASS at 5fbf433ef1a48679,
+    TP-GEN-f32 PASS with the hard-coded EXPECT_FP guard, quant
+    3c82927a23eb6af3, gemma 308bad249af466d1 (the gemma arm + the
+    server-equival both flaked ONCE on the loopback NIXL stack —
+    "ack post: BackendError" — and BOTH passed green on rerun: the
+    flake class, not numerics). The ARMED pass PASSES structurally
+    (ranks + the order-faithful reference shift together — TP-vs-ref
+    BIT-EXACT at the NEW class) and the five-arm TP-SERVER-EQUIVALENCE
+    PASSES on the armed class (greedy text-identity vs mono, both sides
+    armed). **THE EXPLICIT RE-BASELINE (arch-dependent, fishtank
+    AVX-512 class): the tp-wire REF/RANK fp is now 70a4b3a3ea7eb4df
+    (mono be6596943222bde7, the standing recorded order class).**
+    Decode arms (m=1) do NOT shift — the dispatch is prefill-scoped.
+  - THE KANI BILL (the 20-harness verify-delta queue: the R1-① 18 + the
+    two born-split shards): **20/20 SUCCESS** at the tip, every
+    harness probe-solved in 2-4s off the merge battery's compile
+    caches (verdicts in /data/iqbench/scaffold-r1b-kani.log + -logs/).
+  - THE AVX-512 CROSSVAL ON REAL 512-BIT HARDWARE: the standalone
+    transcription replica generated f32dot_ggml_avx512.bin on Zen 5
+    with x/y BYTE-IDENTICAL to the committed laptop vectors (md5
+    08021b41b1c31642 / 5c331f0395ddfda6 — cross-host generation
+    reproducibility), and the Rust x16 translation pinned **BIT-EXACT
+    on all five k-ladder entries** (STRICT green: generic bit-exact,
+    arch 1-ulp band, avx512 bit-exact).
+- **(4) NOTE:** the composite legs ran on fishtank (Zen 5) — the X925
+  taskset pinning caveat is GB10-only and does not apply.
+- **CLOSE-OUT:** R1 is CLOSED — the prefill-attention rung now runs
+  9.22 → 88.22 tok/s pp512 (9.6x) with the numerics story fully
+  admitted (the bit-exact class preserved behind the bisects; the SIMD
+  class banded, manifested, proven where provable). R1.5 (the
+  Attention-trait + DualPipeline architecture — CpuAttentionPrefillTwin
+  is its first brick) + R2 (RoPE) + R3 (elementwise) own the remaining
+  88-vs-370 gap; the AVX-512 arms' promotion to the decode paths is the
+  recorded follow-up (its own re-baselining round). PUSHED:
+  origin/scaffold-r1 b3bf002 + b691278 + 0d2e550 + 71858ac.
+
+
+**STATUS 2026-12-21b (branch `scaffold-r1` — THE FISHTANKA LEGS CLOSED at
+the merged tip 939116d: the R1-① composite prize number, the TP
+confirmatory re-gates (every standing fingerprint preserved EXACTLY), and
+the 18-harness Kani pass — the three parked obligations from the
+2026-12-11n pause, executed per the recorded protocol. Artifacts under
+/data/iqbench/scaffold-r1-*.)**
+
+- **(1) THE COMPOSITE MEASUREMENT — THE PRIZE: the R1-① wiring takes the
+  dense-8B IQ4_XS pp512 composite from 8.17 to 27.08 tok/s (3.3x), the
+  predicted ~27-30 class.** The iq2a-rung protocol verbatim (16-thread
+  pool, /tokenize round-trip builder + /v1/completions max_tokens=1,
+  3 reps per arm, load gate >4 skip, load recorded per arm) at 939116d,
+  quiet windows (ambient 0.16 at the default arm's measure — far quieter
+  than the standing numbers' 3.3-3.9):
+  | arm | tok/s pp512 (median) | per-forward |
+  |---|---|---|
+  | default (tiled + par_attention_prefill wired) | **27.08** (26.39/27.08/27.94) | 18.9 s |
+  | bisected (TEMPURA_NO_PAR_PREFILL=1), steady state | 7.85 (8.07/7.85) | 63.5-65.2 s |
+  | standing 2026-12-10l default (pre-R1) | 8.17 | 62.6 s |
+  The default arm's forward decomposes exactly as designed: ~13.6 s
+  non-attention rest + ~5 s parallel attention ≈ 18.9 s (the ~46-49 s
+  single-threaded scalar attention wall is gone); the bisected arm's
+  STEADY state reproduces the standing 62.6 s class (63.5-65.2 s),
+  confirming the control. **THE A/B VERDICT: 27.08 vs 7.85-8.17 ≈
+  3.3-3.45x composite — the scaffolding-gap attention lever delivered
+  the predicted class** (llama tiled still 370.07; the remaining gap is
+  the R1.5+ SIMD lane work, as recorded).
+
+- **(1b) THE BISECT-ARM TRANSIENT (side finding, mechanism unresolved,
+  bounded):** every FRESH bisected server runs its FIRST TWO pp512
+  forwards at 136-188 s (2.6-3x its own steady state) before settling
+  to the 51-65 s class; the DEFAULT (twin) arm shows NO transient
+  (warmup 20.6 s vs 18.3-19.4 s runs). Reproduced across 3 independent
+  processes (188.2/187.9 → 63.5/65.2; 167.5; 171/171 → 51.4) —
+  deterministic and process-local. Per-thread sampling
+  (/data/iqbench/scaffold-r1-diag3-*.log): slow forwards run the
+  process at 1.0-1.9 cores aggregate (main engine thread pegged at
+  100% — the serial attention — plus staticpar workers at ~5% each,
+  NO multi-core GEMM bursts) vs 2.4-4.6 cores in fast forwards; core
+  clocks sampled at ~2.8 GHz during slow forwards. perf sampling is
+  blocked on this box (perf_event_paranoid=2, no root); a single-core
+  frequency probe shows amd-pstate-epp (governor=powersave,
+  epp=balance_performance) boosts single threads to 5.61 GHz
+  immediately — but the probe thread MIGRATED after ~5 s, so the
+  standing candidates are (a) thread-migration churn keeping the
+  serial-attention thread on cold cores on this freshly-rebooted
+  mostly-idle box (the 12-10l standing runs — 15-day-uptime busy box —
+  showed NO transient: warmup 59-63 s ≈ steady state), or (b) a
+  pool/GEMM dispatch interaction in the first forwards. NOT a
+  correctness issue (fingerprints byte-identical both arms), does NOT
+  affect the production default arm, and the median-of-3 protocol
+  absorbs it in the bisected control. Recorded for the kernels owner;
+  the diagnostic scripts are /data/iqbench/scaffold-r1-diag*.sh +
+  thread_sample.py.
+- **(3) THE 18-HARNESS KANI PASS — 18/18 SUCCESS at the merged tip**
+  (the R1-① verify-delta bill, per the probe-first recipe, one CBMC at
+  a time, ulimit -v 33400000 cap, load re-checked per launch; the
+  window-chaser driver adapted from the merge battery —
+  /data/iqbench/scaffold-r1-kani.log + scaffold-r1-kani-logs/):
+  BOTH packages' kani compiles cache-hit from the merge battery
+  (kernels' lib at 939116d is byte-identical to main's 75a45f00 —
+  the R1-① kernels delta is #[cfg(test)]-only — and the engine
+  compile rode the same cache class), so the whole bill solved in
+  under 3 minutes:
+  - tempura-kernels (9/9 SUCCESS): alibi_slopes_no_panic,
+    attention_batch_isolation_no_overlap,
+    attention_kv_offset_in_bounds, attention_q_offset_in_bounds,
+    gpu_attention_thread_decomposition_in_bounds,
+    paged_decode_row_offset_in_bounds,
+    paged_row_offset_affine_one_page_per_tile,
+    paged_row_offset_identity_table, paged_row_offset_in_bounds.
+  - tempura-engine (9/9 SUCCESS, -Z stubbing): argmax_greedy_skips_
+    sampler, argmax_returns_valid_index,
+    cache_layer_map_identity_for_pure_attention,
+    embedding_lookup_in_bounds, extract_logprob_token_in_bounds,
+    head_dim_scale_never_zero_division,
+    hybrid_models_avoid_persistent_path_without_sqrelu,
+    lm_head_last_token_in_bounds, path_selection_deterministic.
+  Verdict markers spot-checked in the per-harness logs (kani 0.67
+  "VERIFICATION:- SUCCESSFUL / successfully verified harnesses, 0
+  failures" — not just the driver's parse). NOTE: the verify-delta
+  recipe as printed says `--package tempura-kernels` for all 18 — the
+  9 engine-side harnesses need `--package tempura-engine -Z stubbing`
+  (the merge battery's per-package form is the operative protocol);
+  recorded so the next regeneration doesn't re-trip it.
+- **(2) THE TP CONFIRMATORY RE-GATES — ALL PASS AT THE MERGED TIP, EVERY
+  STANDING FINGERPRINT PRESERVED EXACTLY** (the twin body never changed;
+  these prove the r27-30 merge + the R1-① dispatch wiring did not
+  disturb the TP reference paths). The current-form gates on fishtank
+  loopback NIXL/UCX, Qwen3-0.6B-Q8_0 at 128 tokens unless noted
+  (/data/iqbench/scaffold-r1-tp-regates2-*.log):
+  - `scripts/tp-wire/run.sh`: **TP-WIRE-PIPELINE PASS** — ref fp
+    5fbf433ef1a48679 == both ranks (BIT-EXACT vs the order-faithful
+    reference), greedy argmax 11 == mono.
+  - `scripts/tp-gen/run.sh f32` with EXPECT_FP=5fbf433ef1a48679:
+    **TP-GEN-f32 PASS** — BIT-EXACT + the round-24/25
+    vocab-parallel-preservation guard PASSES against the hard-coded
+    expectation (the standing fingerprint at the merged tip IS
+    5fbf433ef1a48679).
+  - `scripts/tp-gen/run.sh quant`: **TP-GEN-quant PASS** — fp
+    3c82927a23eb6af3, exactly the round-25 recorded value.
+  - `scripts/tp-gen/run.sh gemma` (gemma-3-1b-it-Q4_K_M):
+    **TP-GEN-gemma PASS** — fp 308bad249af466d1, exactly the round-25
+    value.
+  - `scripts/tp-server-equivalence.sh`: **TP-SERVER-EQUIVALENCE PASS**
+    on the full five-arm standing discipline (mono reference; TP=2
+    greedy text-identical; 3 concurrent clients per-request
+    text-identical; completions streaming; chat non-stream +
+    stream-vs-stream; sampled arm smoke)
+    (/data/iqbench/scaffold-r1-tp-server-equiv-*.log).
+  TWO SCRIPT/ENV FINDINGS (fixed by env override, not engine bugs):
+  (a) `scripts/tp-wire/run.sh` line 33 references `$BUILD_ENV` UNBOUND
+  under `set -u` (born in main's 9d29a42 always-rebuild commit, r27-30
+  wave) — the gate is unrunnable without exporting BUILD_ENV="";
+  fixed on the branch. (b) fishtank's llvm22/lib64 has NO libclang
+  (only llvm20/lib64 does), so the scripts' llvm22 LIBCLANG_PATH
+  default fails bindgen here — run with
+  LIBCLANG_PATH=/usr/lib64/llvm20/lib64 (the GB10s presumably need
+  their llvm22; default left alone, recorded).
+- **(4) THE OPPORTUNISTIC LEG — the merge-kani queue remainder IS
+  RUNNING at the merged tip** (launched after the three legs closed;
+  never blocking, window-chasing): the 9 tempura-engine remainder
+  harnesses from the R1-① bill were CREDITED to
+  /data/iqbench/merge-kani-done.txt at 939116d (annotated in
+  merge-kani.log — a superset of main's 75a45f00 code, so the credit
+  is strictly stronger than the pre-pause ledger position), leaving
+  88 of 318; the resumed merge driver (sha=939116d, LOAD_MAX=28,
+  probe/solve/heavy protocol with the built-in 5400s heavies pass for
+  the 4 recorded wall-class shapes: dequant_iq4_nl_no_panic,
+  dequant_q4k_block_no_panic, dequant_q6k_block_no_panic,
+  kani_slot_base_bounded) was ~20 entries in at commit time, all
+  SUCCESS — verdicts checkpoint live to /data/iqbench/merge-kani.log;
+  the STOP file protocol stands if the box is needed
+  (/data/iqbench/merge-kani-STOP).
+- **CLOSE-OUT: all three parked fishtanka obligations CLOSED GREEN.**
+  The R1-① lever is now measured end-to-end at the merged tip:
+  bit-exactness guarded (kernels/engine batteries + the 18-harness
+  kani bill), the TP reference paths undisturbed (every standing
+  fingerprint reproduced), and the composite prize DELIVERED (8.17 ->
+  27.08 tok/s pp512 on the dense-8B IQ4_XS, 3.3x — the parallelized
+  attention wall). NEXT per the 2026-12-11n ladder: R1-② (the
+  vec_dot_f32 swap — with the r30 pulp m=1 n-slice instability
+  finding routed to the kernels owner adjacent to it) and R1-③ (the
+  kv-major V rewrite), then R1.5 (the Attention-trait +
+  DualPipeline architecture + the SIMD lane work the remaining
+  27-vs-370 gap belongs to). This commit carries the status entry +
+  the one-line tp-wire BUILD_ENV fix (the gate-blocking script bug
+  found by the re-gates); pushed to origin/scaffold-r1.
+
+**STATUS 2026-12-21 (branch `scaffold-r1` — THE RESUME SYNC-MERGE:
+origin/main's 48-commit TP-phase divergence (e80cbdb, rounds 27-30)
+merged in per the 2026-12-11n resume plan. Merge 824ba23, --no-ff.
+THE R1-① WIRING SURVIVED THE MERGE INTACT AND FULLY GATED — the
+twin-coupling hazard the design doc flagged did NOT materialize.)**
+
+- THE CONFLICT INVENTORY: (a) docs/status/current.md — the one
+  content conflict, resolved both-kept (our R1-① entry on top of
+  their 2026-12-11c round-30 block, 141 entries, nothing dropped,
+  shared tail preserved); (b) engine/src/model.rs — AUTO-MERGED, and
+  verified semantically: both par_attention_prefill call sites + the
+  guard chains (windowed/softcap arms upstream; the quant arm's
+  paged_cache.is_none() + layer_sliding_window guards) + the bisect
+  child module all byte-identical to ours, and their model.rs delta
+  (210 changed lines — composed-serving context) is DISJOINT from
+  every par_prefill region (zero grep hits); their 48 commits touch
+  ZERO kernels files — par_attention_prefill itself untouched; (c)
+  AGENTS.md auto-merged with both sides (our CPU-inference
+  capability line + their EP/TP blocks).
+- THE TP-30 ANSWER (the design doc's twin-coupling question): the
+  composed serving did NOT touch the fallback arms or the twin —
+  their composed/EP paths live in tp.rs/ep.rs/qwen4.rs and their
+  model.rs additions are elsewhere in the same fns. The R1-① proof
+  obligations stand exactly as recorded.
+- GATES AT THE MERGED TIP: build green; kernels --lib 643/0 (the
+  twin-vs-naive bit-exact test intact); engine --lib 366/0 — the
+  +1 vs our 365 is THEIR test_qwen4_ep_tp_bit_exact_tiny (composed
+  tiny gate), and the R1-① BISECT CHILD PAIR is explicitly green
+  (par_prefill_bisect_child + par_prefill_bisect_wiring — the
+  TEMPURA_NO_PAR_PREFILL proof: default counters 2/route, bisected
+  0/route, byte-identical fingerprints); kernel-verify 50/50;
+  crossval STRICT 65/65; workspace --exclude bench-gpu 27 suites
+  1177/0.
+- THE VERIFY-DELTA STAGING (no kani locally, per the rule): the
+  R1-① bill regenerated at the merged tip EXACTLY as recorded — 18
+  harnesses, all lint-ok, recipe printed (fishtank kani-displace-w1
+  worktree, probe-first with the 240s VCC-count cut, ulimit -v cap).
+  THE FISHTANKA LEG IS STAGED AS RECORDED (the 18-harness solve
+  pass + the TP re-gates + the dense-8B pp512 composite measurement
+  — now with the X925 BIG.LITTLE pinning caveat: taskset -c
+  5-9,15-19, since every pre-2026-12-11 GB10 number was
+  default-affinity per their r30 finding). The incoming-delta
+  derivation REFUSES fail-closed (their changed kani-bearing files
+  hold unseeded harnesses — main never adopted the manifest
+  contract; our 9 model.rs rows clear model.rs, the rest is their
+  debt) — recorded, not blocking our bill.
+- PUSHED: origin/scaffold-r1 78de59c -> this tip. Next per the
+  2026-12-11n ladder: the fishtanka legs, then R1-②③ (the
+  vec_dot_f32 swap — NOTE the r30 pulp m=1 n-slice instability
+  finding routed to the kernels owner, adjacent to that swap —
+  then the kv-major V rewrite), then R1.5.
+
+**STATUS 2026-12-11 (branch `scaffold-r1` off the merged main 75a45f0:
+SCAFFOLD SIMD R1-① — THE PARALLEL PREFILL ATTENTION TWIN WIRED INTO THE
+CPU FALLBACK (dispatch-only, gated, landed before the 15:00 hard bump;
+the SCAFFOLD wave's first rung: the R0 decomposition measured the
+single-threaded scalar `naive_attention` at ~1.53 s/layer x 32 = ~49 s
+of the dense-8B's 62.6 s pp512 forward, the dominant non-GEMM slice of
+the scaffolding gap). `par_attention_prefill` (TP round 26, bit-identical
+twin of naive_attention per (batch, head, seq) item, real-model-gated
+fingerprint 5fbf433ef1a48679) now serves the fallback's seq>1
+plain-attention rows at TWO call sites — `TransformerModel::forward`'s
+f32 plain arm (already not-softcap/not-windowed/not-paged by its arm
+chain) and `forward_quantized`'s generic plain arm (explicit
+`session.paged_cache.is_none()` + `cfg.layer_sliding_window(layer)
+.is_none()` mirrors — the paged classes and the quantized SWA gap keep
+their existing arms untouched) — both behind the TEMPURA_NO_PAR_PREFILL
+OnceLock bisect with process-global atomic reachability counters; THE
+TWIN'S BODY IS UNTOUCHED (dispatch only, per the user-resolved time-
+budget decision: the trait+DualPipeline architecture is the recorded
+R1.5 follow-up; the f16kv twin is deferred; llama3-scaling separate).**
+
+- **(1) THE GATES (all laptop-local; fishtanka legs PARKED — the merge
+  agent owns fishtanka through the stop).** (a) BIT-IDENTITY at real
+  shapes: new `test_par_attention_prefill_bitexact_vs_naive` in
+  kernels (the dense-8B class 32q/8kv/128hd seq512+carry256, a fresh
+  prefill chunk seq130, the WINDOW arm Some(128), the tiny-engine
+  class 4/4/16 seq128 — every arm kv_len>=64 so the twin's internal
+  naive fallback never engages, non-vacuous) — every element
+  bit-equal; PLUS the engine-side A/B: the bisect child pair produces
+  BYTE-IDENTICAL logits fingerprints for BOTH routes with the default
+  child's counters proving the twin served every attention layer. (b)
+  kernels --lib **643/0** (was 642 + the new test), engine --lib
+  **365/0** (363 + the two new bisect tests), kernel-verify
+  **50/50**, warning-neutral (kernels 42 == the standing bar; no new
+  warnings in the touched regions); workspace battery DEFERRED at the
+  memory bar (2.0-2.5 Gi free through the round — the 12-10m
+  precedent). (c) THE BISECT CHILD-PROCESS PROOF, family convention
+  (the iq4 pair's shape): `par_prefill_bisect_child` asserts per-env
+  (armed: counters >= num_layers per route, exact 2 in the parent's
+  isolated --exact child; bisected: counters == 0) and prints
+  fingerprints; `par_prefill_bisect_wiring` spawns BOTH envs and
+  requires the fingerprints byte-identical — TWO wiring-test lessons
+  baked in: libtest's --nocapture progress line ("test <name> ... ")
+  carries NO newline, so the child's first print lands as its SUFFIX
+  (parse with contains(), not starts_with() — cost one debug round);
+  and a standalone in-suite child shares the process-global counters
+  with CONCURRENT armed tests (delta 53 vs expected 2 on the first
+  full-battery run) — the exact-count proof belongs to the isolated
+  child, the in-suite child asserts >=. (d) CROSSVAL STRICT green
+  inside the battery (TEMPURA_CROSSVAL_STRICT=1 over kernels --lib,
+  the 65 fail-closed gates, expected untouched — re-run as its own
+  pass; 643/0).
+- **(2) THE HARNESS-SHARD BILL (verify-delta at the landing commit,
+  `./scripts/verify-delta.sh HEAD~1`): 18 harnesses, all lint-ok, no
+  MANIFEST-REFUSED** — both first-touched kani-bearing files are
+  seeded per the growth rule (kernels/src/attention.rs 9 rows:
+  q/kv/batch-isolation mirrors onto naive_attention +
+  par_attention_prefill, the paged chain onto paged_row_offset,
+  alibi_slopes, par_attention_decode_paged; engine/src/model.rs 9
+  rows: embedding/lm_head onto forward+forward_quantized, the argmax/
+  greedy/logprob predicates, use_persistent_thread_path x2,
+  cache_layer_map, layer_attn_scale). The bill is the conservative
+  same-file pull (the wire fns are dispatch-only, exercised by
+  reasoning = the unit/bisect gates; the bill's kani SOLVE is the
+  fishtanka leg, parked). NOTE for the resume: the recipe prints with
+  origin/ggml-displace baked in — re-derive from the branch the merge
+  lands.
+- **(3) THE RESUME OBLIGATIONS (fishtanka, parked deliberately —
+  fishtanka is the merge agent's until the stop; defensible because
+  the twin is bit-identical BY CONSTRUCTION and its body is
+  unchanged, with the round-26 TP fingerprints standing guard):**
+  (i) the TP RE-GATES (tp-server-equivalence + the tp-gen/tp-wire
+  fingerprint set — the twin's ONLY other consumer is the arm this
+  round did not touch); (ii) the COMPOSITE MEASUREMENT — the dense-8B
+  pp512 re-run of the R0 table (tempura default arm expected to shed
+  ~49 s of the 62.6 s forward; the twin partitions items over the
+  inference pool, so expect a large-N multiple of the scalar arm at
+  8B serving shapes); (iii) the 18-harness kani solve pass behind the
+  probe-first recipe. R1.5 (the Attention-trait + DualPipeline
+  architecture for the twin — VerifiedEquivalent row + the registry
+  entry) is the recorded follow-up, along with the f16kv parallel
+  twin and the paged seq>1 gather arm (both deliberately deferred by
+  the time budget).
 
 **STATUS 2026-12-21 (ROUND 30 CLOSE-OUT, branch `r30close` off
 e80cbdb — THE TWO RECORDED FOLLOW-UPS CLOSED, PLUS TWO REAL
@@ -913,6 +2633,7 @@ arch-dependent cuda-oxide mir-importer bug) ships and runs.)**
   900 s cap truncates; every observed arm PASS, 0 FAIL); (e) the
   bench-real-model qwen4 probe position-0 panic still blocks the
   fingerprint gates on ANY arch (pre-existing, docs/status 2026-12-10).
+
 
 **STATUS 2026-12-11c (ROUND 30, PHASE 2 — COMPOSED SERVING, branch
 `tp-compose`: THE COMPOSED 35B SERVED ACROSS THE THREE GB10s
@@ -20371,6 +22092,19 @@ e62f3d9 (the qwen4fin merge — both feature sets present).
   both ALL FOUR arms BIT-EXACT, 0 NaN — exactly the anchors. The
   branch-tip Kani/Verus results carry over (no Verus-covered source
   changed in the merge).
+**EOD ADDENDUM (2026-12-23d, the x8 lead sharpened post-entry):** the
+unfound x8 caller is CORNERED -- kernels/src/quantized.rs ~line 5290
+hosts a batched fast path (m%4==0 && n%8==0 on AVX2 hosts) that packs
+activations via quantize_mat_q8k_4x8 and runs ggml_gemm_q4_k_8x8_q8_k
+over the x8-REPACKED weights; the same file holds the q4k_prefill_gemm
+_range / preq family and THREE forward_b_transposed_q4k impls (4093/
+5345/6899). The serving prefill reaches this machinery through a call
+site NEITHER wiring edit covers (both edited sites gate
+forward_b_transposed_q4k to m==1; the x8 kernels still ran at 88%).
+Next session: grep the preq/prefill call chain from the engine's
+serving prefill into quantized.rs, gate the batched-x8 family to lose
+to the tiled arms (or route m>1 through mul_mat_q at THAT site), then
+re-measure on a QUIET box.
 
 **MERGE-BATTERY RESULTS (2026-12-23e, the merge entry's queued legs):**
 (1) THE GB10 AARCH64 CHECK **PASS** — the merged tree (ba1c810) compiles

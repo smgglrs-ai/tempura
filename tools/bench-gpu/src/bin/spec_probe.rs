@@ -30,7 +30,7 @@ const SEEDS: u64 = 8;
 const K: usize = 4;
 
 fn build(path: &Path) -> (tempura_engine::config::ModelConfig, TransformerModel<
-    tempura_kernels::attention::CpuAttention,
+    tempura_kernels::attention::CpuAttentionPrefillTwin,
     tempura_kernels::rmsnorm::CpuRMSNorm,
     tempura_kernels::rope::CpuRoPE,
     tempura_kernels::matmul::CpuMatMul,
@@ -47,7 +47,7 @@ fn build(path: &Path) -> (tempura_engine::config::ModelConfig, TransformerModel<
 /// Teacher-forced mean log p_target of a generated continuation.
 fn score(
     model: &TransformerModel<
-        tempura_kernels::attention::CpuAttention,
+        tempura_kernels::attention::CpuAttentionPrefillTwin,
         tempura_kernels::rmsnorm::CpuRMSNorm,
         tempura_kernels::rope::CpuRoPE,
         tempura_kernels::matmul::CpuMatMul,

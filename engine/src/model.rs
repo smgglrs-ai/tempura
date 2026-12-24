@@ -133,6 +133,15 @@ fn rope_neox_partial(
     }
 }
 
+// SCAFFOLD SIMD R1.5: the parallel-prefill twin's dispatch lives in the
+// Attention-trait selector (`CpuAttentionPrefillTwin`, the pipeline's
+// construction-site attention impl) behind the TEMPURA_NO_PAR_PREFILL
+// OnceLock, with the reachability counter
+// (tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS) bumped at the
+// dispatch point. The R1-① engine-side switch and per-route counters
+// migrated there; the wiring children below measure the kernels-side
+// counter's delta around each forward.
+
 /// Shared single-token attention layer processing (post-GEMV).
 /// Covers: Q-gate extraction, qk_norm, partial RoPE, KV cache append,
 /// attention, sigmoid gating, and attention sub-norm.
@@ -1312,13 +1321,19 @@ where
                     // below) runs the bit-exact decode twin
                     // (par_attention_decode_paged — same values, same op
                     // order); everything else keeps the flash-order online
-                    // softmax + Gemma-2 softcapping of forward_paged
-                    // (tolerance-class vs the contiguous arm, pinned by
-                    // test_paged_forward_matches_contiguous).
+                    // softmax + Gemma-2 softcapping + the SWA window (the
+                    // R4b surfaced item's close: forward_paged threads the
+                    // window — the standing arm dropped it at every seq) of
+                    // forward_paged (tolerance-class vs the contiguous arm,
+                    // pinned by test_paged_forward_matches_contiguous).
                     if seq_len == 1
                         && cfg.attn_logit_softcapping.is_none()
                         && cfg.layer_sliding_window(layer).is_none()
                     {
+                        // kv_start=0: the condition excludes SWA layers, so
+                        // this arm is always the full-context shape (the
+                        // paged twin's kv_start param exists for the
+                        // quantized route's windowed m=1 arm).
                         tempura_kernels::attention::par_attention_decode_paged(
                             &q,
                             paged.k_pages(cl),
@@ -1326,6 +1341,7 @@ where
                             paged.block_table(cl).as_slice(),
                             paged.block_size(),
                             &mut attn_out,
+                            0,
                             kv_len,
                             n_heads,
                             n_kv_heads,
@@ -1348,6 +1364,7 @@ where
                                 head_dim,
                                 attn_scale,
                                 cfg.attn_logit_softcapping.unwrap_or(0.0),
+                                cfg.layer_sliding_window(layer),
                             )
                             .unwrap();
                     }
@@ -1361,25 +1378,58 @@ where
                     let k_cache = session.cache.k_data(cl, kv_len);
                     let v_cache = session.cache.v_data(cl, kv_len);
                     if let Some(cap) = cfg.attn_logit_softcapping {
-                        tempura_kernels::attention::CpuAttentionSoftcap::new(cap)
-                            .forward(
-                                &q,
-                                &k_cache,
-                                &v_cache,
-                                &mut attn_out,
-                                1,
-                                seq_len,
-                                kv_len,
-                                n_heads,
-                                n_kv_heads,
-                                head_dim,
-                                attn_scale,
-                            )
-                            .unwrap();
+                        // The gemma-2 class (softcap + SWA on the same
+                        // layer): the softcap arm must APPLY the window —
+                        // the standing arm took precedence and dropped it
+                        // (the R4b surfaced item; CpuAttentionSoftcap::
+                        // forward_windowed is the same naive body with
+                        // Some(w)).
+                        if let Some(w) = cfg.layer_sliding_window(layer) {
+                            tempura_kernels::attention::CpuAttentionSoftcap::new(cap)
+                                .forward_windowed(
+                                    &q,
+                                    &k_cache,
+                                    &v_cache,
+                                    &mut attn_out,
+                                    1,
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    attn_scale,
+                                    w,
+                                )
+                                .unwrap();
+                        } else {
+                            tempura_kernels::attention::CpuAttentionSoftcap::new(cap)
+                                .forward(
+                                    &q,
+                                    &k_cache,
+                                    &v_cache,
+                                    &mut attn_out,
+                                    1,
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    attn_scale,
+                                )
+                                .unwrap();
+                        }
                     } else if let Some(w) = cfg.layer_sliding_window(layer) {
                         // Interleaved-SWA layers (Gemma-3 5:1, Llama-4 3:1):
-                        // causal + window mask through the reference kernel.
-                        tempura_kernels::attention::CpuAttention
+                        // causal + window mask. SCAFFOLD SIMD R4: the
+                        // contiguous windowed arm routes through the
+                        // pipeline's Attention selector — seq>1 armed
+                        // dispatches the parallel prefill twin's window
+                        // path (TEMPURA_NO_PAR_PREFILL=1 restores the
+                        // scalar reference), seq==1 delegates to the
+                        // windowed decode kernel (identical to the
+                        // pre-R4 explicit reference call).
+                        self.pipeline
+                            .attention
                             .forward_windowed(
                                 &q,
                                 &k_cache,
@@ -1396,6 +1446,11 @@ where
                             )
                             .unwrap();
                     } else {
+                        // SCAFFOLD SIMD R1.5: the plain full-attention
+                        // arm is the pipeline's Attention selector —
+                        // seq>1 armed dispatches the parallel prefill
+                        // twin (TEMPURA_NO_PAR_PREFILL=1 restores the
+                        // scalar reference), seq==1 the decode kernel.
                         self.pipeline
                             .attention(
                                 &q,
@@ -2179,8 +2234,15 @@ where
                     )
                     .unwrap();
             } else {
-                self.pipeline
-                    .attention(
+                // SCAFFOLD SIMD R1.5: the gemma-4 route stays on the
+                // EXPLICIT reference kernel — it was never wired to the
+                // twin (R1-① scoped the f32/quantized fallback routes),
+                // and the pipeline's plain arm is now the twin-bearing
+                // selector, so naming CpuAttention here preserves this
+                // route's standing class bit-for-bit. Twin adoption for
+                // gemma-4 is a recorded follow-up (its own gated round).
+                tempura_kernels::attention::CpuAttention
+                    .forward(
                         &q[..seq_len * q_dim],
                         &k_cache,
                         &v_cache,
@@ -2723,11 +2785,20 @@ where
                 }
                 // Optimized legacy path for formats with dedicated kernels
                 match dtype {
-                    GgmlType::Q4K if !use_simd => {
+                    // the m>1 gate (2026-12-23c, the K-quant round's
+                    // engine wiring): the dedicated repack path is
+                    // DECODE-shaped (bitnet-class persistent threads) --
+                    // at prefill m it measured 7.5 tok/s on the 8B
+                    // Q4_K_M while the tiled K-quant arms run the same
+                    // tensors 3.8-16.5x faster than even the per-row
+                    // registry. m>1 falls through to the registry arm
+                    // below (mul_mat_q -> the tiled seam); m==1 decode
+                    // keeps the dedicated path.
+                    GgmlType::Q4K if !use_simd && m == 1 => {
                         q4k.forward_b_transposed_q4k(a_f32, w, out, m, n, k)
                             .unwrap();
                     }
-                    GgmlType::Q6K if !use_simd => {
+                    GgmlType::Q6K if !use_simd && m == 1 => {
                         q4k.forward_b_transposed_q6k(a_f32, w, out, m, n, k)
                             .unwrap();
                     }
@@ -3016,11 +3087,22 @@ where
                         }
                     }
                     match dtype {
-                        GgmlType::Q4K => {
+                        // the m>1 gate (2026-12-23d, the K-quant prefill
+                        // wiring ROUND TWO): this arm was the ACTUAL Q4_K_M
+                        // prefill path (resolve_weight -> Typed(Q4K) ->
+                        // here) and shadowed the registry at every m -- the
+                        // dedicated b_transposed kernels are decode-shaped
+                        // and measured 7.5-10 tok/s pp512 on the 8B
+                        // Q4_K_M while the tiled K-quant arms run the same
+                        // tensors 3.8-16.5x faster than even per-row.
+                        // m>1 falls to the registry arm below (mul_mat_q
+                        // -> the tiled seam); m==1 keeps the dedicated path
+                        // (the preq arms above handle the prequant case).
+                        GgmlType::Q4K if m == 1 => {
                             q4k.forward_b_transposed_q4k(a_f32, bytes, out, m, n, k)
                                 .unwrap();
                         }
-                        GgmlType::Q6K => {
+                        GgmlType::Q6K if m == 1 => {
                             q4k.forward_b_transposed_q6k(a_f32, bytes, out, m, n, k)
                                 .unwrap();
                         }
@@ -4138,7 +4220,16 @@ where
             // CPU prefill silently took this known-broken path (found via the
             // llama.cpp logit-probe length bisect: corr vs llama.cpp collapses
             // at every seq_len divisible by 4, the Q8Kx4 tile granularity).
-            let can_use_graph_prefill = std::env::var("TEMPURA_GRAPH_PREFILL").is_ok()
+            // 2026-12-23d: `.is_ok()` treated an EMPTY-but-present var as
+            // set -- the fishtank login env carries TEMPURA_GRAPH_PREFILL=""
+            // and every serve silently ran the graph-prefill x8 path,
+            // shadowing BOTH registry-routing fixes (the flat Q4_K_M A/Bs
+            // were this path's numbers, found via perf: 57% q6_k_8x4 +
+            // 33% q4_k_8x8). Empty = unset now; set to any NON-EMPTY value
+            // to re-enable the graph prefill.
+            let can_use_graph_prefill = std::env::var("TEMPURA_GRAPH_PREFILL")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
                 && seq_len > 1
                 && !cfg.parallel_attn_ffn
                 && !cfg.use_layernorm
@@ -7038,6 +7129,18 @@ where
                         // The paged decode twin (bit-exact vs the contiguous
                         // m=1 arm below: same values, same op order, only
                         // the row addressing goes through the block table).
+                        // SCAFFOLD SIMD m=1 windowed-decode close
+                        // (2026-12-22c): kv_start carries the layer's SWA
+                        // window — the standing arm attended the FULL cache
+                        // on windowed layers (the recorded m=1 gap; the
+                        // contiguous arm and llama.cpp are windowed), so
+                        // at kv_len > window this is a class change. At
+                        // window >= kv_len (kv_start=0) the bits are the
+                        // standing full-cache class exactly.
+                        let kv_start = cfg
+                            .layer_sliding_window(layer)
+                            .map(|w| kv_len.saturating_sub(w))
+                            .unwrap_or(0);
                         let paged = session.paged_cache.as_ref().unwrap();
                         tempura_kernels::attention::par_attention_decode_paged(
                             &q,
@@ -7046,6 +7149,7 @@ where
                             paged.block_table(cl_q).as_slice(),
                             paged.block_size(),
                             &mut attn_out[..seq_len * q_dim],
+                            kv_start,
                             kv_len,
                             n_heads,
                             n_kv_heads,
@@ -7069,20 +7173,46 @@ where
                             )
                             .unwrap();
                     } else if let Some(ref sc) = softcap_attn {
-                        sc.forward(
-                            &q,
-                            &k_cache,
-                            &v_cache,
-                            &mut attn_out[..seq_len * q_dim],
-                            1,
-                            seq_len,
-                            kv_len,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            1.0 / (head_dim as f32).sqrt(),
-                        )
-                        .unwrap();
+                        // The gemma-2 class (softcap + SWA on the same
+                        // layer): the softcap arm must APPLY the window —
+                        // the standing arm took precedence over the SWA
+                        // arm below and dropped it at every seq (the R4b
+                        // surfaced item; forward_windowed is the same
+                        // naive softcap body with Some(w)). Class change
+                        // ONLY at kv_len > window; at window >= kv_len
+                        // the bits are the standing class.
+                        if let Some(w) = cfg.layer_sliding_window(layer) {
+                            sc.forward_windowed(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                                w,
+                            )
+                            .unwrap();
+                        } else {
+                            sc.forward(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                            )
+                            .unwrap();
+                        }
                     } else if self.config.hidden_act == crate::config::HiddenAct::SquaredRelu {
                         tempura_kernels::attention::CpuAttentionGgml
                             .forward(
@@ -7152,9 +7282,70 @@ where
                             0,       // ic_start
                             kv_len,  // ic_end
                         );
-                    } else {
+                    } else if session.paged_cache.is_none()
+                        && cfg.layer_sliding_window(layer).is_none()
+                    {
+                        // SCAFFOLD SIMD R1.5: the plain contiguous
+                        // full-attention arm is the pipeline's Attention
+                        // selector — seq>1 armed dispatches the parallel
+                        // prefill twin (TEMPURA_NO_PAR_PREFILL=1 the
+                        // scalar reference), seq==1 the decode kernel.
                         self.pipeline
                             .attention(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                            )
+                            .unwrap();
+                    } else if cfg.layer_sliding_window(layer).is_some() {
+                        // SCAFFOLD SIMD R4 (the gemma windowed re-arm) +
+                        // the m=1 windowed-decode close (2026-12-22c): the
+                        // SWA arm routes through the selector's windowed
+                        // twin path — seq>1 the parallel prefill over the
+                        // SAME buffers the reference arm reads (contiguous
+                        // cache, or the paged gather above), seq==1 the
+                        // windowed decode kernel (par_attention_decode with
+                        // kv_start — the parallel+SIMD twin that has served
+                        // the f32 route's m=1 windowed arm all along).
+                        // NUMERICS NOTE: this APPLIES the layer's window on
+                        // the quantized route at EVERY seq — the standing
+                        // arm dropped it at m=1 (the recorded m=1 gap; the
+                        // f32 route and llama.cpp are windowed), a class
+                        // change at kv_len > window; at window >= kv_len
+                        // (kv_start=0) the re-arm is pure parallelization.
+                        let w = cfg.layer_sliding_window(layer).unwrap();
+                        self.pipeline
+                            .attention
+                            .forward_windowed(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                                w,
+                            )
+                            .unwrap();
+                    } else {
+                        // Paged / m=1 SWA shapes keep the EXPLICIT
+                        // reference kernel: the twin has no paged arm on
+                        // this route, and the pipeline's plain arm is now
+                        // the twin-bearing selector.
+                        tempura_kernels::attention::CpuAttention
+                            .forward(
                                 &q,
                                 &k_cache,
                                 &v_cache,
@@ -14309,6 +14500,1108 @@ mod tests {
         assert_ne!(
             l1, lf,
             "windowed layers must change the output vs full attention"
+        );
+    }
+
+    // -- TEMPURA_NO_PAR_PREFILL bisect wiring (SCAFFOLD SIMD R1) -------
+    //
+    // The parallel prefill twin is bit-identical to the scalar reference
+    // BY CONSTRUCTION, so a child's output alone cannot say which arm
+    // served it: each child asserts the atomic arm counters directly
+    // (0 == bisected, num_layers == default — one hit per attention
+    // layer; R1.5 counts the kernels-side selector dispatch counter,
+    // measured around each forward) and prints a hex fingerprint of its
+    // logits bit patterns; the parent then requires BOTH children rc=0
+    // AND their fingerprints byte-identical. The 128-token prompt keeps
+    // kv_len >= 64 so the twin's internal naive fallback never engages
+    // (non-vacuous identity). Both wired routes are exercised: the
+    // plain-f32 forward and forward_quantized over typed f32 weights
+    // (the fields the R1 fallback serves at seq>1).
+    //
+    // Same child-process contract as kernels' iq4_bisect pair: the env
+    // caches in a OnceLock inside the kernels-side selector's
+    // par_prefill_enabled, so cross-arm proof requires a second process.
+
+    fn par_prefill_child_logits_fp() -> String {
+        fn fp(logits: &[f32]) -> String {
+            logits
+                .iter()
+                .map(|x| format!("{:08x}", x.to_bits()))
+                .collect::<Vec<_>>()
+                .join("")
+        }
+        fn fnv64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for c in s.as_bytes() {
+                h = (h ^ u64::from(*c)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
+
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.max_seq_len = 256;
+        let prompt: Vec<u32> = (0..128).collect();
+        let loader = RandomWeightLoader::from_config(&cfg, 7);
+
+        // kernels-side lever counters (the ②③ arms inside the twin)
+        let kd0 = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ks0 = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kv0 = tempura_kernels::attention::PAR_PREFILL_V_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kvs0 = tempura_kernels::attention::PAR_PREFILL_V_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // kernels-side RoPE arm counters (SCAFFOLD SIMD R2: the armed
+        // rope is a VALUE-CLASS change, so the wiring child also pins
+        // which rope arm served).
+        let rt0 = tempura_kernels::rope::ROPE_THETA_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let rp0 = tempura_kernels::rope::ROPE_POWF_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        // f32 route (TransformerModel::forward, plain contiguous cache).
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.load_weights(&loader).unwrap();
+        let before =
+            tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_f32 = model.forward(&mut s, &prompt);
+        let n_f32 = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+
+        // quantized route (forward_quantized over typed f32 weights).
+        let qw = crate::weights::QuantizedWeights::new_typed(std::collections::HashMap::new(), loader.tensors.clone());
+        let mut qmodel = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        qmodel.quantized_weights = Some(qw);
+        let before =
+            tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut sq = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_q = qmodel.forward(&mut sq, &prompt);
+        let n_q = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+
+        let kd = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kd0;
+        let ksd = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - ks0;
+        let kvd = tempura_kernels::attention::PAR_PREFILL_V_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kv0;
+        let kvsd = tempura_kernels::attention::PAR_PREFILL_V_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kvs0;
+        let rtd = tempura_kernels::rope::ROPE_THETA_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - rt0;
+        let rpd = tempura_kernels::rope::ROPE_POWF_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - rp0;
+
+        let bisected = std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let rope_bisected = std::env::var("TEMPURA_NO_ROPE_CACHE")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        // Exact-count proofs only in the PARENT's isolated child: in a
+        // full-suite run other tests share the process-global counters
+        // and race the before/after reads (the R1-① lesson, now on the
+        // kernels-side counters too).
+        let exact = std::env::var("PAR_PREFILL_CHILD_EXACT")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if bisected {
+            assert_eq!(
+                n_f32, 0,
+                "bisected f32 route must keep the scalar reference arm"
+            );
+            assert_eq!(
+                n_q, 0,
+                "bisected quantized route must keep the scalar reference arm"
+            );
+            if exact {
+                // The twin never runs: no lever-arm counters move either.
+                assert_eq!(kd + ksd, 0, "bisected child: no twin calls");
+            }
+        } else {
+            // >= (not ==): in a full-suite run other tests share the
+            // process-global counters; the exact-count proof is the
+            // PARENT's isolated child (--exact --test-threads=1).
+            assert!(
+                n_f32 >= cfg.num_layers as u64,
+                "armed f32 route must dispatch every attention layer to the twin"
+            );
+            assert!(
+                n_q >= cfg.num_layers as u64,
+                "armed quantized route must dispatch every attention layer to the twin"
+            );
+            // The ②③ lever arms: every twin call counted exactly once on
+            // ONE dot arm and ONE v arm (isolated child => exact).
+            let par_calls = n_f32 + n_q;
+            if exact {
+                assert_eq!(
+                    kd + ksd, par_calls,
+                    "every twin call must count exactly one dot arm"
+                );
+                assert_eq!(
+                    kvd + kvsd, par_calls,
+                    "every twin call must count exactly one v arm"
+                );
+                let dot_bisected = std::env::var("TEMPURA_NO_ATTN_DOT_SIMD")
+                    .map(|v| v != "0")
+                    .unwrap_or(false);
+                let v_bisected = std::env::var("TEMPURA_NO_ATTN_V_AXPY")
+                    .map(|v| v != "0")
+                    .unwrap_or(false);
+                let simd_class = tempura_kernels::attention::prefill_simd_class();
+                let expect_dot_simd = !dot_bisected && simd_class.is_some();
+                let expect_v_simd = !v_bisected && simd_class.is_some();
+                assert_eq!(kd, if expect_dot_simd { par_calls } else { 0 }, "dot simd arm delta");
+                assert_eq!(ksd, if expect_dot_simd { 0 } else { par_calls }, "dot scalar arm delta");
+                assert_eq!(kvd, if expect_v_simd { par_calls } else { 0 }, "v simd arm delta");
+                assert_eq!(kvsd, if expect_v_simd { 0 } else { par_calls }, "v scalar arm delta");
+            }
+        }
+        // The RoPE arm (R2): exactly one arm serves every call -- the
+        // armed child runs the theta-progression arm, the rope-bisected
+        // child the powf arm. q+k per layer, two routes (f32 + quant):
+        // 2 * 2 * num_layers calls under --exact.
+        if exact {
+            let rope_calls = 2 * 2 * cfg.num_layers;
+            if rope_bisected {
+                assert_eq!(rtd, 0, "rope-bisected child: the theta arm must not serve");
+                assert_eq!(rpd, rope_calls, "rope-bisected child: powf arm call count");
+            } else {
+                assert_eq!(rtd, rope_calls, "rope-armed child: theta arm call count");
+                assert_eq!(rpd, 0, "rope-armed child: the powf arm must not serve");
+            }
+        }
+        println!("PAR_PREFILL_F32_FP {}", fp(&l_f32));
+        println!("PAR_PREFILL_F32_N {}", n_f32);
+        println!("PAR_PREFILL_QUANT_FP {}", fp(&l_q));
+        println!("PAR_PREFILL_QUANT_N {}", n_q);
+        println!(
+            "PAR_PREFILL_LEVER_N {} {} {} {}",
+            kd, ksd, kvd, kvsd
+        );
+        println!("PAR_PREFILL_ROPE_N {} {}", rtd, rpd);
+        println!(
+            "PAR_PREFILL_FP_FNV64 {:#x} {:#x}",
+            fnv64(&fp(&l_f32)),
+            fnv64(&fp(&l_q))
+        );
+        format!("{}|{}", fp(&l_f32), fp(&l_q))
+    }
+
+    /// Child half of `par_prefill_bisect_wiring`; also a live regression
+    /// test of the DEFAULT (parallel) arms under a plain suite run.
+    #[test]
+    fn par_prefill_bisect_child() {
+        par_prefill_child_logits_fp();
+    }
+
+    #[test]
+    fn par_prefill_bisect_wiring() {
+        // SCAFFOLD SIMD R1-②③ (2026-12-21c) + R2 (the rope round): the
+        // class-aware rewrite, extended one lever deeper. The twin's ②③
+        // SIMD arms are a reassociation class AND the armed rope is a
+        // VALUE-CLASS change (progressive-multiplied thetas != per-pair
+        // powf -- different values in bits), so the arms decompose into:
+        //   (a) the two CONSERVATIVE children (R1-① bisected / levers
+        //       bisected) now ALSO force TEMPURA_NO_ROPE_CACHE=1 and must
+        //       reproduce the STANDING scalar-class fingerprint EXACTLY
+        //       (the powf-rope class every standing fp was recorded
+        //       with -- the bisect contract: fingerprints stay
+        //       reproducible both ways);
+        //   (b) the ROPE-CLASS child (attention levers bisected, rope
+        //       ARMED) is attention-arm host-independent (scalar arms;
+        //       tiny_test's head_dim=16 is below every SIMD lane width,
+        //       so the ②③ arms degenerate on every host class) and is
+        //       pinned EXACTLY at the recorded theta-class fingerprint
+        //       (per-arch constants: the rope cos/sin are libm calls,
+        //       and glibc's aarch64 libm differs from x86_64's);
+        //   (c) the fully-armed child equals the rope-class child (the
+        //       ②③ degeneracy at hd=16; the kernels-side hd=128 wiring
+        //       carries the levers' must-differ proof) and is BANDED
+        //       against the conservative class (the class delta at
+        //       tiny positions, plus the ②③ reassociation).
+        fn fnv64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for c in s.as_bytes() {
+                h = (h ^ u64::from(*c)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
+        // The standing scalar-class fingerprint (fnv64 over the hex bit
+        // pattern of the 128-token tiny_test logits, recorded at the
+        // pre-②③ tip 0eb9dc7 on this exact child shape; identical for
+        // the f32 and quantized routes -- same model, same data). The
+        // powf-ROPE class: conservative children force the rope bisect.
+        // PER-ARCH: the class is libm-bound (powf + the cos/sin of the
+        // progression both ride the host libm, which differs between
+        // glibc-x86_64 and glibc-aarch64) -- the aarch64 value measured
+        // on gx10-9b99 @ 3f94c76 (the wave-2 branch check, 2026-12-24).
+        #[cfg(target_arch = "x86_64")]
+        const STANDING_FP_FNV64: u64 = 0xe9fc_70e6_d144_c2e9;
+        #[cfg(target_arch = "aarch64")]
+        const STANDING_FP_FNV64: u64 = 0xc6f4_77f2_83c6_f2ed;
+        // The theta-progression ROPE class (SCAFFOLD SIMD R2): recorded
+        // at the R2 tip on this exact child shape. The attention arms
+        // are scalar at this shape (hd=16 degenerates under every SIMD
+        // lane width), but the cos/sin of the progression are libm
+        // calls, so the class is PER-ARCH the same way (aarch64 value
+        // measured on gx10-9b99 @ 3f94c76). The armed-rope fingerprint,
+        // both routes.
+        #[cfg(target_arch = "x86_64")]
+        const ROPE_CLASS_FP_FNV64: u64 = 0x9f94_4227_bbad_4b5;
+        #[cfg(target_arch = "aarch64")]
+        const ROPE_CLASS_FP_FNV64: u64 = 0x6cd6_d190_9050_4114;
+        // The class band on the logits (the measured rope-class delta
+        // at tiny positions is ~1e-6 on cos/sin, the ②③ reassociation
+        // ~1e-7; two-plus orders of headroom).
+        const LOGIT_BAND: f32 = 1e-4;
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "model::tests::par_prefill_bisect_child";
+        // SCAFFOLD SIMD R3: the fifth child bisects ONLY the rmsnorm mul
+        // lever (everything else armed). The lever is BIT-EXACT, so the
+        // child's fingerprint must equal the armed child's EXACTLY (the
+        // non-vacuity lives kernels-side: the h=4096 wiring children's
+        // counter deltas prove the arms served different bodies).
+        let all_lever_vars = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ROPE_CACHE",
+            "TEMPURA_NO_RMSNORM_MUL_SIMD",
+        ];
+        let arms: [(&str, &[(&str, &str)]); 5] = [
+            ("par-prefill-armed", &[]),
+            (
+                "par-prefill-bisected",
+                &[("TEMPURA_NO_PAR_PREFILL", "1"), ("TEMPURA_NO_ROPE_CACHE", "1")],
+            ),
+            (
+                "par-prefill-lever-bisected",
+                &[
+                    ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
+                    ("TEMPURA_NO_ATTN_V_AXPY", "1"),
+                    ("TEMPURA_NO_ROPE_CACHE", "1"),
+                ],
+            ),
+            (
+                "rope-class-only",
+                &[
+                    ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
+                    ("TEMPURA_NO_ATTN_V_AXPY", "1"),
+                ],
+            ),
+            (
+                "rmsnorm-mul-bisected",
+                &[("TEMPURA_NO_RMSNORM_MUL_SIMD", "1")],
+            ),
+        ];
+        let mut fps: Vec<(String, String)> = Vec::new();
+        for (tag, env) in arms.iter() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            cmd.env("PAR_PREFILL_CHILD_EXACT", "1");
+            // Every lever starts from a clean baseline, then the arm's
+            // pairs pin exactly the bisects it wants.
+            for v in all_lever_vars {
+                cmd.env_remove(v);
+            }
+            for (k, v) in env.iter() {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // contains(), not starts_with(): libtest's --nocapture progress
+            // line ("test <name> ... ") has no newline, so the first
+            // fingerprint lands as its suffix.
+            let marker = "PAR_PREFILL_F32_FP ";
+            let trace = stdout
+                .lines()
+                .find(|l| l.contains(marker))
+                .map(|l| l.split_once(marker).unwrap().1.to_string())
+                .unwrap_or_default();
+            let marker2 = "PAR_PREFILL_QUANT_FP ";
+            let trace2 = stdout
+                .lines()
+                .find(|l| l.contains(marker2))
+                .map(|l| l.split_once(marker2).unwrap().1.to_string())
+                .unwrap_or_default();
+            assert!(!trace.is_empty(), "{tag}: child printed no f32 fingerprint");
+            assert!(!trace2.is_empty(), "{tag}: child printed no quant fingerprint");
+            eprintln!("{tag}: f32 fp fnv64 = {:#x}", fnv64(&trace));
+            fps.push((trace, trace2));
+        }
+
+        // (a) the scalar-class + powf-rope arms reproduce the STANDING
+        // fingerprint (the conservative class, fingerprints reproducible
+        // both ways).
+        for (i, tag) in [(1usize, "bisected"), (2usize, "lever-bisected")] {
+            assert_eq!(
+                fnv64(&fps[i].0),
+                STANDING_FP_FNV64,
+                "{tag} child: f32 fingerprint drifted from the standing scalar class"
+            );
+            assert_eq!(
+                fnv64(&fps[i].1),
+                STANDING_FP_FNV64,
+                "{tag} child: quant fingerprint drifted from the standing scalar class"
+            );
+        }
+
+        // (b) the rope-class child: pinned EXACTLY at the recorded
+        // theta-class fingerprint, and MUST differ from the standing
+        // powf class -- the value-class change is real (host-independent
+        // non-vacuity: no SIMD-lane degeneracy can absorb it).
+        for route in 0..2 {
+            let rope_fp = if route == 0 { &fps[3].0 } else { &fps[3].1 };
+            assert_eq!(
+                fnv64(rope_fp),
+                ROPE_CLASS_FP_FNV64,
+                "rope-class child route {route}: theta-class fingerprint drifted"
+            );
+            assert_ne!(
+                fnv64(rope_fp),
+                STANDING_FP_FNV64,
+                "rope-class child route {route}: theta class collapsed into the powf class -- vacuous"
+            );
+        }
+        // (c) the fully-armed child equals the rope-class child (the ②③
+        // levers degenerate at hd=16 on every host class; the
+        // kernels-side hd=128 wiring carries their must-differ proof).
+        for route in 0..2 {
+            let armed_fp = if route == 0 { &fps[0].0 } else { &fps[0].1 };
+            let rope_fp = if route == 0 { &fps[3].0 } else { &fps[3].1 };
+            assert_eq!(
+                fnv64(armed_fp),
+                fnv64(rope_fp),
+                "armed child route {route}: diverged from the rope-class child at hd=16 (the ②③ levers must degenerate here)"
+            );
+        }
+
+        // (d) SCAFFOLD SIMD R3: the rmsnorm-mul-bisected child (ONLY the
+        // mul lever bisected, everything else armed) is BIT-EXACT vs the
+        // armed child -- the lever's class contract at the engine forward
+        // level (the arms-served proof lives kernels-side: the h=4096
+        // wiring children's counter deltas).
+        for route in 0..2 {
+            let rms_fp = if route == 0 { &fps[4].0 } else { &fps[4].1 };
+            let armed_fp = if route == 0 { &fps[0].0 } else { &fps[0].1 };
+            assert_eq!(
+                fnv64(rms_fp),
+                fnv64(armed_fp),
+                "rmsnorm-mul-bisected child route {route}: the mul lever is NOT bit-exact"
+            );
+        }
+
+        // The band between the armed class and the conservative class
+        // (rope value-class delta + ②③ reassociation, both tiny at
+        // these positions).
+        let route_fp = |fp: &(String, String), i: usize| -> String {
+            if i == 0 { fp.0.clone() } else { fp.1.clone() }
+        };
+        for route in 0..2 {
+            let armed_hex = route_fp(&fps[0], route);
+            let ref_hex = route_fp(&fps[1], route);
+            let parse = |hex: &str| -> Vec<f32> {
+                hex.as_bytes()
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let bits = u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16)
+                            .expect("hex bits");
+                        f32::from_bits(bits)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let armed = parse(&armed_hex);
+            let reference = parse(&ref_hex);
+            assert_eq!(armed.len(), reference.len());
+            let mut max_abs = 0.0f32;
+            let mut max_ref = 0.0f32;
+            for (a, b) in armed.iter().zip(&reference) {
+                max_abs = max_abs.max((a - b).abs());
+                max_ref = max_ref.max(b.abs());
+            }
+            let rel = max_abs / max_ref.max(1e-30);
+            eprintln!(
+                "armed-vs-standing route {route}: max_abs={max_abs:.3e} rel-to-max={rel:.3e}"
+            );
+            assert!(
+                rel <= LOGIT_BAND,
+                "armed child route {route}: rel-to-max {rel:.3e} exceeded the {LOGIT_BAND} band"
+            );
+        }
+    }
+
+    // -- SCAFFOLD SIMD R4: the gemma windowed re-arm bisect wiring ------
+    //
+    // The seq>1 WINDOWED attention layers (gemma-3's interleaved SWA)
+    // now route through the selector's twin window path, so the re-arm
+    // needs its own child pair: the armed child's windowed dispatch
+    // counter must move exactly once per SWA layer per route (the plain
+    // counter owns the global layers), the bisected child's must stay 0
+    // (delegated to CpuAttention's naive body), and the armed-vs-
+    // bisected logits must sit inside the ②③ reassociation band. The
+    // counter delta is the re-arm's non-vacuity (host-independent); the
+    // fp must-differ is asserted only on SIMD hosts (hd=64 keeps every
+    // lane width live, unlike the plain-arm children's hd=16).
+
+    fn swa_windowed_child_logits_fp() -> String {
+        fn fp(logits: &[f32]) -> String {
+            logits
+                .iter()
+                .map(|x| format!("{:08x}", x.to_bits()))
+                .collect::<Vec<_>>()
+                .join("")
+        }
+
+        // Gemma-3-shaped: 4 layers, pattern 3 -> layers {0,1,3} SWA,
+        // layer {2} global; window 2 BINDS at the 128-token prompt
+        // (kv_len 128 >> w); head_dim 64 keeps the ②③ SIMD lanes live.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.head_dim = 64;
+        cfg.max_seq_len = 256;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(3);
+        let prompt: Vec<u32> = (0..128).collect();
+        let loader = RandomWeightLoader::from_config(&cfg, 7);
+
+        let w0 = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let p0 = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kd0 = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ks0 = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        // f32 route (TransformerModel::forward, the contiguous arm).
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.load_weights(&loader).unwrap();
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_f32 = model.forward(&mut s, &prompt);
+        let w_f32 = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - w0;
+        let p_f32 = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - p0;
+
+        // quantized route (forward_quantized over typed f32 weights).
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut qmodel = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        qmodel.quantized_weights = Some(qw);
+        let mut sq = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_q = qmodel.forward(&mut sq, &prompt);
+        let w_q = tempura_kernels::attention::PAR_PREFILL_WINDOWED_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - w0
+            - w_f32;
+        let p_q = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - p0
+            - p_f32;
+        let kd = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kd0;
+        let ksd = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - ks0;
+
+        let bisected = std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let exact = std::env::var("SWA_WINDOWED_CHILD_EXACT")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        // 3 SWA layers + 1 global layer per route, two routes.
+        if bisected {
+            assert_eq!(
+                w_f32, 0,
+                "bisected f32 route: windowed layers must keep the reference arm"
+            );
+            assert_eq!(
+                w_q, 0,
+                "bisected quant route: windowed layers must keep the reference arm"
+            );
+        } else if exact {
+            assert_eq!(w_f32, 3, "armed f32 route: windowed dispatch count");
+            assert_eq!(w_q, 3, "armed quant route: windowed dispatch count");
+            assert_eq!(p_f32, 1, "armed f32 route: plain dispatch count (global layers)");
+            assert_eq!(p_q, 1, "armed quant route: plain dispatch count (global layers)");
+            // Every twin call (plain + windowed) counts exactly one dot arm.
+            assert_eq!(kd + ksd, 8, "every twin call counts exactly one dot arm");
+        }
+        println!("SWA_WINDOWED_FP_F32 {}", fp(&l_f32));
+        println!("SWA_WINDOWED_FP_QUANT {}", fp(&l_q));
+        println!("SWA_WINDOWED_N {} {} {} {}", w_f32, w_q, p_f32, p_q);
+        format!("{}|{}", fp(&l_f32), fp(&l_q))
+    }
+
+    #[test]
+    fn swa_windowed_bisect_child() {
+        swa_windowed_child_logits_fp();
+    }
+
+    #[test]
+    fn swa_windowed_bisect_wiring() {
+        fn fnv64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for c in s.as_bytes() {
+                h = (h ^ u64::from(*c)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
+        const LOGIT_BAND: f32 = 1e-4;
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "model::tests::swa_windowed_bisect_child";
+        let all_lever_vars = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ATTN_AVX512",
+            "TEMPURA_NO_ROPE_CACHE",
+            "TEMPURA_NO_RMSNORM_MUL_SIMD",
+        ];
+        let arms: [(&str, &[(&str, &str)]); 2] = [
+            ("swa-windowed-armed", &[]),
+            (
+                "swa-windowed-bisected",
+                &[("TEMPURA_NO_PAR_PREFILL", "1")],
+            ),
+        ];
+        let mut fps: Vec<(String, String)> = Vec::new();
+        let mut counts: Vec<[u64; 4]> = Vec::new();
+        for (tag, env) in arms.iter() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            cmd.env("SWA_WINDOWED_CHILD_EXACT", "1");
+            for v in all_lever_vars {
+                cmd.env_remove(v);
+            }
+            for (k, v) in env.iter() {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let grab = |marker: &str| -> String {
+                stdout
+                    .lines()
+                    .find(|l| l.contains(marker))
+                    .map(|l| l.split_once(marker).unwrap().1.to_string())
+                    .unwrap_or_default()
+            };
+            let trace = grab("SWA_WINDOWED_FP_F32 ");
+            let trace2 = grab("SWA_WINDOWED_FP_QUANT ");
+            assert!(!trace.is_empty(), "{tag}: child printed no f32 fingerprint");
+            assert!(!trace2.is_empty(), "{tag}: child printed no quant fingerprint");
+            let n: Vec<u64> = grab("SWA_WINDOWED_N ")
+                .split_whitespace()
+                .map(|x| x.parse().expect("counter"))
+                .collect();
+            assert_eq!(n.len(), 4, "{tag}: counter line malformed");
+            eprintln!(
+                "{tag}: fnv64(f32) = {:#x} fnv64(quant) = {:#x} windowed={} {} plain={} {}",
+                fnv64(&trace),
+                fnv64(&trace2),
+                n[0],
+                n[1],
+                n[2],
+                n[3]
+            );
+            counts.push([n[0], n[1], n[2], n[3]]);
+            fps.push((trace, trace2));
+        }
+
+        // The counter delta proves the re-arm (host-independent):
+        // armed = 3 windowed + 1 plain per route; bisected = all zero.
+        assert_eq!(counts[0], [3, 3, 1, 1], "armed child counter deltas");
+        assert_eq!(counts[1], [0, 0, 0, 0], "bisected child counter deltas");
+
+        // The class relation: armed (twin window path, ②③ reassociation
+        // + FMA fusion) vs bisected (CpuAttention naive windowed body)
+        // inside the band; on SIMD hosts they must differ SOMEWHERE
+        // (hd=64 keeps the lanes live — the non-vacuity the plain-arm
+        // children lack at hd=16).
+        let parse = |hex: &str| -> Vec<f32> {
+            hex.as_bytes()
+                .chunks_exact(8)
+                .map(|c| {
+                    let bits =
+                        u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).expect("hex bits");
+                    f32::from_bits(bits)
+                })
+                .collect::<Vec<f32>>()
+        };
+        for route in 0..2 {
+            let armed_hex = if route == 0 {
+                &fps[0].0
+            } else {
+                &fps[0].1
+            };
+            let ref_hex = if route == 0 {
+                &fps[1].0
+            } else {
+                &fps[1].1
+            };
+            let armed = parse(armed_hex);
+            let reference = parse(ref_hex);
+            assert_eq!(armed.len(), reference.len());
+            let mut max_abs = 0.0f32;
+            let mut max_ref = 0.0f32;
+            let mut differ = false;
+            for (a, b) in armed.iter().zip(&reference) {
+                if a.to_bits() != b.to_bits() {
+                    differ = true;
+                }
+                max_abs = max_abs.max((a - b).abs());
+                max_ref = max_ref.max(b.abs());
+            }
+            let rel = max_abs / max_ref.max(1e-30);
+            eprintln!(
+                "swa-windowed armed-vs-bisected route {route}: max_abs={max_abs:.3e} rel-to-max={rel:.3e} differ={differ}"
+            );
+            assert!(
+                rel <= LOGIT_BAND,
+                "swa-windowed route {route}: rel-to-max {rel:.3e} exceeded the {LOGIT_BAND} band"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    assert!(
+                        differ,
+                        "swa-windowed route {route}: armed twin is bit-identical to the naive windowed reference on a SIMD host -- vacuous"
+                    );
+                }
+            }
+        }
+    }
+
+    // -- SCAFFOLD SIMD 2026-12-22c: the m=1 windowed-decode close ------------
+
+    #[test]
+    fn swa_decode_window_poison_quantized() {
+        // The quantized route's m=1 arm must APPLY the SWA window (the
+        // recorded gap: the standing arm ran full attention at m=1).
+        // Discriminator: out-of-window K/V cache rows are INVISIBLE to
+        // the m=1 forward (bit-identical logits clean vs poisoned) while
+        // an in-window row is NOT — the standing arm fails the first
+        // leg, the vacuity guard fails the second. All 4 layers SWA
+        // (pattern 5 > num_layers) so no global layer leaks the poison.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(5);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 11);
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+
+        let prompt: Vec<u32> = (0..8u32).collect();
+        let stride = cfg.num_kv_heads * cfg.head_dim;
+
+        // Clean baseline: prefill + two m=1 steps (the window BINDS at
+        // every step: kv 9 attends rows 7-8, kv 10 rows 8-9).
+        let mut s_clean = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_clean, &prompt);
+        let clean: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_clean, &[t]))
+            .collect();
+
+        // Poisoned twin: identical prefill, then poison rows 0..=6 (out
+        // of window at BOTH decode steps) of every cache layer.
+        let mut s_poison = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_poison, &prompt);
+        for l in 0..s_poison.cache.k.len() {
+            for row in s_poison.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_poison.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let poisoned: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_poison, &[t]))
+            .collect();
+        for (i, (a, b)) in clean.iter().zip(&poisoned).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "m=1 step {i}: out-of-window poison leaked — the SWA window is not applied at decode"
+            );
+        }
+
+        // Vacuity guard: poisoning the IN-WINDOW row 7 (visible at step 0)
+        // must change the logits.
+        let mut s_inwin = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_inwin, &prompt);
+        for l in 0..s_inwin.cache.k.len() {
+            for row in s_inwin.cache.k[l].chunks_mut(stride).skip(7).take(1) {
+                row.fill(1e30);
+            }
+        }
+        let inwin = model.forward(&mut s_inwin, &[17]);
+        assert_ne!(
+            clean[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            inwin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "in-window poison must be visible — the window test is vacuous otherwise"
+        );
+    }
+
+    #[test]
+    fn swa_decode_window_paged_bitexact_quantized() {
+        // The paged arm of the m=1 windowed-decode close: kv_start through
+        // the block table must be bit-identical to the contiguous windowed
+        // arm at BINDING windows (the standing paged-resident test covers
+        // the kv_start=0 class). Pattern 3 interleaves SWA/global so both
+        // m=1 dispatch classes run per step; the m>1 leg guards the
+        // restructured seq-agnostic window arm (the gather fallback).
+        use crate::kv_cache::PagedKvCache;
+        use crate::net_transfer::PagedSession;
+
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(3);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 13);
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+
+        let prompt: Vec<u32> = (0..9u32).collect();
+
+        // Contiguous baseline.
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s, &prompt);
+        let contig: Vec<Vec<f32>> = [5u32, 9, 2]
+            .iter()
+            .map(|&t| model.forward(&mut s, &[t]))
+            .collect();
+
+        // Paged twin (the paged_resident staging shape).
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s2, &prompt);
+        let transfer = s2.to_transfer_with_logits(Vec::new());
+        let block_size = 4;
+        let total_pages =
+            cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(block_size);
+        let mut paged = PagedKvCache::new(&cfg, total_pages, block_size);
+        for layer in 0..transfer.cache.num_layers {
+            paged.append_kv(
+                layer,
+                &transfer.cache.k_data[layer],
+                &transfer.cache.v_data[layer],
+                transfer.cache.seq_len,
+            );
+        }
+        paged.advance(transfer.cache.seq_len);
+        let ps = PagedSession {
+            cache: paged,
+            position: transfer.position,
+            seed: 3,
+            last_logits: transfer.last_logits.clone(),
+            extra: None,
+        };
+        let mut sp = InferenceSession::from_paged_session(ps, &cfg, TraceLevel::Off);
+        assert_eq!(
+            tempura_kernel_api::VerifiedSession::cache_seq_len(&sp),
+            transfer.cache.seq_len
+        );
+        let paged_steps: Vec<Vec<f32>> = [5u32, 9, 2]
+            .iter()
+            .map(|&t| model.forward(&mut sp, &[t]))
+            .collect();
+        for (i, l) in paged_steps.iter().enumerate() {
+            assert_eq!(
+                l.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                contig[i].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "m=1 paged step {i} must be bit-identical to contiguous at binding windows"
+            );
+        }
+
+        // m>1 windowed gather fallback through the restructured arm.
+        let l_paged = model.forward(&mut sp, &[7u32, 3]);
+        let l_contig = model.forward(&mut s, &[7u32, 3]);
+        assert_eq!(
+            l_paged.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            l_contig.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "m>1 windowed gather fallback must be bit-identical to contiguous"
+        );
+    }
+
+    // -- The R4b surfaced pair's close (the f32-paged window + the
+    // softcap-arm window) -----------------------------------------------
+
+    #[test]
+    fn swa_window_paged_f32_softcap() {
+        // The f32 PAGED route must APPLY the SWA window (forward_paged
+        // gained the window param -- the standing arm dropped it at every
+        // seq) and the f32 CONTIGUOUS softcap arm must too (the gemma-2
+        // class: softcap + SWA on the same layer -- the standing softcap
+        // branch took precedence and dropped the window). Config: all 4
+        // layers SWA (pattern 5 > num_layers) + softcap, so every layer
+        // exercises both fixed arms. Paged vs contiguous is the
+        // flash-order TOLERANCE class (1e-5, the standing
+        // test_paged_forward_matches_contiguous band); the POISON legs
+        // are bit-exact within each route.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(5);
+        cfg.attn_logit_softcapping = Some(30.0);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 23);
+
+        // Contiguous baseline (the f32 route: no quantized weights).
+        let mut m_contig = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_contig.load_weights(&loader).unwrap();
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let prompt: Vec<u32> = (0..8u32).collect();
+        let _ = m_contig.forward(&mut s, &prompt);
+        let contig: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_contig.forward(&mut s, &[t]))
+            .collect();
+
+        // Paged twin (the f32 route's paged arm; the window BINDS at
+        // every step: kv 9 attends rows 7-8, kv 10 rows 8-9).
+        let mut m_paged = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_paged.load_weights(&loader).unwrap();
+        let mut sp = InferenceSession::new_paged(&cfg, 64, 4, TraceLevel::Off, 3);
+        let _ = m_paged.forward(&mut sp, &prompt);
+        let paged: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_paged.forward(&mut sp, &[t]))
+            .collect();
+        for (i, (a, b)) in paged.iter().zip(&contig).enumerate() {
+            for (j, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-5,
+                    "f32 paged-vs-contiguous step {i} logit {j}: {x} vs {y} (windowed softcap band exceeded)"
+                );
+            }
+        }
+
+        // POISON (paged route, bit-exact): rows 0..=6 are out-of-window
+        // at BOTH decode steps; poisoning them must not move the output
+        // by one bit (the masked branch never dereferences them).
+        let stride = cfg.num_kv_heads * cfg.head_dim;
+        let mut m_poison = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_poison.load_weights(&loader).unwrap();
+        let mut sp2 = InferenceSession::new_paged(&cfg, 64, 4, TraceLevel::Off, 3);
+        let _ = m_poison.forward(&mut sp2, &prompt);
+        {
+            let paged_cache = sp2.paged_cache.as_mut().unwrap();
+            let bs = paged_cache.block_size();
+            let page_stride = paged_cache.page_stride();
+            for l in 0..paged_cache.num_layers() {
+                for t in 0..7 {
+                    let phys = paged_cache
+                        .block_table(l)
+                        .get_block(t / bs)
+                        .unwrap() as usize;
+                    let base = phys * page_stride + (t % bs) * stride;
+                    paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
+                    paged_cache.v_pages_mut(l)[base..base + stride].fill(-1e30);
+                }
+            }
+        }
+        let poisoned: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_poison.forward(&mut sp2, &[t]))
+            .collect();
+        for (i, (a, b)) in poisoned.iter().zip(&paged).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "f32 paged step {i}: out-of-window poison leaked — the window is not applied on the paged route"
+            );
+        }
+
+        // Vacuity guard: poisoning the IN-WINDOW row 7 (visible at
+        // step 0) must change the logits.
+        let mut m_inwin = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_inwin.load_weights(&loader).unwrap();
+        let mut sp3 = InferenceSession::new_paged(&cfg, 64, 4, TraceLevel::Off, 3);
+        let _ = m_inwin.forward(&mut sp3, &prompt);
+        {
+            let paged_cache = sp3.paged_cache.as_mut().unwrap();
+            let bs = paged_cache.block_size();
+            let page_stride = paged_cache.page_stride();
+            for l in 0..paged_cache.num_layers() {
+                let phys = paged_cache.block_table(l).get_block(7 / bs).unwrap() as usize;
+                let base = phys * page_stride + (7 % bs) * stride;
+                paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
+            }
+        }
+        let inwin = m_inwin.forward(&mut sp3, &[17]);
+        assert_ne!(
+            paged[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            inwin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "in-window poison must be visible — the paged window test is vacuous otherwise"
+        );
+
+        // CONTIGUOUS-route poison (the softcap-arm fix's own
+        // discriminator): the same out-of-window poison on the
+        // contiguous cache must be invisible bit-exactly (the standing
+        // softcap arm leaked it -- full attention).
+        let mut s_poison = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = m_contig.forward(&mut s_poison, &prompt);
+        for l in 0..s_poison.cache.k.len() {
+            for row in s_poison.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_poison.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let contig_poison: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_contig.forward(&mut s_poison, &[t]))
+            .collect();
+        for (i, (a, b)) in contig_poison.iter().zip(&contig).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "f32 contiguous step {i}: out-of-window poison leaked — the softcap arm drops the window"
+            );
+        }
+    }
+
+    #[test]
+    fn swa_softcap_window_quantized() {
+        // The QUANTIZED route's softcap arm must APPLY the SWA window
+        // (the gemma-2 class -- the standing dispatch took the softcap
+        // branch before the SWA branch and ran full attention at every
+        // seq). Discriminator: out-of-window K/V rows INVISIBLE
+        // bit-exactly + in-window rows visible; all 4 layers SWA +
+        // softcap so every layer exercises the fixed arm.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(5);
+        cfg.attn_logit_softcapping = Some(30.0);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 29);
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+
+        let prompt: Vec<u32> = (0..8u32).collect();
+        let stride = cfg.num_kv_heads * cfg.head_dim;
+
+        // Clean baseline: prefill + two m=1 steps (the window BINDS at
+        // every step).
+        let mut s_clean = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_clean, &prompt);
+        let clean: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_clean, &[t]))
+            .collect();
+
+        // Poisoned twin: identical prefill, then poison rows 0..=6 (out
+        // of window at BOTH decode steps) of every cache layer.
+        let mut s_poison = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_poison, &prompt);
+        for l in 0..s_poison.cache.k.len() {
+            for row in s_poison.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_poison.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let poisoned: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_poison, &[t]))
+            .collect();
+        for (i, (a, b)) in clean.iter().zip(&poisoned).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "m=1 step {i}: out-of-window poison leaked — the softcap arm drops the SWA window"
+            );
+        }
+
+        // Vacuity guard: the in-window row 7 must be visible.
+        let mut s_inwin = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_inwin, &prompt);
+        for l in 0..s_inwin.cache.k.len() {
+            for row in s_inwin.cache.k[l].chunks_mut(stride).skip(7).take(1) {
+                row.fill(1e30);
+            }
+        }
+        let inwin = model.forward(&mut s_inwin, &[17]);
+        assert_ne!(
+            clean[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            inwin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "in-window poison must be visible — the softcap window test is vacuous otherwise"
+        );
+
+        // The m>1 softcap+window leg (prefill over a poisoned tail): the
+        // softcap arm applies the window at EVERY seq. Rows 0..=6 stay
+        // out-of-window for the WHOLE m=2 step (positions 8-9 attend
+        // rows 7-9 / 8-9).
+        let mut s_m2 = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_m2, &prompt);
+        for l in 0..s_m2.cache.k.len() {
+            for row in s_m2.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_m2.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let m2_poison = model.forward(&mut s_m2, &[17u32, 4]);
+        let mut s_m2c = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_m2c, &prompt);
+        let m2_clean = model.forward(&mut s_m2c, &[17u32, 4]);
+        assert_eq!(
+            m2_poison.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            m2_clean.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "m=2 step: out-of-window poison leaked — the softcap arm drops the window at seq>1"
         );
     }
 

@@ -25,6 +25,18 @@ iq3s_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq3_s_block
 src1_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_src1_q8_k
 iq4xs_window_stride_index_safety	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs,cast_blocks
 src0_span_check_accepts_valid_windows	kernels/src/ggml/tiled/unpack.rs	check_src0_span
+unpack_iq4xs_simd_store_bounds	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_block_simd,unpack_iq4_xs_simd
+q4k_scales_mins_decode_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q4k_scales_mins
+q4k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q4_k
+q5k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q5_k
+q6k_unpack_block_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_q6_k
+# ---- kernels/src/ggml/tiled/microtile_avx512.rs (IQ-2b round 2, born-split:
+# pure-integer models of the new index math; the SIMD bodies are probe-gated
+# machine code -- the vec_llama.rs manifest precedent -- and the
+# symbolic-payload microtile body is the documented OOM class) ----
+vnni_band_address_in_bounds	kernels/src/ggml/tiled/microtile_avx512.rs	run_microtile_vnni_8x16,run_microtile_vnni_iq4xs,run_microtile_vnni
+vnni_band_address_in_bounds_nb16	kernels/src/ggml/tiled/microtile_avx512.rs	run_microtile_vnni_8x16,run_microtile_vnni
+repack_src1_band_permutation_in_bounds	kernels/src/ggml/tiled/microtile_avx512.rs	repack_src1_band_scalar,repack_src1_band_avx512,interleave_offset
 # ---- kernels/src/ggml/tiled/driver.rs ----
 driver_macrotile_partition_bounds	kernels/src/ggml/tiled/driver.rs	macrotile_of,choose_win_n
 driver_span_blocks_window_bounds	kernels/src/ggml/tiled/driver.rs	window_span_blocks
@@ -38,6 +50,9 @@ driver_choose_win_n_shapes	kernels/src/ggml/tiled/driver.rs	choose_win_n
 microtile_corr_subblock_no_overflow	kernels/src/ggml/tiled/microtile.rs	corr_iq4xs_subblock
 microtile_epilogue_term_compose_no_overflow	kernels/src/ggml/tiled/microtile.rs	epilogue_term_iq4xs
 microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_iq4xs,corr_iq4xs_subblock,epilogue_term_iq4xs
+microtile_cell_generic_nb16_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_generic,run_microtile_scalar,subblk_of_nb
+microtile_kq_cell_subblk32_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_kq
+microtile_kq_cell_subblk16_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_kq
 # run_microtile_scalar_iq4xs (the storeback component) has NO kani row by
 # the recorded soft-float-volume boundary (the 12-10l microtile.rs NOTE):
 # its coverage rides the unit tests + driver_band_table + compare_gemm;
@@ -50,6 +65,7 @@ microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	micro
 # rides compare_vec_dot + the counterexamples + the C crossval) ----
 q4_0_nibble_extraction	kernels/src/ggml/vec_dot.rs	vec_dot_q4_0_q8_0
 q4k_scale_unpack_bounds	kernels/src/ggml/vec_dot.rs	vec_dot_q4_k_q8_k
+q5k_scale_unpack_bounds	kernels/src/ggml/vec_dot.rs	vec_dot_q5_k_q8_k
 q6k_dequant_indices	kernels/src/ggml/vec_dot.rs	vec_dot_q6_k_q8_k
 tq2_trit_range	kernels/src/ggml/vec_dot.rs	vec_dot_tq2_0_q8_k
 q4_0_accumulator_no_i32_overflow	kernels/src/ggml/vec_dot.rs	vec_dot_q4_0_q8_0
@@ -101,3 +117,99 @@ gguf_dequant_q8_0_block_size	engine/src/gguf_loader.rs	dequant_q8_0
 gguf_dequant_q6k_covers_all_256	engine/src/gguf_loader.rs	dequant_q6k,dequant_q6k_row
 gguf_dequant_q6k_value_in_range	engine/src/gguf_loader.rs	dequant_q6k,dequant_q6k_row
 kani_fill_frame_layout	crates/tp-ring/src/alltoall.rs	fill_frame,FrameWriter::write,RowsSource,frame_bytes,frame_len
+# ---- kernels/src/attention.rs (seeded at first touch, SCAFFOLD SIMD R1
+# 2026-12-11: the three offset/isolation harnesses mirror the (batch,
+# head, seq) item arithmetic shared by the scalar reference and the
+# bit-identical parallel twins (naive_attention / par_attention_prefill);
+# the paged harnesses cover paged_row_offset's div/mod chain;
+# gpu_attention_thread_decomposition_in_bounds mirrors the GPU-side flat
+# thread index decomposition -- no host fn holds that arithmetic today,
+# so its row names no source fn and a change pulls it via the same-file
+# fallback only.
+# 2026-12-21c (R1-②③): the offset/isolation rows gain
+# par_attention_prefill_forced (the per-item body moved there, arms and
+# all); attention_prefill_v_interchange_address is the BORN-SPLIT shard
+# for ③'s kv-major V addressing -- the loop-interchange address identity
+# (same elements, same ascending-kv per-accumulator order; the fp half is
+# the bit-exact unit pin, the unbounded half is the Verus lemma of the
+# same name) ----
+attention_q_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill,par_attention_prefill_forced
+attention_kv_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill,par_attention_prefill_forced
+attention_batch_isolation_no_overlap	kernels/src/attention.rs	naive_attention,par_attention_prefill,par_attention_prefill_forced
+attention_prefill_v_interchange_address	kernels/src/attention.rs	par_attention_prefill_forced,naive_attention
+attention_window_mask_in_bounds	kernels/src/attention.rs	par_attention_prefill_forced,naive_attention
+paged_row_offset_in_bounds	kernels/src/attention.rs	paged_row_offset
+paged_row_offset_identity_table	kernels/src/attention.rs	paged_row_offset
+paged_row_offset_affine_one_page_per_tile	kernels/src/attention.rs	paged_row_offset
+alibi_slopes_no_panic	kernels/src/attention.rs	alibi_slopes
+gpu_attention_thread_decomposition_in_bounds	kernels/src/attention.rs	
+paged_decode_row_offset_in_bounds	kernels/src/attention.rs	par_attention_decode_paged
+paged_decode_kv_start_mask_in_bounds	kernels/src/attention.rs	par_attention_decode_paged,decode_one_head_paged
+paged_flash_window_mask_in_bounds	kernels/src/attention.rs	paged_flash_attention
+# ---- kernels/src/ggml/vec_llama.rs (seeded at first touch, SCAFFOLD SIMD
+# R1-② 2026-12-21c: the file's first shard. The SIMD arms are probe-gated
+# machine code and out of kani scope -- their evidence is the C-vector
+# crossval + the SIGILL audit) ----
+vec_dot_f32_generic_no_panic	kernels/src/ggml/vec_llama.rs	vec_dot_f32_generic
+# ---- engine/src/model.rs (seeded at first touch, SCAFFOLD SIMD R1
+# 2026-12-11: the mirror harnesses document the embedding/lm_head row
+# arithmetic of the two forward paths, the logprob/argmax/greedy-predicate
+# regions, and the two dispatch predicates (use_persistent_thread_path,
+# cache_layer_map identity); layer_attn_scale lives in config.rs -- the
+# row keeps the scale property bound to its mirror site) ----
+embedding_lookup_in_bounds	engine/src/model.rs	forward,forward_quantized
+lm_head_last_token_in_bounds	engine/src/model.rs	forward,forward_quantized
+head_dim_scale_never_zero_division	engine/src/model.rs	layer_attn_scale
+extract_logprob_token_in_bounds	engine/src/model.rs	extract_logprob
+argmax_returns_valid_index	engine/src/model.rs	argmax
+argmax_greedy_skips_sampler	engine/src/model.rs	generate
+path_selection_deterministic	engine/src/model.rs	use_persistent_thread_path
+hybrid_models_avoid_persistent_path_without_sqrelu	engine/src/model.rs	use_persistent_thread_path
+cache_layer_map_identity_for_pure_attention	engine/src/model.rs	cache_layer_map
+# ---- engine/src/kv_cache.rs (seeded at first touch, the R4b-surfaced
+# pair's close 2026-12-22d: the file gained the poison-test page
+# accessors; its harnesses predate the manifest contract. The first six
+# mirror KvCache/PagedKvCache methods in this file; the four cutile_*
+# harnesses mirror CutileKvCache methods in engine/src/cutile_kv_cache.rs
+# -- the rows keep each property bound to its mirror site) ----
+reseed_prefix_elems_in_bounds	engine/src/kv_cache.rs	reseed_prefix
+append_kv_offsets_in_bounds	engine/src/kv_cache.rs	append_kv
+k_v_slice_in_bounds	engine/src/kv_cache.rs	k_data,v_data
+paged_block_table_offset_in_bounds	engine/src/kv_cache.rs	append_kv,paged_row_offset
+paged_block_index_in_bounds	engine/src/kv_cache.rs	ensure_blocks_for,append_kv
+remaining_capacity_consistent	engine/src/kv_cache.rs	remaining_capacity
+cutile_mla_pool_width_pow2_pad	engine/src/kv_cache.rs	effective_dims
+cutile_pages_for_tokens_covers	engine/src/kv_cache.rs	pages_for_tokens
+cutile_append_host_offset_in_bounds	engine/src/kv_cache.rs	append_host
+cutile_kv_base_offset_in_bounds	engine/src/kv_cache.rs	kv_base_byte_offset
+# ---- kernels/src/rope.rs (seeded at first touch + the born-split R2
+# shards; SCAFFOLD SIMD R2: the theta-progression arm landed with the
+# per-(pair,token) cache buffer -- the offset arithmetic moved into
+# cpu_rope_forward_forced, so the pre-existing index harness covers it;
+# rope_theta_cache_index_bounds is the BORN-SPLIT shard for the armed
+# arm's cache-index decomposition; rope_theta_arm_no_panic /
+# rope_powf_arm_no_panic are the per-arm no-panic shards) ----
+rope_indices_in_bounds	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+unified_no_panic	kernels/src/rope.rs	forward
+unified_position_zero_identity	kernels/src/rope.rs	forward
+gpu_rope_thread_decomposition_in_bounds	kernels/src/rope.rs	
+rope_theta_cache_index_bounds	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+rope_theta_arm_no_panic	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+rope_powf_arm_no_panic	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+
+# ---- engine/src/disaggregated.rs, engine/src/pipeline.rs, engine/src/
+# speculative.rs (seeded at first touch, SCAFFOLD SIMD R1.5: the
+# Attention-trait selector round touched these files test-model
+# annotations; these harnesses predate the manifest contract)
+from_transfer_dimensions_consistent	engine/src/disaggregated.rs	
+capped_batch_chunks_valid_for_all_totals	engine/src/pipeline.rs	capped_batch_chunks
+speculative_token_index_in_bounds	engine/src/speculative.rs	generate
+speculative_parallel_arrays_consistent	engine/src/speculative.rs	generate
+residual_distribution_in_bounds_and_normalized	engine/src/speculative.rs	residual_distribution
+acceptance_ratio_bounded	engine/src/speculative.rs	generate
+# ---- kernels/src/rmsnorm.rs (seeded at first touch, SCAFFOLD SIMD R3;
+# the mul-lever round armed the SIMD bodies in CpuRMSNorm -- these
+# harnesses predate the manifest contract)
+rmsnorm_indices_in_bounds	kernels/src/rmsnorm.rs	
+gpu_rmsnorm_pass_indices_in_bounds	kernels/src/rmsnorm.rs	
+rmsnorm_mul_simd_tail_bounds	kernels/src/rmsnorm.rs	scale_mul_avx512,scale_mul_avx2,rms_norm_mul_rows_forced
