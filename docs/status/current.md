@@ -1,3 +1,122 @@
+**STATUS 2026-12-25b (branch `ignition-loop-ign3` off `ignition-loop-at-ign2`
+@ dbc2053d, issue #23 — the three recorded next-discriminators, fishtank GPU
+11:19-15:30 CET): THE ENTRY STAGE IS NAMED. The prefill-exit KV A/B checksum
+(a) caught the divergence entering the hidden stream DURING the chunk prefill
+at stochastic per-forward sites scattered across the prefill's layer blocks
+(attention AND GDN) — the decode/bridge path is EXONERATED as the entry, S2
+stays exonerated, and the fuel is per-forward transient. The 32-chunk
+session-grain rate (c): ignition RECURS uniformly through long sessions
+(~21% of chunk-sessions across 3/3 pairs, no chunk-1 concentration, every
+divergent chunk firstpos=0). (b) compute-sanitizer on the 35B GPU prefill
+path: the envelope DOES NOT FIT — the weight upload OOMs under the
+sanitizer and the engine's clean CPU fallback makes any "0 errors" verdict
+VACUOUS; the recorded pre-fix "initcheck 0" carries the same caveat
+unless it ran the CPU path.**
+
+- **(0) THE INSTRUMENT (all env-gated, off = bit-identical clean path,
+  verified 510/510 vs the recorded reference).** `TEMPURA_Q4_KV_CKSUM=1`
+  checksums, per prefill (`forward_qwen4_exec`), the state the
+  host-bridged prefill leaves behind — per model layer in model order:
+  the host KV live prefix + 64-token blocks, the host DeltaNet state,
+  the QSA idx_raw/idx_pooled, the PLE hist/tokens, the returned logits
+  row, and (second build) the residual stream itself (`L<l>:res_hc` at
+  every layer top + embed/final/head:mixed). Host data only, zero device
+  reads, zero stream syncs. Differ `ignloop-kv-diff.py` (alignment fails
+  closed on name/length mismatches) + `ignloop-kv-aggregate.py` (per
+  side vs canonical) + `ignloop-s32-chunks.py` (the (c) table). Driver:
+  `arm-kv` (KV_PFX for reruns), `arm-san` (SAN_TOOL wrapper), `NOCPU=1`
+  (skips the bench's 265s CPU arm — a RECORDED protocol deviation,
+  arm-validated at the same ignition-rate class).
+
+- **(1) ARM kk (8 pairs, dual churn, 2-chunk, instrument on): 3/8
+  ignited (37.5%) — the recorded rate class reproduces instrumented.**
+  5 diverged forwards of 48 prefills (10.4%): kk1a/kk7b in the DISCARDED
+  WARMUP prefill only (lp clean — the divergence is per-forward
+  transient, no carry into the eval sessions); kk2 BOTH sides
+  independently (a at L15:k, b at L3:k); kk4a one-sided at L27:k. All
+  entry witnesses are attention-layer write sets; downstream propagates
+  (kk2a: L3-L11 canonical, L15+ divergent); the host GDN/PLE state at
+  prefill ENTRY is always clean (no carry-in). All chunk-1, small-Δlp,
+  zero chunk-2 in this arm.
+
+- **(2) ARM kh (6 pairs, res_hc grain): 2/6 ignited, both one-sided,
+  both chunk-1 — the hidden stream is the sharper witness.** kh1b:
+  first divergence `L1:res_hc` (entry bracket = layer-0's block ∪
+  PLE@1; ple:hist/ple:tokens CLEAN); kh6b: `L22:res_hc` with L21
+  canonical (entry INSIDE layer 21's block — a GDN block: hc_mix ∪ GDN
+  sublayer ∪ MoE ∪ combine). The kk arm's L3/L15/L27 readings were the
+  first SESSION-STATE witnesses (no session witness exists between
+  attention layers — the GDN prefill advances the DEVICE copy; the host
+  state is pre-prefill); kk2a's L15 is genuinely later (L3/L7 K/V
+  canonical). **Across all 7 diverged forwards the entry scatters over
+  the prefill's layer blocks with NO fixed site — the common denominator
+  is the shared device-GEMM machinery every block runs through (the
+  exec.qmm bridge staging, the device sublayer arms, the hc mixers).**
+
+- **(3) ARM s32 (discriminator (c), 3 pairs × 32 chunks, dual churn):
+  3/3 pairs ignited, 8/9/3 divergent chunk-sessions of 32 — RECURRING,
+  uniform, no chunk-1 concentration (chunk 1 diverged in one run of
+  six), every divergent chunk firstpos=0 (each chunk-session's
+  divergence enters at ITS OWN prefill), full Δlp spectrum (small
+  ±0.0001 through large −0.50; the large class common at 32 chunks).
+  The recorded 2-chunk pair rate understates the fuel: each prefill is
+  an independent ~10-25% roll.**
+
+- **(4) ARM san (discriminator (b)): THE ENVELOPE FINDING.** Under
+  compute-sanitizer (initcheck), the 35B GPU prefill path cannot
+  complete on the 32GB card at ANY churn level — three attempts: (1)
+  dual churn: the weight upload OOMs (DriverError(2)) and the engine's
+  clean CPU fallback completes the run on the CPU path (ppl 4.8854 =
+  the CPU value; no hybrid-attn arm, no graph captures) — that "0
+  errors" is VACUOUS; (2) vram-only 2048MB churn: the weight upload
+  fits (50.06 GB device), the OOM cascade then panics at the
+  MLA-staging / GDN-state-sync sites (side b got hybrid-attn ARMED
+  before dying) — both runs crashed pre-eval; (3) no churn: the same
+  staging OOM panic. **The wall is the sanitizer's own tracking
+  footprint beside the ~28GB resident model, not the churn. Zero
+  uninit findings in everything that ran before the OOM point.**
+  Racecheck: not reached in the window (same wall, larger overhead).
+  The recorded next-round item: a reduced-footprint qwen4 config for a
+  real initcheck/racecheck verdict on the (a)-named surface. NOTE
+  initcheck is blind to RECYCLED-page reads by design (pages a previous
+  owner wrote) — the S1-generalized recycled-read class stays live even
+  under a genuine initcheck-0, and the recorded pre-fix "initcheck 0"
+  carries the same caveat unless it ran a smaller config.
+
+- **(5) TWO INSTRUMENT LESSONS (for the next builder).** (a) The
+  byte-wise FNV (~10-17ms per 8.4MB res_hc) stretched the mid-prefill
+  inter-launch gaps enough that a NO-CHURN run ignited on a box whose
+  only load was a co-resident CPU sweep — run 2 of the same binary was
+  fully canonical, so the clean path is intact and the DUAL CHURN IS
+  SUFFICIENT BUT NOT NECESSARY for ignition (a recorded finding: CPU
+  load alone + slowed prefill timing ignites). The landed build uses
+  word-wise FNV (4x less stretch). (b) Two function-local `static`
+  bindings made the pre-tagging read 0 (fixed; kk streams are
+  sequence-ordered, kh+ streams correct).
+
+- **(6) MECHANISM PICTURE (updated).** The churn ignition's entry is
+  the PREFILL's host-bridged layer-loop device-GEMM chain, at stochastic
+  per-forward sites, per-forward transient; a chunk-prefill hit leaves
+  the session KV/logits permanently divergent (firstpos=0, the
+  226-255-position ripple). The decode/bridge is exonerated as the
+  ENTRY; the census machinery stays exonerated (all runs today clean);
+  the host GDN/PLE entry state is never carry-in. The fuel class
+  narrows to: a recycled-page read or a race inside the prefill's
+  device-GEMM staging/kernel path (initcheck cannot see recycled reads;
+  the all-pools poison pinning already exonerated take-time pool
+  content). NEXT ROUND: per-sublayer checkpoints inside the L0/PLE and
+  L21 brackets (cur/block_out after each sublayer — splits hc_mix vs
+  the device arms vs the bridge staging), the D2H-vs-compute split
+  (hash the device buffers pre-download), and racecheck on a
+  reduced-footprint config. The N>=3-run ppl discipline stays
+  mandatory; the qwen4 cuda ppl arm's per-run variance is now
+  attributable to per-prefill dice (~10-25%/prefill at 32 chunks).
+
+Artifacts: `ppl-gate-runs/q4ppl/ignloop/{fx13,kk*,kh*,s32*,san-*}`;
+instruments + driver + analyses on branch `ignition-loop-ign3` (pushed);
+the #23 comments carry the per-discriminator evidence (8066508440 (a),
+8067192484 (c), 8067622895 (b)).
+
 **STATUS 2026-12-25 (branch `ignition-loop-at-ign2` = 3b22a5ac + the
 session's instruments, issue #23 — the ignition loop close-out
 session, fishtank GPU
