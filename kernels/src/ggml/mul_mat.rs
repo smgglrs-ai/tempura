@@ -254,6 +254,12 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                     *result = super::vec_dot_neon_iq::vec_dot_iq1_s_q8_k_best(n, x, y);
                     return;
                 }
+                GgmlType::IQ1M if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ1M>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq1_m_q8_k_best(n, x, y);
+                    return;
+                }
                 _ => {}
             }
         }
