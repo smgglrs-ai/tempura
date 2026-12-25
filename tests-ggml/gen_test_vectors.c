@@ -104,10 +104,6 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float *s, size_t bs, const void *vx, size_t 
 void ggml_vec_dot_iq3_xxs_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_iq3_s_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 
-// ggml's CPU backend requires one-time init before its vec_dot kernels
-// produce values (without it they silently return 0 — found 2026-12-09).
-void ggml_cpu_init(void);
-
 // ggml's own f32 dot (ggml-cpu/vec.cpp:11 at the pin): the ARCH arm of
 // the SCAFFOLD SIMD R1-2 f32dot dump pair -- the SIMD fold the pinned
 // build compiled (the generic #else branch has NO exported symbol, so
@@ -132,6 +128,14 @@ void ggml_vec_dot_q5_0_q8_0_generic(int n, float *s, size_t bs, const void *vx, 
 void ggml_vec_dot_q5_1_q8_1_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_mxfp4_q8_0_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_nvfp4_q8_0_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+// Current ggml-cpu vec_dot ABI (ggml-cpu/quants.h): strides in bytes, nrc=1.
+void ggml_vec_dot_q4_K_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q6_K_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+// REQUIRED before any ggml-cpu vec_dot call: the modern dispatcher's
+// function-pointer tables start unset and the call SILENTLY returns 0.0f
+// without this (found twice — 2026-12-09 and, root-caused to this exact
+// mechanism, 2026-12-24: the all-zero dot vectors).
+void ggml_cpu_init(void);
 
 static void write_file(const char *name, const void *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -216,6 +220,7 @@ static float * probe_compute_mul_mat(const void * weights, const float * acts,
 
 int main() {
     ggml_cpu_init();
+
     printf("Generating ggml test vectors...\n");
 
     // -- Q4_0 -----------------------------------------------------------
@@ -309,6 +314,11 @@ int main() {
         write_file("q4k_ggml_dot.bin", &ggml_dot, sizeof(float));
         printf("  Q4_K ggml_dot = %.6f\n", ggml_dot);
 
+        float dot = 0.0f;
+        ggml_vec_dot_q4_K_q8_K(k, &dot, sizeof(float), q4k_data, q4k_bytes, q8k_data, q8k_bytes, 1);
+        write_file("q4k_dot_result.bin", &dot, sizeof(float));
+        printf("  Q4_K written (dot = %.6f)\n", dot);
+
         free(q4k_data); free(q8k_data);
     }
 
@@ -338,6 +348,11 @@ int main() {
         write_file("q6k_q8k_activations.bin", q8k_data, q8k_bytes);
         write_file("q6k_ggml_dot.bin", &ggml_dot, sizeof(float));
         printf("  Q6_K ggml_dot = %.6f\n", ggml_dot);
+
+        float dot = 0.0f;
+        ggml_vec_dot_q6_K_q8_K(k, &dot, sizeof(float), q6k_data, q6k_bytes, q8k_data, q8k_bytes, 1);
+        write_file("q6k_dot_result.bin", &dot, sizeof(float));
+        printf("  Q6_K written (dot = %.6f)\n", dot);
 
         free(q6k_data); free(q8k_data);
     }

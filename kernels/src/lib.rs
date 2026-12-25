@@ -105,6 +105,7 @@ pub mod f16_gemv;
 pub mod fp8_sim;
 pub mod fused;
 pub mod ggml;
+pub mod idiomatic;
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 pub mod gpu;
 pub mod guided;

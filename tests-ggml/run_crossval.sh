@@ -26,6 +26,10 @@ else
 fi
 
 echo "=== Building C test vector generator ==="
+# Link BOTH libs: the vec_dot symbols live in libggml-cpu since the
+# ggml/ggml-cpu library split (quantize/dequant refs stay in ggml-base);
+# linking only ggml-base silently resolves nothing and the dot vectors
+# get written as the generator's initialized 0.0f (the 2026-12-24 find).
 gcc -O2 -I$LLAMA_DIR/ggml/include -I$LLAMA_DIR/ggml/src -I$LLAMA_DIR/ggml/src/ggml-cpu \
     -o gen_test_vectors gen_test_vectors.c \
     -L$LIBDIR -lggml-base -lggml-cpu -lm

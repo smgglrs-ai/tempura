@@ -1670,6 +1670,12 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx512V
 #[allow(unreachable_code)]
 #[inline(always)]
 pub fn vec_dot_q4_k_q8_k_dispatch(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
+    // Wave-1 idiomatic displacement arm (docs/status 2026-12-09b): the
+    // provable, portable twin of the generic scalar oracle. Opt-in for
+    // A/B measurement; bit-exact vs the generic, NOT vs the SIMD arms.
+    if std::env::var_os("TEMPURA_IDIOMATIC_VEC_DOT").is_some() {
+        return crate::idiomatic::vec_dot_q4_k_q8_k(n, x, y);
+    }
     #[cfg(all(
         target_feature = "avx512f",
         target_feature = "avx512bw",

@@ -1889,12 +1889,18 @@ pub use super::quants_llama_generic::{
     ggml_vec_dot_q3_k_q8_k_generic as ggml_vec_dot_q3_k_q8_k,
     ggml_vec_dot_q4_0_q8_0_generic as ggml_vec_dot_q4_0_q8_0,
     ggml_vec_dot_q4_1_q8_1_generic as ggml_vec_dot_q4_1_q8_1,
-    ggml_vec_dot_q4_k_q8_k_generic as ggml_vec_dot_q4_k_q8_k,
     ggml_vec_dot_q5_0_q8_0_generic as ggml_vec_dot_q5_0_q8_0,
     ggml_vec_dot_q5_1_q8_1_generic as ggml_vec_dot_q5_1_q8_1,
     ggml_vec_dot_q5_k_q8_k_generic as ggml_vec_dot_q5_k_q8_k,
-    ggml_vec_dot_q6_k_q8_k_generic as ggml_vec_dot_q6_k_q8_k,
     ggml_vec_dot_q8_0_q8_0_generic as ggml_vec_dot_q8_0_q8_0,
+};
+// Wave-1 idiomatic displacements (docs/status 2026-12-09b): on arches with
+// no SIMD port, q4_K/q6_K route to the provable idiomatic twins (bit-exact
+// vs the generic they displace).
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use crate::idiomatic::{
+    vec_dot_q4_k_q8_k as ggml_vec_dot_q4_k_q8_k,
+    vec_dot_q6_k_q8_k as ggml_vec_dot_q6_k_q8_k,
 };
 // aarch64: kernels with a NEON port (runtime dotprod detection, generic
 // fallback inside quants_llama_neon.rs) -- the full quants.c alias list is
