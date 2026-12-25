@@ -538,10 +538,139 @@ pub fn vec_dot_iq2_s_q8_k_best(n: usize, x: &[BlockIQ2S], y: &[BlockQ8K]) -> f32
     }
 }
 
+// -- ggml_vec_dot_iq3_xxs_q8_K -- arch/arm/quants.c @ 279ba5e9 --
+
+/// NEON + dotprod kernel. Translated from llama.cpp
+/// ggml-cpu/arch/arm/quants.c, `#if defined(__ARM_NEON)` branch of
+/// ggml_vec_dot_iq3_xxs_q8_K: the block's 96 qs bytes split into 64 grid
+/// indices (1 byte per 4 elements) + 32 sign/scale bytes (gas); per PAIR of
+/// 32-element groups the iq3xxs_grid rows (u32 = 4 element values) are
+/// sign-multiplied by the keven bytes and consumed by a double vdotq_s32;
+/// the 4-bit scale rides a per-group f32 accumulator (0.5f + ls, the
+/// iq2_xxs fold -- the final 0.5x equals the scalar's 0.25x class).
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn vec_dot_iq3_xxs_q8_k_neon(n: usize, x: &[BlockIQ3XXS], y: &[BlockQ8K]) -> f32 {
+    use super::iq_tables::IQ3XXS_GRID;
+    use std::arch::aarch64::*;
+    const QK_K: usize = 256;
+    let nb = n / QK_K;
+
+    let grid = IQ3XXS_GRID.as_ptr();
+    let signs = KEVEN_SIGNS_Q2XS.as_ptr();
+    let zero = vdupq_n_s32(0);
+
+    let mut sumf = 0.0f32;
+    for i in 0..nb {
+        let d = f16_to_f32(x[i].d) * y[i].d;
+        let q3 = x[i].qs.as_ptr();
+        let gas = x[i].qs.as_ptr().add(QK_K / 4);
+        let q8 = y[i].qs.as_ptr();
+        let mut sumf1 = 0.0f32;
+        let mut sumf2 = 0.0f32;
+        let mut ib32 = 0usize;
+        while ib32 < QK_K / 32 {
+            // memcpy(aux32, gas, 2*sizeof(uint32_t)) -- 8 sign/scale bytes
+            let mut aux32 = [0u32; 2];
+            std::ptr::copy_nonoverlapping(
+                gas.add(ib32 * 4) as *const u8,
+                aux32.as_mut_ptr() as *mut u8,
+                8,
+            );
+            let a0 = aux32[0];
+            let a1 = aux32[1];
+
+            let q8b0 = vld1q_s8(q8.add(ib32 * 32));
+            let q8b1 = vld1q_s8(q8.add(ib32 * 32 + 16));
+            let q8b2 = vld1q_s8(q8.add(ib32 * 32 + 32));
+            let q8b3 = vld1q_s8(q8.add(ib32 * 32 + 48));
+
+            // 16 grid rows = 64 element values per pair; each row is a u32
+            // (4 values), four rows packed per u32x4 register
+            let aux32x4_0 = vld1q_u32(
+                [
+                    *grid.add(*q3.add(ib32 * 8) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 1) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 2) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 3) as usize),
+                ]
+                .as_ptr(),
+            );
+            let aux32x4_1 = vld1q_u32(
+                [
+                    *grid.add(*q3.add(ib32 * 8 + 4) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 5) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 6) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 7) as usize),
+                ]
+                .as_ptr(),
+            );
+            let aux32x4_2 = vld1q_u32(
+                [
+                    *grid.add(*q3.add(ib32 * 8 + 8) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 9) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 10) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 11) as usize),
+                ]
+                .as_ptr(),
+            );
+            let aux32x4_3 = vld1q_u32(
+                [
+                    *grid.add(*q3.add(ib32 * 8 + 12) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 13) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 14) as usize),
+                    *grid.add(*q3.add(ib32 * 8 + 15) as usize),
+                ]
+                .as_ptr(),
+            );
+
+            let q3s0 = vcombine_s8(
+                vld1_s8(signs.add((a0 & 127) as usize) as *const i8),
+                vld1_s8(signs.add(((a0 >> 7) & 127) as usize) as *const i8),
+            );
+            let q3s1 = vcombine_s8(
+                vld1_s8(signs.add(((a0 >> 14) & 127) as usize) as *const i8),
+                vld1_s8(signs.add(((a0 >> 21) & 127) as usize) as *const i8),
+            );
+            let q3s2 = vcombine_s8(
+                vld1_s8(signs.add((a1 & 127) as usize) as *const i8),
+                vld1_s8(signs.add(((a1 >> 7) & 127) as usize) as *const i8),
+            );
+            let q3s3 = vcombine_s8(
+                vld1_s8(signs.add(((a1 >> 14) & 127) as usize) as *const i8),
+                vld1_s8(signs.add(((a1 >> 21) & 127) as usize) as *const i8),
+            );
+
+            let q3s0 = vmulq_s8(q3s0, vreinterpretq_s8_u32(aux32x4_0));
+            let q3s1 = vmulq_s8(q3s1, vreinterpretq_s8_u32(aux32x4_1));
+            let q3s2 = vmulq_s8(q3s2, vreinterpretq_s8_u32(aux32x4_2));
+            let q3s3 = vmulq_s8(q3s3, vreinterpretq_s8_u32(aux32x4_3));
+
+            let p1 = vdotq_s32(vdotq_s32(zero, q3s0, q8b0), q3s1, q8b1);
+            let p2 = vdotq_s32(vdotq_s32(zero, q3s2, q8b2), q3s3, q8b3);
+
+            sumf1 += vaddvq_s32(p1) as f32 * (0.5 + (a0 >> 28) as f32);
+            sumf2 += vaddvq_s32(p2) as f32 * (0.5 + (a1 >> 28) as f32);
+            ib32 += 2;
+        }
+        sumf += d * (sumf1 + sumf2);
+    }
+    0.5 * sumf
+}
+
+/// Arch entry point: runtime dotprod detection, scalar-registry fallback.
+pub fn vec_dot_iq3_xxs_q8_k_best(n: usize, x: &[BlockIQ3XXS], y: &[BlockQ8K]) -> f32 {
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe { vec_dot_iq3_xxs_q8_k_neon(n, x, y) }
+    } else {
+        super::vec_dot::vec_dot_iq3_xxs_q8_k(n, x, y)
+    }
+}
+
 #[cfg(test)]
 mod tests_support {
     use super::super::blocks::{
-        BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ4NL, BlockIQ4XS, BlockQ8K, BlockQ8_0,
+        BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3XXS, BlockIQ4NL, BlockIQ4XS, BlockQ8K,
+        BlockQ8_0,
     };
 
     pub struct Rng(pub u64);
@@ -628,15 +757,24 @@ mod tests_support {
             scales: [(); 8].map(|_| rng.byte()),
         }
     }
+
+    pub fn make_iq3xxs(rng: &mut Rng) -> BlockIQ3XXS {
+        BlockIQ3XXS {
+            d: rng.f16_scale(),
+            qs: [(); 96].map(|_| rng.byte()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::blocks::{
-        BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ4NL, BlockIQ4XS, BlockQ8K, BlockQ8_0,
+        BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3XXS, BlockIQ4NL, BlockIQ4XS, BlockQ8K,
+        BlockQ8_0,
     };
     use super::tests_support::{
-        make_iq2s, make_iq2xs, make_iq2xxs, make_iq4nl, make_iq4xs, make_q8_0, make_q8k, Rng,
+        make_iq2s, make_iq2xs, make_iq2xxs, make_iq3xxs, make_iq4nl, make_iq4xs, make_q8_0,
+        make_q8k, Rng,
     };
     use super::*;
 
@@ -740,6 +878,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_iq3xxs_q8k_neon_matches_scalar() {
+        let mut rng = Rng::new(0x3C0DE);
+        for k in [256usize, 512, 4096, 11008] {
+            let x: Vec<BlockIQ3XXS> = (0..k / 256).map(|_| make_iq3xxs(&mut rng)).collect();
+            let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+            let want = super::super::vec_dot::vec_dot_iq3_xxs_q8_k(k, &x, &y);
+            let got = vec_dot_iq3_xxs_q8_k_best(k, &x, &y);
+            // 1e-6 (measured band from the probe; the iq2_xxs class: the
+            // per-group f32 (0.5+ls) scaling x 0.5 epilogue vs the scalar's
+            // odd-ls integer scaling x 0.25 -- both exact when the integer
+            // magnitudes stay below 2^24, which the 3-bit grid values and
+            // i8 q8 guarantee).
+            check_close(got, want, 1e-6, &format!("iq3_xxs x q8_K k={k}"));
+        }
+    }
+
 }
 
 /// Release-mode perf probe, the ggml/bench.rs convention:
@@ -751,14 +906,16 @@ mod tests {
 #[cfg(test)]
 mod bench_round3 {
     use super::super::blocks::{
-        BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ4NL, BlockIQ4XS, BlockQ8K, BlockQ8_0,
+        BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3XXS, BlockIQ4NL, BlockIQ4XS, BlockQ8K,
+        BlockQ8_0,
     };
     use super::tests_support::{
-        make_iq2s, make_iq2xs, make_iq2xxs, make_iq4nl, make_iq4xs, make_q8_0, make_q8k, Rng,
+        make_iq2s, make_iq2xs, make_iq2xxs, make_iq3xxs, make_iq4nl, make_iq4xs, make_q8_0,
+        make_q8k, Rng,
     };
     use super::{
         vec_dot_iq2_s_q8_k_best, vec_dot_iq2_xs_q8_k_best, vec_dot_iq2_xxs_q8_k_best,
-        vec_dot_iq4_nl_q8_0_best, vec_dot_iq4_xs_q8_k_best,
+        vec_dot_iq3_xxs_q8_k_best, vec_dot_iq4_nl_q8_0_best, vec_dot_iq4_xs_q8_k_best,
     };
     use std::time::Instant;
 
@@ -863,6 +1020,22 @@ mod bench_round3 {
                 || vec_dot_iq2_s_q8_k_best(k, &x2s, &y2s),
             );
             println!("iq2_s   speedup k={k}: {:.2}x", s / n);
+
+            let x3x: Vec<BlockIQ3XXS> = (0..k / 256).map(|_| make_iq3xxs(&mut rng)).collect();
+            let y3x: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+            let s = bench(
+                &format!("iq3_xxs scalar  k={k}"),
+                (k / 256) as f64 * 98.0,
+                iters,
+                || super::super::vec_dot::vec_dot_iq3_xxs_q8_k(k, &x3x, &y3x),
+            );
+            let n = bench(
+                &format!("iq3_xxs NEON    k={k}"),
+                (k / 256) as f64 * 98.0,
+                iters,
+                || vec_dot_iq3_xxs_q8_k_best(k, &x3x, &y3x),
+            );
+            println!("iq3_xxs speedup k={k}: {:.2}x", s / n);
         }
     }
 }
