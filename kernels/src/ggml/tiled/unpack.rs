@@ -24,9 +24,9 @@ use super::super::blocks::{
 };
 use super::super::helpers::f16_to_f32;
 use super::super::iq_tables::{
-    IQ2S_GRID, IQ2XXS_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+    IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
 };
-use super::tile::{NB_MAX, TILE_K, TileSrc0, TileSrc1};
+use super::tile::{TileSrc0, TileSrc1, NB_MAX, TILE_K};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -65,11 +65,17 @@ pub const KVALUES_IQ4NL_BIASED: [u8; 16] = {
 #[inline]
 fn check_src0_span(rows_len: usize, row_stride: usize, n_rows: usize, slabs: usize) {
     assert!(n_rows >= 1, "empty src0 window");
-    assert!(row_stride >= slabs, "row_stride {row_stride} < SLABS {slabs}");
+    assert!(
+        row_stride >= slabs,
+        "row_stride {row_stride} < SLABS {slabs}"
+    );
     let needed = row_stride
         .saturating_mul(n_rows.saturating_sub(1))
         .saturating_add(slabs);
-    assert!(rows_len >= needed, "rows window too small: {rows_len} < {needed}");
+    assert!(
+        rows_len >= needed,
+        "rows window too small: {rows_len} < {needed}"
+    );
 }
 
 /// sign32 primitive (upstream scalar `tiled_unpk_sign32`): grid byte `v`
@@ -200,8 +206,7 @@ unsafe fn unpack_iq4_xs_block_simd(
         // every raw-pointer offset goes through the pure index fns above
         // (the #35/B2 extract): the Kani shard proves the SAME arithmetic
         // this body executes -- a hand-edit here cannot drift from the proof
-        let v =
-            _mm256_loadu_si256(blk.qs.as_ptr().add(iq4xs_simd_src_offset(u)) as *const __m256i);
+        let v = _mm256_loadu_si256(blk.qs.as_ptr().add(iq4xs_simd_src_offset(u)) as *const __m256i);
         let lo = _mm256_and_si256(v, _mm256_set1_epi8(0x0F));
         let hi = _mm256_srli_epi32(_mm256_and_si256(v, _mm256_set1_epi8(0xF0u8 as i8)), 4);
         let lo0 = _mm256_extracti128_si256::<0>(lo);
@@ -649,7 +654,11 @@ pub fn unpack_q4_k<const ROWS: usize, const SLABS: usize>(
             let blk = &rows[r * row_stride + slab];
             tile.d[slab][r] = f16_to_f32(blk.d);
             tile.dmin[slab][r] = f16_to_f32(blk.dmin);
-            unpack_q4k_scales_mins(&blk.scales, &mut tile.scales[r][slab], &mut tile.mins[r][slab]);
+            unpack_q4k_scales_mins(
+                &blk.scales,
+                &mut tile.scales[r][slab],
+                &mut tile.mins[r][slab],
+            );
             // codes: raw nibbles, lo-then-hi per 32 source bytes
             for ib in 0..4 {
                 for j in 0..32 {
@@ -689,7 +698,11 @@ pub fn unpack_q5_k<const ROWS: usize, const SLABS: usize>(
             let blk = &rows[r * row_stride + slab];
             tile.d[slab][r] = f16_to_f32(blk.d);
             tile.dmin[slab][r] = f16_to_f32(blk.dmin);
-            unpack_q4k_scales_mins(&blk.scales, &mut tile.scales[r][slab], &mut tile.mins[r][slab]);
+            unpack_q4k_scales_mins(
+                &blk.scales,
+                &mut tile.scales[r][slab],
+                &mut tile.mins[r][slab],
+            );
             for ib in 0..4 {
                 for j in 0..32 {
                     let b = blk.qs[32 * ib + j];
@@ -749,12 +762,11 @@ pub fn unpack_q6_k<const ROWS: usize, const SLABS: usize>(
             for half in 0..2 {
                 let out = 128 * half;
                 for l in 0..32 {
-                    q[out + l] = (blk.ql[64 * half + l] & 0xF)
-                        | ((blk.qh[32 * half + l] & 3) << 4);
+                    q[out + l] = (blk.ql[64 * half + l] & 0xF) | ((blk.qh[32 * half + l] & 3) << 4);
                     q[out + 32 + l] = (blk.ql[64 * half + 32 + l] & 0xF)
                         | (((blk.qh[32 * half + l] >> 2) & 3) << 4);
-                    q[out + 64 + l] = (blk.ql[64 * half + l] >> 4)
-                        | (((blk.qh[32 * half + l] >> 4) & 3) << 4);
+                    q[out + 64 + l] =
+                        (blk.ql[64 * half + l] >> 4) | (((blk.qh[32 * half + l] >> 4) & 3) << 4);
                     q[out + 96 + l] = (blk.ql[64 * half + 32 + l] >> 4)
                         | (((blk.qh[32 * half + l] >> 6) & 3) << 4);
                 }
@@ -793,7 +805,10 @@ pub fn unpack_src1_q8_k<const ROWS: usize, const SLABS: usize>(
     assert!(n_rows <= rows.len());
     for r in 0..n_rows {
         let row = rows[r];
-        assert!(row.len() >= kblk.saturating_add(SLABS), "src1 row {r} window too small");
+        assert!(
+            row.len() >= kblk.saturating_add(SLABS),
+            "src1 row {r} window too small"
+        );
         for slab in 0..SLABS {
             let blk = &row[kblk + slab];
             tile.q[r][slab] = blk.qs;
@@ -829,11 +844,18 @@ pub fn unpack_src1_q8_k_contig<const ROWS: usize, const SLABS: usize>(
     tile: &mut TileSrc1<ROWS, SLABS>,
 ) {
     assert!(n_rows <= ROWS);
-    assert!(row_stride >= SLABS, "row_stride {row_stride} < SLABS {SLABS}");
+    assert!(
+        row_stride >= SLABS,
+        "row_stride {row_stride} < SLABS {SLABS}"
+    );
     let needed = row_stride
         .saturating_mul(n_rows.saturating_sub(1))
         .saturating_add(kblk.saturating_add(SLABS));
-    assert!(rows.len() >= needed, "src1 window too small: {} < {needed}", rows.len());
+    assert!(
+        rows.len() >= needed,
+        "src1 window too small: {} < {needed}",
+        rows.len()
+    );
     for r in 0..n_rows {
         for slab in 0..SLABS {
             let blk = &rows[r * row_stride + kblk + slab];
@@ -913,7 +935,11 @@ mod tests {
         for r in 0..24 {
             assert_eq!(t_simd.q[r][0], t_scalar.q[r][0], "q row {r}");
             assert_eq!(t_simd.scales[r][0], t_scalar.scales[r][0], "scales row {r}");
-            assert_eq!(t_simd.d[0][r].to_bits(), t_scalar.d[0][r].to_bits(), "d row {r}");
+            assert_eq!(
+                t_simd.d[0][r].to_bits(),
+                t_scalar.d[0][r].to_bits(),
+                "d row {r}"
+            );
         }
     }
 
@@ -921,7 +947,13 @@ mod tests {
     fn tile_iq4xs_known_block() {
         // One block with all-zero payload: scales_l = 0, scales_h = 0 -> every
         // ls = 0 -> scales = -32; qs = 0 -> every nibble 0.
-        let blk = BlockIQ4XS { d: d_bits_f16(1.0), scales_h: 0, scales_l: [0; 4], qs: [0; 128] };        let mut tile: TileSrc0<2, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+        let blk = BlockIQ4XS {
+            d: d_bits_f16(1.0),
+            scales_h: 0,
+            scales_l: [0; 4],
+            qs: [0; 128],
+        };
+        let mut tile: TileSrc0<2, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         unpack_iq4_xs(&[blk], 1, 1, &mut tile);
         assert_eq!(tile.d[0][0], 1.0f32);
         for s in 0..NB_IQ4_XS {
@@ -930,12 +962,20 @@ mod tests {
         // kvalues_iq4nl[0] == -127: the all-zero nibble block codes as
         // 128 - 127 = 1, NOT 128 (the biased-code convention's floor)
         for e in 0..TILE_K {
-            assert_eq!(tile.q[0][0][e], 1, "element {e} code (kvalue -127 + bias 128)");
+            assert_eq!(
+                tile.q[0][0][e], 1,
+                "element {e} code (kvalue -127 + bias 128)"
+            );
         }
         // scale extraction spot-check: scales_l[1] = 0x10 -> slot 3's ls
         // (s=3 reads scales_l[1] >> 4) = 1 -> scale = -31; slot 2 reads the
         // low nibble (0) -> -32; scales_h = 1 -> slot 0's ls = 16 -> -16
-        let blk2 = BlockIQ4XS { d: 0, scales_h: 1, scales_l: [0, 0x10, 0, 0], qs: [0; 128] };
+        let blk2 = BlockIQ4XS {
+            d: 0,
+            scales_h: 1,
+            scales_l: [0, 0x10, 0, 0],
+            qs: [0; 128],
+        };
         let mut t2: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         unpack_iq4_xs(&[blk2], 1, 1, &mut t2);
         assert_eq!(t2.scales[0][0][0], (16 - 32) as i32);
@@ -1078,7 +1118,8 @@ mod tests {
     }
 
     #[test]
-    fn tile_src1_mapping_and_pad() {        let row0: Vec<BlockQ8K> = (0..2)
+    fn tile_src1_mapping_and_pad() {
+        let row0: Vec<BlockQ8K> = (0..2)
             .map(|b| BlockQ8K {
                 d: 0.5 + b as f32,
                 qs: std::array::from_fn(|i| (((i + b * 37) % 251) as i32 - 125) as i8),
@@ -1173,7 +1214,11 @@ mod prop_tests {
     }
 
     fn q8_block(qs: [i8; TILE_K], d: f32) -> BlockQ8K {
-        BlockQ8K { d, qs, bsums: [0i16; NB_MAX] }
+        BlockQ8K {
+            d,
+            qs,
+            bsums: [0i16; NB_MAX],
+        }
     }
 
     /// The bsums-populating twin (the K-quant identity tests: the min
@@ -1576,175 +1621,174 @@ mod prop_tests {
             }
         }
     }
-// -- IQ-3b: the K-QUANT tile identities (the IQ-0 discipline -- the
-// unpack is where the bugs live and here they are silent) --------------
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    // -- IQ-3b: the K-QUANT tile identities (the IQ-0 discipline -- the
+    // unpack is where the bugs live and here they are silent) --------------
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Q4_K: the tile reconstructs the registry vec_dot within the
-    /// fold-shape band (placement/scale bugs move values by orders of
-    /// magnitude, not ulps), and the scale/min attributes pin the
-    /// extraction exactly.
-    #[test]
-    fn prop_tile_q4_k_identity(
-        d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
-        dmin_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
-        scales in any_bytes::<12>(),
-        qs in any_bytes::<128>(),
-        yd in finite_f32(),
-        q8b in any_bytes::<256>(),
-    ) {
-        let blk = BlockQ4K { d: d_bits, dmin: dmin_bits, scales: core::array::from_fn(|i| scales[i]), qs: core::array::from_fn(|i| qs[i]) };
-        let mut q8 = [0i8; TILE_K];
-        for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
-        let y = q8_block_bsums(q8, yd);
+        /// Q4_K: the tile reconstructs the registry vec_dot within the
+        /// fold-shape band (placement/scale bugs move values by orders of
+        /// magnitude, not ulps), and the scale/min attributes pin the
+        /// extraction exactly.
+        #[test]
+        fn prop_tile_q4_k_identity(
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+            dmin_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+            scales in any_bytes::<12>(),
+            qs in any_bytes::<128>(),
+            yd in finite_f32(),
+            q8b in any_bytes::<256>(),
+        ) {
+            let blk = BlockQ4K { d: d_bits, dmin: dmin_bits, scales: core::array::from_fn(|i| scales[i]), qs: core::array::from_fn(|i| qs[i]) };
+            let mut q8 = [0i8; TILE_K];
+            for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
+            let y = q8_block_bsums(q8, yd);
 
-        let mut t: TileSrc0<1, 1, NB_Q4_K> = TileSrc0::zeroed();
-        unpack_q4_k(&[blk], 1, 1, &mut t);
-        prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
-        prop_assert_eq!(t.dmin[0][0].to_bits(), f16_to_f32(blk.dmin).to_bits());
-        for s in 0..NB_Q4_K {
-            prop_assert!((0..=63).contains(&t.scales[0][0][s]), "scale {}", t.scales[0][0][s]);
-            prop_assert!((0..=63).contains(&t.mins[0][0][s]), "min {}", t.mins[0][0][s]);
-        }
-        // codes are raw nibbles [0,15]
-        for e in 0..TILE_K {
-            prop_assert!((0..=15).contains(&(t.q[0][0][e] as i32)));
-        }
-        // reconstruct the generic's dot from the tile (d*sc*corr - dmin*m*bsum
-        // per subblock, then the bsum needs the per-16 activation sums)
-        let mut recon = 0.0f32;
-        let mut sumi = 0i32;
-        for sb in 0..NB_Q4_K {
-            let mut corr = 0i32;
-            for e in 0..32 {
-                corr += t.q[0][0][32 * sb + e] as i32 * q8[32 * sb + e] as i32;
+            let mut t: TileSrc0<1, 1, NB_Q4_K> = TileSrc0::zeroed();
+            unpack_q4_k(&[blk], 1, 1, &mut t);
+            prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
+            prop_assert_eq!(t.dmin[0][0].to_bits(), f16_to_f32(blk.dmin).to_bits());
+            for s in 0..NB_Q4_K {
+                prop_assert!((0..=63).contains(&t.scales[0][0][s]), "scale {}", t.scales[0][0][s]);
+                prop_assert!((0..=63).contains(&t.mins[0][0][s]), "min {}", t.mins[0][0][s]);
             }
-            // the min term consumes the BlockQ8K's OWN bsums (what the
-            // generic AND the tiled arms consume -- the quantizer's
-            // per-16 sums, not raw recomputation)
-            let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
-            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
-            sumi += t.mins[0][0][sb] * bsum;
+            // codes are raw nibbles [0,15]
+            for e in 0..TILE_K {
+                prop_assert!((0..=15).contains(&(t.q[0][0][e] as i32)));
+            }
+            // reconstruct the generic's dot from the tile (d*sc*corr - dmin*m*bsum
+            // per subblock, then the bsum needs the per-16 activation sums)
+            let mut recon = 0.0f32;
+            let mut sumi = 0i32;
+            for sb in 0..NB_Q4_K {
+                let mut corr = 0i32;
+                for e in 0..32 {
+                    corr += t.q[0][0][32 * sb + e] as i32 * q8[32 * sb + e] as i32;
+                }
+                // the min term consumes the BlockQ8K's OWN bsums (what the
+                // generic AND the tiled arms consume -- the quantizer's
+                // per-16 sums, not raw recomputation)
+                let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
+                recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+                sumi += t.mins[0][0][sb] * bsum;
+            }
+            recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
+            let generic = vec_dot_q4_k_q8_k(TILE_K, &[blk], &[y]);
+            // the overflow class (large finite d * yd exceeding f32 range on
+            // random payloads) lands both sides at the same infinity -- the
+            // identity holds trivially; only FINITE pairs carry the band
+            if recon.is_finite() && generic.is_finite() {
+                let d = (recon - generic).abs();
+                prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
+                    "q4_k identity broken: generic={} recon={}", generic, recon);
+            }
         }
-        recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
-        let generic = vec_dot_q4_k_q8_k(TILE_K, &[blk], &[y]);
-        // the overflow class (large finite d * yd exceeding f32 range on
-        // random payloads) lands both sides at the same infinity -- the
-        // identity holds trivially; only FINITE pairs carry the band
-        if recon.is_finite() && generic.is_finite() {
-            let d = (recon - generic).abs();
-            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
-                "q4_k identity broken: generic={} recon={}", generic, recon);
+
+        /// Q5_K: same shape as Q4_K with the 5th bit folded in.
+        #[test]
+        fn prop_tile_q5_k_identity(
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+            dmin_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+            scales in any_bytes::<12>(),
+            qh in any_bytes::<32>(),
+            qs in any_bytes::<128>(),
+            yd in finite_f32(),
+            q8b in any_bytes::<256>(),
+        ) {
+            let blk = BlockQ5K {
+                d: d_bits, dmin: dmin_bits,
+                scales: core::array::from_fn(|i| scales[i]),
+                qh: core::array::from_fn(|i| qh[i]),
+                qs: core::array::from_fn(|i| qs[i]),
+            };
+            let mut q8 = [0i8; TILE_K];
+            for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
+            let y = q8_block_bsums(q8, yd);
+
+            let mut t: TileSrc0<1, 1, NB_Q5_K> = TileSrc0::zeroed();
+            unpack_q5_k(&[blk], 1, 1, &mut t);
+            prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
+            prop_assert_eq!(t.dmin[0][0].to_bits(), f16_to_f32(blk.dmin).to_bits());
+            for e in 0..TILE_K {
+                prop_assert!((0..=31).contains(&(t.q[0][0][e] as i32)));
+            }
+            let mut recon = 0.0f32;
+            let mut sumi = 0i32;
+            for sb in 0..NB_Q5_K {
+                let mut corr = 0i32;
+                for e in 0..32 {
+                    corr += t.q[0][0][32 * sb + e] as i32 * q8[32 * sb + e] as i32;
+                }
+                // the min term consumes the BlockQ8K's OWN bsums (what the
+                // generic AND the tiled arms consume -- the quantizer's
+                // per-16 sums, not raw recomputation)
+                let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
+                recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+                sumi += t.mins[0][0][sb] * bsum;
+            }
+            recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
+            let generic = vec_dot_q5_k_q8_k(TILE_K, &[blk], &[y]);
+            // the overflow class (large finite d * yd exceeding f32 range on
+            // random payloads) lands both sides at the same infinity -- the
+            // identity holds trivially; only FINITE pairs carry the band
+            if recon.is_finite() && generic.is_finite() {
+                let d = (recon - generic).abs();
+                prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
+                    "q5_k identity broken: generic={} recon={}", generic, recon);
+            }
+        }
+
+        /// Q6_K: the 6-bit codes are the raw field [0,63] (the arms debias by
+        /// BIAS=32); the scales are SIGN-EXTENDED int8.
+        #[test]
+        fn prop_tile_q6_k_identity(
+            d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
+            ql in any_bytes::<128>(),
+            qh in any_bytes::<64>(),
+            sc in any_bytes::<16>(),
+            yd in finite_f32(),
+            q8b in any_bytes::<256>(),
+        ) {
+            let blk = BlockQ6K {
+                d: d_bits,
+                ql: core::array::from_fn(|i| ql[i]),
+                qh: core::array::from_fn(|i| qh[i]),
+                scales: core::array::from_fn(|i| sc[i] as i8),
+            };
+            let mut q8 = [0i8; TILE_K];
+            for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
+            let y = q8_block_bsums(q8, yd);
+
+            let mut t: TileSrc0<1, 1, NB_Q6_K> = TileSrc0::zeroed();
+            unpack_q6_k(&[blk], 1, 1, &mut t);
+            prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
+            for s in 0..NB_Q6_K {
+                prop_assert_eq!(t.scales[0][0][s], blk.scales[s] as i32, "scale sign-extension at {}", s);
+            }
+            for e in 0..TILE_K {
+                prop_assert!((0..=63).contains(&(t.q[0][0][e] as i32)));
+            }
+            // reconstruct: per 16-subblock, d*(sc*(Σ(code-32)*q8)) -- the
+            // generic folds per-16 with int8 scales
+            let mut recon = 0.0f32;
+            for sb in 0..NB_Q6_K {
+                let mut corr = 0i32;
+                for e in 0..16 {
+                    corr += (t.q[0][0][16 * sb + e] as i32 - 32) * q8[16 * sb + e] as i32;
+                }
+                recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            }
+            let generic = vec_dot_q6_k_q8_k(TILE_K, &[blk], &[y]);
+            // the overflow class (large finite d * yd exceeding f32 range on
+            // random payloads) lands both sides at the same infinity -- the
+            // identity holds trivially; only FINITE pairs carry the band
+            if recon.is_finite() && generic.is_finite() {
+                let d = (recon - generic).abs();
+                prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
+                    "q6_k identity broken: generic={} recon={}", generic, recon);
+            }
         }
     }
-
-    /// Q5_K: same shape as Q4_K with the 5th bit folded in.
-    #[test]
-    fn prop_tile_q5_k_identity(
-        d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
-        dmin_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
-        scales in any_bytes::<12>(),
-        qh in any_bytes::<32>(),
-        qs in any_bytes::<128>(),
-        yd in finite_f32(),
-        q8b in any_bytes::<256>(),
-    ) {
-        let blk = BlockQ5K {
-            d: d_bits, dmin: dmin_bits,
-            scales: core::array::from_fn(|i| scales[i]),
-            qh: core::array::from_fn(|i| qh[i]),
-            qs: core::array::from_fn(|i| qs[i]),
-        };
-        let mut q8 = [0i8; TILE_K];
-        for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
-        let y = q8_block_bsums(q8, yd);
-
-        let mut t: TileSrc0<1, 1, NB_Q5_K> = TileSrc0::zeroed();
-        unpack_q5_k(&[blk], 1, 1, &mut t);
-        prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
-        prop_assert_eq!(t.dmin[0][0].to_bits(), f16_to_f32(blk.dmin).to_bits());
-        for e in 0..TILE_K {
-            prop_assert!((0..=31).contains(&(t.q[0][0][e] as i32)));
-        }
-        let mut recon = 0.0f32;
-        let mut sumi = 0i32;
-        for sb in 0..NB_Q5_K {
-            let mut corr = 0i32;
-            for e in 0..32 {
-                corr += t.q[0][0][32 * sb + e] as i32 * q8[32 * sb + e] as i32;
-            }
-            // the min term consumes the BlockQ8K's OWN bsums (what the
-            // generic AND the tiled arms consume -- the quantizer's
-            // per-16 sums, not raw recomputation)
-            let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
-            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
-            sumi += t.mins[0][0][sb] * bsum;
-        }
-        recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
-        let generic = vec_dot_q5_k_q8_k(TILE_K, &[blk], &[y]);
-        // the overflow class (large finite d * yd exceeding f32 range on
-        // random payloads) lands both sides at the same infinity -- the
-        // identity holds trivially; only FINITE pairs carry the band
-        if recon.is_finite() && generic.is_finite() {
-            let d = (recon - generic).abs();
-            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
-                "q5_k identity broken: generic={} recon={}", generic, recon);
-        }
-    }
-
-    /// Q6_K: the 6-bit codes are the raw field [0,63] (the arms debias by
-    /// BIAS=32); the scales are SIGN-EXTENDED int8.
-    #[test]
-    fn prop_tile_q6_k_identity(
-        d_bits in any::<u16>().prop_map(|v| v & 0x7BFF),
-        ql in any_bytes::<128>(),
-        qh in any_bytes::<64>(),
-        sc in any_bytes::<16>(),
-        yd in finite_f32(),
-        q8b in any_bytes::<256>(),
-    ) {
-        let blk = BlockQ6K {
-            d: d_bits,
-            ql: core::array::from_fn(|i| ql[i]),
-            qh: core::array::from_fn(|i| qh[i]),
-            scales: core::array::from_fn(|i| sc[i] as i8),
-        };
-        let mut q8 = [0i8; TILE_K];
-        for i in 0..TILE_K { q8[i] = q8b[i] as i8; }
-        let y = q8_block_bsums(q8, yd);
-
-        let mut t: TileSrc0<1, 1, NB_Q6_K> = TileSrc0::zeroed();
-        unpack_q6_k(&[blk], 1, 1, &mut t);
-        prop_assert_eq!(t.d[0][0].to_bits(), f16_to_f32(blk.d).to_bits());
-        for s in 0..NB_Q6_K {
-            prop_assert_eq!(t.scales[0][0][s], blk.scales[s] as i32, "scale sign-extension at {}", s);
-        }
-        for e in 0..TILE_K {
-            prop_assert!((0..=63).contains(&(t.q[0][0][e] as i32)));
-        }
-        // reconstruct: per 16-subblock, d*(sc*(Σ(code-32)*q8)) -- the
-        // generic folds per-16 with int8 scales
-        let mut recon = 0.0f32;
-        for sb in 0..NB_Q6_K {
-            let mut corr = 0i32;
-            for e in 0..16 {
-                corr += (t.q[0][0][16 * sb + e] as i32 - 32) * q8[16 * sb + e] as i32;
-            }
-            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
-        }
-        let generic = vec_dot_q6_k_q8_k(TILE_K, &[blk], &[y]);
-        // the overflow class (large finite d * yd exceeding f32 range on
-        // random payloads) lands both sides at the same infinity -- the
-        // identity holds trivially; only FINITE pairs carry the band
-        if recon.is_finite() && generic.is_finite() {
-            let d = (recon - generic).abs();
-            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
-                "q6_k identity broken: generic={} recon={}", generic, recon);
-        }
-    }
-}
-
 }
 
 /// C-vector consumers (the IQ-0 oracle leg). Under
@@ -1755,8 +1799,8 @@ mod crossval_tests {
     use super::*;
     use crate::ggml::blocks::cast_blocks;
     use crate::ggml::dequantize::{
-        dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs,
-        dequantize_row_iq3_s, dequantize_row_iq3_xxs,
+        dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs, dequantize_row_iq3_s,
+        dequantize_row_iq3_xxs,
     };
 
     fn load_test_vector(name: &str) -> Option<Vec<u8>> {
@@ -1809,8 +1853,12 @@ mod crossval_tests {
     /// biased code plus the stored scale plus the d fold ARE the dequant.
     #[test]
     fn ggml_crossval_iq4xs_tile_unpack_dequant_identity() {
-        let Some(data) = require_vector("iq4xs_quantized.bin") else { return; };
-        let Some(ggml_deq) = load_f32_vector("iq4xs_dequantized.bin") else { return; };
+        let Some(data) = require_vector("iq4xs_quantized.bin") else {
+            return;
+        };
+        let Some(ggml_deq) = load_f32_vector("iq4xs_dequantized.bin") else {
+            return;
+        };
         let blocks: &[BlockIQ4XS] = cast_blocks(&data, std::mem::size_of::<BlockIQ4XS>());
         assert_eq!(blocks.len() * TILE_K, ggml_deq.len());
         let mut t: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
@@ -1825,10 +1873,16 @@ mod crossval_tests {
                 eprintln!("  e={e}: recon={recon} ggml={}", ggml_deq[e]);
             }
         }
-        eprintln!("IQ4_XS tile-unpack dequant identity: {exact}/{} bit-exact", ggml_deq.len());
-        assert_eq!(exact, ggml_deq.len(),
+        eprintln!(
+            "IQ4_XS tile-unpack dequant identity: {exact}/{} bit-exact",
+            ggml_deq.len()
+        );
+        assert_eq!(
+            exact,
+            ggml_deq.len(),
             "the unpacked tile must reproduce dequantize_row_iq4_xs bit-exactly \
-             (code-128 == kvalue, scales == ls-32, d unfolded)");
+             (code-128 == kvalue, scales == ls-32, d unfolded)"
+        );
     }
 
     // -- grid-family dequant gates (bit-exact; close the two finds of this
@@ -1836,11 +1890,7 @@ mod crossval_tests {
     // survived for exactly as long as these formats had no C dequant
     // vectors) ---------------------------------------------------------------
 
-    fn bit_exact_dequant_512(
-        name: &str,
-        ours: impl FnOnce(&mut [f32]),
-        ggml_deq: &[f32],
-    ) {
+    fn bit_exact_dequant_512(name: &str, ours: impl FnOnce(&mut [f32]), ggml_deq: &[f32]) {
         let mut our_deq = vec![0.0f32; ggml_deq.len()];
         ours(&mut our_deq);
         let mut exact = 0usize;
@@ -1857,42 +1907,82 @@ mod crossval_tests {
 
     #[test]
     fn ggml_crossval_iq2xxs_dequantize() {
-        let Some(data) = require_vector("iq2xxs_dq_quantized.bin") else { return; };
-        let Some(ggml_deq) = load_f32_vector("iq2xxs_dq_dequantized.bin") else { return; };
+        let Some(data) = require_vector("iq2xxs_dq_quantized.bin") else {
+            return;
+        };
+        let Some(ggml_deq) = load_f32_vector("iq2xxs_dq_dequantized.bin") else {
+            return;
+        };
         let blocks: &[BlockIQ2XXS] = cast_blocks(&data, std::mem::size_of::<BlockIQ2XXS>());
-        bit_exact_dequant_512("IQ2_XXS dequant cross-val", |o| dequantize_row_iq2_xxs(blocks, o), &ggml_deq);
+        bit_exact_dequant_512(
+            "IQ2_XXS dequant cross-val",
+            |o| dequantize_row_iq2_xxs(blocks, o),
+            &ggml_deq,
+        );
     }
 
     #[test]
     fn ggml_crossval_iq2xs_dequantize() {
-        let Some(data) = require_vector("iq2xs_dq_quantized.bin") else { return; };
-        let Some(ggml_deq) = load_f32_vector("iq2xs_dq_dequantized.bin") else { return; };
+        let Some(data) = require_vector("iq2xs_dq_quantized.bin") else {
+            return;
+        };
+        let Some(ggml_deq) = load_f32_vector("iq2xs_dq_dequantized.bin") else {
+            return;
+        };
         let blocks: &[BlockIQ2XS] = cast_blocks(&data, std::mem::size_of::<BlockIQ2XS>());
-        bit_exact_dequant_512("IQ2_XS dequant cross-val", |o| dequantize_row_iq2_xs(blocks, o), &ggml_deq);
+        bit_exact_dequant_512(
+            "IQ2_XS dequant cross-val",
+            |o| dequantize_row_iq2_xs(blocks, o),
+            &ggml_deq,
+        );
     }
 
     #[test]
     fn ggml_crossval_iq2s_dequantize() {
-        let Some(data) = require_vector("iq2s_dq_quantized.bin") else { return; };
-        let Some(ggml_deq) = load_f32_vector("iq2s_dq_dequantized.bin") else { return; };
+        let Some(data) = require_vector("iq2s_dq_quantized.bin") else {
+            return;
+        };
+        let Some(ggml_deq) = load_f32_vector("iq2s_dq_dequantized.bin") else {
+            return;
+        };
         let blocks: &[BlockIQ2S] = cast_blocks(&data, std::mem::size_of::<BlockIQ2S>());
-        bit_exact_dequant_512("IQ2_S dequant cross-val", |o| dequantize_row_iq2_s(blocks, o), &ggml_deq);
+        bit_exact_dequant_512(
+            "IQ2_S dequant cross-val",
+            |o| dequantize_row_iq2_s(blocks, o),
+            &ggml_deq,
+        );
     }
 
     #[test]
     fn ggml_crossval_iq3xxs_dequantize() {
-        let Some(data) = require_vector("iq3xxs_dq_quantized.bin") else { return; };
-        let Some(ggml_deq) = load_f32_vector("iq3xxs_dq_dequantized.bin") else { return; };
+        let Some(data) = require_vector("iq3xxs_dq_quantized.bin") else {
+            return;
+        };
+        let Some(ggml_deq) = load_f32_vector("iq3xxs_dq_dequantized.bin") else {
+            return;
+        };
         let blocks: &[BlockIQ3XXS] = cast_blocks(&data, std::mem::size_of::<BlockIQ3XXS>());
-        bit_exact_dequant_512("IQ3_XXS dequant cross-val", |o| dequantize_row_iq3_xxs(blocks, o), &ggml_deq);
+        bit_exact_dequant_512(
+            "IQ3_XXS dequant cross-val",
+            |o| dequantize_row_iq3_xxs(blocks, o),
+            &ggml_deq,
+        );
     }
 
     #[test]
     fn ggml_crossval_iq3s_dequantize() {
-        let Some(data) = require_vector("iq3s_dq_quantized.bin") else { return; };
-        let Some(ggml_deq) = load_f32_vector("iq3s_dq_dequantized.bin") else { return; };
+        let Some(data) = require_vector("iq3s_dq_quantized.bin") else {
+            return;
+        };
+        let Some(ggml_deq) = load_f32_vector("iq3s_dq_dequantized.bin") else {
+            return;
+        };
         let blocks: &[BlockIQ3S] = cast_blocks(&data, std::mem::size_of::<BlockIQ3S>());
-        bit_exact_dequant_512("IQ3_S dequant cross-val", |o| dequantize_row_iq3_s(blocks, o), &ggml_deq);
+        bit_exact_dequant_512(
+            "IQ3_S dequant cross-val",
+            |o| dequantize_row_iq3_s(blocks, o),
+            &ggml_deq,
+        );
     }
 
     /// THE C-TILED-OUTPUT PROBE consumers (IQ-0 scope): (1) the dumped
@@ -1908,11 +1998,21 @@ mod crossval_tests {
         const PROBE_N: usize = 64;
         const PROBE_M: usize = 16;
 
-        let Some(ws) = require_vector("iq4xs_tiled_weights.bin") else { return; };
-        let Some(_acts) = load_test_vector("iq4xs_tiled_activations.bin") else { return; };
-        let Some(dq) = load_f32_vector("iq4xs_tiled_weights_dequant.bin") else { return; };
-        let Some(dst_on) = load_f32_vector("iq4xs_tiled_dst_on.bin") else { return; };
-        let Some(dst_off) = load_f32_vector("iq4xs_tiled_dst_off.bin") else { return; };
+        let Some(ws) = require_vector("iq4xs_tiled_weights.bin") else {
+            return;
+        };
+        let Some(_acts) = load_test_vector("iq4xs_tiled_activations.bin") else {
+            return;
+        };
+        let Some(dq) = load_f32_vector("iq4xs_tiled_weights_dequant.bin") else {
+            return;
+        };
+        let Some(dst_on) = load_f32_vector("iq4xs_tiled_dst_on.bin") else {
+            return;
+        };
+        let Some(dst_off) = load_f32_vector("iq4xs_tiled_dst_off.bin") else {
+            return;
+        };
 
         assert_eq!(ws.len(), PROBE_N * std::mem::size_of::<BlockIQ4XS>());
         assert_eq!(dq.len(), PROBE_N * TILE_K);
@@ -1980,7 +2080,10 @@ mod crossval_tests {
         );
         // the design's predicted class: fold shape <= ~1e-5; band two orders
         // above as the regression gate
-        assert!(max_rel <= 1e-4, "tiled vs untiled band regressed: {max_rel:.3e}");
+        assert!(
+            max_rel <= 1e-4,
+            "tiled vs untiled band regressed: {max_rel:.3e}"
+        );
     }
 }
 
@@ -2023,7 +2126,12 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(140)]
     fn iq4xs_unpack_no_panic() {
-        let mut blk = BlockIQ4XS { d: 0, scales_h: 0, scales_l: [0; 4], qs: [0; 128] };
+        let mut blk = BlockIQ4XS {
+            d: 0,
+            scales_h: 0,
+            scales_l: [0; 4],
+            qs: [0; 128],
+        };
         blk.d = 0x3C00; // f16 1.0
         blk.scales_h = kani::any();
         for i in 0..4 {
@@ -2098,7 +2206,10 @@ mod kani_proofs {
         unpack_iq2_xxs_block(&blk, &mut q, &mut sc, &mut d);
         let e: usize = kani::any();
         kani::assume(e < TILE_K);
-        assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2xxs code range");
+        assert!(
+            (128 - 43..=128 + 43).contains(&(q[e] as i32)),
+            "iq2xxs code range"
+        );
         let g: usize = kani::any();
         kani::assume(g < NB_IQ2_XXS);
         assert!((1..=31).contains(&sc[g]), "scale range");
@@ -2107,7 +2218,11 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(50)]
     fn iq2xs_unpack_no_panic() {
-        let mut blk = BlockIQ2XS { d: 0, qs: [0; 32], scales: [0; 8] };
+        let mut blk = BlockIQ2XS {
+            d: 0,
+            qs: [0; 32],
+            scales: [0; 8],
+        };
         blk.d = 0x3C00; // f16 1.0
         for i in 0..32 {
             blk.qs[i] = kani::any();
@@ -2121,7 +2236,10 @@ mod kani_proofs {
         unpack_iq2_xs_block(&blk, &mut q, &mut sc, &mut d);
         let e: usize = kani::any();
         kani::assume(e < TILE_K);
-        assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2xs code range");
+        assert!(
+            (128 - 43..=128 + 43).contains(&(q[e] as i32)),
+            "iq2xs code range"
+        );
         let g: usize = kani::any();
         kani::assume(g < NB_IQ2_XS);
         assert!((1..=31).contains(&sc[g]), "scale range");
@@ -2130,7 +2248,12 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(70)]
     fn iq2s_unpack_no_panic() {
-        let mut blk = BlockIQ2S { d: 0, qs: [0; 64], qh: [0; 8], scales: [0; 8] };
+        let mut blk = BlockIQ2S {
+            d: 0,
+            qs: [0; 64],
+            qh: [0; 8],
+            scales: [0; 8],
+        };
         blk.d = 0x3C00; // f16 1.0
         for i in 0..64 {
             blk.qs[i] = kani::any();
@@ -2145,7 +2268,10 @@ mod kani_proofs {
         unpack_iq2_s_block(&blk, &mut q, &mut sc, &mut d);
         let e: usize = kani::any();
         kani::assume(e < TILE_K);
-        assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2s code range");
+        assert!(
+            (128 - 43..=128 + 43).contains(&(q[e] as i32)),
+            "iq2s code range"
+        );
         let g: usize = kani::any();
         kani::assume(g < NB_IQ2_S);
         assert!((1..=31).contains(&sc[g]), "scale range");
@@ -2165,7 +2291,10 @@ mod kani_proofs {
         unpack_iq3_xxs_block(&blk, &mut q, &mut sc, &mut d);
         let e: usize = kani::any();
         kani::assume(e < TILE_K);
-        assert!((128 - 62..=128 + 62).contains(&(q[e] as i32)), "iq3xxs code range");
+        assert!(
+            (128 - 62..=128 + 62).contains(&(q[e] as i32)),
+            "iq3xxs code range"
+        );
         let g: usize = kani::any();
         kani::assume(g < NB_IQ3_XXS);
         assert!((1..=31).contains(&sc[g]), "scale range");
@@ -2174,7 +2303,13 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(70)]
     fn iq3s_unpack_no_panic() {
-        let mut blk = BlockIQ3S { d: 0, qs: [0; 64], qh: [0; 8], signs: [0; 32], scales: [0; 4] };
+        let mut blk = BlockIQ3S {
+            d: 0,
+            qs: [0; 64],
+            qh: [0; 8],
+            signs: [0; 32],
+            scales: [0; 4],
+        };
         blk.d = 0x3C00; // f16 1.0
         for i in 0..64 {
             blk.qs[i] = kani::any();
@@ -2194,7 +2329,10 @@ mod kani_proofs {
         unpack_iq3_s_block(&blk, &mut q, &mut sc, &mut d);
         let e: usize = kani::any();
         kani::assume(e < TILE_K);
-        assert!((128 - 15..=128 + 15).contains(&(q[e] as i32)), "iq3s code range");
+        assert!(
+            (128 - 15..=128 + 15).contains(&(q[e] as i32)),
+            "iq3s code range"
+        );
         let g: usize = kani::any();
         kani::assume(g < NB_IQ3_S);
         assert!((1..=31).contains(&sc[g]), "scale range");
@@ -2206,7 +2344,11 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(280)]
     fn src1_unpack_no_panic() {
-        let mut row0 = BlockQ8K { d: 0.0, qs: [0i8; TILE_K], bsums: [0i16; NB_MAX] };
+        let mut row0 = BlockQ8K {
+            d: 0.0,
+            qs: [0i8; TILE_K],
+            bsums: [0i16; NB_MAX],
+        };
         let dv: f32 = kani::any();
         kani::assume(dv.is_finite());
         row0.d = dv;
@@ -2318,7 +2460,12 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(160)]
     fn q4k_unpack_block_no_panic() {
-        let mut blk = BlockQ4K { d: 0x3C00, dmin: 0x3C00, scales: [0; 12], qs: [0; 128] };
+        let mut blk = BlockQ4K {
+            d: 0x3C00,
+            dmin: 0x3C00,
+            scales: [0; 12],
+            qs: [0; 128],
+        };
         for i in 0..12 {
             blk.scales[i] = kani::any();
         }
@@ -2329,7 +2476,10 @@ mod kani_proofs {
         unpack_q4_k(&[blk], 1, 1, &mut t);
         let e: usize = kani::any();
         kani::assume(e < TILE_K);
-        assert!((0..=15).contains(&(t.q[0][0][e] as i32)), "raw nibble range");
+        assert!(
+            (0..=15).contains(&(t.q[0][0][e] as i32)),
+            "raw nibble range"
+        );
         let g: usize = kani::any();
         kani::assume(g < NB_Q4_K);
         assert!((0..=63).contains(&t.scales[0][0][g]), "tile scale range");
@@ -2361,7 +2511,10 @@ mod kani_proofs {
         unpack_q5_k(&[blk], 1, 1, &mut t);
         let e: usize = kani::any();
         kani::assume(e < TILE_K);
-        assert!((0..=31).contains(&(t.q[0][0][e] as i32)), "5-bit code range");
+        assert!(
+            (0..=31).contains(&(t.q[0][0][e] as i32)),
+            "5-bit code range"
+        );
         let g: usize = kani::any();
         kani::assume(g < NB_Q4_K);
         assert!((0..=63).contains(&t.scales[0][0][g]), "tile scale range");
@@ -2374,7 +2527,12 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(160)]
     fn q6k_unpack_block_no_panic() {
-        let mut blk = BlockQ6K { d: 0x3C00, ql: [0; 128], qh: [0; 64], scales: [0; 16] };
+        let mut blk = BlockQ6K {
+            d: 0x3C00,
+            ql: [0; 128],
+            qh: [0; 64],
+            scales: [0; 16],
+        };
         for i in 0..128 {
             blk.ql[i] = kani::any();
         }
@@ -2391,6 +2549,9 @@ mod kani_proofs {
         assert!((0..=63).contains(&(t.q[0][0][e] as i32)), "raw 6-bit range");
         let g: usize = kani::any();
         kani::assume(g < NB_Q6_K);
-        assert!((-128..=127).contains(&t.scales[0][0][g]), "sign-extended scale range");
+        assert!(
+            (-128..=127).contains(&t.scales[0][0][g]),
+            "sign-extended scale range"
+        );
     }
 }

@@ -1,0 +1,529 @@
+//! SVE translations of llama.cpp ggml/src/ggml-cpu/arch/arm/quants.c's
+//! `__ARM_FEATURE_SVE` branches (issue #47 item c — the last open item of
+//! the #47 NEON program; branch `neon-sve`).
+//!
+//! THE TOOLCHAIN CONSTRAINT (probed on gx10-d33b, pinned
+//! nightly-2026-04-03): `core::arch::aarch64` on this pin has NO `sve`
+//! module — only neon/mte/rand/prefetch (SVE intrinsics were never
+//! stabilized into stdarch), and `vmmlaq_s32` is unstable
+//! (`stdarch_neon_i8mm`, rust#117223). The kernels are therefore written as
+//! inline `asm!` inside `#[target_feature(enable = "sve")]` fns — one
+//! instruction per ACLE call of the C branch, transcribed against clang
+//! 22's own codegen of the same C on the node. The transcription rules the
+//! probe + reference dump established: AND/SUB (immediate) are destructive
+//! (Zdn, Zdn, #imm), LSR (immediate) is 3-operand, SCVTF/FMLA take Pg/M
+//! with Zdn accumulating, the predicated FP FADD is the 4-operand
+//! destructive form (Zdn, Pg/M, Zm==Zdn, Za), FADDV's predicate takes no
+//! element suffix, and SVE loads have no shifted-register offsets with
+//! tiny immediate ranges (LD1RQB imm is a 16-multiple; LD1B imm spans
+//! -8..7) — so every non-trivial offset is a derived base pointer or a
+//! register offset, exactly as clang's own codegen does it.
+//! Hard-coded z/p register names are used deliberately: the compiler cannot
+//! allocate p-regs (no SVE codegen on the pin), and every z-reg the asm
+//! touches is declared as an explicit `out("vN") _` operand so the NEON
+//! allocator (which DOES overlap z-regs) cannot keep live values across
+//! the asm-only call — the release battery caught this class before
+//! landing (debug passed by luck, release corrupted results). Each such fn
+//! is `#[inline(never)]` + asm-only.
+//!
+//! THE HARDWARE CONSTRAINT (the round's scoping fact, gx10-d33b dmesg):
+//! "SVE: maximum available vector length 16 bytes per vector" — the GB10s'
+//! SVE is 128-bit MAX on both core classes (X925 part 0xd85 cores 5-9/
+//! 15-19, A725 part 0xd87 cores 0-4/10-14; `prctl(PR_SVE_SET_VL, 32)`
+//! clamps to 16 even pinned to a X925; sysctl default = 16 bytes). Only
+//! the C's `case 128:` bodies are gateable on real hardware here. **The
+//! `case 256:`/`case 512:` bodies stay unported — fail-closed: ungated
+//! code is worse than absent code** (revisit when 256-bit SVE hardware
+//! enters the lab). `sve_arm_active()` dispatches to SVE only when SVE is
+//! detected AND the thread's vector length is exactly 128 bits (`cntb ==
+//! 16`); every other configuration falls through to the NEON+dotprod arm
+//! unchanged. The VL is read once into a OnceLock: tempura never calls
+//! `prctl(PR_SVE_SET_VL)`, so the VL is uniform across the pool's threads.
+//!
+//! Runtime detection: `is_aarch64_feature_detected!("sve")` (HWCAP-backed,
+//! works on the pin — the same mechanism the NEON rounds use for
+//! "dotprod"). `TEMPURA_NO_SVE=1` bisects to the NEON wrapper (which itself
+//! bisects to the scalar generic via the existing `TEMPURA_NO_NEON_DOT`);
+//! the OnceLock caching follows the vec_dot per-output-row call-rate
+//! convention recorded in mul_mat.rs.
+//!
+//! Numerics: the SVE bodies carry llama.cpp's own SVE-vs-generic
+//! reassociation (per-block-pair fused FMLA into 4-lane f32 accumulators +
+//! one final FADDV lane fold, vs the generic's sequential per-block adds) —
+//! integer-exact in the quantized domain, the standing 1e-4 reassociation
+//! band class, measured per kernel by the in-file tests (16 seed draws).
+//!
+//! Correctness ground truth: `quants_llama_generic.rs` (llama.cpp quants.c
+//! scalar reference — the twin the ScalarVecDotRegistry rows anchor
+//! bit-exact vs ggml's C vectors) + the tests-ggml C-vector crossval arms
+//! in this module's `crossval` mod, which run the RAW SVE kernel against
+//! ggml's own generated dots (band/ulps-asserted: the SVE reassociation
+//! class is real, unlike the scalar registry's bit-exact class).
+
+use super::blocks::*;
+use super::helpers::f16_to_f32;
+
+/// Is the SVE (VL=128) arm active on this machine? OnceLock-cached: the
+/// wrappers run per output row, and a per-call env read would hold the
+/// global environ lock (the NEON_DOT measurement). VL assumption: uniform
+/// across threads (tempura never changes it; see the module docs).
+fn sve_arm_active() -> bool {
+    static SVE_ARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SVE_ARM.get_or_init(|| {
+        std::arch::is_aarch64_feature_detected!("sve")
+            && std::env::var("TEMPURA_NO_SVE").is_err()
+            && unsafe { sve_cntb() } == 16
+    })
+}
+
+/// `cntb` — the thread's SVE vector length in bytes (16 = 128 bits).
+#[target_feature(enable = "sve")]
+#[inline(never)]
+unsafe fn sve_cntb() -> usize {
+    let n: u64;
+    unsafe {
+        core::arch::asm!("cntb {n}", n = out(reg) n);
+    }
+    n as usize
+}
+
+// -- ggml_vec_dot_q4_0_q8_0 -- arm/quants.c ggml_vec_dot_q4_0_q8_0 (SVE, case 128) --
+
+/// SVE kernel, `vector_length == 128`. Direct translation of llama.cpp
+/// arch/arm/quants.c `#if defined(__ARM_FEATURE_SVE)` `case 128:` branch of
+/// `ggml_vec_dot_q4_0_q8_0` (@279ba5e94).
+///
+/// THE C'S CROSSED-NAME TRAP (recorded for the next translator): the C's
+/// `case 128:` body names are crossed in PAIRS — `qx0ls = qx0h - 8` /
+/// `qy0l = y0->qs + 16` — so the net pairing is still the standard
+/// `(lo-8)·y[0..16] + (hi-8)·y[16..32]`. This asm pairs by semantics.
+///
+/// Per block pair: the two 16-byte qs planes load replicated (LD1RQB),
+/// split lo/hi nibbles, subtract 8, and SDOT against the y halves into a
+/// fresh zeroed i32 accumulator (exact integer, 2 SDOT chains); one SCVTF
+/// + one fused FMLA per block scales by `x->d * y->d` (f16 loads + FCVT +
+/// FMUL inside the loop, as the C). The tail (odd last block) runs the
+/// C's own scalar epilogue in Rust.
+#[target_feature(enable = "sve")]
+#[inline(never)]
+unsafe fn ggml_vec_dot_q4_0_q8_0_sve_vl128(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
+    let nb = n / 32;
+    let pairs = nb / 2;
+    let mut sumf = 0.0f32;
+    if pairs > 0 {
+        let s: f32;
+        unsafe {
+            core::arch::asm!(
+                // sumv0/sumv1: 4-lane f32 accumulators; p0 activates the 4
+                // f32 lanes (svptrue_pat_b32(SV_VL4) at VL=128 = all lanes).
+                "mov z0.s, #0",
+                "mov z1.s, #0",
+                "ptrue p0.s, vl4",
+                "ptrue p1.b",
+                "ptrue p2.s",
+                "mov x16, #16",                     // the +16 offset register (ld1b imm range is -8..7)
+                "mov x10, {x}",
+                "mov x11, {y}",
+                "mov x9, {np}",
+                // block-pair loop (ib += 2, strict pairs — the C's for(; ib+1 < nb))
+                "2:",
+                // derived per-load bases (ld1rqb imm must be a 16-multiple;
+                // ld1b imm range -8..7 — so all non-trivial offsets are
+                // register-based, exactly as clang's codegen does)
+                "add x12, x10, #2",                 // x0->qs
+                "add x13, x10, #20",                // x1->qs
+                "add x14, x11, #2",                 // y0->qs
+                "add x15, x11, #36",                // y1->qs
+                // -- x0/y0 --
+                "ld1rqb {{z2.b}}, p1/z, [x12]",     // qx0r: x0->qs replicated
+                "ld1b {{z8.b}}, p1/z, [x14]",       // y0->qs[0..16]
+                "ld1b {{z9.b}}, p1/z, [x14, x16]",  // y0->qs[16..32]
+                "lsr z5.b, z2.b, #4",               // hi nibbles
+                "and z2.b, z2.b, #0xf",             // lo nibbles (destructive)
+                "sub z2.b, z2.b, #8",
+                "sub z5.b, z5.b, #8",
+                "mov z12.s, #0",                    // fresh sdot accumulator (svdup_n_s32(0))
+                "sdot z12.s, z2.b, z8.b",           // (lo-8) · y[0..16]
+                "sdot z12.s, z5.b, z9.b",           // (hi-8) · y[16..32]
+                "scvtf z12.s, p0/m, z12.s",
+                "ldur h20, [x10]",                  // x0->d (f16)
+                "ldur h21, [x11]",                  // y0->d (f16)
+                "fcvt s20, h20",
+                "fcvt s21, h21",
+                "fmul s22, s20, s21",
+                "dup z13.s, z22.s[0]",              // broadcast d*d1 (the svmla_n scalar)
+                "fmla z0.s, p0/m, z12.s, z13.s",    // sumv0 += cvt(intsum) * (d*d1) — fused
+                // -- x1/y1 --
+                "ld1rqb {{z3.b}}, p1/z, [x13]",
+                "ld1b {{z10.b}}, p1/z, [x15]",
+                "ld1b {{z11.b}}, p1/z, [x15, x16]",
+                "lsr z6.b, z3.b, #4",
+                "and z3.b, z3.b, #0xf",
+                "sub z3.b, z3.b, #8",
+                "sub z6.b, z6.b, #8",
+                "mov z14.s, #0",
+                "sdot z14.s, z3.b, z10.b",
+                "sdot z14.s, z6.b, z11.b",
+                "scvtf z14.s, p0/m, z14.s",
+                "ldur h23, [x10, #18]",
+                "ldur h24, [x11, #34]",
+                "fcvt s23, h23",
+                "fcvt s24, h24",
+                "fmul s25, s23, s24",
+                "dup z15.s, z25.s[0]",
+                "fmla z1.s, p0/m, z14.s, z15.s",
+                // advance (SVE loads take no shifted reg+reg; bases walk)
+                "add x10, x10, #36",                // 2 * sizeof(BlockQ4_0) = 36
+                "add x11, x11, #68",                // 2 * sizeof(BlockQ8_0) = 68
+                "sub x9, x9, #1",
+                "cbnz x9, 2b",
+                // sumf = svaddv(svptrue_b32(), sumv0 + sumv1) — the SVE FP
+                // ADD is the 4-operand predicated form (Zdn, Pg/M, Zm, Za)
+                "fadd z0.s, p2/m, z0.s, z1.s",
+                "faddv s26, p2, z0.s",
+                "fmov {o:w}, s26",
+                x = in(reg) x.as_ptr(),
+                y = in(reg) y.as_ptr(),
+                np = in(reg) pairs,
+                o = out(reg) s,
+                out("x9") _,
+                out("x10") _,
+                out("x11") _,
+                out("x12") _,
+                out("x13") _,
+                out("x14") _,
+                out("x15") _,
+                out("x16") _,
+                // The hard-coded z-regs overlap the NEON v-regs the
+                // compiler DOES allocate: without these declarations the
+                // release optimizer keeps live NEON values across this
+                // asm-only call and the kernel smashes them (debug passed
+                // by luck; release corrupted results + caller state —
+                // caught by the release battery, the round-2 lesson).
+                // v7/v16-v19/v27-v31 stay untouched by the asm.
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                out("v4") _,
+                out("v5") _,
+                out("v6") _,
+                out("v8") _,
+                out("v9") _,
+                out("v10") _,
+                out("v11") _,
+                out("v12") _,
+                out("v13") _,
+                out("v14") _,
+                out("v15") _,
+                out("v20") _,
+                out("v21") _,
+                out("v22") _,
+                out("v23") _,
+                out("v24") _,
+                out("v25") _,
+                out("v26") _,
+            );
+        }
+        sumf = s;
+    }
+    // the C's scalar epilogue: the odd tail block
+    if nb % 2 == 1 {
+        let ib = nb - 1;
+        let mut sumi0 = 0i32;
+        let mut sumi1 = 0i32;
+        for j in 0..16 {
+            let v0 = (x[ib].qs[j] & 0x0F) as i32 - 8;
+            let v1 = (x[ib].qs[j] >> 4) as i32 - 8;
+            sumi0 += v0 * y[ib].qs[j] as i32;
+            sumi1 += v1 * y[ib].qs[j + 16] as i32;
+        }
+        sumf += (sumi0 + sumi1) as f32 * f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d);
+    }
+    sumf
+}
+
+/// Arch entry point: SVE (VL=128) → the NEON wrapper (its own dotprod
+/// detection + generic fallback apply unchanged). `TEMPURA_NO_SVE=1`
+/// bisects to the NEON arm.
+pub unsafe fn ggml_vec_dot_q4_0_q8_0(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
+    assert_eq!(n % 32, 0);
+    if sve_arm_active() {
+        unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(n, x, y) }
+    } else {
+        unsafe { super::quants_llama_neon::ggml_vec_dot_q4_0_q8_0(n, x, y) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: raw SVE kernel vs the scalar generic (k-ladder, fresh seed, the
+// standing reassociation band) + vs the NEON wrapper + the dispatch wiring
+// pin + the 16-seed band probe. Skipped unless sve_arm_active().
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::super::quants_llama_neon::tests_support::{make_q4_0, make_q8_0, Rng};
+    use super::*;
+
+    fn check_close(got: f32, want: f32, tol: f32, ctx: &str) {
+        assert!(
+            (got - want).abs() <= tol * want.abs().max(1.0),
+            "{ctx}: SVE={got} reference={want} (|diff|={}, tol*max(1,|ref|)={})",
+            (got - want).abs(),
+            tol * want.abs().max(1.0)
+        );
+    }
+
+    #[test]
+    fn test_q4_0_q8_0_sve_matches_generic() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive (no SVE / VL!=128 / TEMPURA_NO_SVE)");
+            return;
+        }
+        let mut rng = Rng::new(0x5DE40);
+        for k in [32usize, 33 * 32, 4096, 11008] {
+            let x: Vec<BlockQ4_0> = (0..k / 32).map(|_| make_q4_0(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q4_0_q8_0_generic(k, &x, &y);
+            let got = unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(k, &x, &y) };
+            // 1e-4: per-pair fused fmla + svaddv lane fold vs the generic's
+            // sequential per-block adds (measured band by the probe below).
+            check_close(got, want, 1e-4, &format!("q4_0_q8_0 SVE k={k}"));
+        }
+    }
+
+    #[test]
+    fn test_q4_0_q8_0_sve_matches_neon() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let mut rng = Rng::new(0x5DE41);
+        for k in [32usize, 33 * 32, 4096, 11008] {
+            let x: Vec<BlockQ4_0> = (0..k / 32).map(|_| make_q4_0(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+            let want =
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q4_0_q8_0(k, &x, &y) };
+            let got = unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(k, &x, &y) };
+            // the two arms carry different reassociation classes vs each
+            // other (per-pair fused SVE fmla vs per-block NEON sumi + f32)
+            check_close(got, want, 1e-4, &format!("q4_0_q8_0 SVE-vs-NEON k={k}"));
+        }
+    }
+
+    #[test]
+    fn test_q4_0_q8_0_sve_dispatch() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        // wiring pin: the quants_llama alias must route to the SVE arm
+        let mut rng = Rng::new(0x5DE42);
+        let k = 33 * 32;
+        let x: Vec<BlockQ4_0> = (0..k / 32).map(|_| make_q4_0(&mut rng)).collect();
+        let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q4_0_q8_0(k, &x, &y) };
+        let raw = unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(k, &x, &y) };
+        assert_eq!(
+            via_alias.to_bits(),
+            raw.to_bits(),
+            "the alias must return the SVE arm's exact bits on SVE hardware"
+        );
+    }
+
+    #[test]
+    fn test_q4_0_q8_0_sve_band_probe() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        // the measured reassociation band, 16 seed draws at the worst shape
+        let mut worst = 0.0f64;
+        for seed in 0..16 {
+            let mut rng = Rng::new(0x5DE50 + seed);
+            let k = 11008;
+            let x: Vec<BlockQ4_0> = (0..k / 32).map(|_| make_q4_0(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q4_0_q8_0_generic(k, &x, &y);
+            let got = unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(k, &x, &y) };
+            worst = worst.max(((got - want).abs() / want.abs().max(1.0)) as f64);
+        }
+        eprintln!("q4_0_q8_0 SVE-vs-generic band: {worst:.3e} over 16 seeds (k=11008)");
+        assert!(worst < 1e-4, "band {worst:.3e} exceeds the 1e-4 class");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C-vector crossval arms (the shard-b pattern): run the RAW SVE kernel on
+// the tests-ggml vectors carrying ggml's own dot outputs. The scalar
+// registry's arms assert bit-exact (same op order); the SVE arms assert the
+// reassociation band (ulps printed, fail-closed on missing vectors under
+// TEMPURA_CROSSVAL_STRICT).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod crossval {
+    use super::super::blocks::{BlockQ4_0, BlockQ8_0};
+    use super::*;
+
+    fn strict() -> bool {
+        std::env::var("TEMPURA_CROSSVAL_STRICT")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    }
+
+    fn load_bin(name: &str) -> Option<Vec<u8>> {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let workspace = std::path::Path::new(&manifest)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::read(workspace.join("tests-ggml").join(name)).ok()
+    }
+
+    fn load_f32(name: &str) -> Option<f32> {
+        let b = load_bin(name)?;
+        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn assert_band(case: &str, got: f32, expected: f32, tol: f32) {
+        let abs = (got - expected).abs();
+        let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
+        eprintln!("{case}: got={got:.8} expected={expected:.8} ulps={ulps} abs={abs:.3e}");
+        assert!(
+            abs <= tol * expected.abs().max(1.0),
+            "{case}: SVE {got:.8} ({:#x}) vs ggml {expected:.8} ({:#x}), ulps={ulps} \
+             -- reassociation band violated (ggml scalar-generic oracle)",
+            got.to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    /// The q4_0 C-vector pair (single-block-row k=256 + mb k=1024) through
+    /// the raw SVE kernel.
+    #[test]
+    fn ggml_crossval_dot_q4_0_sve() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q4_0_quantized.bin"),
+            load_bin("q4_0_q8_0_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q4_0 vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q4_0 vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q4_0_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q4_0_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q4_0 dot vector not generated");
+            return;
+        };
+        let n = 256;
+        let x: &[BlockQ4_0] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ4_0, n / 32) };
+        let y: &[BlockQ8_0] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8_0, n / 32) };
+        let got = unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(n, x, y) };
+        assert_band("Q4_0 x Q8_0 dot (SVE)", got, expected, 1e-4);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q4_0_mb_sve() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q4_0_mb_weights.bin"),
+            load_bin("q4_0_mb_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q4_0 mb vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q4_0 mb vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q4_0_mb_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q4_0_mb_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q4_0 mb dot vector not generated");
+            return;
+        };
+        let n = 1024;
+        let x: &[BlockQ4_0] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ4_0, n / 32) };
+        let y: &[BlockQ8_0] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8_0, n / 32) };
+        let got = unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(n, x, y) };
+        assert_band("Q4_0 x Q8_0 mb dot (SVE)", got, expected, 1e-4);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bench: SVE vs NEON vs scalar generic at decode-GEMV shapes.
+// Run: cargo test -p tempura-kernels --release -- sve_bench --nocapture --ignored
+// (the quants_llama_neon::neon_bench pattern).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod sve_bench {
+    use super::super::quants_llama_neon::tests_support::{make_q4_0, make_q8_0, Rng};
+    use super::*;
+    use std::time::Instant;
+
+    fn bench<F: FnMut() -> f32>(mut f: F, iters: usize) -> (f64, f32) {
+        let sink = f();
+        let t = Instant::now();
+        let mut last = sink;
+        for _ in 0..iters {
+            last = f();
+        }
+        (t.elapsed().as_secs_f64() / iters as f64, last)
+    }
+
+    #[test]
+    #[ignore]
+    fn sve_bench_q4_0() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        for k in [4096usize, 11008] {
+            let nb = k / 32;
+            let mut rng = Rng::new(0xBEEF40);
+            let x: Vec<BlockQ4_0> = (0..nb).map(|_| make_q4_0(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..nb).map(|_| make_q8_0(&mut rng)).collect();
+            let (t_scalar, want) = bench(
+                || super::super::quants_llama_generic::ggml_vec_dot_q4_0_q8_0_generic(k, &x, &y),
+                500,
+            );
+            let (t_neon, got_n) = bench(
+                || unsafe { super::super::quants_llama_neon::ggml_vec_dot_q4_0_q8_0(k, &x, &y) },
+                500,
+            );
+            let (t_sve, got_s) = bench(
+                || unsafe { ggml_vec_dot_q4_0_q8_0_sve_vl128(k, &x, &y) },
+                500,
+            );
+            let bw = |t: f64| (nb * (18 + 34)) as f64 / t / 1e9;
+            eprintln!(
+                "q4_0_q8_0 k={k}: scalar {t_scalar:.3e}s ({sc_gb:.2} GB/s) | NEON \
+                 {t_neon:.3e}s ({n_gb:.2} GB/s, {n_x:.2}x vs scalar) | SVE {t_sve:.3e}s \
+                 ({s_gb:.2} GB/s, {s_x:.2}x vs scalar, {sn_x:.2}x vs NEON) | results: \
+                 scalar={want:.6} neon={got_n:.6} sve={got_s:.6}",
+                sc_gb = bw(t_scalar),
+                n_gb = bw(t_neon),
+                n_x = t_scalar / t_neon,
+                s_gb = bw(t_sve),
+                s_x = t_scalar / t_sve,
+                sn_x = t_neon / t_sve,
+            );
+        }
+    }
+}

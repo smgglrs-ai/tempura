@@ -1489,16 +1489,25 @@ mod tests {
                 qs: std::array::from_fn(|_| rng.random::<u8>()),
             })
             .collect();
-        let src: Vec<f32> = (0..2048)
-            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-            .collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+        let mut y = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            8
+        ];
         crate::ggml::quantize::quantize_row_q8_k(&src, &mut y);
 
         let scalar = vec_dot_q5_k_q8_k(2048, &x, &y);
         let avx2 = unsafe { ggml_vec_dot_q5_k_q8_k(2048, &x, &y) };
         let mad = (scalar - avx2).abs();
-        let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+        let rel = if scalar.abs() > 1e-6 {
+            mad / scalar.abs()
+        } else {
+            mad
+        };
         assert!(
             rel <= 1e-4,
             "q5_k avx2 vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
@@ -1655,10 +1664,7 @@ mod tests {
         }
         let mut bsums = [0i16; 16];
         for g in 0..16 {
-            let s: i32 = a_act[g * 16..g * 16 + 16]
-                .iter()
-                .map(|&v| v as i32)
-                .sum();
+            let s: i32 = a_act[g * 16..g * 16 + 16].iter().map(|&v| v as i32).sum();
             bsums[g] = s as i16;
         }
         BlockQ8K {
@@ -1853,17 +1859,26 @@ mod tests {
                 scales: std::array::from_fn(|_| rng.random::<u8>() as i8),
             })
             .collect();
-        let src: Vec<f32> = (0..2048)
-            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-            .collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+        let mut y = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            8
+        ];
         crate::ggml::quantize::quantize_row_q8_k(&src, &mut y);
 
         let scalar = vec_dot_q6_k_q8_k(2048, &x, &y);
         let avx2 = unsafe { ggml_vec_dot_q6_k_q8_k(2048, &x, &y) };
 
         let mad = (scalar - avx2).abs();
-        let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+        let rel = if scalar.abs() > 1e-6 {
+            mad / scalar.abs()
+        } else {
+            mad
+        };
         assert!(
             rel <= 1e-4,
             "q6_k avx2 vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
@@ -1899,8 +1914,7 @@ pub use super::quants_llama_generic::{
 // vs the generic they displace).
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use crate::idiomatic::{
-    vec_dot_q4_k_q8_k as ggml_vec_dot_q4_k_q8_k,
-    vec_dot_q6_k_q8_k as ggml_vec_dot_q6_k_q8_k,
+    vec_dot_q4_k_q8_k as ggml_vec_dot_q4_k_q8_k, vec_dot_q6_k_q8_k as ggml_vec_dot_q6_k_q8_k,
 };
 // aarch64: kernels with a NEON port (runtime dotprod detection, generic
 // fallback inside quants_llama_neon.rs) -- the full quants.c alias list is
@@ -1908,6 +1922,12 @@ pub use crate::idiomatic::{
 #[cfg(target_arch = "aarch64")]
 pub use super::quants_llama_neon::{
     ggml_vec_dot_q1_0_q8_0, ggml_vec_dot_q2_0_q8_0, ggml_vec_dot_q2_k_q8_k, ggml_vec_dot_q3_k_q8_k,
-    ggml_vec_dot_q4_0_q8_0, ggml_vec_dot_q4_1_q8_1, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q5_0_q8_0,
-    ggml_vec_dot_q5_1_q8_1, ggml_vec_dot_q5_k_q8_k, ggml_vec_dot_q6_k_q8_k, ggml_vec_dot_q8_0_q8_0,
+    ggml_vec_dot_q4_1_q8_1, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q5_0_q8_0, ggml_vec_dot_q5_1_q8_1,
+    ggml_vec_dot_q5_k_q8_k, ggml_vec_dot_q6_k_q8_k, ggml_vec_dot_q8_0_q8_0,
 };
+// aarch64 SVE round (#47 item c): kernels with an SVE (VL=128) port — the
+// SVE wrapper in quants_llama_sve.rs tries SVE first, then falls to the
+// NEON wrapper above (its own dotprod detection + generic fallback apply
+// unchanged). One alias moves here per gated commit.
+#[cfg(target_arch = "aarch64")]
+pub use super::quants_llama_sve::ggml_vec_dot_q4_0_q8_0;

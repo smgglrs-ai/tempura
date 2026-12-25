@@ -58,11 +58,11 @@
 //! vec_dot generic's per-group sums.
 
 use super::microtile::{run_microtile_scalar, run_microtile_scalar_iq4xs, run_microtile_scalar_kq};
-use super::tile::{MICRO, TILE_K, TILE_ROWS, TileAcc, TileSrc0, TileSrc1};
+use super::tile::{TileAcc, TileSrc0, TileSrc1, MICRO, TILE_K, TILE_ROWS};
 use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig, NB_IQ4_XS};
 use crate::ggml::blocks::{
-    cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS,
-    BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K,
+    cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS, BlockQ4K,
+    BlockQ5K, BlockQ6K, BlockQ8K,
 };
 use crate::ggml::GgmlType;
 
@@ -426,7 +426,10 @@ macro_rules! forced_core {
             k: usize,
         ) {
             assert!(m >= 8, "tiled driver is m>=8-gated (owner-pinned)");
-            assert!(k >= 256 && k % 256 == 0, "tiled driver needs k % 256 == 0, got {k}");
+            assert!(
+                k >= 256 && k % 256 == 0,
+                "tiled driver needs k % 256 == 0, got {k}"
+            );
             let kblocks = k / 256;
             let bs = fmt.block_size();
             let w_row_bytes = kblocks * bs;
@@ -465,11 +468,22 @@ macro_rules! forced_core {
 
             crate::inference_pool::par_run(total, move |start, end| {
                 $ws.with_borrow_mut(|slot| {
-                    let ws = slot
-                        .get_or_insert_with(|| Box::new(TiledWs::<$nb>::zeroed()));
+                    let ws = slot.get_or_insert_with(|| Box::new(TiledWs::<$nb>::zeroed()));
                     macrotile_range::<$nb>(
-                        ws.as_mut(), arm, fmt, $unpack_win, dst_ptr, w_bytes_ptr, a_ptr,
-                        kblocks, n, m, win_n, wm_count, start, end,
+                        ws.as_mut(),
+                        arm,
+                        fmt,
+                        $unpack_win,
+                        dst_ptr,
+                        w_bytes_ptr,
+                        a_ptr,
+                        kblocks,
+                        n,
+                        m,
+                        win_n,
+                        wm_count,
+                        start,
+                        end,
                     );
                 });
             });
@@ -565,8 +579,15 @@ fn macrotile_range<const NB: usize>(
                             match arm {
                                 TiledArm::ScalarTiled => {
                                     run_microtile_scalar_kq::<
-                                        TILE_ROWS, TILE_ROWS, TILE_ROWS, NB, 0, true,
-                                    >(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                        TILE_ROWS,
+                                        TILE_ROWS,
+                                        TILE_ROWS,
+                                        NB,
+                                        0,
+                                        true,
+                                    >(
+                                        &ws.t0, &ws.t1, i0, j0, &mut ws.acc
+                                    );
                                 }
                                 // the SIMD arms are x86-only fns: the arm
                                 // selection never yields them on other
@@ -589,16 +610,35 @@ fn macrotile_range<const NB: usize>(
                             match arm {
                                 TiledArm::ScalarTiled => {
                                     run_microtile_scalar_kq::<
-                                        TILE_ROWS, TILE_ROWS, TILE_ROWS, NB, 32, false,
-                                    >(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                        TILE_ROWS,
+                                        TILE_ROWS,
+                                        TILE_ROWS,
+                                        NB,
+                                        32,
+                                        false,
+                                    >(
+                                        &ws.t0, &ws.t1, i0, j0, &mut ws.acc
+                                    );
                                 }
                                 #[cfg(target_arch = "x86_64")]
                                 TiledArm::Avx2 => {
-                                    run_avx2_kq::<NB, 32, false>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                    run_avx2_kq::<NB, 32, false>(
+                                        &ws.t0,
+                                        &ws.t1,
+                                        i0,
+                                        j0,
+                                        &mut ws.acc,
+                                    );
                                 }
                                 #[cfg(target_arch = "x86_64")]
                                 TiledArm::Avx512Vnni => {
-                                    run_vnni_kq::<NB, 32, false>(&ws.t0, &ws.t1, i0, j0, &mut ws.acc);
+                                    run_vnni_kq::<NB, 32, false>(
+                                        &ws.t0,
+                                        &ws.t1,
+                                        i0,
+                                        j0,
+                                        &mut ws.acc,
+                                    );
                                 }
                                 #[cfg(not(target_arch = "x86_64"))]
                                 _ => unreachable!("the tiled arm selection is x86-only"),
@@ -607,7 +647,11 @@ fn macrotile_range<const NB: usize>(
                         _ => match arm {
                             TiledArm::ScalarTiled => {
                                 run_microtile_scalar::<TILE_ROWS, TILE_ROWS, TILE_ROWS, NB>(
-                                    &ws.t0, &ws.t1, i0, j0, &mut ws.acc,
+                                    &ws.t0,
+                                    &ws.t1,
+                                    i0,
+                                    j0,
+                                    &mut ws.acc,
                                 );
                             }
                             #[cfg(target_arch = "x86_64")]
@@ -806,7 +850,6 @@ impl crate::VerifiedEquivalent<TiledAvx2GemmIq4xs> for TiledAvx512VnniGemmIq4xs 
     }
 }
 
-
 // -- IQ-3: the grid family's arm markers -----------------------------------
 
 /// Reference-side marker: the NB-generic scalar-tiled driver over the
@@ -904,11 +947,41 @@ macro_rules! grid_format_markers {
         }
     };
 }
-grid_format_markers!(Iq2Xxs, TiledAvx2GemmIq2Xxs, TiledAvx512VnniGemmIq2Xxs, "iq2_xxs", "iq2_xxs");
-grid_format_markers!(Iq2Xs, TiledAvx2GemmIq2Xs, TiledAvx512VnniGemmIq2Xs, "iq2_xs", "iq2_xs");
-grid_format_markers!(Iq2S, TiledAvx2GemmIq2S, TiledAvx512VnniGemmIq2S, "iq2_s", "iq2_s");
-grid_format_markers!(Iq3Xxs, TiledAvx2GemmIq3Xxs, TiledAvx512VnniGemmIq3Xxs, "iq3_xxs", "iq3_xxs");
-grid_format_markers!(Iq3S, TiledAvx2GemmIq3S, TiledAvx512VnniGemmIq3S, "iq3_s", "iq3_s");
+grid_format_markers!(
+    Iq2Xxs,
+    TiledAvx2GemmIq2Xxs,
+    TiledAvx512VnniGemmIq2Xxs,
+    "iq2_xxs",
+    "iq2_xxs"
+);
+grid_format_markers!(
+    Iq2Xs,
+    TiledAvx2GemmIq2Xs,
+    TiledAvx512VnniGemmIq2Xs,
+    "iq2_xs",
+    "iq2_xs"
+);
+grid_format_markers!(
+    Iq2S,
+    TiledAvx2GemmIq2S,
+    TiledAvx512VnniGemmIq2S,
+    "iq2_s",
+    "iq2_s"
+);
+grid_format_markers!(
+    Iq3Xxs,
+    TiledAvx2GemmIq3Xxs,
+    TiledAvx512VnniGemmIq3Xxs,
+    "iq3_xxs",
+    "iq3_xxs"
+);
+grid_format_markers!(
+    Iq3S,
+    TiledAvx2GemmIq3S,
+    TiledAvx512VnniGemmIq3S,
+    "iq3_s",
+    "iq3_s"
+);
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
@@ -965,13 +1038,7 @@ mod tests {
     /// factors): |got - ref| <= tol * sum|per-group terms| + eps.
     /// `absum` is the per-element sum of |(d*yd*ls)*gd| terms (the
     /// generic integer stage's magnitudes, computed by `fold_absum`).
-    fn check_band(
-        a: &[f32],
-        b: &[f32],
-        absum: &[f32],
-        name: &str,
-        tol: f32,
-    ) -> (f32, f32) {
+    fn check_band(a: &[f32], b: &[f32], absum: &[f32], name: &str, tol: f32) -> (f32, f32) {
         assert_eq!(a.len(), b.len());
         let mut max_abs = 0.0f32;
         let mut max_ratio = 0.0f32;
@@ -1018,12 +1085,10 @@ mod tests {
                     let d4d8 = f16_to_f32(x.d) * y.d;
                     let mut h = x.scales_h;
                     for ib in (0..8usize).step_by(2) {
-                        let l1 = (((x.scales_l[ib / 2] & 0xF)
-                            | (((h << 4) as u8 & 0x30))) as i32)
-                            - 32;
-                        let l2 = (((x.scales_l[ib / 2] >> 4)
-                            | (((h << 2) as u8 & 0x30))) as i32)
-                            - 32;
+                        let l1 =
+                            (((x.scales_l[ib / 2] & 0xF) | ((h << 4) as u8 & 0x30)) as i32) - 32;
+                        let l2 =
+                            (((x.scales_l[ib / 2] >> 4) | ((h << 2) as u8 & 0x30)) as i32) - 32;
                         h >>= 4;
                         for (g, ls) in [(ib, l1), (ib + 1, l2)] {
                             let mut gd = 0i32;
@@ -1069,7 +1134,15 @@ mod tests {
             mul_mat_q_scalar(GgmlType::IQ4XS, &w, &acts, &mut dst_stock, m, n, k);
 
             let mut dst_scalar = vec![0.0f32; m * n];
-            mul_mat_q_tiled_forced(TiledArm::ScalarTiled, &w, &preq.data, &mut dst_scalar, m, n, k);
+            mul_mat_q_tiled_forced(
+                TiledArm::ScalarTiled,
+                &w,
+                &preq.data,
+                &mut dst_scalar,
+                m,
+                n,
+                k,
+            );
 
             let mut dst_avx2 = vec![0.0f32; m * n];
             mul_mat_q_tiled_forced(TiledArm::Avx2, &w, &preq.data, &mut dst_avx2, m, n, k);
@@ -1078,7 +1151,11 @@ mod tests {
             let mut dst_avx2_2 = vec![0.0f32; m * n];
             mul_mat_q_tiled_forced(TiledArm::Avx2, &w, &preq.data, &mut dst_avx2_2, m, n, k);
             for i in 0..m * n {
-                assert_eq!(dst_avx2[i].to_bits(), dst_avx2_2[i].to_bits(), "det @({m},{n},{k})[{i}]");
+                assert_eq!(
+                    dst_avx2[i].to_bits(),
+                    dst_avx2_2[i].to_bits(),
+                    "det @({m},{n},{k})[{i}]"
+                );
             }
 
             let (sa, sr) = band(&dst_scalar, &dst_stock);
@@ -1087,7 +1164,13 @@ mod tests {
             // the GATES are the cancellation-aware form (the terms'
             // ulps, not the result's): fold-shape and reassociation both
             let absum = fold_absum(&w, &preq.data, m, n, k);
-            check_band(&dst_scalar, &dst_stock, &absum, "scalar-tiled vs vec_dot", 1e-5);
+            check_band(
+                &dst_scalar,
+                &dst_stock,
+                &absum,
+                "scalar-tiled vs vec_dot",
+                1e-5,
+            );
             check_band(&dst_avx2, &dst_scalar, &absum, "avx2 vs scalar-tiled", 1e-5);
             let _ = (sr, xr);
         }
@@ -1126,8 +1209,14 @@ mod tests {
         ] {
             let got = dst[r * n + c];
             let want = dst_stock[r * n + c];
-            assert!((got - want).abs() <= 1e-4 * want.abs().max(1e-3), "edge ({r},{c}): {got} vs {want}");
-            assert!(got != 0.0 || want == 0.0, "edge ({r},{c}) unexpectedly zero");
+            assert!(
+                (got - want).abs() <= 1e-4 * want.abs().max(1e-3),
+                "edge ({r},{c}): {got} vs {want}"
+            );
+            assert!(
+                got != 0.0 || want == 0.0,
+                "edge ({r},{c}) unexpectedly zero"
+            );
         }
     }
 
@@ -1188,12 +1277,22 @@ mod tests {
         const PROBE_M: usize = 16;
         const PROBE_K: usize = 256;
 
-        let Some(w) = require_vec("iq4xs_tiled_weights.bin") else { return };
-        let Some(acts_f32) = load_f32_vec("iq4xs_tiled_activations.bin") else { return };
+        let Some(w) = require_vec("iq4xs_tiled_weights.bin") else {
+            return;
+        };
+        let Some(acts_f32) = load_f32_vec("iq4xs_tiled_activations.bin") else {
+            return;
+        };
         assert_eq!(acts_f32.len(), PROBE_M * PROBE_K);
-        let Some(aq) = require_vec("iq4xs_tiled_acts_q8k.bin") else { return };
-        let Some(dst_on) = load_f32_vec("iq4xs_tiled_dst_on.bin") else { return };
-        let Some(dst_off) = load_f32_vec("iq4xs_tiled_dst_off.bin") else { return };
+        let Some(aq) = require_vec("iq4xs_tiled_acts_q8k.bin") else {
+            return;
+        };
+        let Some(dst_on) = load_f32_vec("iq4xs_tiled_dst_on.bin") else {
+            return;
+        };
+        let Some(dst_off) = load_f32_vec("iq4xs_tiled_dst_off.bin") else {
+            return;
+        };
         assert_eq!(aq.len(), PROBE_M * std::mem::size_of::<BlockQ8K>());
 
         // (a) quantizer pin: our quantize_row_q8_k == ggml's from_float
@@ -1223,7 +1322,8 @@ mod tests {
             }
             eprintln!("quantizer pin: {eq}/{} bytes equal vs ggml wdata", aq.len());
             assert_eq!(
-                eq, aq.len(),
+                eq,
+                aq.len(),
                 "our quantize_row_q8_k differs from ggml's (first diff {first_diff:?}) \
                  -- the TILED-vs-C bands below would mix the quantizer class in"
             );
@@ -1232,11 +1332,23 @@ mod tests {
         // (b)+(c)+(d): both forced arms over the C wdata
         let mut got_scalar = vec![0.0f32; PROBE_M * PROBE_N];
         mul_mat_q_tiled_forced(
-            TiledArm::ScalarTiled, &w, &aq, &mut got_scalar, PROBE_M, PROBE_N, PROBE_K,
+            TiledArm::ScalarTiled,
+            &w,
+            &aq,
+            &mut got_scalar,
+            PROBE_M,
+            PROBE_N,
+            PROBE_K,
         );
         let mut got_avx2 = vec![0.0f32; PROBE_M * PROBE_N];
         mul_mat_q_tiled_forced(
-            TiledArm::Avx2, &w, &aq, &mut got_avx2, PROBE_M, PROBE_N, PROBE_K,
+            TiledArm::Avx2,
+            &w,
+            &aq,
+            &mut got_avx2,
+            PROBE_M,
+            PROBE_N,
+            PROBE_K,
         );
 
         for (name, ours, cdst) in [
@@ -1255,9 +1367,23 @@ mod tests {
         // rel-to-result form pass too, but the class deserves the honest
         // form everywhere)
         let mut stock = vec![0.0f32; PROBE_M * PROBE_N];
-        mul_mat_q_scalar(GgmlType::IQ4XS, &w, &acts_f32, &mut stock, PROBE_M, PROBE_N, PROBE_K);
+        mul_mat_q_scalar(
+            GgmlType::IQ4XS,
+            &w,
+            &acts_f32,
+            &mut stock,
+            PROBE_M,
+            PROBE_N,
+            PROBE_K,
+        );
         let absum = fold_absum(&w, &aq, PROBE_M, PROBE_N, PROBE_K);
-        check_band(&got_scalar, &stock, &absum, "scalar-tiled vs stock (C data)", 1e-5);
+        check_band(
+            &got_scalar,
+            &stock,
+            &absum,
+            "scalar-tiled vs stock (C data)",
+            1e-5,
+        );
         check_band(&got_avx2, &stock, &absum, "avx2 vs stock (C data)", 1e-5);
     }
 
@@ -1324,26 +1450,42 @@ mod tests {
         // fallbacks, so the COUNTER DELTA -- not a value difference --
         // proves which arm the seam engaged)
         let vnni_before = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-        let unpack_before = super::super::unpack::TILED_UNPACK_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let unpack_before = super::super::unpack::TILED_UNPACK_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
 
         let mut seam = vec![0.0f32; m * n];
         mul_mat_q(GgmlType::IQ4XS, &w, &acts, &mut seam, m, n, k);
 
-        let vnni_delta = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed) - vnni_before;
-        let unpack_delta = super::super::unpack::TILED_UNPACK_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed) - unpack_before;
+        let vnni_delta =
+            TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed) - vnni_before;
+        let unpack_delta = super::super::unpack::TILED_UNPACK_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - unpack_before;
 
         if mm_bisected {
             let mut stock = vec![0.0f32; m * n];
             mul_mat_q_scalar(GgmlType::IQ4XS, &w, &acts, &mut stock, m, n, k);
             for i in 0..m * n {
-                assert_eq!(seam[i].to_bits(), stock[i].to_bits(), "{tag}: MM-bisected seam must equal stock [{i}]");
+                assert_eq!(
+                    seam[i].to_bits(),
+                    stock[i].to_bits(),
+                    "{tag}: MM-bisected seam must equal stock [{i}]"
+                );
             }
             eprintln!("{tag}: seam == stock (MM off) -- the fall-through contract");
             return;
         }
 
         let mut f_scalar = vec![0.0f32; m * n];
-        mul_mat_q_tiled_forced(TiledArm::ScalarTiled, &w, &preq.data, &mut f_scalar, m, n, k);
+        mul_mat_q_tiled_forced(
+            TiledArm::ScalarTiled,
+            &w,
+            &preq.data,
+            &mut f_scalar,
+            m,
+            n,
+            k,
+        );
         let mut f_avx2 = vec![0.0f32; m * n];
         mul_mat_q_tiled_forced(TiledArm::Avx2, &w, &preq.data, &mut f_avx2, m, n, k);
 
@@ -1351,11 +1493,18 @@ mod tests {
             // the scalar-arm case: on vnni hosts the vnni bisect must be
             // set TOO (the selection checks vnni first)
             if vnni_host {
-                assert!(vnni_bisected, "{tag}: the scalar-arm case needs NO_TILED_AVX512 too on vnni hosts");
+                assert!(
+                    vnni_bisected,
+                    "{tag}: the scalar-arm case needs NO_TILED_AVX512 too on vnni hosts"
+                );
             }
             let mut arm_collisions = 0usize;
             for i in 0..m * n {
-                assert_eq!(seam[i].to_bits(), f_scalar[i].to_bits(), "{tag}: AVX2-bisected seam must equal scalar-tiled [{i}]");
+                assert_eq!(
+                    seam[i].to_bits(),
+                    f_scalar[i].to_bits(),
+                    "{tag}: AVX2-bisected seam must equal scalar-tiled [{i}]"
+                );
                 if seam[i].to_bits() == f_avx2[i].to_bits() {
                     arm_collisions += 1;
                 }
@@ -1367,15 +1516,26 @@ mod tests {
                 arm_collisions < m * n,
                 "{tag}: scalar-tiled == avx2 everywhere (discriminator input degraded)"
             );
-            assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected");
-            eprintln!("{tag}: seam == scalar-tiled (AVX2 off); arms differ at {}/{}", m * n - arm_collisions, m * n);
+            assert_eq!(
+                vnni_delta, 0,
+                "{tag}: the vnni arm must not engage when bisected"
+            );
+            eprintln!(
+                "{tag}: seam == scalar-tiled (AVX2 off); arms differ at {}/{}",
+                m * n - arm_collisions,
+                m * n
+            );
         } else {
             // default / vnni-bisected / unpack-bisected: all produce the
             // SAME bits (the bit-identity claim -- vnni == avx2, and the
             // simd unpack is byte-identical); the counters discriminate
             let mut arm_collisions = 0usize;
             for i in 0..m * n {
-                assert_eq!(seam[i].to_bits(), f_avx2[i].to_bits(), "{tag}: default seam must equal avx2-tiled [{i}]");
+                assert_eq!(
+                    seam[i].to_bits(),
+                    f_avx2[i].to_bits(),
+                    "{tag}: default seam must equal avx2-tiled [{i}]"
+                );
                 if seam[i].to_bits() == f_scalar[i].to_bits() {
                     arm_collisions += 1;
                 }
@@ -1389,16 +1549,28 @@ mod tests {
             // 16x16 microtile on vnni hosts; the exact-count pin was the
             // laptop AVX2-only class)
             if vnni_host && !vnni_bisected {
-                assert!(vnni_delta > 0, "{tag}: the vnni arm must engage by default (delta {vnni_delta})");
+                assert!(
+                    vnni_delta > 0,
+                    "{tag}: the vnni arm must engage by default (delta {vnni_delta})"
+                );
             } else {
-                assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected/off-host");
+                assert_eq!(
+                    vnni_delta, 0,
+                    "{tag}: the vnni arm must not engage when bisected/off-host"
+                );
             }
             // the unpack counter ticks per (macrotile, kblk) -- the
             // discriminator is engaged-vs-not, not the exact count
             if unpack_bisected {
-                assert_eq!(unpack_delta, 0, "{tag}: the simd unpack must not engage when bisected");
+                assert_eq!(
+                    unpack_delta, 0,
+                    "{tag}: the simd unpack must not engage when bisected"
+                );
             } else {
-                assert!(unpack_delta > 0, "{tag}: the simd unpack must engage by default on avx2 hosts");
+                assert!(
+                    unpack_delta > 0,
+                    "{tag}: the simd unpack must engage by default on avx2 hosts"
+                );
             }
             // on vnni hosts the default arm is vnni: pin the
             // driver-level bit-identity + the engagement
@@ -1406,8 +1578,16 @@ mod tests {
                 let mut f_vnni = vec![0.0f32; m * n];
                 mul_mat_q_tiled_forced(TiledArm::Avx512Vnni, &w, &preq.data, &mut f_vnni, m, n, k);
                 for i in 0..m * n {
-                    assert_eq!(seam[i].to_bits(), f_vnni[i].to_bits(), "{tag}: default seam must equal vnni-tiled [{i}]");
-                    assert_eq!(f_vnni[i].to_bits(), f_avx2[i].to_bits(), "{tag}: the bit-identity claim broken at [{i}]");
+                    assert_eq!(
+                        seam[i].to_bits(),
+                        f_vnni[i].to_bits(),
+                        "{tag}: default seam must equal vnni-tiled [{i}]"
+                    );
+                    assert_eq!(
+                        f_vnni[i].to_bits(),
+                        f_avx2[i].to_bits(),
+                        "{tag}: the bit-identity claim broken at [{i}]"
+                    );
                 }
             }
             // the stock path never engages when the driver runs: the seam
@@ -1421,7 +1601,10 @@ mod tests {
                     stock_hits += 1;
                 }
             }
-            assert!(stock_hits < m * n, "{tag}: seam == stock everywhere (tiled path did not engage)");
+            assert!(
+                stock_hits < m * n,
+                "{tag}: seam == stock everywhere (tiled path did not engage)"
+            );
             eprintln!("{tag}: seam == avx2-tiled (default); {stock_hits}/{} elements coincide with stock bit-exactly", m * n);
         }
     }
@@ -1477,46 +1660,93 @@ mod tests {
         let vnni_before = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let mut seam = vec![0.0f32; m * n];
         mul_mat_q(GgmlType::IQ2XS, &w, &acts, &mut seam, m, n, k);
-        let vnni_delta = TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed) - vnni_before;
+        let vnni_delta =
+            TILED_VNNI_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed) - vnni_before;
 
         if mm_bisected {
             let mut stock = vec![0.0f32; m * n];
             mul_mat_q_scalar(GgmlType::IQ2XS, &w, &acts, &mut stock, m, n, k);
             for i in 0..m * n {
-                assert_eq!(seam[i].to_bits(), stock[i].to_bits(), "{tag}: MM-bisected seam must equal stock [{i}]");
+                assert_eq!(
+                    seam[i].to_bits(),
+                    stock[i].to_bits(),
+                    "{tag}: MM-bisected seam must equal stock [{i}]"
+                );
             }
             eprintln!("{tag}: seam == stock (MM off) -- the fall-through contract");
             return;
         }
 
         let mut f_scalar = vec![0.0f32; m * n];
-        forced_nb16(TiledArm::ScalarTiled, TiledFormat::Iq2Xs, &w, &preq.data, &mut f_scalar, m, n, k);
+        forced_nb16(
+            TiledArm::ScalarTiled,
+            TiledFormat::Iq2Xs,
+            &w,
+            &preq.data,
+            &mut f_scalar,
+            m,
+            n,
+            k,
+        );
         let mut f_avx2 = vec![0.0f32; m * n];
-        forced_nb16(TiledArm::Avx2, TiledFormat::Iq2Xs, &w, &preq.data, &mut f_avx2, m, n, k);
+        forced_nb16(
+            TiledArm::Avx2,
+            TiledFormat::Iq2Xs,
+            &w,
+            &preq.data,
+            &mut f_avx2,
+            m,
+            n,
+            k,
+        );
 
         if avx2_bisected {
             if vnni_host {
-                assert!(vnni_bisected, "{tag}: the scalar-arm case needs NO_TILED_AVX512 too on vnni hosts");
+                assert!(
+                    vnni_bisected,
+                    "{tag}: the scalar-arm case needs NO_TILED_AVX512 too on vnni hosts"
+                );
             }
             let mut collisions = 0usize;
             for i in 0..m * n {
-                assert_eq!(seam[i].to_bits(), f_scalar[i].to_bits(), "{tag}: scalar-bisected seam must equal scalar-tiled [{i}]");
+                assert_eq!(
+                    seam[i].to_bits(),
+                    f_scalar[i].to_bits(),
+                    "{tag}: scalar-bisected seam must equal scalar-tiled [{i}]"
+                );
                 if seam[i].to_bits() == f_avx2[i].to_bits() {
                     collisions += 1;
                 }
             }
-            assert!(collisions < m * n, "{tag}: scalar == avx2 everywhere (discriminator degraded)");
-            assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected");
-            eprintln!("{tag}: seam == scalar-tiled (AVX2 off); arms differ at {}/{}", m * n - collisions, m * n);
+            assert!(
+                collisions < m * n,
+                "{tag}: scalar == avx2 everywhere (discriminator degraded)"
+            );
+            assert_eq!(
+                vnni_delta, 0,
+                "{tag}: the vnni arm must not engage when bisected"
+            );
+            eprintln!(
+                "{tag}: seam == scalar-tiled (AVX2 off); arms differ at {}/{}",
+                m * n - collisions,
+                m * n
+            );
         } else {
             let mut collisions = 0usize;
             for i in 0..m * n {
-                assert_eq!(seam[i].to_bits(), f_avx2[i].to_bits(), "{tag}: default seam must equal avx2-tiled [{i}]");
+                assert_eq!(
+                    seam[i].to_bits(),
+                    f_avx2[i].to_bits(),
+                    "{tag}: default seam must equal avx2-tiled [{i}]"
+                );
                 if seam[i].to_bits() == f_scalar[i].to_bits() {
                     collisions += 1;
                 }
             }
-            assert!(collisions < m * n, "{tag}: scalar == avx2 everywhere (discriminator degraded)");
+            assert!(
+                collisions < m * n,
+                "{tag}: scalar == avx2 everywhere (discriminator degraded)"
+            );
             // the vnni counter ticks per band dispatch -- a 16x16 microtile
             // is TWO 8x16 band calls on vnni hosts (observed delta 2 on the
             // Zen 5 host; the laptop's AVX2-only class never engages it and
@@ -1524,16 +1754,39 @@ mod tests {
             // the 2026-12-23a fishtank battery caught it). Engaged-vs-not
             // is the wiring proof's non-vacuity, not the exact count.
             if vnni_host && !vnni_bisected {
-                assert!(vnni_delta > 0, "{tag}: the vnni arm must engage by default (delta {vnni_delta})");
+                assert!(
+                    vnni_delta > 0,
+                    "{tag}: the vnni arm must engage by default (delta {vnni_delta})"
+                );
             } else {
-                assert_eq!(vnni_delta, 0, "{tag}: the vnni arm must not engage when bisected/off-host");
+                assert_eq!(
+                    vnni_delta, 0,
+                    "{tag}: the vnni arm must not engage when bisected/off-host"
+                );
             }
             if vnni_host && !vnni_bisected {
                 let mut f_vnni = vec![0.0f32; m * n];
-                forced_nb16(TiledArm::Avx512Vnni, TiledFormat::Iq2Xs, &w, &preq.data, &mut f_vnni, m, n, k);
+                forced_nb16(
+                    TiledArm::Avx512Vnni,
+                    TiledFormat::Iq2Xs,
+                    &w,
+                    &preq.data,
+                    &mut f_vnni,
+                    m,
+                    n,
+                    k,
+                );
                 for i in 0..m * n {
-                    assert_eq!(seam[i].to_bits(), f_vnni[i].to_bits(), "{tag}: default seam must equal vnni-tiled [{i}]");
-                    assert_eq!(f_vnni[i].to_bits(), f_avx2[i].to_bits(), "{tag}: the bit-identity claim broken at [{i}]");
+                    assert_eq!(
+                        seam[i].to_bits(),
+                        f_vnni[i].to_bits(),
+                        "{tag}: default seam must equal vnni-tiled [{i}]"
+                    );
+                    assert_eq!(
+                        f_vnni[i].to_bits(),
+                        f_avx2[i].to_bits(),
+                        "{tag}: the bit-identity claim broken at [{i}]"
+                    );
                 }
             }
             eprintln!("{tag}: seam == avx2-tiled (default)");
@@ -1685,13 +1938,29 @@ mod tests {
         let mut stock = vec![0.0f32; m * n];
         mul_mat_q_scalar(GgmlType::IQ4XS, &w, &acts, &mut stock, m, n, k);
         let mut f_scalar = vec![0.0f32; m * n];
-        mul_mat_q_tiled_forced(TiledArm::ScalarTiled, &w, &preq.data, &mut f_scalar, m, n, k);
+        mul_mat_q_tiled_forced(
+            TiledArm::ScalarTiled,
+            &w,
+            &preq.data,
+            &mut f_scalar,
+            m,
+            n,
+            k,
+        );
         let mut f_avx2 = vec![0.0f32; m * n];
         mul_mat_q_tiled_forced(TiledArm::Avx2, &w, &preq.data, &mut f_avx2, m, n, k);
         let distinct = |a: &[f32], b: &[f32], ta: &str, tb: &str| {
-            let n_diff = (0..m * n).filter(|&i| a[i].to_bits() != b[i].to_bits()).count();
-            assert!(n_diff > 0, "{ta} vs {tb}: no differing signature (bisect discriminator vacuous)");
-            eprintln!("bisect discriminator: {ta} vs {tb} differ at {n_diff}/{} elements", m * n);
+            let n_diff = (0..m * n)
+                .filter(|&i| a[i].to_bits() != b[i].to_bits())
+                .count();
+            assert!(
+                n_diff > 0,
+                "{ta} vs {tb}: no differing signature (bisect discriminator vacuous)"
+            );
+            eprintln!(
+                "bisect discriminator: {ta} vs {tb} differ at {n_diff}/{} elements",
+                m * n
+            );
         };
         distinct(&stock, &f_scalar, "stock", "scalar-tiled");
         distinct(&stock, &f_avx2, "stock", "avx2-tiled");

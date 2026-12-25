@@ -430,7 +430,6 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for NeonVec
 
 // ---------------------------------------------------------------------------
 
-
 // -- ggml_vec_dot_q5_K_q8_K -- arm/quants.c ggml_vec_dot_q5_K_q8_K (NEON+DOTPROD) --
 
 /// NEON + dotprod kernel. Translated from llama.cpp
@@ -515,10 +514,16 @@ unsafe fn ggml_vec_dot_q5_k_q8_k_neon(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) 
             let q5b_2 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits.0, 4), q5h_2));
             let q5b_3 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits.1, 4), q5h_3));
 
-            sumi += vaddvq_s32(vdotq_s32(vdotq_s32(mzero, q5b_0, q8bytes.0), q5b_1, q8bytes.1))
-                * scales[2 * j] as i32;
-            sumi += vaddvq_s32(vdotq_s32(vdotq_s32(mzero, q5b_2, q8bytes.2), q5b_3, q8bytes.3))
-                * scales[2 * j + 1] as i32;
+            sumi += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5b_0, q8bytes.0),
+                q5b_1,
+                q8bytes.1,
+            )) * scales[2 * j] as i32;
+            sumi += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5b_2, q8bytes.2),
+                q5b_3,
+                q8bytes.3,
+            )) * scales[2 * j + 1] as i32;
         }
 
         sumf += d * sumi as f32 - dmin * sumi_mins as f32;
@@ -826,8 +831,16 @@ unsafe fn ggml_vec_dot_q4_1_q8_1_neon(n: usize, x: &[BlockQ4_1], y: &[BlockQ8_1]
         let p_0 = vdotq_s32(vdotq_s32(mzero, v0_0l, v1_0l), v0_0h, v1_0h);
         let p_1 = vdotq_s32(vdotq_s32(mzero, v0_1l, v1_1l), v0_1h, v1_1h);
 
-        sumv0 = vmlaq_n_f32(sumv0, vcvtq_f32_s32(p_0), f16_to_f32(x0.d) * f16_to_f32(y0.d));
-        sumv1 = vmlaq_n_f32(sumv1, vcvtq_f32_s32(p_1), f16_to_f32(x1.d) * f16_to_f32(y1.d));
+        sumv0 = vmlaq_n_f32(
+            sumv0,
+            vcvtq_f32_s32(p_0),
+            f16_to_f32(x0.d) * f16_to_f32(y0.d),
+        );
+        sumv1 = vmlaq_n_f32(
+            sumv1,
+            vcvtq_f32_s32(p_1),
+            f16_to_f32(x1.d) * f16_to_f32(y1.d),
+        );
 
         ib += 2;
     }
@@ -1350,7 +1363,8 @@ mod tests {
         for k in [32usize, 33 * 32, 4096, 11008] {
             let x: Vec<BlockQ4_1> = (0..k / 32).map(|_| make_q4_1(&mut rng)).collect();
             let y: Vec<BlockQ8_1> = (0..k / 32).map(|_| make_q8_1(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q4_1_q8_1_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q4_1_q8_1_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q4_1_q8_1(k, &x, &y) };
             // 1e-4: the m*s min term can cancel against d*sumi, and
             // rel-to-result inflates on small results (measured band
@@ -1366,7 +1380,8 @@ mod tests {
         for k in [32usize, 33 * 32, 4096, 11008] {
             let x: Vec<BlockQ5_0> = (0..k / 32).map(|_| make_q5_0(&mut rng)).collect();
             let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q5_0_q8_0_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q5_0_q8_0_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q5_0_q8_0(k, &x, &y) };
             // 1e-4: pair accumulators vs the generic's per-block scalar sum,
             // rel-to-result inflates on near-cancelling draws (measured band
@@ -1382,7 +1397,8 @@ mod tests {
         for k in [32usize, 33 * 32, 4096, 11008] {
             let x: Vec<BlockQ5_1> = (0..k / 32).map(|_| make_q5_1(&mut rng)).collect();
             let y: Vec<BlockQ8_1> = (0..k / 32).map(|_| make_q8_1(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q5_1_q8_1_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q5_1_q8_1_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q5_1_q8_1(k, &x, &y) };
             check_close(got, want, 1e-4, &format!("q5_1_q8_1 k={k}"));
         }
@@ -1394,7 +1410,8 @@ mod tests {
         for k in [128usize, 2 * 128, 4096, 11008] {
             let x: Vec<BlockQ1_0> = (0..k / 128).map(|_| make_q1_0(&mut rng)).collect();
             let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q1_0_q8_0_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q1_0_q8_0_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q1_0_q8_0(k, &x, &y) };
             // 1e-4: the generic does per-Q8-block f32 adds while NEON keeps
             // one global f32x4 accumulator (measured band <=4.9e-6 over 16
@@ -1410,7 +1427,8 @@ mod tests {
         for k in [64usize, 2 * 64, 4096, 11008] {
             let x: Vec<BlockQ2_0> = (0..k / 64).map(|_| make_q2_0(&mut rng)).collect();
             let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q2_0_q8_0_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q2_0_q8_0_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q2_0_q8_0(k, &x, &y) };
             // 1e-4: the generic does per-Q8-block f32 adds while NEON keeps
             // one global f32x4 accumulator (measured band <=2.1e-6 over 16
@@ -1426,7 +1444,8 @@ mod tests {
         for k in [256usize, 512, 4096, 11008] {
             let x: Vec<BlockQ2K> = (0..k / 256).map(|_| make_q2k(&mut rng)).collect();
             let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q2_k_q8_k_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q2_k_q8_k_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q2_k_q8_k(k, &x, &y) };
             // 1e-4 for the same reason as q5_K: the dmin*summins term can
             // nearly cancel d*isum, and rel-to-result inflates on small
@@ -1443,7 +1462,8 @@ mod tests {
         for k in [256usize, 512, 4096, 11008] {
             let x: Vec<BlockQ3K> = (0..k / 256).map(|_| make_q3k(&mut rng)).collect();
             let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q3_k_q8_k_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q3_k_q8_k_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q3_k_q8_k(k, &x, &y) };
             check_close(got, want, 1e-5, &format!("q3_K_q8_K k={k}"));
         }
@@ -1455,7 +1475,8 @@ mod tests {
         for k in [256usize, 512, 4096, 11008] {
             let x: Vec<BlockQ5K> = (0..k / 256).map(|_| make_q5k(&mut rng)).collect();
             let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q5_k_q8_k_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q5_k_q8_k_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q5_k_q8_k(k, &x, &y) };
             // 1e-4, not the q4_K/q6_K 1e-5: the generic keeps 8 lane
             // accumulators across blocks while NEON sums per block, and the
@@ -1596,7 +1617,11 @@ mod neon_bench {
             let x8: Vec<BlockQ8_0> = (0..nb).map(|_| make_q8_0(&mut rng)).collect();
 
             let (t_scalar, want) = bench(
-                || super::super::quants_llama_generic::ggml_vec_dot_q4_1_q8_1_generic(k, &x41, &y81),
+                || {
+                    super::super::quants_llama_generic::ggml_vec_dot_q4_1_q8_1_generic(
+                        k, &x41, &y81,
+                    )
+                },
                 200,
             );
             let (t_neon, got) = bench(|| unsafe { ggml_vec_dot_q4_1_q8_1(k, &x41, &y81) }, 200);
@@ -1612,7 +1637,11 @@ mod neon_bench {
 
             let x51: Vec<BlockQ5_1> = (0..nb).map(|_| make_q5_1(&mut rng)).collect();
             let (t_scalar, want) = bench(
-                || super::super::quants_llama_generic::ggml_vec_dot_q5_1_q8_1_generic(k, &x51, &y81),
+                || {
+                    super::super::quants_llama_generic::ggml_vec_dot_q5_1_q8_1_generic(
+                        k, &x51, &y81,
+                    )
+                },
                 200,
             );
             let (t_neon, got) = bench(|| unsafe { ggml_vec_dot_q5_1_q8_1(k, &x51, &y81) }, 200);
@@ -1655,12 +1684,13 @@ mod neon_bench {
     }
 }
 
-// shared test-data helpers (used by both the correctness tests and the bench)
+// shared test-data helpers (used by both the correctness tests and the bench;
+// pub(crate) so the SVE sibling module's tests/benches reuse the same makers)
 #[cfg(test)]
-mod tests_support {
+pub(crate) mod tests_support {
     use super::super::blocks::{
-        BlockQ1_0, BlockQ2_0, BlockQ2K, BlockQ3K, BlockQ4_1, BlockQ4K, BlockQ4_0, BlockQ5_0,
-        BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_1, BlockQ8K, BlockQ8_0,
+        BlockQ1_0, BlockQ2K, BlockQ2_0, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1, BlockQ5K,
+        BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8K, BlockQ8_0, BlockQ8_1,
     };
 
     pub struct Rng(pub u64);
