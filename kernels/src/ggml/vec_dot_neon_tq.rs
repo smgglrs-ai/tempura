@@ -28,8 +28,8 @@
 //! generic. Every aarch64 core that matters (Cortex-X925/A725) has dotprod;
 //! the fallback keeps older cores correct.
 
-use super::blocks::{BlockMxfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0};
-use super::helpers::{e8m0_to_f32_half, f16_to_f32};
+use super::blocks::{BlockMxfp4, BlockNvfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0};
+use super::helpers::{e8m0_to_f32_half, f16_to_f32, ue4m3_to_f32};
 
 const QK_K: usize = 256;
 
@@ -364,6 +364,101 @@ pub fn vec_dot_mxfp4_q8_0(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
     }
 }
 
+// -- ggml_vec_dot_nvfp4_q8_0 -- arm/quants.c ggml_vec_dot_nvfp4_q8_0 (NEON+DOTPROD) --
+
+const QK_NVFP4: usize = 64;
+const QK_NVFP4_SUB: usize = 16;
+
+/// NEON + dotprod kernel. Translated from llama.cpp
+/// ggml-cpu/arch/arm/quants.c, `__ARM_NEON` + `__ARM_FEATURE_DOTPROD`
+/// branch of ggml_vec_dot_nvfp4_q8_0. A 64-element super-block = 4
+/// 16-element sub-blocks (each with its own UE4M3 scale byte) spanning two
+/// Q8_0 blocks; the four sub-block integer sums land in the four i32x4
+/// lanes via the split lo/hi SDOT + vpaddq pairing (lane k = sub-block k),
+/// and the scales lane vector is ue4m3(d[k]) * dy_{k/2} exactly as the C.
+///
+/// The f32 tail keeps ONE float32x4 accumulator across blocks with
+/// vfmaq_f32 (the C's shape): acc[k] = fl(acc[k] + sumi[k]*scale[k]) --
+/// fused product, lane-strided accumulation, vaddvq tree at the end. That
+/// reassociates vs the scalar generic's strict per-sub-block
+/// `sumf += fl(fl(dy*d) * sumi)` sequence in TWO ways (fusion + lane
+/// trees), exactly as llama.cpp's own NEON branch does vs its generic;
+/// the widest band of this shard's four kernels. The scales lane itself
+/// is bitwise the scalar's dy*d product (fp multiply commutes); the
+/// integer sumi lanes are exact.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn vec_dot_nvfp4_q8_0_neon(n: usize, x: &[BlockNvfp4], y: &[BlockQ8_0]) -> f32 {
+    use std::arch::aarch64::*;
+    use super::iq_tables::KVALUES_MXFP4;
+
+    let nb = n / QK_NVFP4;
+
+    let values = vld1q_s8(KVALUES_MXFP4.as_ptr());
+    let m4b = vdupq_n_u8(0x0f);
+    let zero = vdupq_n_s32(0);
+    let mut acc = vdupq_n_f32(0.0);
+
+    for ib in 0..nb {
+        let qs = x[ib].qs.as_ptr();
+        let q4bits_0 = vld1q_u8(qs);
+        let q4bits_1 = vld1q_u8(qs.add(16));
+
+        let q4_lo_0 = vqtbl1q_s8(values, vandq_u8(q4bits_0, m4b));
+        let q4_hi_0 = vqtbl1q_s8(values, vshrq_n_u8(q4bits_0, 4));
+        let q4_lo_1 = vqtbl1q_s8(values, vandq_u8(q4bits_1, m4b));
+        let q4_hi_1 = vqtbl1q_s8(values, vshrq_n_u8(q4bits_1, 4));
+
+        let y0 = y[2 * ib].qs.as_ptr();
+        let y1 = y[2 * ib + 1].qs.as_ptr();
+        let q8_0a = vld1q_s8(y0);
+        let q8_0b = vld1q_s8(y0.add(16));
+        let q8_lo_0 = vcombine_s8(vget_low_s8(q8_0a), vget_low_s8(q8_0b));
+        let q8_hi_0 = vcombine_s8(vget_high_s8(q8_0a), vget_high_s8(q8_0b));
+
+        let q8_1a = vld1q_s8(y1);
+        let q8_1b = vld1q_s8(y1.add(16));
+        let q8_lo_1 = vcombine_s8(vget_low_s8(q8_1a), vget_low_s8(q8_1b));
+        let q8_hi_1 = vcombine_s8(vget_high_s8(q8_1a), vget_high_s8(q8_1b));
+
+        let p0 = vaddq_s32(
+            vdotq_s32(zero, q4_lo_0, q8_lo_0),
+            vdotq_s32(zero, q4_hi_0, q8_hi_0),
+        );
+        let p1 = vaddq_s32(
+            vdotq_s32(zero, q4_lo_1, q8_lo_1),
+            vdotq_s32(zero, q4_hi_1, q8_hi_1),
+        );
+
+        let sumi = vpaddq_s32(p0, p1);
+
+        let dy0 = f16_to_f32(y[2 * ib].d);
+        let dy1 = f16_to_f32(y[2 * ib + 1].d);
+        let nvsc_arr = [
+            ue4m3_to_f32(x[ib].d[0]),
+            ue4m3_to_f32(x[ib].d[1]),
+            ue4m3_to_f32(x[ib].d[2]),
+            ue4m3_to_f32(x[ib].d[3]),
+        ];
+        let nvsc = vld1q_f32(nvsc_arr.as_ptr());
+        let dy_arr = [dy0, dy0, dy1, dy1];
+        let scales = vmulq_f32(nvsc, vld1q_f32(dy_arr.as_ptr()));
+
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sumi), scales);
+    }
+
+    vaddvq_f32(acc)
+}
+
+/// Arch entry point: runtime dotprod detection, scalar-generic fallback.
+pub fn vec_dot_nvfp4_q8_0(n: usize, x: &[BlockNvfp4], y: &[BlockQ8_0]) -> f32 {
+    assert_eq!(n % QK_NVFP4, 0);
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe { vec_dot_nvfp4_q8_0_neon(n, x, y) }
+    } else {
+        super::vec_dot::vec_dot_nvfp4_q8_0(n, x, y)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: vs the scalar generic (bitwise -- the f32 op order is preserved),
 // + the tests-ggml C-vector crossval arms through THIS module's dispatchers
@@ -372,7 +467,9 @@ pub fn vec_dot_mxfp4_q8_0(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
-    use super::super::blocks::{BlockMxfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0};
+    use super::super::blocks::{
+        BlockMxfp4, BlockNvfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
+    };
     use super::super::helpers::f32_to_f16;
     use super::*;
 
@@ -456,6 +553,17 @@ mod tests {
             // (inf == inf bitwise) or NaN (inf - inf in the band check).
             e: 96 + rng.byte() % 48,
             qs: [(); 16].map(|_| rng.byte()),
+        }
+    }
+
+    pub fn make_nvfp4(rng: &mut Rng) -> BlockNvfp4 {
+        BlockNvfp4 {
+            // any byte is a valid UE4M3 scale: ggml's decode collapses the
+            // invalid encodings (0, 0x7F) to 0.0 and everything else is
+            // finite (<= 240 after the *0.5 kvalues convention), so no
+            // overflow/NaN hazard exists for random bytes here.
+            d: [(); 4].map(|_| rng.byte()),
+            qs: [(); 32].map(|_| rng.byte()),
         }
     }
 
@@ -562,6 +670,68 @@ mod tests {
             worst_ref.abs()
         );
     }
+
+    #[test]
+    fn test_nvfp4_q8_0_neon_matches_generic() {
+        let mut rng = Rng::new(0x4F9B1);
+        // k=64 (one super-block): acc lanes start at zero, so the single
+        // FMA per lane is fl(sumi * scale) -- bitwise the scalar's
+        // fl(fl(dy*d) * sumi). Pins the lane geometry + scales product.
+        {
+            let k = 64usize;
+            let x: Vec<BlockNvfp4> = (0..k / 64).map(|_| make_nvfp4(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..2 * k / 64).map(|_| make_q8_0(&mut rng)).collect();
+            let want = super::super::vec_dot::vec_dot_nvfp4_q8_0(k, &x, &y);
+            let got = vec_dot_nvfp4_q8_0(k, &x, &y);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "nvfp4_q8_0 k={k}: NEON={got} generic={want}"
+            );
+        }
+        // k=128..11008: the C's lane-strided vfmaq accumulator reassociates
+        // the f32 tail vs the generic's strict per-sub-block sequence in two
+        // ways (fused products + lane trees), exactly as llama.cpp's own
+        // NEON branch does vs its generic. Measured band <=5.5e-6 over 16
+        // seed draws, worst on a |ref|=4.9e3 draw
+        // (probe_nvfp4_reassociation_band); the 1e-4 gate is the round-2
+        // convention for this reassociation class. Integer-exact in the
+        // quantized domain; a real decode bug is percent-level.
+        for k in [128usize, 4096, 11008] {
+            let x: Vec<BlockNvfp4> = (0..k / 64).map(|_| make_nvfp4(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..2 * k / 64).map(|_| make_q8_0(&mut rng)).collect();
+            let want = super::super::vec_dot::vec_dot_nvfp4_q8_0(k, &x, &y);
+            let got = vec_dot_nvfp4_q8_0(k, &x, &y);
+            check_close(got, want, 1e-4, &format!("nvfp4_q8_0 k={k}"));
+        }
+    }
+
+    /// The 16-seed probe behind the nvfp4 vs-generic tolerance (the same
+    /// protocol as probe_mxfp4_reassociation_band).
+    #[test]
+    #[ignore]
+    fn probe_nvfp4_reassociation_band() {
+        let mut band = 0.0f64;
+        let mut worst_ref = 0.0f32;
+        for draw in 0..16u64 {
+            let mut rng = Rng::new(0x4F9B1_0000 ^ draw.wrapping_mul(0x9E3779B9));
+            for k in [4096usize, 11008] {
+                let x: Vec<BlockNvfp4> = (0..k / 64).map(|_| make_nvfp4(&mut rng)).collect();
+                let y: Vec<BlockQ8_0> = (0..2 * k / 64).map(|_| make_q8_0(&mut rng)).collect();
+                let want = super::super::vec_dot::vec_dot_nvfp4_q8_0(k, &x, &y);
+                let got = vec_dot_nvfp4_q8_0(k, &x, &y);
+                let rel = (got - want).abs() as f64 / want.abs().max(1.0) as f64;
+                if rel > band {
+                    band = rel;
+                    worst_ref = want;
+                }
+            }
+        }
+        println!(
+            "nvfp4 reassociation band: max rel {band:.3e} (worst |ref| {:.3})",
+            worst_ref.abs()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -571,7 +741,9 @@ mod tests {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod crossval {
-    use super::super::blocks::{BlockMxfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0};
+    use super::super::blocks::{
+        BlockMxfp4, BlockNvfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
+    };
     use super::*;
 
     fn strict() -> bool {
@@ -755,6 +927,47 @@ mod crossval {
         let y: &[BlockQ8_0] = super::super::vec_dot::cast_blocks(&a, nb);
         assert_band(case, vec_dot_mxfp4_q8_0(1024, x, y), expected, 1e-5);
     }
+
+    // nvfp4 arms: band class -- the C NEON branch keeps one lane-strided
+    // vfmaq accumulator across blocks (fused products + lane trees) where
+    // ggml's generic adds each sub-block's rounded product sequentially;
+    // llama.cpp's own NEON diverges from its generic the same way. tol
+    // 1e-4 is the round-2 convention for this reassociation class; the
+    // probe-measured band is <=5.5e-6 over 16 seed draws
+    // (probe_nvfp4_reassociation_band).
+    #[test]
+    fn ggml_crossval_dot_nvfp4_neon() {
+        let case = "NVFP4 x Q8_0 NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "nvfp4_quantized.bin",
+            "nvfp4_q8_0_activations.bin",
+            "nvfp4_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 256 / 64;
+        let x: &[BlockNvfp4] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8_0] = super::super::vec_dot::cast_blocks(&a, 2 * nb);
+        assert_band(case, vec_dot_nvfp4_q8_0(256, x, y), expected, 1e-4);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_nvfp4_mb_neon() {
+        let case = "NVFP4 x Q8_0 NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "nvfp4_mb_weights.bin",
+            "nvfp4_mb_activations.bin",
+            "nvfp4_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 64;
+        let x: &[BlockNvfp4] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8_0] = super::super::vec_dot::cast_blocks(&a, 2 * nb);
+        assert_band(case, vec_dot_nvfp4_q8_0(1024, x, y), expected, 1e-4);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -764,7 +977,9 @@ mod crossval {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod neon_bench_tq {
-    use super::tests::{make_mxfp4, make_q8_0, make_q8k, make_tq1_0, make_tq2_0, Rng};
+    use super::tests::{
+        make_mxfp4, make_nvfp4, make_q8_0, make_q8k, make_tq1_0, make_tq2_0, Rng,
+    };
     use super::*;
     use std::time::Instant;
 
@@ -849,6 +1064,34 @@ mod neon_bench_tq {
             let bytes = (k / 32) * 17; // MXFP4 weight traffic
             println!(
                 "mxfp4_q8_0 k={k}: scalar {s_ns:.1} ns ({s_gb:.2} GB/s), \
+                 neon {n_ns:.1} ns ({n_gb:.2} GB/s), speedup {sp:.2}x, ok={ok}",
+                s_ns = t_scalar * 1e9,
+                s_gb = bytes as f64 / 1e9 / t_scalar,
+                n_ns = t_neon * 1e9,
+                n_gb = bytes as f64 / 1e9 / t_neon,
+                sp = t_scalar / t_neon,
+                ok = (got - want).abs() < 1e-3 * want.abs().max(1.0)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_nvfp4_q8_0_neon_vs_scalar() {
+        let mut rng = Rng::new(0xBEEF);
+        for k in [4096usize, 11008] {
+            let x: Vec<crate::ggml::blocks::BlockNvfp4> =
+                (0..k / 64).map(|_| make_nvfp4(&mut rng)).collect();
+            let y: Vec<crate::ggml::blocks::BlockQ8_0> =
+                (0..2 * k / 64).map(|_| make_q8_0(&mut rng)).collect();
+
+            let (t_scalar, want) =
+                bench(|| super::super::vec_dot::vec_dot_nvfp4_q8_0(k, &x, &y), 200);
+            let (t_neon, got) = bench(|| vec_dot_nvfp4_q8_0(k, &x, &y), 2000);
+
+            let bytes = (k / 64) * 36; // NVFP4 weight traffic
+            println!(
+                "nvfp4_q8_0 k={k}: scalar {s_ns:.1} ns ({s_gb:.2} GB/s), \
                  neon {n_ns:.1} ns ({n_gb:.2} GB/s), speedup {sp:.2}x, ok={ok}",
                 s_ns = t_scalar * 1e9,
                 s_gb = bytes as f64 / 1e9 / t_scalar,
