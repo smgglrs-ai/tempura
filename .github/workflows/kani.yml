@@ -113,6 +113,52 @@ jobs:
           # holds: everything found by the grep runs unless explicitly listed
           # below with a reason.
           SKIP = {
+              "plan_compaction_executable_and_conserving":
+                  "REPRODUCIBLE runner-OOM wall (run 51695104874 + its "
+                  "rerun, 2026-12-25): the job dies at ~47-50 min BOTH "
+                  "times with NO log upload (BlobNotFound seconds after "
+                  "completion -- the runner process is killed, the "
+                  "monotonic solver memory growth class on the 2-core/"
+                  "7GB runner). Pre-existing harness (gpu_page_pool.rs -- "
+                  "NOT touched by the round whose run first measured "
+                  "it); no fishtank arm has ever run it. Holding gate: "
+                  "the gpu_page_pool unit tests + the wave-3 compile-"
+                  "probe green (kani-cfg compilation is sound; the wall "
+                  "is the CI solve scale). TRIGGER: a fishtank batch arm "
+                  "re-verifies and un-SKIPs -- same trigger class as "
+                  "mla_rope_apply_index_in_bounds.",
+              "mla_rope_apply_index_in_bounds":
+                  "MEASURED runner-resource wall (run 51695104874, "
+                  "2026-12-25): symex COMPLETES on the 2-core GH runner "
+                  "(41 s, 37585 VCCs generated / 20842 after "
+                  "simplification -- IDENTICAL to the fishtank arm), but "
+                  "the SAT solve is killed ~49 s in with 'The operation "
+                  "was canceled' -- the 37585-VCC solve needs the "
+                  "fishtank-class box (wave-3 arm PASSED it in the 2400s "
+                  "solve stage, tree 34694cbe, issue #35 comment "
+                  "issuecomment-8047443054). The B2 vacuity repair is "
+                  "VERIFIED on fishtank; the property is held there + by "
+                  "the mla unit tests (rope_identity_at_zero_and_pair_"
+                  "structure). TRIGGER: a larger CI runner (or a fishtank "
+                  "battery leg) re-admits it; the sibling mla harnesses "
+                  "stay in CI and pass.",
+              "header_roundtrip_arbitrary":
+                  "MEASURED 300-min timeout (run 51695104874, "
+                  "2026-12-25: cancelled at 5h00m17s -- the full-run "
+                  "budget cap). Previously CI-green (docs/status UPDATE "
+                  "4/5 recorded it SUCCESSFUL); the codec roundtrip "
+                  "solve has outgrown the 2-core runner budget. Holding "
+                  "gate: the symmetric codec coverage of the proptest "
+                  "battery + the page_roundtrip_arbitrary SKIP record "
+                  "(same family, docs/status UPDATE 4/5). TRIGGER: a "
+                  "fishtank batch arm re-verifies and un-SKIPs, or a "
+                  "larger runner budget.",
+              "header_roundtrip_state_shape":
+                  "same MEASURED 300-min timeout class as "
+                  "header_roundtrip_arbitrary (run 51695104874: "
+                  "cancelled at 5h00m16s). Same holding gate (proptest "
+                  "battery) and same TRIGGER (fishtank arm / bigger "
+                  "runner).",
               "assembler_absorbs_any_arrival_order":
                   "CBMC segfault (139) under dynamic unwinding: the symbolic "
                   "layer/block dims make loop bounds nonlinear products CBMC "
