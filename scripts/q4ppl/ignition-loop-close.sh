@@ -9,6 +9,15 @@
 #                   pre-fix rate on this config is 2/8 = 25%)
 #   arm1-poison     dual-churn 2-chunk A/B pairs, TEMPURA_Q4_POISON=1
 #                   both sides (the poison-pair arm)
+#   arm1-env        generic env-carrying churn pairs (CHUNKS=32 via env
+#                   = discriminator (c), the session-grain rate)
+#   arm-kv          dual-churn 2-chunk A/B pairs with the prefill-exit
+#                   KV checksum on both sides -- discriminator (a);
+#                   ignloop-kv-diff.py reports each ignited pair's
+#                   entry stage
+#   arm-san         compute-sanitizer (SAN_TOOL) churn pairs --
+#                   discriminator (b), the prefill/bridge path under
+#                   churn at the landed lineage
 #   arm2-cksum      quiet 2-chunk clean + qsa-poison runs with the
 #                   per-replay checksum instruments on; writes the
 #                   [q4-cksum] streams + the lp dumps for the differ
@@ -50,9 +59,17 @@ stop_churn() {
 
 one_run() { # $1=tag, $2..=extra env
     local tag=$1; shift
+    # arm-san: wrap the bench in compute-sanitizer (initcheck/racecheck
+    # -- discriminator (b); SAN_TOOL names the tool). timeout guards the
+    # 10-50x slowdown; the wrapper PID is recorded for group-kill cleanup.
+    local wrap=()
+    if [ -n "${SAN_TOOL:-}" ]; then
+        wrap=(timeout "${SAN_TIMEOUT:-3600}" /usr/local/cuda/bin/compute-sanitizer
+             --tool "$SAN_TOOL" --error-exitcode 99)
+    fi
     env TEMPURA_PPL_CHUNKS=${CHUNKS:-2} TEMPURA_NO_LLAMA=1 \
         TEMPURA_PPL_DUMP_LOGPROBS="$RD/$tag.lp.txt" \
-        "$@" nice -n 19 "$BIN" "$MODEL" "$CORPUS" > "$RD/$tag.log" 2>&1
+        "$@" nice -n 19 "${wrap[@]}" "$BIN" "$MODEL" "$CORPUS" > "$RD/$tag.log" 2>&1
     grep -q "oxide-gemv-q4k: loaded sm_120 v4 PTX" "$RD/$tag.log" \
         || echo "  WARNING: $tag INVALID (no sm120 q4k module)"
 }
@@ -125,6 +142,40 @@ arm1-env) # generic env-carrying churn pairs: arm1-env <prefix> <VAR=V...>
     pairs_loop "$PFX" "$@"
     stop_churn
     ;;
+arm-kv)
+    # discriminator (a): prefill-exit KV-checksum A/B pairs under dual
+    # churn -- TEMPURA_Q4_KV_CKSUM on BOTH sides (KV_ENV adds more, e.g.
+    # the per-replay cksum instrument for the full chain)
+    N_PAIRS=${N_PAIRS:-12}
+    start_churn
+    pairs_loop kk ${KV_ENV:-TEMPURA_Q4_KV_CKSUM=1}
+    stop_churn
+    for p in $(seq 1 "$N_PAIRS"); do
+        [ -s "$RD/kk${p}a.log" ] && [ -s "$RD/kk${p}b.log" ] || continue
+        echo "=== pair $p kv-cksum first-divergence analysis ==="
+        python3 scripts/q4ppl/ignloop-kv-diff.py \
+            "$RD/kk${p}a.log" "$RD/kk${p}b.log" \
+            "$RD/kk${p}a.lp.txt" "$RD/kk${p}b.lp.txt"
+    done
+    ;;
+arm-san)
+    # discriminator (b): compute-sanitizer initcheck/racecheck on the
+    # prefill/bridge path under churn (SAN_TOOL, default initcheck;
+    # N_PAIRS default 1; the lp A/B still records whether the run
+    # ignited under sanitizer)
+    SAN_TOOL=${SAN_TOOL:-initcheck}
+    N_PAIRS=${N_PAIRS:-1}
+    start_churn
+    pairs_loop "san-$SAN_TOOL"
+    stop_churn
+    for p in $(seq 1 "$N_PAIRS"); do
+        f=$RD/san-$SAN_TOOL${p}a.log
+        [ -s "$f" ] || continue
+        echo "=== pair $p $SAN_TOOL findings ==="
+        echo "    ERROR SUMMARY: $(grep -c 'ERROR SUMMARY' $f) run(s) reporting"
+        grep -E "Uninitialized|Race reported|ERROR SUMMARY" "$f" | sort | uniq -c | head -20
+    done
+    ;;
 arm2-cksum)
     # quiet box, instruments on: clean vs qsa-only poison
     [ -s "$RD/ck-clean.lp.txt" ] || one_run ck-clean \
@@ -139,7 +190,7 @@ arm2-cksum)
         "$RD/ck-clean.log" "$RD/ck-qsa.log"
     ;;
 *)
-    echo "usage: $0 arm1-default|arm1-poison|arm1-env|arm2-cksum -- env: N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048, CHURN_BK=1"
+    echo "usage: $0 arm1-default|arm1-poison|arm1-env|arm-kv|arm-san|arm2-cksum -- env: N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048, CHURN_BK=1, KV_ENV, SAN_TOOL=initcheck|racecheck, SAN_TIMEOUT=3600"
     ;;
 esac
 echo "=== $MODE done $(date) ==="

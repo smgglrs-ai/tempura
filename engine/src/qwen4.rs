@@ -1197,6 +1197,180 @@ pub fn forward_qwen4_ep_tp(
     forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep), Some(dims))
 }
 
+/// ignition-loop #23 discriminator (a): the prefill-exit A/B checksum.
+/// TEMPURA_Q4_KV_CKSUM=1 checksums the state a host-bridged prefill
+/// leaves behind -- per model layer, in model order -- so two runs of
+/// the same chunk under churn diff line-for-line and the FIRST
+/// divergent layer names the entry stage. Every ignited pair in every
+/// recorded arm diverges at the session's first scored position
+/// (dump pos 0 = the prefill logits' own logprob), so the divergence
+/// must already be present in this snapshot or in the logits
+/// themselves; a fully-clean snapshot with a divergent dump would
+/// instead indict the bridge/decode.
+///
+/// Every line: `[kv-cksum] pre=<ordinal> m=<m> nm=<name> n=<elems>
+/// ck=<fnv1a64>` -- `pre` counts EVERY instrumented prefill in call
+/// order (warm-up ladders included; both arms of a pair run the same
+/// deterministic protocol, so the ordinal aligns exactly). Names:
+/// `logits` (the returned row -- dump pos 0's direct input),
+/// `L<layer>:k`/`L<layer>:v` (the host KV live prefix) plus
+/// `:blk<b>` 64-token blocks, `L<layer>:gdn`/`L<layer>:gdn:conv`
+/// (the host DeltaNet state), `L<layer>:idx_raw`/`L<layer>:idx_pooled`
+/// (the QSA indexer caches), `ple:hist`/`ple:tokens` (the PLE
+/// n-gram state). Host data only -- zero device reads, zero stream
+/// syncs: the walk cannot perturb what it measures.
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_KV_CKSUM").is_ok())
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_next_pre() -> u64 {
+    static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    C.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_emit(pre: u64, m: usize, name: &str, elems: usize, bytes: &[u8]) {
+    // FNV-1a 64 over the raw bytes (same walker contract as the
+    // [q4-cksum] instrument: NaN payloads hash bit-exactly).
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={elems} ck={h:016x}");
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_f32(pre: u64, m: usize, name: &str, s: &[f32]) {
+    let bytes = if s.is_empty() {
+        &[][..]
+    } else {
+        // SAFETY: reading the slice's own bytes; both arms run on the
+        // same host, so any consistent byte order hashes identically.
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+    };
+    q4_kv_cksum_emit(pre, m, name, s.len(), bytes);
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_u32(pre: u64, m: usize, name: &str, s: &[u32]) {
+    let bytes = if s.is_empty() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+    };
+    q4_kv_cksum_emit(pre, m, name, s.len(), bytes);
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_snapshot(
+    cfg: &ModelConfig,
+    session: &InferenceSession,
+    logits: &[f32],
+    m: usize,
+) {
+    let pre = q4_kv_cksum_next_pre();
+    let seq_len = session.cache.seq_len;
+    eprintln!(
+        "[kv-cksum] pre={pre} m={m} nm=st:header n={seq_len} ck=0 (live kv prefix rows)"
+    );
+    q4_kv_cksum_f32(pre, m, "logits", logits);
+    let kinds = match cfg.layer_kinds.as_ref() {
+        Some(k) => k.clone(),
+        None => {
+            // Non-hybrid: no layer map -- walk the cache slots directly
+            // (slot-ordinal names; the differ aligns them the same way).
+            for slot in 0..session.cache.k.len() {
+                let k = session.cache.k_data(slot, seq_len);
+                let v = session.cache.v_data(slot, seq_len);
+                q4_kv_cksum_f32(pre, m, &format!("k{slot}"), &k);
+                q4_kv_cksum_f32(pre, m, &format!("v{slot}"), &v);
+                let kv_dim = if seq_len > 0 { k.len() / seq_len } else { 0 };
+                let blk = 64 * kv_dim;
+                if blk > 0 {
+                    for (b, ks) in k.chunks(blk).enumerate() {
+                        q4_kv_cksum_f32(pre, m, &format!("k{slot}:blk{b}"), ks);
+                    }
+                    for (b, vs) in v.chunks(blk).enumerate() {
+                        q4_kv_cksum_f32(pre, m, &format!("v{slot}:blk{b}"), vs);
+                    }
+                }
+            }
+            if let Some(q4s) = session.qwen4_state.as_ref() {
+                q4_kv_cksum_f32(pre, m, "ple:hist", &q4s.ple_hist);
+                q4_kv_cksum_u32(pre, m, "ple:tokens", &q4s.tokens);
+            }
+            return;
+        }
+    };
+    let clm = cfg.cache_layer_map();
+    let mut dn_idx = 0usize;
+    let mut qsa_idx = 0usize;
+    for layer in 0..kinds.len() {
+        match kinds[layer] {
+            LayerKind::Attention => {
+                if let Some(slot) = clm[layer] {
+                    // The live prefix via the same accessor the decode
+                    // bridge consumes (Cow: f16/compressed modes decode
+                    // on the fly; the plain f32 path borrows).
+                    let k = session.cache.k_data(slot, seq_len);
+                    let v = session.cache.v_data(slot, seq_len);
+                    q4_kv_cksum_f32(pre, m, &format!("L{layer}:k"), &k);
+                    q4_kv_cksum_f32(pre, m, &format!("L{layer}:v"), &v);
+                    // 64-token blocks: WHICH positions' rows diverged
+                    // (a whole-tensor delta = a projection-GEMM-level
+                    // divergence; one block = a localized read).
+                    let kv_dim = if seq_len > 0 { k.len() / seq_len } else { 0 };
+                    let blk = 64 * kv_dim;
+                    if blk > 0 {
+                        for (b, ks) in k.chunks(blk).enumerate() {
+                            q4_kv_cksum_f32(pre, m, &format!("L{layer}:k:blk{b}"), ks);
+                        }
+                        for (b, vs) in v.chunks(blk).enumerate() {
+                            q4_kv_cksum_f32(pre, m, &format!("L{layer}:v:blk{b}"), vs);
+                        }
+                    }
+                }
+                if let Some(q4s) = session.qwen4_state.as_ref() {
+                    if qsa_idx < q4s.idx_raw.len() {
+                        q4_kv_cksum_f32(pre, m, &format!("L{layer}:idx_raw"), &q4s.idx_raw[qsa_idx]);
+                    }
+                    if qsa_idx < q4s.idx_pooled.len() {
+                        q4_kv_cksum_f32(
+                            pre,
+                            m,
+                            &format!("L{layer}:idx_pooled"),
+                            &q4s.idx_pooled[qsa_idx],
+                        );
+                    }
+                }
+                qsa_idx += 1;
+            }
+            LayerKind::DeltaNet => {
+                if let Some(dn) = session.deltanet_state.as_ref() {
+                    if dn_idx < dn.state_count() {
+                        q4_kv_cksum_f32(pre, m, &format!("L{layer}:gdn"), dn.state(dn_idx));
+                        q4_kv_cksum_f32(
+                            pre,
+                            m,
+                            &format!("L{layer}:gdn:conv"),
+                            dn.conv_state(dn_idx),
+                        );
+                    }
+                }
+                dn_idx += 1;
+            }
+        }
+    }
+    if let Some(q4s) = session.qwen4_state.as_ref() {
+        q4_kv_cksum_f32(pre, m, "ple:hist", &q4s.ple_hist);
+        q4_kv_cksum_u32(pre, m, "ple:tokens", &q4s.tokens);
+    }
+}
+
 /// Stage-1 GPU entry (TEMPURA_NO_Q4_GPU=1 bisects to the CPU forward):
 /// every projection GEMM runs on the device via
 /// [`CutileGpuModel::qwen4_gpu_qmm`]; the layer loop, state and all
@@ -1231,7 +1405,7 @@ pub fn forward_qwen4_on_gpu(
     // ahead (the decode steps owned it).
     gpu.q4_flush_session_gdn(session);
     gpu.q4_flush_session_ple(session);
-    forward_qwen4_exec(
+    let logits = forward_qwen4_exec(
         &Q4Exec {
             gpu: Some(gpu),
         },
@@ -1242,7 +1416,14 @@ pub fn forward_qwen4_on_gpu(
         token_ids,
         None,
         None,
-    )
+    );
+    // ignition-loop #23 discriminator (a): snapshot the state this
+    // prefill leaves behind (host KV + GDN + QSA/PLE + the returned
+    // logits) so an A/B pair under churn names the entry stage.
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_snapshot(cfg, session, &logits, token_ids.len());
+    }
+    logits
 }
 
 /// Greedy twin of [`forward_qwen4_on_gpu`] for PURE-GREEDY sessions
