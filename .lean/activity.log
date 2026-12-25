@@ -1560,3 +1560,21 @@
     decode (llama.cpp ref 209 tok/s). Gap: non-pow2 padding (60% waste h=2560→4096),
     per-kernel sync (~10µs driver overhead × 3000 ops/token), no fused kernels.
     Next: true async pipeline (single sync/token), single-pass GPU RMSNorm, fused attention.
+
+verif-debt round (2026-12-24/25, branch verif-debt -> main @ 431210b4): burned down the
+verification-debt cluster (#34-#38) in 3 waves + a fishtank arm round. #37: 234 manifest
+rows seeded, ZERO unmanifested kani harnesses repo-wide (350 rows); the kani_harnesses_in
+comment-skip bug + the Kani-0.67 VCC-grep bug fixed. #35: all five vacuity classes
+repaired (B1 real-scheduler rewrite, B2 extract-and-prove x6, B3 src1 twin, B4 the
+phantom proptest landed, B5 widening); wave-3 arms measured 49 PASS / 4 walls / 0 FAIL;
+the walls live in auditable SKIP tables. #36: plan-server/kani-server +
+plan-tp-ring/kani-tp-ring wired; the tp-ring job's first run 6/6 green on run 51695104874.
+#38: all seven blind-spot classes landed (sampler TV gates, streaming boundaries +
+PrefixDeltaAssembler, long-context >4k both routes, MoE-preemption with the premise
+corrected, tool-call fuzz, tokenizer proptests, e4m3/f16 KV). #34: registry 35 -> 57/65
+kernels; the cutile feature-forwarding root cause fixed; the gpu_tests suite's
+first-ever run green on fishtank (88/88). Five production findings: repack_i2s
+zero-weight tails + flash_attn rv2 (fixed in-round), #41 e4m3 top-range collapse,
+#43 streaming ignores stop, #44 SPM boundary. Laptop battery 1,309 tests / 30 suites
+green; CI run 51695104874: 69/73 green, 4 runner-scale reds recorded in SKIP tables
+with measured reasons.
