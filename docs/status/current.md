@@ -1,3 +1,70 @@
+**STATUS 2026-12-26 (branch `neon-kernels3-iq`, issue #47 — THE ARM NEON
+ROUND 3 SHARD-A CLOSE: the IQ family vec_dot ports, all 9 kernels, one
+commit per kernel, every one gated bit-exact-class on real aarch64
+hardware).** Session: subagent of the #47 master (shard a; the sibling
+shard b carried TQ1_0/TQ2_0/mxfp4/nvfp4 on `neon-kernels3-tq`); all
+build+test on **gx10-d33b** (Cortex-X925/A725, rustc 1.96.0-nightly =
+the repo's pinned nightly-2026-04-03, claimed via lab, TTL refreshed
+mid-round). THE NINE KERNELS: iq4_nl (4b56af3d, 5.5x, 3.4 GB/s), iq4_xs
+(2dbb5ee9, 5.2-5.4x), iq2_xxs (8c3b51c4, 4.6x), iq2_xs (c2c70dc4,
+4.6-4.7x), iq2_s (185d1e3a, 3.0-3.1x), iq3_xxs (e7610ef3, 4.8-6.6x),
+iq3_s (d7f4cf0c, 4.2-5.0x), iq1_s (57501b84, 3.9-5.3x), iq1_m (f48be84c, 2.4-5.0x) -- NEON vs the scalar registry, single-thread release
+probes; the scalar IQ dots defeat auto-vectorization with per-element
+LUT/grid lookups (0.01-0.62 GB/s). NUMERICS, measured not assumed: the
+2-bit/3-bit grid families + both 1-bit families are BIT-EXACT vs the
+scalar registry (band 0.0 over 16 seed draws x 4 shapes -- structurally
+bounded integer intermediates < 2^24 plus power-of-2 final rescales make
+the NEON and scalar f32 epilogues take identical roundings), gated at
+1e-6; iq4_nl is the pair-accumulator band family (<=1.6e-4, gate 1e-3)
+and iq4_xs the integer-sub-block-scale family (<=1.9e-5, gate 1e-4).
+NEW MODULE `vec_dot_neon_iq.rs` (the registry-surface twin of round
+1-2's quants_llama_neon.rs): plain entry points runtime-detect dotprod
+with the scalar registry as fallback, wired into vec_dot_best's
+aarch64 arm; TEMPURA_NO_NEON_IQ=1 bisects the round-3 arms (shard b's
+rows share the OnceLock block -- the merge interleaves); the shared
+KEVEN_SIGNS_Q2XS table rides as 128 u64 words, generated from the C and
+verified byte-for-byte (byte j = -1 iff bit j of ggml's ksigns -- the
+same relation tempura's KSIGNS/KMASK bit view implements). THE STRICT
+CROSSVAL ADOPTION (2b5661b3, the shard-b pattern): arms run THIS
+module's dispatchers on the tests-ggml vectors carrying ggml's own
+scalar-generic dot outputs -- 7 of 9 measure ulps=0 against the external
+oracle (iq2xxs/iq2xs/iq2s/iq3xxs/iq3s mb + iq4xs + iq4nl single); 2 gate
+the documented reassociation band (iq4nl mb 7.6e-6 abs, iq4xs mb 1 ulp
+-- the fixture that witnesses the class, the same divergence ggml's own
+arch fold takes); TEMPURA_CROSSVAL_STRICT fail-closes on missing
+vectors; iq1_s/iq1_m have NO C-vector dot coverage (the tests-ggml
+oracle gap) -- the vs-scalar gate is their oracle, the round-2
+no-coverage pattern. IN-ROUND FINDS (the honest gate earn, THREE
+instances of ONE class): the per-pair-pointer C (`qs += 8` per loop
+iteration) vs the per-group-index kernel loop -- iq2_xxs walked q8 at
+ib32*64 instead of ib32*32 (an OOB read past the 256-byte block), iq2_s
+walked qs at ib32*8 instead of ib32*4, iq3_xxs walked the grid bytes at
+ib32*16 instead of ib32*8; each caught by the vs-scalar gate at
+0.6-330x BEFORE landing (iq2_s localized by a temporary per-element
+C-transcription probe + per-group masked-q8 bisection). Also caught at
+authoring: a hand-typed signs table, regenerated from the C and
+verified before build (never fabricate table data); and the iq1_m
+test-data NaN (random scale bytes gather into an f16 NaN -- the maker
+now builds valid gathered scales, the low-12 ls bits random). MASTER
+COORDINATION MID-ROUND: the five pre-coordination commits were found
+stranded on the shared checkout's local main -- pushed to the dedicated
+remote `neon-kernels3-iq` per the master's directive (origin/main
+untouched at d6dd1fbd), all remaining work in the dedicated worktree
+`tempura-wt-neon3iq`; the shared checkout's local main still points at
+the shard-a tip (185d1e3a) -- its reset needs the master's hand (the
+subagent guard blocks resets). OPEN (recorded, bounded): (a) SVE/SVE2
+variants (issue #47 item c) -- llama.cpp's __ARM_FEATURE_SVE branches
+incl. the q4_1 nrc==2 MATMUL_INT8 path remain unported; the GB10s are
+SVE-capable; the stride-bug class above is the trap list for that
+round; (b) the tests-ggml oracle gap for iq1_s/iq1_m dot vectors; (c)
+the workspace-level battery (engine/server) not re-run by this shard --
+the kernels lib battery + the crossval arms are the round's gates; the
+master's merge gate covers the workspace (the round-2 1109/1109
+pattern). Issue #47 carries per-kernel milestone comments with the
+gate numbers.
+
+---
+
 **STATUS 2026-12-25b (the #32 landing round — main tip 58f21139 + 44c8bdce;
 the stranded/artifacts-2026-12-23 disposition EXECUTED per the owner
 GO-AHEAD on #32): THE CLASS-2 r34 ZCP SEND-SITE IS ON MAIN — DISCOVERED
