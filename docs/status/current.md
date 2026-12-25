@@ -1,5 +1,6 @@
-**STATUS 2026-12-25 (branch `ignition-loop-closeout` off 3b22a5ac,
-issue #23 — the ignition loop close-out session, fishtank GPU
+**STATUS 2026-12-25 (branch `ignition-loop-at-ign2` = 3b22a5ac + the
+session's instruments, issue #23 — the ignition loop close-out
+session, fishtank GPU
 01:49-~10:30 CET): THE LOOP DOES NOT CLOSE — IT REOPENS SHARPER. The
 two recorded next-discriminators ran to verdict, and BOTH recorded
 attributions of the #23 mechanism are REFUTED at the landed tree: the
@@ -88,7 +89,9 @@ trap, now RETRACTED).**
   all-pools arm, the eager arm, the wrap-up — issuecomments
   8051773738, 8052297965, 8052969097, 8056467771, 8058230726,
   8060138589 + the wrap-up); instruments + driver on
-  `ignition-loop-at-ign2` (56e481e5, pushed). The hunt's next
+  `ignition-loop-at-ign2` (the arms' binary lineage, pushed; the
+  main-tip instrument twin sits on `ignition-loop-closeout`). The
+  hunt's next
   discriminators, in recorded order: (a) a KV-level A/B checksum
   immediately after the prefill (the divergence enters the KV before
   the first scored decode step in every ignited pair of every arm —
