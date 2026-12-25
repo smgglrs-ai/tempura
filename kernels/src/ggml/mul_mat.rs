@@ -212,6 +212,12 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                     *result = super::vec_dot_neon_iq::vec_dot_iq4_nl_q8_0_best(n, x, y);
                     return;
                 }
+                GgmlType::IQ4XS if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ4XS>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq4_xs_q8_k_best(n, x, y);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -645,13 +651,7 @@ mod tests {
             )
         };
         let mut r_best: f32 = 0.0;
-        super::vec_dot_best(
-            n,
-            &mut r_best,
-            &wbytes,
-            act_bytes,
-            crate::ggml::GgmlType::Q5K,
-        );
+        super::vec_dot_best(n, &mut r_best, &wbytes, act_bytes, crate::ggml::GgmlType::Q5K);
         // exact f32 reference over the dequantized weights x raw src
         let w = crate::ggml::dequantize::dequantize_to_f32(crate::ggml::GgmlType::Q5K, &wbytes, n);
         let r_ref: f32 = w.iter().zip(src.iter()).map(|(a, b)| a * b).sum();
@@ -672,8 +672,8 @@ mod tests {
         // the format-coverage audit arms (2026-12-23c): Q2K/Q3K/Q5_0 --
         // each must return its AVX2 body's EXACT bits through the
         // production seam (the round-1 q5k wiring-pin pattern, compacted)
-        use crate::ggml::blocks::*;
         use rand::{Rng, SeedableRng};
+        use crate::ggml::blocks::*;
         let f16 = |v: f32| half::f16::from_f32(v).to_bits();
         let cases: &[(&str, crate::ggml::GgmlType, usize, usize, bool)] = &[
             ("q2k", crate::ggml::GgmlType::Q2K, 84, 80, true),
@@ -1304,10 +1304,8 @@ mod tests {
             },
             BlockQ4_0 {
                 d: f32_to_f16(1.0),
-                qs: [
-                    0x89, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
-                    0x88, 0x88, 0x88,
-                ],
+                qs: [0x89, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
+                     0x88, 0x88, 0x88, 0x88, 0x88],
             },
         ];
         let mut y4a = [0i8; 32];
@@ -1320,14 +1318,8 @@ mod tests {
         let mut y4b = [0i8; 32];
         y4b[0] = 1;
         let y4 = [
-            BlockQ8_0 {
-                d: f32_to_f16(1.0),
-                qs: y4a,
-            },
-            BlockQ8_0 {
-                d: f32_to_f16(1.0),
-                qs: y4b,
-            },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y4a },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y4b },
         ];
         let mut x8_a = [0i8; 32];
         let mut y8_a = [0i8; 32];
@@ -1344,24 +1336,12 @@ mod tests {
         let mut y8_b = [0i8; 32];
         y8_b[0] = 1;
         let x8 = [
-            BlockQ8_0 {
-                d: f32_to_f16(512.0),
-                qs: x8_a,
-            },
-            BlockQ8_0 {
-                d: f32_to_f16(1.0),
-                qs: x8_b,
-            },
+            BlockQ8_0 { d: f32_to_f16(512.0), qs: x8_a },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: x8_b },
         ];
         let y8 = [
-            BlockQ8_0 {
-                d: f32_to_f16(1.0),
-                qs: y8_a,
-            },
-            BlockQ8_0 {
-                d: f32_to_f16(1.0),
-                qs: y8_b,
-            },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y8_a },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y8_b },
         ];
         fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
             unsafe {
@@ -1632,7 +1612,10 @@ mod tests {
                 .to_vec()
             }
         }
-        (as_bytes(&[block_a, block_b]), as_bytes(&[act_a, act_b]))
+        (
+            as_bytes(&[block_a, block_b]),
+            as_bytes(&[act_a, act_b]),
+        )
     }
 
     /// Child half of `q6k_dot_bisect_reaches_scalar_arm` (the step-5
@@ -1688,7 +1671,11 @@ mod tests {
             act[8] = 127 * s8;
             let mut bsums = [0i16; 16];
             bsums[0] = (127 * (s0 as i32 + s8 as i32)) as i16;
-            BlockQ8K { d, qs: act, bsums }
+            BlockQ8K {
+                d,
+                qs: act,
+                bsums,
+            }
         };
         let mut mk_a1 = || {
             let mut act = [0i8; 256];
@@ -1929,6 +1916,7 @@ mod tests {
         }
     }
 }
+
 
 #[cfg(kani)]
 mod kani_proofs {
