@@ -139,7 +139,7 @@ arm2-cksum)
         "$RD/ck-clean.log" "$RD/ck-qsa.log"
     ;;
 *)
-    echo "usage: $0 arm1-default|arm1-poison|arm2-cksum (N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048)"
+    echo "usage: $0 arm1-default|arm1-poison|arm1-env|arm2-cksum -- env: N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048, CHURN_BK=1"
     ;;
 esac
 echo "=== $MODE done $(date) ==="
