@@ -152,17 +152,20 @@ arm1-env) # generic env-carrying churn pairs: arm1-env <prefix> <VAR=V...>
 arm-kv)
     # discriminator (a): prefill-exit KV-checksum A/B pairs under dual
     # churn -- TEMPURA_Q4_KV_CKSUM on BOTH sides (KV_ENV adds more, e.g.
-    # the per-replay cksum instrument for the full chain)
+    # the per-replay cksum instrument for the full chain). KV_PFX
+    # overrides the run prefix (default kk) so a second arm run with a
+    # new instrument build never collides with the resume-safe skip.
     N_PAIRS=${N_PAIRS:-12}
+    KV_PFX=${KV_PFX:-kk}
     start_churn
-    pairs_loop kk ${KV_ENV:-TEMPURA_Q4_KV_CKSUM=1}
+    pairs_loop "$KV_PFX" ${KV_ENV:-TEMPURA_Q4_KV_CKSUM=1}
     stop_churn
     for p in $(seq 1 "$N_PAIRS"); do
-        [ -s "$RD/kk${p}a.log" ] && [ -s "$RD/kk${p}b.log" ] || continue
+        [ -s "$RD/${KV_PFX}${p}a.log" ] && [ -s "$RD/${KV_PFX}${p}b.log" ] || continue
         echo "=== pair $p kv-cksum first-divergence analysis ==="
         python3 scripts/q4ppl/ignloop-kv-diff.py \
-            "$RD/kk${p}a.log" "$RD/kk${p}b.log" \
-            "$RD/kk${p}a.lp.txt" "$RD/kk${p}b.lp.txt"
+            "$RD/${KV_PFX}${p}a.log" "$RD/${KV_PFX}${p}b.log" \
+            "$RD/${KV_PFX}${p}a.lp.txt" "$RD/${KV_PFX}${p}b.lp.txt"
     done
     ;;
 arm-san)
