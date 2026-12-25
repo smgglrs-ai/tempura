@@ -666,6 +666,239 @@ pub fn vec_dot_iq3_xxs_q8_k_best(n: usize, x: &[BlockIQ3XXS], y: &[BlockQ8K]) ->
     }
 }
 
+
+/// The strict C-vector crossval arms (the vec_dot_neon_tq.rs pattern,
+/// #47 shard b): THIS module's dispatchers vs the tests-ggml vectors that
+/// carry ggml's own SCALAR-GENERIC dot outputs -- the external oracle the
+/// vec_dot.rs scalar crossval already cites (ulps=0 there). The NEON
+/// kernels measured band 0.0 vs the scalar registry (structurally bounded
+/// integer intermediates), so they pass the same oracle ulps=0 on every
+/// fixture EXCEPT the pair-accumulator reassociation families, which gate
+/// on the measured band instead (the assert_band form).
+#[cfg(test)]
+mod crossval {
+    use super::super::blocks::{BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3XXS, BlockIQ4NL,
+        BlockIQ4XS, BlockQ8K, BlockQ8_0};
+    use super::*;
+
+    fn strict() -> bool {
+        std::env::var("TEMPURA_CROSSVAL_STRICT")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    }
+
+    fn load_bin(name: &str) -> Option<Vec<u8>> {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let workspace = std::path::Path::new(&manifest)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::read(workspace.join("tests-ggml").join(name)).ok()
+    }
+
+    fn load_f32(name: &str) -> Option<f32> {
+        let b = load_bin(name)?;
+        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn load_case(
+        case: &str,
+        weights_file: &str,
+        acts_file: &str,
+        dot_file: &str,
+    ) -> Option<(Vec<u8>, Vec<u8>, f32)> {
+        let (Some(w), Some(a)) = (load_bin(weights_file), load_bin(acts_file)) else {
+            if strict() {
+                panic!("STRICT: missing test vector {case} (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: {case} not generated (run tests-ggml/run_crossval.sh)");
+            return None;
+        };
+        let Some(expected) = load_f32(dot_file) else {
+            if strict() {
+                panic!("STRICT: missing test vector {case} (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: {case} not generated (run tests-ggml/run_crossval.sh)");
+            return None;
+        };
+        Some((w, a, expected))
+    }
+
+    fn assert_bitexact(case: &str, got: f32, expected: f32) {
+        let bit_exact = got.to_bits() == expected.to_bits();
+        let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
+        eprintln!(
+            "{case}: got={got:.8} expected={expected:.8} bit_exact={bit_exact} ulps={ulps}"
+        );
+        assert!(
+            bit_exact,
+            "{case}: NEON {got:.8} ({:#x}) vs ggml {expected:.8} ({:#x}), ulps={ulps} \
+             -- bit-exact class violated (ggml scalar-generic oracle)",
+            got.to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    /// The reassociation-class compare (the iq4_nl pair accumulator): the
+    /// oracle is ggml's scalar generic, llama.cpp's own NEON branch
+    /// reassociates the same way, so the gate is the measured band.
+    fn assert_band(case: &str, got: f32, expected: f32, tol: f32) {
+        let diff = (got - expected).abs();
+        eprintln!("{case}: got={got:.8} expected={expected:.8} abs={diff:.3e}");
+        assert!(
+            diff <= tol * expected.abs().max(1.0),
+            "{case}: NEON {got:.8} vs ggml {expected:.8} -- outside the \
+             reassociation band (tol {tol})",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq2xxs_neon_mb() {
+        let case = "IQ2_XXS x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq2xxs_mb_weights.bin",
+            "iq2xxs_mb_activations.bin",
+            "iq2xxs_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 256;
+        let x: &[BlockIQ2XXS] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_iq2_xxs_q8_k_best(1024, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq2xs_neon_mb() {
+        let case = "IQ2_XS x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq2xs_mb_weights.bin",
+            "iq2xs_mb_activations.bin",
+            "iq2xs_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 256;
+        let x: &[BlockIQ2XS] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_iq2_xs_q8_k_best(1024, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq2s_neon_mb() {
+        let case = "IQ2_S x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq2s_mb_weights.bin",
+            "iq2s_mb_activations.bin",
+            "iq2s_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 256;
+        let x: &[BlockIQ2S] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_iq2_s_q8_k_best(1024, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq3xxs_neon_mb() {
+        let case = "IQ3_XXS x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq3xxs_mb_weights.bin",
+            "iq3xxs_mb_activations.bin",
+            "iq3xxs_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 256;
+        let x: &[BlockIQ3XXS] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_iq3_xxs_q8_k_best(1024, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq4xs_neon() {
+        let case = "IQ4_XS x Q8_K NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq4xs_quantized.bin",
+            "iq4xs_q8k_activations.bin",
+            "iq4xs_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 256 / 256;
+        let x: &[BlockIQ4XS] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_iq4_xs_q8_k_best(256, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq4xs_neon_mb() {
+        let case = "IQ4_XS x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq4xs_mb_weights.bin",
+            "iq4xs_mb_activations.bin",
+            "iq4xs_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 256;
+        let x: &[BlockIQ4XS] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        // the integer-sub-block-scale class: the NEON multiplies (ls-32)
+        // into the i32 sums (exact) while the generic folds it into an
+        // f32 scale per sub-block -- this mb fixture witnesses the class
+        // at 1 ulp (the same divergence ggml's own arch fold takes; the
+        // vec_dot.rs crossval comment documents the fixture). 1e-4, the
+        // vs-scalar test's measured-band gate.
+        assert_band(case, vec_dot_iq4_xs_q8_k_best(1024, x, y), expected, 1e-4);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq4nl_neon() {
+        let case = "IQ4_NL x Q8_0 NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq4nl_quantized.bin",
+            "iq4nl_q8_0_activations.bin",
+            "iq4nl_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 256 / 32;
+        let x: &[BlockIQ4NL] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8_0] = super::super::vec_dot::cast_blocks(&a, nb);
+        // single block: the pair loop does not run; the scalar tail covers
+        // it -- bit-exact.
+        assert_bitexact(case, vec_dot_iq4_nl_q8_0_best(256, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq4nl_neon_mb() {
+        let case = "IQ4_NL x Q8_0 NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "iq4nl_mb_weights.bin",
+            "iq4nl_mb_activations.bin",
+            "iq4nl_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 32;
+        let x: &[BlockIQ4NL] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8_0] = super::super::vec_dot::cast_blocks(&a, nb);
+        // the pair-accumulator class: two blocks per f32 term vs the
+        // generic's per-block adds (measured <=1.6e-4 band at k=11008;
+        // 1e-3 gate, the vs-scalar test's tolerance)
+        assert_band(case, vec_dot_iq4_nl_q8_0_best(1024, x, y), expected, 1e-3);
+    }
+}
+
 #[cfg(test)]
 mod tests_support {
     use super::super::blocks::{
