@@ -26,6 +26,7 @@ LINE = re.compile(
 def parse(path):
     out = {}
     ms = {}
+    ns = {}
     order = []
     for line in open(path, errors="replace"):
         m = LINE.search(line)
@@ -36,11 +37,15 @@ def parse(path):
         if key in out and out[key] != ck:
             print(f"  ALIGNMENT ERROR: {path}: duplicate {key} with different ck")
             sys.exit(2)
+        if key in out and ns[key] != int(n):
+            print(f"  ALIGNMENT ERROR: {path}: duplicate {key} with different n")
+            sys.exit(2)
         if key not in out:
             order.append(key)
+            ns[key] = int(n)
         out[key] = ck
         ms[int(pre)] = int(mm)
-    return out, ms, order
+    return out, ms, ns, order
 
 
 def lp_chunk_map(path_a, path_b, per_chunk=255):
@@ -64,8 +69,8 @@ def main():
     if len(sys.argv) < 3:
         print("usage: ignloop-kv-diff.py <a.log> <b.log> [<a.lp> <b.lp>]")
         sys.exit(2)
-    A, mA, orderA = parse(sys.argv[1])
-    B, mB, orderB = parse(sys.argv[2])
+    A, mA, nA, orderA = parse(sys.argv[1])
+    B, mB, nB, orderB = parse(sys.argv[2])
     if A.keys() != B.keys():
         only_a = sorted(A.keys() - B.keys())[:8]
         only_b = sorted(B.keys() - A.keys())[:8]
@@ -74,6 +79,12 @@ def main():
             print(f"    only in A: {only_a}")
         if only_b:
             print(f"    only in B: {only_b}")
+        sys.exit(2)
+    bad_n = [k for k in A if nA[k] != nB[k]]
+    if bad_n:
+        print(f"  ALIGNMENT ERROR: {len(bad_n)} buffers with DIFFERENT n (length artifact, not content):")
+        for k in bad_n[:8]:
+            print(f"    {k}: nA={nA[k]} nB={nB[k]}")
         sys.exit(2)
 
     # chunk ordinals: pres whose m equals the chunk-prefill m (max m
@@ -97,7 +108,14 @@ def main():
         first = divs[0]
         p0, nm0 = first
         loc = f"chunk {chunk_of.get(p0, '?')}" if p0 in chunk_of else f"pre {p0} (warmup)"
-        print(f"  KV-CKSUM FIRST DIVERGENCE: pre={p0} ({loc}) nm={nm0}")
+        print(f"  KV-CKSUM FIRST DIVERGENCE (emission order): pre={p0} ({loc}) nm={nm0}")
+        # first divergence in MODEL-LAYER order (skips logits/ple -- the
+        # layer granularity names the entry stage)
+        layer_divs = [k for k in divs if k[1].startswith("L")]
+        if layer_divs:
+            pl, nml = layer_divs[0]
+            loc = f"chunk {chunk_of.get(pl, '?')}" if pl in chunk_of else f"pre {pl} (warmup)"
+            print(f"  KV-CKSUM FIRST DIVERGENT LAYER: pre={pl} ({loc}) nm={nml}")
         print(f"  total divergent buffers: {len(divs)}")
         by_pre = {}
         for p, nm in divs:
