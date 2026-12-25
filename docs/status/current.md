@@ -1,3 +1,68 @@
+**STATUS 2026-12-25c (branch `ignition-loop-ign4` off `ignition-loop-ign3`
+@ f0ea3428, issues #27/#24/#23 — the master's fishtank-arms track, evening
+window; the phi-swa TIP battery GREEN, the #23 next-grain instruments
+authored, the qwen4-sensitive arms HELD behind the synthos tier-1 Kani
+battery per the master's re-sequencing).** THE #27 OWED BATTERY AT THE
+MERGED MAIN TIP: the close-out gate had run at c358cedc — the phi-swa
+branch content on its PRE-EPIC base (ancestry verified: 7124be7/b59f049/
+e664bc00/20971569 all absent from c5544205) — so the merged tip 58f21139
+(phi-swa's model.rs delta + the full #39 epic through a conflict-resolving
+merge) had never touched the Phi ppl gate. Re-run there (staged clone
+fetched to the tip, rebuild verified non-stale by marker strings +
+0.09s no-op rebuild): ALL FOUR ARMS BIT-IDENTICAL to the c358cedc values —
+default nll 14706.345480 bits 0x1.cb92c38b35b10p+13 ≡ NO_SWA (the expected
+correct result: window 262144 > context 131072), SWA_FORCE=256 → ppl
+41.365777 (the liveness probe's class-band delta), llama/cpu 6.063264/
+5.960900 = 1.0172, 0 NaN everywhere. The merge is numerics-neutral on the
+Phi CPU path end-to-end; the exit criterion is satisfied at the tree that
+shipped. Records `~/phi-swa-gate-records-tip/` on fishtank (the morning
+c358cedc records untouched); issuecomment-8075745991.
+
+**THE #23 NEXT-GRAIN INSTRUMENTS (authored + pushed, runs HELD):**
+(1) `TEMPURA_Q4_SUB_CKSUM` (engine/src/qwen4.rs, the ignition-loop-ign4
+lineage): per-sublayer checkpoints inside the prefill layer loop — the
+attention- and FFN-side hc_mix outs (`L<l>:hc_a[+inj]`, `L<l>:hc_f[+inj]`),
+the attn/GDN and MoE block_outs (`L<l>:blk_a`, `L<l>:blk_f`), and the
+end-of-block `L<l>:res_hc:x` that splits "inside layer l's block" from
+"the PLE apply at l+1" — the kh arm's coarsest catch bracket (`L0-block ∪
+PLE@1`) resolves to ONE sublayer. SUB implies the KV stream (the pre
+ordinal machinery is shared); word-FNV, ~19 MB/layer extra per prefill
+(~0.2-0.4 s — the observer effect recorded, both arms run the same
+walker). Driver arm: `NOCPU=1 KV_ENV="TEMPURA_Q4_SUB_CKSUM=1" KV_PFX=ks
+ignition-loop-close.sh arm-kv` (staged `~/ks-arms.sh` on fishtank). (2)
+`scripts/q4ppl/ignloop-san-tiny.sh` — discriminator (b) at a fitting
+envelope: the qwen4 tiny-config GPU prefill battery (gdn/qsa/hc/moe device
+arms, typed-Q4K experts included) under compute-sanitizer initcheck AND
+racecheck, --error-exitcode 99, PTX-coverage check (the empty-PTX trap
+recorded), fail-closed on findings/timeout/build failure. The 35B cannot
+complete under the sanitizer (the recorded envelope wall); the tiny config
+runs the SAME kernel classes. (3) The s32 site-map extension rides the
+same arm at `CHUNKS=32` — per-chunk sublayer-grain entries for the
+distribution map. (4) `scripts/q4ppl/retention-curve.py` — the #24
+[q4-pool] extractor (pool bytes + live graphs + free VRAM over emission
+order; the flat-curve confirmation of the landed maps ladder under the
+c=40 stress). (5) `q4-retention-pooldbg` @ 07b3e475 (off the reverted
+anchor-pool tip 5945251): `TEMPURA_POOL_DEBUG` — the stale-in_use
+signature named live (STALE-INSERT / POOLED-IN-FLIGHT / PUT-NONVIEW
+dangers, first-occurrence backtrace, the take/put/ret_arc/deepen timeline
+with track_caller sites, on qsa/q4/gdn; no behavior change env-off).
+Instrumentation-only commits; no engine-path changes.
+
+**HOLD DISCIPLINE (the master's re-sequencing, honored):** the synthos
+sibling's tier-1 Kani battery owns the fishtank CPU surface (~3-4h from
+~20:30 CET); a navra build/test sibling appeared 21:04 (niced). Every
+qwen4-ignition-sensitive run (the #24 pd_eval ppl gate, the c=40
+retention stress, the #23 A/B arms) is HELD until the master signals
+the battery complete — co-resident CPU load is a recorded ignition
+TRIGGER (the kh-quiet CPU-load-only ignition; dual churn sufficient but
+NOT necessary). Staged and ready: `~/pd-eval-tip.sh` (the four-arm
+pd_eval 4x512 vs the standing fingerprints nll 1741.468157 / bits
+409b35df64838b2a, nixl prefixes + LD_LIBRARY_PATH wired), `~/ks-arms.sh`,
+the guidellm c=40 retention invocation (MODEL_TAG=model SKIP_PREP=1 —
+the prepped sharegpt dataset verified present).
+
+---
+
 **STATUS 2026-12-25b (branch `ignition-loop-ign3` off `ignition-loop-at-ign2`
 @ dbc2053d, issue #23 — the three recorded next-discriminators, fishtank GPU
 11:19-15:30 CET): THE ENTRY STAGE IS NAMED. The prefill-exit KV A/B checksum
