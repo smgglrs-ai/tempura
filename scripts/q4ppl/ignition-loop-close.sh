@@ -112,6 +112,13 @@ arm1-poison)
     pairs_loop pz ${POISON_ENV:-TEMPURA_Q4_POISON=1}
     stop_churn
     ;;
+arm1-env) # generic env-carrying churn pairs: arm1-env <prefix> <VAR=V...>
+    N_PAIRS=${N_PAIRS:-6}
+    PFX=${2:?prefix}; shift 2
+    start_churn
+    pairs_loop "$PFX" "$@"
+    stop_churn
+    ;;
 arm2-cksum)
     # quiet box, instruments on: clean vs qsa-only poison
     [ -s "$RD/ck-clean.lp.txt" ] || one_run ck-clean \
