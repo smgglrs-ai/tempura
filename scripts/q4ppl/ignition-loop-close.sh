@@ -31,8 +31,14 @@ start_churn() {
     rm -f "$STOP"
     CHURN_SECS=43200 CHURN_MAX_MB=${CHURN_MAX_MB:-2048} nice -n 19 "$CHURN_BIN" > "$RD/churn.log" 2>&1 &
     echo $! > "$RD/churn.pid"
-    nice -n 19 bash -c "while [ ! -f $STOP ]; do $BK >/dev/null 2>&1; sleep 2; done" > "$RD/bk.log" 2>&1 &
-    echo $! > "$RD/bk.pid"
+    # CHURN_BK=0: vram-allocator churn ONLY (no co-resident SM-contention
+    # loop) -- splits the dual-churn trigger's two components
+    if [ "${CHURN_BK:-1}" = "1" ]; then
+        nice -n 19 bash -c "while [ ! -f $STOP ]; do $BK >/dev/null 2>&1; sleep 2; done" > "$RD/bk.log" 2>&1 &
+        echo $! > "$RD/bk.pid"
+    else
+        rm -f "$RD/bk.pid"
+    fi
     sleep 2
     pgrep -F "$RD/churn.pid" >/dev/null || { echo "FATAL: churn did not start"; cat "$RD/churn.log"; exit 1; }
 }
