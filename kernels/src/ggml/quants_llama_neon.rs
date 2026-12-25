@@ -1655,9 +1655,10 @@ mod neon_bench {
     }
 }
 
-// shared test-data helpers (used by both the correctness tests and the bench)
+// shared test-data helpers (used by both the correctness tests and the bench;
+// pub(crate) so the SVE sibling module's tests/benches reuse the same makers)
 #[cfg(test)]
-mod tests_support {
+pub(crate) mod tests_support {
     use super::super::blocks::{
         BlockQ1_0, BlockQ2_0, BlockQ2K, BlockQ3K, BlockQ4_1, BlockQ4K, BlockQ4_0, BlockQ5_0,
         BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_1, BlockQ8K, BlockQ8_0,
