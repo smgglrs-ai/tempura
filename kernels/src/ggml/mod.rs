@@ -23,6 +23,10 @@ pub mod vec_dot;
 pub mod vec_dot_avx2;
 #[cfg(target_arch = "aarch64")]
 pub mod vec_dot_neon;
+#[cfg(target_arch = "aarch64")]
+pub mod vec_dot_neon_iq;
+#[cfg(target_arch = "aarch64")]
+pub mod vec_dot_neon_tq;
 pub mod vec_llama;
 pub use blocks::*;
 pub use types::*;
