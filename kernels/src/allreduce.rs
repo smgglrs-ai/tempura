@@ -203,6 +203,47 @@ impl<S: tp_ring::driver::RingWire + Send> AllReduce for RingAllReduce<S> {
     }
 }
 
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The allreduce family's optimized-vs-reference pair: `RingAllReduce`
+// (the chunked ring reduce-scatter + allgather driver, generic over the
+// wire) vs `tp_ring::reference::ring_reference` (the order-faithful
+// scalar reference -- element `e` of chunk `c` sums left-to-right along
+// the ring starting at rank `c`). The ring's f32 reduction order IS the
+// spec, so the equivalence is BIT-EXACT: the driver moves and adds the
+// same values in the reference's order, gated fail-closed by the
+// in-kernels world/shape/seg sweeps below. The allgather leg is pure
+// movement (copy-gather) and carries the same bit-exact class.
+
+/// Tier-A reference marker: `tp_ring::reference::ring_reference` (the
+/// order-faithful scalar model of the ring collective).
+pub struct RingReference;
+
+/// Tier-B marker for the in-process transport instantiation of the ring
+/// bridge (what the unit gates below drive; the NIXL fabric arm carries
+/// the same schedule math and is gated by the fabric bit-exact gates in
+/// scripts/tp-wire instead).
+pub type RingAllReduceMemWire = RingAllReduce<tp_ring::mem::MemWire>;
+
+impl crate::VerifiedEquivalent<RingReference> for RingAllReduce<tp_ring::mem::MemWire> {
+    /// Bit-exact: the driver reproduces `ring_reference`'s reduction order
+    /// exactly (pinned elementwise by the bit-exact unit gates: the
+    /// world/shape/seg sweep, the sequential-shapes sweep, the allgather
+    /// assembly sweep and the interleaved sum/allgather bridge pair).
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "bitpin:kernels allreduce::ring_allreduce_matches_reference_bit_exact + \
+         bitpin:kernels allreduce::ring_allreduce_sequential_shapes_and_guards + \
+         bitpin:kernels allreduce::ring_allgather_assembles_contributions_bit_exact + \
+         bitpin:kernels allreduce::ring_allgather_interleaved_with_sum_on_one_bridge"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     #[kani::proof]

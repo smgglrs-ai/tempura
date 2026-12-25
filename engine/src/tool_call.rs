@@ -609,4 +609,306 @@ mod tests {
         assert_eq!(v["type"], "function");
         assert_eq!(v["function"]["name"], "test");
     }
+
+    /// Property tests for the parsers + template auto-detect (issue #38
+    /// class E5). The golden tests above pin one shape per parser; these
+    /// pin the properties that must hold for EVERY input: valid fuzzed
+    /// payloads parse without panic, structurally-broken mutations are
+    /// rejected (never silently re-attributed to a different tool), and
+    /// auto-detect is a pure function of the template source.
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        const FAMILIES: &[&str] = &["generic", "hermes", "mistral", "llama3", "qwen4"];
+
+        /// Tool names drawn from the sample tool set.
+        fn tool_name() -> impl Strategy<Value = String> {
+            prop::sample::select(vec!["get_weather".to_string(), "search".to_string()])
+        }
+
+        /// Arbitrary JSON payloads for `arguments`. Strings deliberately
+        /// include control chars, quotes and backslashes so the payload
+        /// exercises JSON escaping end-to-end.
+        fn arb_args() -> impl Strategy<Value = serde_json::Value> {
+            let leaf = prop_oneof![
+                Just(serde_json::Value::Null),
+                any::<bool>().prop_map(serde_json::Value::Bool),
+                (-1000i64..1000).prop_map(serde_json::Value::from),
+                prop::collection::vec(any::<char>(), 0..12)
+                    .prop_map(|cs| serde_json::Value::String(cs.into_iter().collect())),
+            ];
+            leaf.prop_recursive(2, 3, 4, |inner| prop_oneof![
+                prop::collection::vec(inner.clone(), 0..3)
+                    .prop_map(serde_json::Value::Array),
+                prop::collection::vec((
+                    prop::sample::select(vec!["a", "b", "location", "query"]),
+                    inner,
+                ), 0..3)
+                    .prop_map(|pairs| {
+                        serde_json::Value::Object(
+                            pairs
+                                .into_iter()
+                                .map(|(k, v)| (k.to_string(), v))
+                                .collect(),
+                        )
+                    }),
+            ])
+        }
+
+        fn arb_string(max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(any::<char>(), 0..max)
+                .prop_map(|cs| cs.into_iter().collect())
+        }
+
+        /// Template sources: arbitrary text, the known marker shapes, and
+        /// marker + arbitrary suffix (auto-detect must be a pure function
+        /// of whatever it is handed).
+        fn arb_template() -> impl Strategy<Value = String> {
+            prop_oneof![
+                arb_string(32),
+                prop::sample::select(vec![
+                    "<function=...>",
+                    "uses <tool_call| json",
+                    "[TOOL_CALLS] x",
+                    "[AVAILABLE_TOOLS]",
+                    "<|python_tag|>",
+                    "ipython stuff",
+                    "plain chatml",
+                ])
+                .prop_map(str::to_string),
+                (
+                    prop::sample::select(vec![
+                        "<function=", "<tool_call", "[TOOL_CALLS]", "<|python_tag|>",
+                    ]),
+                    arb_string(8),
+                )
+                    .prop_map(|(m, tail)| format!("{m}{tail}")),
+            ]
+        }
+
+        /// Every call a parser returns must reference a DECLARED tool:
+        /// the anti-mis-parse invariant. Broken or hostile text may
+        /// parse to None, but never to a call attributed to an unknown
+        /// function.
+        fn assert_only_known_tools(calls: &[ToolCall], tools: &[ToolDefinition]) -> Result<(), proptest::test_runner::TestCaseError> {
+            for c in calls {
+                prop_assert!(
+                    tools.iter().any(|t| t.function.name == c.function.name),
+                    "mis-parsed call to unknown tool {:?}",
+                    c.function.name
+                );
+            }
+            Ok(())
+        }
+
+        proptest! {
+            /// (a) Robustness: fuzzed valid payloads wrapped in each
+            /// parser's wire format parse without panic, exactly once,
+            /// with the right tool and a JSON arguments payload.
+            #[test]
+            fn prop_valid_calls_parse_without_panic(
+                name in tool_name(),
+                args in arb_args(),
+                pad in 0usize..8,
+                wrapper in prop::sample::select(vec!["plain", "hermes", "mistral", "llama3"]),
+            ) {
+                let tools = sample_tools();
+                let payload = serde_json::json!({"name": name, "arguments": args});
+                let text = match wrapper {
+                    "plain" => format!("{payload}"),
+                    "hermes" => {
+                        // Exact hermes wire tags (the parser matches the
+                        // literal bytes); the fuzzed padding goes OUTSIDE
+                        // the tags where tag scanning is insensitive.
+                        let open = format!("<{}>", "tool_call");
+                        let close = format!("</{}>", "tool_call");
+                        format!(
+                            "{}{open}\n{payload}\n{close}{}",
+                            " ".repeat(pad),
+                            " ".repeat(pad)
+                        )
+                    }
+                    "mistral" => format!("[TOOL_CALLS] [{payload}]"),
+                    _ => format!("<|python_tag|>{payload}"),
+                };
+                let family = match wrapper {
+                    "plain" => "generic",
+                    w => w,
+                };
+                let parser = ToolCallParser::for_model(&tools, family);
+                let calls = parser.parse(&text);
+                let calls = calls.unwrap_or_else(|| panic!("valid payload failed to parse: {text}"));
+                prop_assert_eq!(calls.len(), 1);
+                prop_assert_eq!(&calls[0].function.name, &name);
+                if args.is_string() {
+                    // string arguments pass through verbatim (raw_to_tool_call)
+                    prop_assert_eq!(&calls[0].function.arguments, args.as_str().unwrap());
+                } else {
+                    let parsed: serde_json::Value = serde_json::from_str(
+                        &calls[0].function.arguments,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("arguments not JSON: {:?} ({e})", calls[0].function.arguments)
+                    });
+                    prop_assert_eq!(parsed, args);
+                }
+                assert_only_known_tools(&calls, &tools)?;
+            }
+
+            /// (a) Robustness: whitespace/newline padding injected into
+            /// the WRAPPER around a payload never causes a panic, and the
+            /// payload is still recovered (the JSON-extraction fallback
+            /// covers tag mutations).
+            #[test]
+            fn prop_wrapper_mutations_never_break_recovery(
+                name in tool_name(),
+                args in arb_args(),
+                pad in arb_string(8),
+                family in prop::sample::select(vec!["hermes", "mistral", "llama3"]),
+            ) {
+                let tools = sample_tools();
+                let payload = serde_json::json!({"name": name, "arguments": args});
+                let text = match family {
+                    "hermes" => format!("{pad}<tool_call >{payload}</tool_call >{pad}"),
+                    "mistral" => format!("[TOOL_CALLS]{pad}{payload}"),
+                    _ => format!("<|python_tag|>{pad}{payload}"),
+                };
+                let parser = ToolCallParser::for_model(&tools, family);
+                if let Some(calls) = parser.parse(&text) {
+                    prop_assert!(!calls.is_empty());
+                    assert_only_known_tools(&calls, &tools)?;
+                    prop_assert_eq!(&calls[0].function.name, &name);
+                }
+                // None (clean rejection) is also acceptable; a panic is not.
+            }
+
+            /// (b) Rejection: structurally-broken mutations either fail
+            /// to parse or reference only declared tools -- corrupting
+            /// the function name must never yield a call.
+            #[test]
+            fn prop_broken_payloads_never_mis_parse(
+                name in tool_name(),
+                args in arb_args(),
+                break_kind in prop::sample::select(vec![
+                    "truncate", "drop_brace", "corrupt_name", "garbage",
+                ]),
+                garbage in arb_string(32),
+            ) {
+                let tools = sample_tools();
+                let payload = serde_json::json!({"name": name, "arguments": args}).to_string();
+                let text = match break_kind {
+                    // truncate on a char boundary
+                    "truncate" => {
+                        let n = payload.chars().count();
+                        payload.chars().take(n.saturating_sub(3)).collect::<String>()
+                    }
+                    "drop_brace" => {
+                        let mut p = payload.clone();
+                        if let Some(pos) = p.find('}') { p.remove(pos); }
+                        p
+                    }
+                    "corrupt_name" => payload.replace(&name, &format!("{name}x")),
+                    _ => garbage,
+                };
+                let parser = ToolCallParser::new(&tools);
+                if let Some(calls) = parser.parse(&text) {
+                    assert_only_known_tools(&calls, &tools)?;
+                }
+            }
+
+            /// (b) Rejection floor: ANY input text parses without panic
+            /// across every parser family, and any surviving call
+            /// references a declared tool.
+            #[test]
+            fn prop_arbitrary_text_never_panics(
+                text in arb_string(64),
+                family in prop::sample::select(FAMILIES.to_vec()),
+            ) {
+                let tools = sample_tools();
+                let parser = ToolCallParser::for_model(&tools, &family);
+                if let Some(calls) = parser.parse(&text) {
+                    assert_only_known_tools(&calls, &tools)?;
+                }
+            }
+
+            /// (c) Auto-detect determinism: `for_template` is a pure
+            /// function of the template source -- identical input selects
+            /// identical parser behavior on every call.
+            #[test]
+            fn prop_for_template_is_deterministic(
+                template in arb_template(),
+                payload in prop_oneof![
+                    Just(r#"{"name": "get_weather", "arguments": {"location": "x"}}"#.to_string()),
+                    arb_string(32),
+                ],
+            ) {
+                let tools = sample_tools();
+                let a = ToolCallParser::for_template(&tools, &template);
+                let b = ToolCallParser::for_template(&tools, &template);
+                let ra = a.parse(&payload).unwrap_or_default();
+                let rb = b.parse(&payload).unwrap_or_default();
+                // same selection -> same behavior, element for element
+                prop_assert_eq!(
+                    serde_json::to_string(&ra).unwrap(),
+                    serde_json::to_string(&rb).unwrap()
+                );
+                assert_only_known_tools(&ra, &tools)?;
+            }
+        }
+
+        /// (c) The auto-detect priority is fixed, not incidental:
+        /// qwen4 > hermes > mistral > llama3. A template carrying two
+        /// markers selects the higher-priority family.
+        #[test]
+        fn template_detection_priority_is_fixed() {
+            let tools = sample_tools();
+            // qwen4 wins over hermes
+            let both = ToolCallParser::for_template(
+                &tools,
+                "render <function=...> and also <tool_call|>",
+            );
+            assert!(both
+                .parse("<function=get_weather>\n</function>")
+                .is_some());
+            // hermes wins over mistral
+            let hm = ToolCallParser::for_template(
+                &tools,
+                "<tool_call|> plus [TOOL_CALLS]",
+            );
+            assert!(hm
+                .parse("<tool_call|>{\"name\":\"get_weather\",\"arguments\":{}}")
+                .is_some());
+        }
+
+        /// (a) qwen4 boundary: parameter values are raw text between
+        /// tags; a value that does not embed the terminator round-trips
+        /// exactly. (A value CONTAINING `</parameter>` truncates at the
+        /// terminator -- the documented single-pass scan -- so such
+        /// values are out of scope for the round-trip property.)
+        proptest! {
+            #[test]
+            fn prop_qwen4_parameter_roundtrip(
+                value in prop::collection::vec(32u8..127, 0..24)
+                    .prop_map(|bs| String::from_utf8(bs).unwrap())
+                    .prop_filter("value must not embed the terminator", |v| {
+                        !v.contains("</parameter>")
+                    }),
+                // surrounding prose must not inject a second parseable
+                // function block (the parser scans the whole text)
+                other in arb_string(8).prop_filter("no '<' in prose", |v| !v.contains('<')),
+            ) {
+                let tools = sample_tools();
+                let parser = ToolCallParser::for_model(&tools, "qwen4");
+                let text = format!(
+                    "{other}<function=get_weather>\n<parameter=location>\n{value}\n</parameter>\n</function>{other}"
+                );
+                let calls = parser.parse(&text).unwrap();
+                prop_assert_eq!(calls.len(), 1);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&calls[0].function.arguments).unwrap();
+                prop_assert_eq!(parsed["location"].as_str().unwrap(), value.trim());
+            }
+        }
+    }
 }

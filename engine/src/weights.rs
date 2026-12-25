@@ -92,6 +92,28 @@ impl TensorStorage {
     }
 }
 
+/// The index math of the I8/I4 arms of [`dequantize_tensor`], extracted
+/// pure (the round-9 extract-and-prove pattern, the qwen4.rs
+/// `ple_row_indices` precedent): the arms call these and the Kani
+/// harnesses prove them, so a drift in the dequant indexing now fails
+/// the proofs. The f32 scale/zero arithmetic stays with the unit tests.
+
+/// The element range of quantization group g:
+/// `[g * group_size, min((g + 1) * group_size, num_elements))` -- the
+/// tail group clips to num_elements.
+fn dequant_group_range(g: usize, group_size: usize, num_elements: usize) -> (usize, usize) {
+    let start = g * group_size;
+    let end = (start + group_size).min(num_elements);
+    (start, end)
+}
+
+/// The packed-byte index of element i in the I4 layout: one byte holds
+/// two elements -- low nibble at even i, high nibble at odd i -- so
+/// element i lives in byte i / 2 of the packed buffer.
+fn dequant_i4_byte_index(i: usize) -> usize {
+    i / 2
+}
+
 fn dequantize_tensor(
     data: &[u8],
     scales: &[f32],
@@ -108,8 +130,7 @@ fn dequantize_tensor(
             for g in 0..num_groups {
                 let scale = scales[g];
                 let zero = zeros[g];
-                let start = g * group_size;
-                let end = (start + group_size).min(num_elements);
+                let (start, end) = dequant_group_range(g, group_size, num_elements);
                 for &byte in &data[start..end] {
                     output.push(byte as f32 * scale + zero);
                 }
@@ -119,10 +140,9 @@ fn dequantize_tensor(
             for g in 0..num_groups {
                 let scale = scales[g];
                 let zero = zeros[g];
-                let start = g * group_size;
-                let end = (start + group_size).min(num_elements);
+                let (start, end) = dequant_group_range(g, group_size, num_elements);
                 for i in start..end {
-                    let byte = data[i / 2];
+                    let byte = data[dequant_i4_byte_index(i)];
                     let nibble = if i % 2 == 0 {
                         byte & 0x0F
                     } else {
@@ -1273,6 +1293,15 @@ impl QuantizedWeights {
 
 #[cfg(kani)]
 mod kani_proofs {
+    use super::*;
+
+    /// I8 dequant group slicing, proved AT the extracted
+    /// [`dequant_group_range`] the I8 arm calls: for every group of a
+    /// correctly-sized scales vector (num_groups =
+    /// ceil(num_elements / group_size) -- production takes num_groups
+    /// from scales.len(); the ceil-div here is the assumed precondition,
+    /// not production math), the arm's slice of a num_elements-byte data
+    /// buffer is well-formed and in bounds.
     #[kani::proof]
     #[kani::unwind(33)]
     fn dequant_i8_group_indices_in_bounds() {
@@ -1286,14 +1315,18 @@ mod kani_proofs {
         let data_len = num_elements;
 
         for g in 0..num_groups {
-            let start = g * group_size;
-            let end = (start + group_size).min(num_elements);
+            let (start, end) = dequant_group_range(g, group_size, num_elements);
+            assert!(start <= end);
             assert!(start <= data_len);
             assert!(end <= data_len);
-            assert!(g < num_groups);
         }
     }
 
+    /// I4 dequant packed-byte indexing, proved AT the extracted fns the
+    /// I4 arm calls ([`dequant_group_range`] for the group slicing,
+    /// [`dequant_i4_byte_index`] for the byte select): every element the
+    /// arm visits indexes inside a correctly-sized packed buffer
+    /// ((num_elements + 1) / 2 bytes -- the packed-buffer precondition).
     #[kani::proof]
     #[kani::unwind(33)]
     fn dequant_i4_packed_index_in_bounds() {
@@ -1307,11 +1340,9 @@ mod kani_proofs {
         let num_groups = (num_elements + group_size - 1) / group_size;
 
         for g in 0..num_groups {
-            let start = g * group_size;
-            let end = (start + group_size).min(num_elements);
+            let (start, end) = dequant_group_range(g, group_size, num_elements);
             for i in start..end {
-                let packed_idx = i / 2;
-                assert!(packed_idx < packed_len);
+                assert!(dequant_i4_byte_index(i) < packed_len);
             }
         }
     }

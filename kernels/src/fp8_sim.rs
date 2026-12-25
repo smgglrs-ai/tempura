@@ -1229,4 +1229,117 @@ mod tests {
         }
         assert!(worst <= 0.0625 + 1e-6, "worst rel err {worst}");
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The full 32-bit pattern space -- f32 subnormals, e4m3-range
+        /// values, the saturation ceiling, infinities and NaN payloads all
+        /// reach their documented branch, so one strategy exercises every
+        /// class the round-trip contract names.
+        fn any_f32_bits() -> impl Strategy<Value = f32> {
+            any::<u32>().prop_map(f32::from_bits)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1024))]
+
+            /// THE proptest `Fp8SimMatMulQ::proof_name()` cites
+            /// ("proptest:e4m3_roundtrip_bounds") -- the citation was
+            /// written 2026-11-18 ahead of the proptest that never landed
+            /// (issue #35 / ledger B4). Semantics, per the comment above the
+            /// VerifiedEquivalent impl: the e4m3 round-trip error is a
+            /// per-operand property, half-ulp of a 3-mantissa format =
+            /// 2^-4 worst case. Both encoders Fp8SimMatMulQ's GEMM operands
+            /// go through (`rt(x, ftz)` -- `e4m3_roundtrip` with hardware
+            /// semantics, subnormals preserved; `e4m3_roundtrip_ftz` with
+            /// the KV-cache helper's flush-to-zero convention, selected by
+            /// the FP8_SIM_FTZ mode bit) must satisfy, for EVERY f32:
+            ///
+            /// * finite |x| <= 448 (e4m3's dynamic range):
+            ///   - |x| >= 2^-6 (normal): relative error <= 2^-4;
+            ///   - 0 < |x| < 2^-6: hw keeps the subnormal grid, absolute
+            ///     error <= 2^-10; ftz flushes to SIGNED zero;
+            ///   - sign preserved, round-trip idempotent (re-encoding a
+            ///     decoded value is the identity);
+            /// * finite |x| > 448 or +-inf: saturation to +-448 (E4M3FN
+            ///   has no infinity), sign preserved;
+            /// * NaN: hw -> NaN (0x7F is an e4m3fn NaN encoding); ftz ->
+            ///   +-480.0 (0x7F through the shared decoder's documented
+            ///   normal path -- e4m3.rs: "documented rather than
+            ///   special-cased").
+            #[test]
+            fn e4m3_roundtrip_bounds(x in any_f32_bits()) {
+                let hw = e4m3_roundtrip(x);
+                let ftz = e4m3_roundtrip_ftz(x);
+
+                if x.is_nan() {
+                    // NaN payloads are not preserved by either encoder;
+                    // only the documented class is pinned: the shared
+                    // writer normalizes NaN to 0x7F (sign dropped --
+                    // e4m3.rs: "NaN -> 0x7F"), hw decodes that byte as a
+                    // NaN, the KV helper's documented normal path maps it
+                    // to +480.0.
+                    prop_assert!(hw.is_nan());
+                    prop_assert_eq!(ftz, 480.0);
+                    return Ok(());
+                }
+                if x.is_infinite() || x.abs() > 448.0 {
+                    // Saturation: E4M3FN has no infinity; both encoders
+                    // clamp first (hw explicitly, the shared writer via
+                    // its +-448 clamp), so the class is sign * 448.
+                    let sat = if x.is_sign_negative() { -448.0 } else { 448.0 };
+                    prop_assert_eq!(hw, sat);
+                    prop_assert_eq!(ftz, sat);
+                    // The saturated value is a fixed point.
+                    prop_assert_eq!(e4m3_roundtrip(sat), sat);
+                    prop_assert_eq!(e4m3_roundtrip_ftz(sat), sat);
+                    return Ok(());
+                }
+                if x == 0.0 {
+                    // Signed zero is preserved bitwise by both variants.
+                    prop_assert_eq!(hw.to_bits(), x.to_bits());
+                    prop_assert_eq!(ftz.to_bits(), x.to_bits());
+                    return Ok(());
+                }
+
+                let ax = x.abs();
+                if ax >= 2.0f32.powi(-6) {
+                    // Normal range: half-ulp of a 3-mantissa format.
+                    let rel_hw = ((hw as f64) - (x as f64)).abs() / (ax as f64);
+                    let rel_ftz = ((ftz as f64) - (x as f64)).abs() / (ax as f64);
+                    prop_assert!(
+                        rel_hw <= 0.0625 + 1e-9,
+                        "hw rel err {rel_hw:.6} for x={x:e}"
+                    );
+                    prop_assert!(
+                        rel_ftz <= 0.0625 + 1e-9,
+                        "ftz rel err {rel_ftz:.6} for x={x:e}"
+                    );
+                } else {
+                    // Subnormal range: hw RNEs onto the 2^-9 grid
+                    // (abs err <= half-step = 2^-10); the KV helper's
+                    // documented convention flushes to signed zero.
+                    prop_assert!(
+                        ((hw as f64) - (x as f64)).abs() <= 2f64.powi(-10) + 1e-15,
+                        "hw abs err for x={x:e}: {hw:e}"
+                    );
+                    prop_assert_eq!(ftz.to_bits(), if x.is_sign_negative() {
+                        (-0.0f32).to_bits()
+                    } else {
+                        0.0f32.to_bits()
+                    });
+                }
+
+                // Sign preservation + idempotence hold across every
+                // finite in-range class (the decoded value sits exactly
+                // on the e4m3 grid, so its re-encode is the identity).
+                prop_assert_eq!(hw.is_sign_negative(), x.is_sign_negative());
+                prop_assert_eq!(ftz.is_sign_negative(), x.is_sign_negative());
+                prop_assert_eq!(e4m3_roundtrip(hw).to_bits(), hw.to_bits());
+                prop_assert_eq!(e4m3_roundtrip_ftz(ftz).to_bits(), ftz.to_bits());
+            }
+        }
+    }
 }

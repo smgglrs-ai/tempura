@@ -402,104 +402,296 @@ impl BatchScheduler {
 
 #[cfg(kani)]
 mod kani_proofs {
-    #[kani::proof]
-    fn slot_accounting_no_double_alloc() {
-        let num_slots: usize = kani::any();
-        kani::assume(num_slots >= 1 && num_slots <= 4);
+    //! B1 vacuity repair (issue #35, 2026-12-24; debt class B1).  The
+    //! pre-repair trio modeled parallel `bool`/`usize` arrays and its
+    //! own `kani::assume`s -- none of it touched `BatchScheduler`, so
+    //! a drift in the scheduler could never fail a harness.  These
+    //! harnesses drive the REAL scheduler at fixed dims (every
+    //! cardinality concrete, every CHOICE symbolic -- the net_transfer
+    //! `*_fixed_dims` pattern), bound-checking the tla/BatchScheduler.tla
+    //! safety properties on the production state transitions:
+    //!   KvUsageInvariant    allocated_slot_count() == |active|
+    //!   KvBound/BatchSize   counts never exceed the pool/batch bound
+    //!   PagesWellFormed     no slot double-allocated, every slot index
+    //!                      in bounds (the disjointness core)
+    //!   NoDoubleSchedule    no request in two queues after preemption
+    //!   NoDoubleResident    running XOR swapped: a swapped sequence
+    //!                      holds no GPU footprint and is never a victim
+    //! Child-module access reads the private slot table and queues
+    //! directly, so the asserts check PRODUCTION state, never a mock.
+    //! Recorded Kani walls respected: no symbolic-length iteration (all
+    //! trip counts are per-path concrete), index scans instead of
+    //! iterator adapters in the assert helpers (the net_transfer `find`
+    //! precedent), no `unwrap`/`expect` (panic-format paths drag the
+    //! fmt machinery into every explored path).  UNVERIFIED until the
+    //! fishtank Kani arm runs them (issue #36/C1 wires the CI job).
 
-        let mut slots = vec![false; num_slots];
+    use super::*;
 
-        let alloc_idx: usize = kani::any();
-        kani::assume(alloc_idx < num_slots);
-        kani::assume(!slots[alloc_idx]);
-
-        slots[alloc_idx] = true;
-
-        let release_idx: usize = kani::any();
-        kani::assume(release_idx < num_slots);
-        kani::assume(slots[release_idx]);
-
-        slots[release_idx] = false;
-
-        let re_alloc: usize = kani::any();
-        kani::assume(re_alloc < num_slots);
-        kani::assume(!slots[re_alloc]);
-
-        assert!(!slots[re_alloc]);
-        slots[re_alloc] = true;
-
-        let used_count = slots.iter().filter(|&&v| v).count();
-        assert!(used_count <= num_slots);
+    fn req(id: &str) -> InferenceRequest {
+        InferenceRequest {
+            id: id.to_string(),
+            token_ids: vec![1],
+            max_new_tokens: 10,
+            temperature: 1.0,
+            top_p: 1.0,
+            priority: 5,
+        }
     }
 
-    #[kani::proof]
-    fn slot_indices_in_bounds() {
-        let num_slots: usize = kani::any();
-        kani::assume(num_slots >= 1 && num_slots <= 8);
-
-        let idx: usize = kani::any();
-        kani::assume(idx < num_slots);
-
-        let slots = vec![false; num_slots];
-        assert!(idx < slots.len());
+    fn req_with_priority(id: &str, priority: u8) -> InferenceRequest {
+        InferenceRequest {
+            id: id.to_string(),
+            token_ids: vec![1],
+            max_new_tokens: 10,
+            temperature: 1.0,
+            top_p: 1.0,
+            priority,
+        }
     }
 
-    /// Swap accounting: a swapped sequence contributes 0 to the resident
-    /// KV footprint and is never selected as an eviction victim.  The
-    /// state transition is idempotent-rejecting (no double swap).
-    #[kani::proof]
-    fn swap_accounting_zero_footprint_and_no_victim() {
-        let n: usize = kani::any();
-        kani::assume(n >= 1 && n <= 4);
-        let victim_idx: usize = kani::any();
-        kani::assume(victim_idx < n);
-
-        // Model the active list as fixed-capacity parallel arrays
-        // (Kani-safe: no symbolic-length Vec iteration with adapters).
-        let mut kv_tokens = [0usize; 4];
-        let mut swapped = [false; 4];
+    /// Index of `id` in the active list.  Every harness only looks up
+    /// ids it just drove through admission, so not-found is a failed
+    /// assert, not a modeled branch.
+    fn active_index(sched: &BatchScheduler, id: &str) -> usize {
         let mut i = 0;
-        while i < n {
-            kv_tokens[i] = 16;
-            swapped[i] = false;
+        while i < sched.active_count() {
+            if sched.active[i].request_id == id {
+                return i;
+            }
             i += 1;
         }
-        // Indexed-sum (not .iter().sum()) -- adapter folds over
-        // runtime-length slices unwind CBMC (the Vec-bomb class).
-        let mut total = 0usize;
-        let mut j = 0;
-        while j < n {
-            total += kv_tokens[j];
-            j += 1;
-        }
-        assert!(total == 16 * n);
+        assert!(false, "active_index: id not in active queue");
+        0
+    }
 
-        // swap_out the victim: state flips, footprint zeroes.
-        swapped[victim_idx] = true;
-        kv_tokens[victim_idx] = 0;
-        let mut total_after = 0usize;
-        let mut k = 0;
-        while k < n {
-            total_after += kv_tokens[k];
-            k += 1;
+    /// How many of the three queues hold `id` (NoDoubleSchedule: the
+    /// answer is exactly one after every transition).
+    fn queue_membership(sched: &BatchScheduler, id: &str) -> usize {
+        let mut m = 0;
+        let mut i = 0;
+        while i < sched.active.len() {
+            if sched.active[i].request_id == id {
+                m += 1;
+            }
+            i += 1;
         }
-        assert!(total_after == 16 * (n - 1));
+        let mut i = 0;
+        while i < sched.pending.len() {
+            if sched.pending[i].id == id {
+                m += 1;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < sched.preempted.len() {
+            if sched.preempted[i].id == id {
+                m += 1;
+            }
+            i += 1;
+        }
+        m
+    }
 
-        // Victim selection skips swapped entries: every unswapped index
-        // is a valid victim, no swapped index is.
-        let pick: usize = kani::any();
-        kani::assume(pick < n);
-        if !swapped[pick] {
-            assert!(kv_tokens[pick] > 0);
-        } else {
-            assert!(kv_tokens[pick] == 0);
+    /// The slot-integrity core on REAL scheduler state: every active
+    /// slot index is in bounds, active slots are pairwise distinct, a
+    /// slot-table entry is true exactly when one active sequence holds
+    /// that slot, and the public count tracks |active| exactly.
+    fn assert_slot_integrity(sched: &BatchScheduler, num_slots: usize) {
+        let n = sched.active.len();
+        assert!(n <= num_slots);
+        let mut i = 0;
+        while i < n {
+            assert!(sched.active[i].slot_id < num_slots);
+            let mut j = i + 1;
+            while j < n {
+                assert!(sched.active[i].slot_id != sched.active[j].slot_id);
+                j += 1;
+            }
+            i += 1;
         }
+        let mut s = 0;
+        while s < num_slots {
+            let mut owners = 0;
+            let mut i = 0;
+            while i < n {
+                if sched.active[i].slot_id == s {
+                    owners += 1;
+                }
+                i += 1;
+            }
+            assert!((owners == 1) == sched.allocated_slots[s]);
+            s += 1;
+        }
+        assert!(sched.allocated_slot_count() == n);
+    }
 
-        // Double swap is rejected (the footprint is already 0).
-        let already_swapped = swapped[victim_idx];
-        if already_swapped {
-            assert!(kv_tokens[victim_idx] == 0);
+    /// KvUsageInvariant + no-double-alloc + slot bounds over REAL
+    /// admission/completion: admission fills four distinct in-bounds
+    /// slots with the count tracking |active|; completing a SYMBOLIC
+    /// active sequence releases exactly the slot it held; the next
+    /// admission reuses that freed slot (the pool never grows).
+    #[kani::proof]
+    fn admit_complete_slot_conservation_fixed_dims() {
+        let num_slots = 4;
+        let mut sched = BatchScheduler::new(4, 4096, num_slots);
+        sched.submit(req("a"));
+        sched.submit(req("b"));
+        sched.submit(req("c"));
+        sched.submit(req("d"));
+
+        let admitted = sched.admit_new_requests();
+        assert!(admitted.len() == 4);
+        assert!(sched.active_count() == 4);
+        assert_slot_integrity(&sched, num_slots);
+
+        // Complete a SYMBOLIC active sequence: the real release path
+        // frees exactly the slot that sequence held.
+        let k: usize = kani::any();
+        kani::assume(k < sched.active_count());
+        let id = sched.active[k].request_id.clone();
+        let held = sched.active[k].slot_id;
+        assert!(sched.complete_sequence(&id) == Some(held));
+        assert!(sched.active_count() == 3);
+        assert!(!sched.allocated_slots[held]);
+        assert_slot_integrity(&sched, num_slots);
+
+        // Re-admission reuses the freed slot: the pool is conserved
+        // end to end and the slot count never exceeds it.
+        sched.submit(req("e"));
+        sched.admit_new_requests();
+        assert!(sched.active_count() == 4);
+        assert_slot_integrity(&sched, num_slots);
+        assert!(sched.active[active_index(&sched, "e")].slot_id == held);
+    }
+
+    /// NoDoubleSchedule + slot conservation across a REAL preemption:
+    /// with the slot pool tighter than the batch bound, admitting a
+    /// newcomer preempts the lowest-priority active sequence.  No
+    /// request is dropped or duplicated across queues, the victim
+    /// keeps its identity and remaining budget in the preempted queue,
+    /// and the newcomer takes exactly the victim's slot.
+    #[kani::proof]
+    fn preempt_conserves_requests_fixed_dims() {
+        let num_slots = 2;
+        // max_batch_size > num_slots: admission is slot-bound, not
+        // batch-bound, so a full pool drives the real preempt path.
+        let mut sched = BatchScheduler::new(4, 4096, num_slots);
+
+        let pa: u8 = kani::any();
+        let pb: u8 = kani::any();
+        let pc: u8 = kani::any();
+        sched.submit(req_with_priority("a", pa));
+        sched.submit(req_with_priority("b", pb));
+        sched.admit_new_requests();
+        assert!(sched.active_count() == 2);
+        assert_slot_integrity(&sched, num_slots);
+        let s_a = sched.active[active_index(&sched, "a")].slot_id;
+        let s_b = sched.active[active_index(&sched, "b")].slot_id;
+        let old_slot_of = |id: &str| if id == "a" { s_a } else { s_b };
+
+        sched.submit(req_with_priority("c", pc));
+        sched.admit_new_requests();
+
+        // Conservation: every request sits in exactly one queue.
+        assert!(sched.active_count() + sched.pending_count() + sched.preempted_count() == 3);
+        assert!(queue_membership(&sched, "a") == 1);
+        assert!(queue_membership(&sched, "b") == 1);
+        assert!(queue_membership(&sched, "c") == 1);
+        assert_slot_integrity(&sched, num_slots);
+
+        // Preempt semantics: c is admitted through the real preempt
+        // path; the victim is parked in the preempted queue with its
+        // identity and remaining budget intact.
+        assert!(sched.preempted_count() == 1);
+        let ci = active_index(&sched, "c");
+        assert!(sched.active[ci].state == SequenceState::Prefill);
+        let victim_id = sched.preempted[0].id.clone();
+        assert!(victim_id == "a" || victim_id == "b");
+        let survivor_id = if victim_id == "a" { "b" } else { "a" };
+        // The survivor keeps its own slot; the newcomer holds exactly
+        // the victim's old slot -- nothing new was allocated.
+        assert!(
+            sched.active[active_index(&sched, survivor_id)].slot_id == old_slot_of(survivor_id)
+        );
+        assert!(sched.active[ci].slot_id == old_slot_of(&victim_id));
+        assert!(sched.preempted[0].max_new_tokens == 10);
+    }
+
+    /// NoDoubleResident + the swapped tier's accounting on the REAL
+    /// scheduler (p24-kv-swap): a swapped sequence contributes zero to
+    /// the resident KV footprint, is never selected as a victim,
+    /// cannot be double-swapped or touched back to residency, and a
+    /// swap-in restores it; with every sequence swapped there is no
+    /// victim left and the resident footprint is zero.
+    #[kani::proof]
+    fn swap_tier_accounting_fixed_dims() {
+        let mut sched = BatchScheduler::new(4, 4096, 4);
+        sched.submit(req("a"));
+        sched.submit(req("b"));
+        sched.submit(req("c"));
+        sched.admit_new_requests();
+        assert!(sched.active_count() == 3);
+        assert_slot_integrity(&sched, 4);
+
+        // Resident footprints: symbolic, bounded away from overflow.
+        let ka: usize = kani::any();
+        kani::assume(ka >= 1 && ka < 4096);
+        let kb: usize = kani::any();
+        kani::assume(kb >= 1 && kb < 4096);
+        let kc: usize = kani::any();
+        kani::assume(kc >= 1 && kc < 4096);
+        assert!(sched.touch("a", ka));
+        assert!(sched.touch("b", kb));
+        assert!(sched.touch("c", kc));
+        assert!(sched.resident_kv_tokens() == ka + kb + kc);
+
+        // Swap out a SYMBOLIC active sequence: state flips, its GPU
+        // footprint zeroes.
+        let k: usize = kani::any();
+        kani::assume(k < sched.active_count());
+        let id = sched.active[k].request_id.clone();
+        let victim_kv = sched.active[k].kv_tokens;
+        let before = sched.resident_kv_tokens();
+        assert!(sched.mark_swapped(&id));
+        let vi = active_index(&sched, &id);
+        assert!(sched.active[vi].state == SequenceState::Swapped);
+        assert!(sched.active[vi].kv_tokens == 0);
+        assert!(sched.swapped_count() == 1);
+        assert!(sched.resident_kv_tokens() == before - victim_kv);
+
+        // NoDoubleResident: victim selection never returns the swapped
+        // sequence, and neither a re-swap nor a touch can move it.
+        let picked = sched.select_swap_victim(&[]);
+        assert!(picked.is_some());
+        if let Some(picked) = picked {
+            let pi = active_index(&sched, &picked);
+            assert!(picked != id);
+            assert!(sched.active[pi].state != SequenceState::Swapped);
+            assert!(sched.active[pi].kv_tokens > 0);
         }
+        assert!(!sched.mark_swapped(&id));
+        assert!(!sched.touch(&id, 1));
+        let resident_id = if id == "a" { "b" } else { "a" };
+        assert!(!sched.mark_resident(resident_id, 1));
+
+        // Swap-in restores residency with the restored footprint.
+        let restored: usize = kani::any();
+        kani::assume(restored >= 1 && restored < 4096);
+        assert!(sched.mark_resident(&id, restored));
+        assert!(sched.active[vi].state == SequenceState::Decode);
+        assert!(sched.active[vi].kv_tokens == restored);
+        assert!(sched.swapped_count() == 0);
+        assert!(sched.resident_kv_tokens() == before - victim_kv + restored);
+
+        // Terminal case: with EVERY sequence swapped there is nothing
+        // left to evict and the resident footprint is zero.
+        assert!(sched.mark_swapped("a"));
+        assert!(sched.mark_swapped("b"));
+        assert!(sched.mark_swapped("c"));
+        assert!(sched.swapped_count() == 3);
+        assert!(sched.resident_kv_tokens() == 0);
+        assert!(sched.select_swap_victim(&[]).is_none());
     }
 }
 

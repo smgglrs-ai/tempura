@@ -40,6 +40,48 @@ impl Default for SamplerChain {
     }
 }
 
+// -- VerifiedEquivalent markers (#34 A3, the registry-repair round) ----------
+//
+// The chain family's optimized-vs-reference pair: the f32 LogitProcessor
+// chain (the engine's `generate_with_sampler_chain` path -- the canonical
+// pairing gated here is RepetitionPenalizer + MinPSampler, the
+// server/api.rs chain construction) vs the ANALYTIC f64 model of the same
+// documented semantics (an independent derivation of the
+// llama.cpp-documented min-p / repetition-penalty behavior, margin-gated
+// so no decision boundary sits within the tie-unspecified zone).
+//
+// The processors themselves are single scalar implementations (no SIMD
+// arm exists in this family); the pair is implementation-vs-external-math,
+// the E1 (#38) gate shape. Bound = the E1 ELEMENT_TOL (1e-4: ~1e-5 of
+// accumulated exp/ln/sum rounding at the gate's logit spreads, 10x
+// headroom), graded elementwise with a MARGIN_FLOOR rejection for
+// order-unspecified configs.
+
+/// Tier-A reference marker: the analytic f64 model of the chain's
+/// documented semantics (kernels/tests/sampler_distribution.rs,
+/// `reference_chain` / the inline chain model).
+pub struct AnalyticChainReference;
+
+/// Tier-B marker: `SamplerChain::apply_all` (the f32 LogitProcessor chain
+/// path, followed by the plain softmax via `CpuSampler::apply`).
+pub struct SamplerChainF32;
+
+impl crate::VerifiedEquivalent<AnalyticChainReference> for SamplerChainF32 {
+    /// The E1 elementwise tolerance: the f32 chain's exp/ln/sum rounding
+    /// vs the f64 model stays under ~1e-5 at the gated logit spreads;
+    /// 1e-4 carries 10x headroom. Decision-boundary configs inside the
+    /// tie-unspecified margin are REJECTED by the gate (not compared).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernels sampler_distribution::sampler_chain_distribution_matches_analytic_reference"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 // -- MinP -------------------------------------------------------------------
 //
 // Keeps tokens with probability >= min_p * max_probability.

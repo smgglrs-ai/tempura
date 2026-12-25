@@ -74,6 +74,10 @@ kani_harnesses_in() {
   awk '
     /kani::proof/ { pend=1; next }
     pend && /^ *#\[/ { next }
+    # comment lines between the proof attr and the fn must not reset pend
+    # (the q8_k_bsums_partition class: doc comments there made the lint
+    # under-count the harnesses of that file -- a fail-closed hole, #37 wave 1)
+    pend && /^[[:space:]]*\/\// { next }
     pend && /fn [a-z0-9_]+\(/ {
       match($0, /fn [a-z0-9_]+/)
       print substr($0, RSTART+3, RLENGTH-3); pend=0; next
@@ -260,7 +264,7 @@ ssh -o ConnectTimeout=10 fishtank.home.local 'cd ~/Code/github.com/smgglrs-ai/ka
        bash -c "ulimit -v 33400000; timeout 240 cargo kani --package tempura-kernels \
          -Z unstable-options --ignore-global-asm --harness \$h" > /tmp/opencode/probe-\$h.log 2>&1 \\
          || true
-       vccs=\$(grep -oE "[0-9]+ VCC(s)" /tmp/opencode/probe-\$h.log | tail -1)
+       vccs=\$(grep -oE "Generated [0-9]+ VCC" /tmp/opencode/probe-\$h.log | tail -1)
        echo "   \$h: \$vccs  (wall-class if > ~50000 or absent — CUT before solving)"
      done'
 

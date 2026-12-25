@@ -15,7 +15,13 @@ rand = "0.9"
 half = "2"
 
 [features]
-cutile = ["tempura-kernels/cutile"]
+# The GPU config. BOTH forwards are load-bearing (#34 A1): the Cuda*
+# VerifiedEquivalent impls the registry's GPU rows cite are
+# `#[cfg(feature = "cuda")]` in tempura-kernels (kernels' cuda implies its
+# cutile), so forwarding only `tempura-kernels/cutile` left those impls
+# unreachable from this crate -- no feature combination of kernel-verify
+# could compile a row against them. cuda adds no deps beyond cutile's.
+cutile = ["tempura-kernels/cutile", "tempura-kernels/cuda"]
 
 [lints]
 workspace = true
