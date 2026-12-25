@@ -171,12 +171,17 @@ re-probed IDLE twice since (2026-12-23 org-level probe; 2026-12-24
 round (#7) built + gated on it.
 **aarch64 BUILDS GREEN since the port merge 33875ca (2026-12-08d)** —
 workspace 0 errors, kernels 536/0 on gx10-a772 dotprod hardware; the
-residual aarch64 debt is PERF + PROOF (scalar fallbacks where x86 has
-AVX2 in vec_dot.rs's own IQ dispatch, NEON vec_dots COMPLETE since the
-#7 round 2026-12-24 — all 12 arch/arm/quants.c kernels ported
-(q4_K/q6_K/q8_0/q4_0 + q5_K/q3_K/q2_K/q4_1/q5_0/q5_1/q2_0/q1_0,
-runtime dotprod detection + generic fallback, gated on gx10-d33b),
-nightly-bound f16
+residual aarch64 debt is PERF + PROOF (the NEON vec_dot set is COMPLETE:
+all 12 arch/arm/quants.c kernels via the #7 round 2026-12-24 —
+q4_K/q6_K/q8_0/q4_0 + q5_K/q3_K/q2_K/q4_1/q5_0/q5_1/q2_0/q1_0, the
+quants_llama.rs alias surface — PLUS the #47 round 2026-12-26: the 9
+vec_dot.rs REGISTRY formats (iq4_nl/iq4_xs/iq2_xxs/iq2_xs/iq2_s/
+iq3_xxs/iq3_s/iq1_s/iq1_m in vec_dot_neon_iq.rs + the shard-b
+tq2_0/tq1_0/mxfp4/nvfp4 in vec_dot_neon_tq.rs), runtime dotprod
+detection + scalar fallback, gated on gx10-d33b with strict C-vector
+crossval arms vs the ggml-generic oracle; TEMPURA_NO_NEON_IQ bisects;
+SVE/SVE2 variants remain the open porting item — the GB10s are
+SVE-capable), nightly-bound f16
 stdarch, f16 KV disabled) — the open item the ggml-displace line owns
 (see docs/status 2026-12-09b/c). Fabric: every
 node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);

@@ -189,11 +189,75 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
             std::arch::is_aarch64_feature_detected!("dotprod")
                 && std::env::var("TEMPURA_NO_NEON_DOT").is_err()
         });
+        // TEMPURA_NO_NEON_IQ=1 bisects the round-3 registry arms (issue #47:
+        // the IQ family + TQ/mxfp4/nvfp4) to the scalar registry -- the
+        // TEMPURA_NO_AVX2_IQ4 per-family pattern. OnceLock for the per-row
+        // call rate (the same measurement as the NEON_DOT init above).
+        static NO_NEON_IQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_neon_iq = *NO_NEON_IQ.get_or_init(|| {
+            std::env::var("TEMPURA_NO_NEON_IQ")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+        });
         if use_neon {
             match weight_type {
                 GgmlType::Q2_0 => {
                     let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
                     *result = unsafe { super::vec_dot_neon::vec_dot_q2_0_q8_0_neon(n, vx, y) };
+                    return;
+                }
+                GgmlType::IQ4NL if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ4NL>(vx, n / 32);
+                    let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq4_nl_q8_0_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ4XS if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ4XS>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq4_xs_q8_k_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ2XXS if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ2XXS>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq2_xxs_q8_k_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ2XS if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ2XS>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq2_xs_q8_k_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ2S if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ2S>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq2_s_q8_k_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ3XXS if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ3XXS>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq3_xxs_q8_k_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ3S if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ3S>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq3_s_q8_k_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ1S if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ1S>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq1_s_q8_k_best(n, x, y);
+                    return;
+                }
+                GgmlType::IQ1M if !no_neon_iq => {
+                    let x = cast_blocks::<BlockIQ1M>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_iq::vec_dot_iq1_m_q8_k_best(n, x, y);
                     return;
                 }
                 _ => {}
