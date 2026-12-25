@@ -28,8 +28,8 @@
 //! generic. Every aarch64 core that matters (Cortex-X925/A725) has dotprod;
 //! the fallback keeps older cores correct.
 
-use super::blocks::{BlockQ8K, BlockTQ1_0, BlockTQ2_0};
-use super::helpers::f16_to_f32;
+use super::blocks::{BlockMxfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0};
+use super::helpers::{e8m0_to_f32_half, f16_to_f32};
 
 const QK_K: usize = 256;
 
@@ -283,6 +283,87 @@ pub fn vec_dot_tq1_0_q8_k(n: usize, x: &[BlockTQ1_0], y: &[BlockQ8K]) -> f32 {
     }
 }
 
+// -- ggml_vec_dot_mxfp4_q8_0 -- arm/quants.c ggml_vec_dot_mxfp4_q8_0 (NEON+DOTPROD) --
+
+const QK_MXFP4: usize = 32;
+
+/// NEON + dotprod kernel. Translated from llama.cpp
+/// ggml-cpu/arch/arm/quants.c, `#if defined(__ARM_NEON)` branch of
+/// ggml_vec_dot_mxfp4_q8_0: block pairs through the vqtbl1q kvalues_mxfp4
+/// nibble expansion + double SDOT, odd tail through the scalar form (the
+/// tempura scalar's exact op order, itself C-vector-gated).
+///
+/// Each block's term is BITWISE the scalar generic's term --
+/// fl(fl(e8m0_half * y.d) * sumi) == fl(fl(y.d * e8m0_half) * sumi), and
+/// the integer sumi is exact in both domains -- but the C pair-sums
+/// `sumf += t_a + t_b` where the generic adds sequentially, so from the
+/// second pair on the f32 accumulation reassociates exactly as llama.cpp's
+/// own NEON branch does (the first pair is exact: 0 + (t0+t1) ==
+/// (0+t0)+t1). The gates carry the measured reassociation band (16-seed
+/// probe, probe_mxfp4_reassociation_band) instead of the TQ pair's
+/// bitwise assert; integer-exact in the quantized domain, a real decode
+/// bug is percent-level.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn vec_dot_mxfp4_q8_0_neon(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
+    use std::arch::aarch64::*;
+    use super::iq_tables::KVALUES_MXFP4;
+
+    let nb = n / QK_MXFP4;
+
+    let values = vld1q_s8(KVALUES_MXFP4.as_ptr());
+    let m4b = vdupq_n_u8(0x0f);
+    let zero = vdupq_n_s32(0);
+
+    let mut sumf = 0.0f32;
+
+    let mut ib = 0usize;
+    while ib + 1 < nb {
+        let q4bits0 = vld1q_u8(x[ib].qs.as_ptr());
+        let q4bits1 = vld1q_u8(x[ib + 1].qs.as_ptr());
+        let q8b0 = vld1q_s8(y[ib].qs.as_ptr());
+        let q8b1 = vld1q_s8(y[ib].qs.as_ptr().add(16));
+        let q8b2 = vld1q_s8(y[ib + 1].qs.as_ptr());
+        let q8b3 = vld1q_s8(y[ib + 1].qs.as_ptr().add(16));
+
+        let q4b0 = vqtbl1q_s8(values, vandq_u8(q4bits0, m4b));
+        let q4b1 = vqtbl1q_s8(values, vshrq_n_u8(q4bits0, 4));
+        let q4b2 = vqtbl1q_s8(values, vandq_u8(q4bits1, m4b));
+        let q4b3 = vqtbl1q_s8(values, vshrq_n_u8(q4bits1, 4));
+
+        let prod1 = vdotq_s32(vdotq_s32(zero, q4b0, q8b0), q4b1, q8b1);
+        let prod2 = vdotq_s32(vdotq_s32(zero, q4b2, q8b2), q4b3, q8b3);
+
+        sumf += e8m0_to_f32_half(x[ib].e) * f16_to_f32(y[ib].d) * vaddvq_s32(prod1) as f32
+            + e8m0_to_f32_half(x[ib + 1].e) * f16_to_f32(y[ib + 1].d) * vaddvq_s32(prod2) as f32;
+
+        ib += 2;
+    }
+    // odd tail: the C's scalar loop, in the tempura scalar's exact op
+    // order (bitwise for every tail block).
+    for i in ib..nb {
+        let d = f16_to_f32(y[i].d) * e8m0_to_f32_half(x[i].e);
+        let mut sumi1 = 0i32;
+        let mut sumi2 = 0i32;
+        for j in 0..QK_MXFP4 / 2 {
+            sumi1 += y[i].qs[j] as i32 * KVALUES_MXFP4[(x[i].qs[j] & 0xF) as usize] as i32;
+            sumi2 += y[i].qs[j + QK_MXFP4 / 2] as i32 * KVALUES_MXFP4[(x[i].qs[j] >> 4) as usize] as i32;
+        }
+        sumf += d * (sumi1 + sumi2) as f32;
+    }
+
+    sumf
+}
+
+/// Arch entry point: runtime dotprod detection, scalar-generic fallback.
+pub fn vec_dot_mxfp4_q8_0(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
+    assert_eq!(n % QK_MXFP4, 0);
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe { vec_dot_mxfp4_q8_0_neon(n, x, y) }
+    } else {
+        super::vec_dot::vec_dot_mxfp4_q8_0(n, x, y)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: vs the scalar generic (bitwise -- the f32 op order is preserved),
 // + the tests-ggml C-vector crossval arms through THIS module's dispatchers
@@ -291,9 +372,18 @@ pub fn vec_dot_tq1_0_q8_k(n: usize, x: &[BlockTQ1_0], y: &[BlockQ8K]) -> f32 {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
-    use super::super::blocks::{BlockQ8K, BlockTQ2_0};
+    use super::super::blocks::{BlockMxfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0};
     use super::super::helpers::f32_to_f16;
     use super::*;
+
+    fn check_close(got: f32, want: f32, tol: f32, ctx: &str) {
+        assert!(
+            (got - want).abs() <= tol * want.abs().max(1.0),
+            "{ctx}: NEON={got} generic={want} (|diff|={}, tol*max(1,|ref|)={})",
+            (got - want).abs(),
+            tol * want.abs().max(1.0)
+        );
+    }
 
     pub struct Rng(pub u64);
 
@@ -351,6 +441,24 @@ mod tests {
         }
     }
 
+    pub fn make_q8_0(rng: &mut Rng) -> BlockQ8_0 {
+        BlockQ8_0 {
+            d: rng.f16_scale(),
+            qs: [(); 32].map(|_| rng.i8()),
+        }
+    }
+
+    pub fn make_mxfp4(rng: &mut Rng) -> BlockMxfp4 {
+        BlockMxfp4 {
+            // e8m0 exponents in the real-quantization band (96..144 ->
+            // e8m0_half 2^-32..2^16): a raw byte hits e=255 -> 2^127 scales
+            // and the dot overflows to inf, making the gates vacuous
+            // (inf == inf bitwise) or NaN (inf - inf in the band check).
+            e: 96 + rng.byte() % 48,
+            qs: [(); 16].map(|_| rng.byte()),
+        }
+    }
+
     #[test]
     fn test_tq2_0_q8_k_neon_matches_generic() {
         // The dispatcher exercises the NEON path on dotprod hardware (the
@@ -392,6 +500,68 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_mxfp4_q8_0_neon_matches_generic() {
+        let mut rng = Rng::new(0x4F9A5);
+        // k=32 (scalar tail only), 64 (exactly one pair), 96 (one pair +
+        // tail): the accumulation is still sequential-equivalent -- the
+        // pair-sum 0 + (t0+t1) == (0+t0)+t1 is exact -- so these assert
+        // BITWISE, pinning the tail loop to the generic's op order.
+        for k in [32usize, 64, 96] {
+            let x: Vec<BlockMxfp4> = (0..k / 32).map(|_| make_mxfp4(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+            let want = super::super::vec_dot::vec_dot_mxfp4_q8_0(k, &x, &y);
+            let got = vec_dot_mxfp4_q8_0(k, &x, &y);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "mxfp4_q8_0 k={k}: NEON={got} generic={want}"
+            );
+        }
+        // k=4096/11008 (many pairs): the C's pair-sum reassociation band --
+        // every block's term is bitwise the generic's, but sumf accumulates
+        // fl(t_a + t_b) per pair from the second pair on. Measured band
+        // <=4.2e-6 over 16 seed draws, worst on a |ref|=3.6e5 draw
+        // (probe_mxfp4_reassociation_band); integer-exact in the quantized
+        // domain; a real decode bug is percent-level.
+        for k in [4096usize, 11008] {
+            let x: Vec<BlockMxfp4> = (0..k / 32).map(|_| make_mxfp4(&mut rng)).collect();
+            let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+            let want = super::super::vec_dot::vec_dot_mxfp4_q8_0(k, &x, &y);
+            let got = vec_dot_mxfp4_q8_0(k, &x, &y);
+            check_close(got, want, 1e-5, &format!("mxfp4_q8_0 k={k}"));
+        }
+    }
+
+    /// The 16-seed probe behind the vs-generic tolerance: prints the max
+    /// NEON-vs-generic relative deviation across 16 draws at the bench
+    /// shapes. Run with --ignored --nocapture; the measured band goes in
+    /// the test_mxfp4 comment above.
+    #[test]
+    #[ignore]
+    fn probe_mxfp4_reassociation_band() {
+        let mut band = 0.0f64;
+        let mut worst_ref = 0.0f32;
+        for draw in 0..16u64 {
+            let mut rng = Rng::new(0x4F9A5_0000 ^ draw.wrapping_mul(0x9E3779B9));
+            for k in [4096usize, 11008] {
+                let x: Vec<BlockMxfp4> = (0..k / 32).map(|_| make_mxfp4(&mut rng)).collect();
+                let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+                let want = super::super::vec_dot::vec_dot_mxfp4_q8_0(k, &x, &y);
+                let got = vec_dot_mxfp4_q8_0(k, &x, &y);
+                let rel = (got - want).abs() as f64 / want.abs().max(1.0) as f64;
+                if rel > band {
+                    band = rel;
+                    worst_ref = want;
+                }
+            }
+        }
+        println!(
+            "mxfp4 reassociation band: max rel {band:.3e} (worst |ref| {:.3})",
+            worst_ref.abs()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +571,7 @@ mod tests {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod crossval {
-    use super::super::blocks::{BlockQ8K, BlockTQ1_0, BlockTQ2_0};
+    use super::super::blocks::{BlockMxfp4, BlockQ8K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0};
     use super::*;
 
     fn strict() -> bool {
@@ -458,6 +628,22 @@ mod crossval {
              -- bit-exact class violated (ggml scalar-generic oracle)",
             got.to_bits(),
             expected.to_bits()
+        );
+    }
+
+    /// The reassociation-class compare for the kernels whose C shape
+    /// reassociates the f32 tail (mxfp4 pair-sum, nvfp4 lane FMA): the
+    /// oracle is still ggml's scalar generic, but llama.cpp's own NEON
+    /// branch diverges from its generic the same way, so the gate is the
+    /// measured band, not ulps=0.
+    fn assert_band(case: &str, got: f32, expected: f32, tol: f32) {
+        let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
+        let diff = (got - expected).abs();
+        eprintln!("{case}: got={got:.8} expected={expected:.8} ulps={ulps} abs={diff:.3e}");
+        assert!(
+            diff <= tol * expected.abs().max(1.0),
+            "{case}: NEON {got:.8} vs ggml {expected:.8}, ulps={ulps} -- \
+             outside the reassociation band (tol {tol})",
         );
     }
 
@@ -528,6 +714,47 @@ mod crossval {
         let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
         assert_bitexact(case, vec_dot_tq1_0_q8_k(1024, x, y), expected);
     }
+
+    // mxfp4 arms: band class -- the C NEON branch pair-sums sumf
+    // (`sumf += a + b`) where ggml's generic adds sequentially, so the
+    // NEON path diverges from the generic-generated oracle exactly as
+    // llama.cpp's own NEON diverges from its generic. tol 1e-5: the
+    // vs-generic band measured <=4.2e-6 over 16 seed draws
+    // (probe_mxfp4_reassociation_band); the ulps on these fixed vectors
+    // print via the eprintln and go in the issue milestone.
+    #[test]
+    fn ggml_crossval_dot_mxfp4_neon() {
+        let case = "MXFP4 x Q8_0 NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "mxfp4_quantized.bin",
+            "mxfp4_q8_0_activations.bin",
+            "mxfp4_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 256 / 32;
+        let x: &[BlockMxfp4] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8_0] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_band(case, vec_dot_mxfp4_q8_0(256, x, y), expected, 1e-5);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_mxfp4_mb_neon() {
+        let case = "MXFP4 x Q8_0 NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "mxfp4_mb_weights.bin",
+            "mxfp4_mb_activations.bin",
+            "mxfp4_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 32;
+        let x: &[BlockMxfp4] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8_0] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_band(case, vec_dot_mxfp4_q8_0(1024, x, y), expected, 1e-5);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -537,7 +764,7 @@ mod crossval {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod neon_bench_tq {
-    use super::tests::{make_q8k, make_tq1_0, make_tq2_0, Rng};
+    use super::tests::{make_mxfp4, make_q8_0, make_q8k, make_tq1_0, make_tq2_0, Rng};
     use super::*;
     use std::time::Instant;
 
@@ -594,6 +821,34 @@ mod neon_bench_tq {
             let bytes = (k / 256) * 54; // TQ1_0 weight traffic
             println!(
                 "tq1_0_q8_k k={k}: scalar {s_ns:.1} ns ({s_gb:.2} GB/s), \
+                 neon {n_ns:.1} ns ({n_gb:.2} GB/s), speedup {sp:.2}x, ok={ok}",
+                s_ns = t_scalar * 1e9,
+                s_gb = bytes as f64 / 1e9 / t_scalar,
+                n_ns = t_neon * 1e9,
+                n_gb = bytes as f64 / 1e9 / t_neon,
+                sp = t_scalar / t_neon,
+                ok = (got - want).abs() < 1e-3 * want.abs().max(1.0)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mxfp4_q8_0_neon_vs_scalar() {
+        let mut rng = Rng::new(0xBEEF);
+        for k in [4096usize, 11008] {
+            let x: Vec<crate::ggml::blocks::BlockMxfp4> =
+                (0..k / 32).map(|_| make_mxfp4(&mut rng)).collect();
+            let y: Vec<crate::ggml::blocks::BlockQ8_0> =
+                (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
+
+            let (t_scalar, want) =
+                bench(|| super::super::vec_dot::vec_dot_mxfp4_q8_0(k, &x, &y), 200);
+            let (t_neon, got) = bench(|| vec_dot_mxfp4_q8_0(k, &x, &y), 2000);
+
+            let bytes = (k / 32) * 17; // MXFP4 weight traffic
+            println!(
+                "mxfp4_q8_0 k={k}: scalar {s_ns:.1} ns ({s_gb:.2} GB/s), \
                  neon {n_ns:.1} ns ({n_gb:.2} GB/s), speedup {sp:.2}x, ok={ok}",
                 s_ns = t_scalar * 1e9,
                 s_gb = bytes as f64 / 1e9 / t_scalar,
