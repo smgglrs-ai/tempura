@@ -260,6 +260,36 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                     *result = super::vec_dot_neon_iq::vec_dot_iq1_m_q8_k_best(n, x, y);
                     return;
                 }
+                // The #47 shard-b rows (TQ1_0/TQ2_0 ternary + mxfp4/nvfp4
+                // micro-FP): the kernels live in vec_dot_neon_tq.rs behind
+                // their own runtime dotprod detection + scalar-generic
+                // fallback, so the rows here stay trivial. NOTE: the
+                // shard-a IQ rows land at this same anchor on the sibling
+                // branch -- the merge interleaves both row groups.
+                GgmlType::TQ2_0 if !no_neon_iq => {
+                    let x = cast_blocks::<BlockTQ2_0>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_tq::vec_dot_tq2_0_q8_k(n, x, y);
+                    return;
+                }
+                GgmlType::TQ1_0 if !no_neon_iq => {
+                    let x = cast_blocks::<BlockTQ1_0>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_tq::vec_dot_tq1_0_q8_k(n, x, y);
+                    return;
+                }
+                GgmlType::MXFP4 if !no_neon_iq => {
+                    let x = cast_blocks::<BlockMxfp4>(vx, n / 32);
+                    let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
+                    *result = super::vec_dot_neon_tq::vec_dot_mxfp4_q8_0(n, x, y);
+                    return;
+                }
+                GgmlType::NVFP4 if !no_neon_iq => {
+                    let x = cast_blocks::<BlockNvfp4>(vx, n / 64);
+                    let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
+                    *result = super::vec_dot_neon_tq::vec_dot_nvfp4_q8_0(n, x, y);
+                    return;
+                }
                 _ => {}
             }
         }
