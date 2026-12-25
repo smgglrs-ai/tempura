@@ -400,6 +400,77 @@ evidence below) — the recorded partial.**
   this issue is the qwen4 c=40 path; a sibling audit of the Llama-path
   prefill maps is the recorded follow-up if the same signature shows
   there.
+**STATUS 2026-12-25a (branch phi-swa, issue #27 — PHI-3.5 SWA PER HF
+SEMANTICS: THE PREMISE CORRECTION + THE A/B + PROBE KNOBS; LAPTOP
+BATTERY + KANI GREEN; THE FISHTANK PPL ARMS QUEUED-BLOCKED BEHIND THE
+IGNITION LEASE, TURNKEY FOR THE NEXT WINDOW).** The recovered premise
+(from the 2026-11-09 session) said tempura, like llama.cpp, "warns and
+disables" Phi's sliding window — FALSE on current main: the 2026-12-22b/c
+scaffold-SIMD rounds (gemma windowed re-arm, R4/R4b + the m=1
+windowed-decode close) already APPLY config.sliding_window GENERICAL-
+LY on every standard-family CPU attention arm (contiguous f32+quantized
+seq>1/m=1, paged m=1 kv_start, softcap+SWA, paged forward_paged); the
+GGUF loader parses phi3.attention.sliding_window unconditionally. The
+REAL remaining gaps, closed on phi-swa @ c358ced (+1 docs commit): (1)
+TEMPURA_NO_SWA=1 — the DISABLED arm of the ppl A/B, llama.cpp-PR-13676-
+equivalent, one env, both routes, consulted via
+ModelConfig::effective_layer_window at every standard-family dispatch
+site; (2) TEMPURA_SWA_FORCE=<n> — the LIVENESS PROBE (see the
+expectation correction below); (3) the TEMPURA_USE_FLASH_ATTN opt-in
+arm's f16 mask was PLAIN CAUSAL — a windowed model on that route
+silently ran full attention (the gap class the R4 rounds closed on
+every other arm); now windowed via swa_window_start (HF bounds: query
+p attends [p-w+1, p], all 32 layers, no RoPE interaction — HF
+modeling_phi3.py passes ONE mask with sliding_window= to every layer);
+(4) the persistent-thread decode helper now takes the PATTERN-RESOLVED
+effective window (was raw cfg.sliding_window — wrong for interleaved
+models on that route); (5) loader: sliding_window=0 means disabled
+(llama.cpp's n_swa>0 guard class; Some(0) would mask the query's own
+position and NaN the softmax).
+
+**THE EXPECTATION CORRECTION (recorded on #27):** Phi-3.5's window
+(262144) EXCEEDS its context (131072) — a CORRECT HF-semantics
+implementation is BIT-IDENTICAL to full causal on every legal
+sequence, so the natural-window A/B arms cannot differ and bit-
+identity there is the EXPECTED result, not a vacuous pass (it is
+exactly why llama.cpp's shortcut is numerically harmless for
+Phi-3.5). Liveness is pinned four ways by the swa_bisect_wiring
+child-process contract on the QUANTIZED route a Phi GGUF takes
+(fresh processes, the OnceLock env contract): (a) w=2 window on a
+128-token prompt DIVERGES from full attention, both f32+quant routes;
+(b) TEMPURA_NO_SWA=1 reproduces full attention BIT-EXACTLY; (c)
+TEMPURA_SWA_FORCE=2 on a windowless model reproduces the
+declared-window fingerprints BIT-EXACTLY; (d) bit-deterministic +
+the windowed-twin dispatch counter pins armed (2 routes × layers) vs
+bisected (0). The real-model forced-window probe (SWA_FORCE=256) is
+the end-to-end liveness proof when the gate runs.
+
+**GATES.** Laptop: `cargo test --workspace --exclude tempura-bench-gpu`
+— 1257/0/27 (kernels 696/0+3, engine 378/0 — the +5 are this round's
+tests, server 82/0, kernel-verify 64/0, tp-ring 10/0, integration
+13/0). Kani (fishtank-cpu, memory-capped systemd-run, prompt release):
+`swa_window_start_well_formed` — VERIFICATION SUCCESSFUL, 18/18
+checks, 1/1 harnesses, 1.6G peak (manifest row added). **The fishtank
+ppl arms are QUEUED-BLOCKED, honestly recorded:** the GPU queue ran
+cutile leg (released 01:33) → 16-min grace → ignition close-out
+(claimed 01:49, lease touched to 15:09, load 4-28 through the whole
+window); my watcher probed every 15 min 04:20→08:31 — always HELD.
+The gate is TURNKEY for the next window: `ssh fishtank 'bash
+~/phi-swa-gate.sh'` (lease-gated claim, 4 serial niced arms —
+default vs TEMPURA_NO_SWA (expect BIT-IDENTICAL nll: window >
+context) vs TEMPURA_SWA_FORCE=256@16 chunks (expect the class-band
+delta) vs llama/cpu @ a4e5552 (expect ratio ~1.02 vs the 2026-11-09
+baseline 6.0753/5.9609) — records land in ~/phi-swa-gate-records/).
+The staged clone is ~/Code/github.com/smgglrs-ai/tempura-phi-swa
+(bench-perplexity + ppl-gate-join built release, 6 oxide PTX staged).
+GPU-side window plumbing (the standard-family cutile prefill passes
+window=None; decode_attention_device_scratch has no window param) is
+the gemma-3-class recorded gap — UNREACHABLE for Phi (window >
+context), recorded not half-fixed. NOT MERGED: the master integrates
+after the #39/ignition landings; the issue closes only then, with
+the gate set green.
+
+---
 
 **STATUS 2026-12-24f (branch debt-audit, issue #21 closed — THE
 VERIFICATION-DEBT BULK AUDIT: docs/status/verification-debt.md is now
