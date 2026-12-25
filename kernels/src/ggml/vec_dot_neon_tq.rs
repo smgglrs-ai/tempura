@@ -28,7 +28,7 @@
 //! generic. Every aarch64 core that matters (Cortex-X925/A725) has dotprod;
 //! the fallback keeps older cores correct.
 
-use super::blocks::{BlockQ8K, BlockTQ2_0};
+use super::blocks::{BlockQ8K, BlockTQ1_0, BlockTQ2_0};
 use super::helpers::f16_to_f32;
 
 const QK_K: usize = 256;
@@ -130,6 +130,159 @@ pub fn vec_dot_tq2_0_q8_k(n: usize, x: &[BlockTQ2_0], y: &[BlockQ8K]) -> f32 {
     }
 }
 
+// -- ggml_vec_dot_tq1_0_q8_K -- arm/quants.c ggml_vec_dot_tq1_0_q8_K (NEON+DOTPROD) --
+
+/// The l-th trit of a TQ1_0 byte, as the C's halving-add form of the
+/// scalar's fixed-point cascade `xi = ((q * 3^l mod 256) * 3) >> 8`:
+/// `(q + (q >> 1)) >> 7 == floor(3q / 256)` in u8 (q = byte * 3^l mod 256,
+/// the wrapping multiply below). Equal to the scalar for every q: 3q == 0
+/// (mod 256) requires q == 0 (3 invertible mod 256), which is even, so the
+/// halving add never drops a set bit that the scalar's u16 widen would keep.
+#[inline(always)]
+unsafe fn tq1_sxi(q: std::arch::aarch64::uint8x16_t) -> std::arch::aarch64::int8x16_t {
+    use std::arch::aarch64::*;
+    vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(q, vshrq_n_u8(q, 1)), 6))
+}
+
+/// NEON + dotprod kernel. Translated from llama.cpp
+/// ggml-cpu/arch/arm/quants.c, `#if defined(__ARM_NEON)` branch of
+/// ggml_vec_dot_tq1_0_q8_K.
+///
+/// The 5-trits-per-byte qs geometry (32 bytes covering elements l*32+m,
+/// then 16 bytes covering 160+l*16+m) and the 4-byte qh tail (elements
+/// 240+l*4+m via the replicated k_shift multiply) are the ggml pack
+/// geometry the scalar generic documents; each l-plane is decoded through
+/// the halving-add cascade above and SDOT-ed against the matching
+/// contiguous 16-lane y chunk. Like tq2_0, the -1 centering folds into one
+/// per-block bsums subtraction: dot((xi-1), y) == dot(xi, y) - sum(y),
+/// integer-identical to the scalar's per-element form.
+///
+/// BIT-EXACT vs the scalar generic: per-block f32 op order preserved (one
+/// i32 -> f32 convert, one multiply by d = f16(x.d) * y.d -- the scalar's
+/// exact parenthesization -- one add into sumf).
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn vec_dot_tq1_0_q8_k_neon(n: usize, x: &[BlockTQ1_0], y: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let nb = n / QK_K;
+
+    let k_shift: [u8; 16] = [1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27];
+    let shift = vld1q_u8(k_shift.as_ptr());
+
+    let mut sumf = 0.0f32;
+
+    for i in 0..nb {
+        let mut sumi0 = vdupq_n_s32(0);
+        let mut sumi1 = vdupq_n_s32(0);
+
+        let qs = x[i].qs.as_ptr();
+        let q8 = y[i].qs.as_ptr();
+
+        // first 32 bytes: 5 trits per byte, elements 0..160
+        {
+            let qx0 = vld1q_u8(qs);
+            let qx1 = vld1q_u8(qs.add(16));
+            let qx2 = vmulq_u8(qx0, vdupq_n_u8(3));
+            let qx3 = vmulq_u8(qx1, vdupq_n_u8(3));
+            let qx4 = vmulq_u8(qx0, vdupq_n_u8(9));
+            let qx5 = vmulq_u8(qx1, vdupq_n_u8(9));
+            let qx6 = vmulq_u8(qx0, vdupq_n_u8(27));
+            let qx7 = vmulq_u8(qx1, vdupq_n_u8(27));
+            let qx8 = vmulq_u8(qx0, vdupq_n_u8(81));
+            let qx9 = vmulq_u8(qx1, vdupq_n_u8(81));
+
+            let sqx0 = tq1_sxi(qx0);
+            let sqx1 = tq1_sxi(qx1);
+            let sqx2 = tq1_sxi(qx2);
+            let sqx3 = tq1_sxi(qx3);
+            let sqx4 = tq1_sxi(qx4);
+            let sqx5 = tq1_sxi(qx5);
+            let sqx6 = tq1_sxi(qx6);
+            let sqx7 = tq1_sxi(qx7);
+            let sqx8 = tq1_sxi(qx8);
+            let sqx9 = tq1_sxi(qx9);
+
+            let qy0 = vld1q_s8(q8);
+            let qy1 = vld1q_s8(q8.add(16));
+            let qy2 = vld1q_s8(q8.add(32));
+            let qy3 = vld1q_s8(q8.add(48));
+            let qy4 = vld1q_s8(q8.add(64));
+            let qy5 = vld1q_s8(q8.add(80));
+            let qy6 = vld1q_s8(q8.add(96));
+            let qy7 = vld1q_s8(q8.add(112));
+            let qy8 = vld1q_s8(q8.add(128));
+            let qy9 = vld1q_s8(q8.add(144));
+
+            sumi0 = vdotq_s32(sumi0, sqx0, qy0);
+            sumi1 = vdotq_s32(sumi1, sqx1, qy1);
+            sumi0 = vdotq_s32(sumi0, sqx2, qy2);
+            sumi1 = vdotq_s32(sumi1, sqx3, qy3);
+            sumi0 = vdotq_s32(sumi0, sqx4, qy4);
+            sumi1 = vdotq_s32(sumi1, sqx5, qy5);
+            sumi0 = vdotq_s32(sumi0, sqx6, qy6);
+            sumi1 = vdotq_s32(sumi1, sqx7, qy7);
+            sumi0 = vdotq_s32(sumi0, sqx8, qy8);
+            sumi1 = vdotq_s32(sumi1, sqx9, qy9);
+        }
+
+        // last 16 bytes (elements 160..240) + the 4 qh bytes (240..256):
+        // qh is byte-replicated then multiplied by k_shift so lane 4l+m
+        // carries qh[m] * 3^l -- the scalar's qh tail geometry.
+        {
+            let qx0 = vld1q_u8(qs.add(32));
+            let qx1 = vmulq_u8(qx0, vdupq_n_u8(3));
+            let qx2 = vmulq_u8(qx0, vdupq_n_u8(9));
+            let qx3 = vmulq_u8(qx0, vdupq_n_u8(27));
+            let qx4 = vmulq_u8(qx0, vdupq_n_u8(81));
+            let qh = u32::from_le_bytes(x[i].qh);
+            let qx5 = vmulq_u8(vreinterpretq_u8_u32(vdupq_n_u32(qh)), shift);
+
+            let sqx0 = tq1_sxi(qx0);
+            let sqx1 = tq1_sxi(qx1);
+            let sqx2 = tq1_sxi(qx2);
+            let sqx3 = tq1_sxi(qx3);
+            let sqx4 = tq1_sxi(qx4);
+            let sqx5 = tq1_sxi(qx5);
+
+            let qy0 = vld1q_s8(q8.add(160));
+            let qy1 = vld1q_s8(q8.add(176));
+            let qy2 = vld1q_s8(q8.add(192));
+            let qy3 = vld1q_s8(q8.add(208));
+            let qy4 = vld1q_s8(q8.add(224));
+            let qy5 = vld1q_s8(q8.add(240));
+
+            sumi0 = vdotq_s32(sumi0, sqx0, qy0);
+            sumi1 = vdotq_s32(sumi1, sqx1, qy1);
+            sumi0 = vdotq_s32(sumi0, sqx2, qy2);
+            sumi1 = vdotq_s32(sumi1, sqx3, qy3);
+            sumi0 = vdotq_s32(sumi0, sqx4, qy4);
+            sumi1 = vdotq_s32(sumi1, sqx5, qy5);
+        }
+
+        let ysum0 = vld1q_s16(y[i].bsums.as_ptr());
+        let ysum1 = vld1q_s16(y[i].bsums.as_ptr().add(8));
+
+        let d = f16_to_f32(x[i].d) * y[i].d;
+
+        sumi0 = vaddq_s32(sumi0, sumi1);
+        sumi0 = vsubq_s32(sumi0, vpaddlq_s16(vaddq_s16(ysum0, ysum1)));
+
+        sumf += vaddvq_s32(sumi0) as f32 * d;
+    }
+
+    sumf
+}
+
+/// Arch entry point: runtime dotprod detection, scalar-generic fallback.
+pub fn vec_dot_tq1_0_q8_k(n: usize, x: &[BlockTQ1_0], y: &[BlockQ8K]) -> f32 {
+    assert_eq!(n % QK_K, 0);
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe { vec_dot_tq1_0_q8_k_neon(n, x, y) }
+    } else {
+        super::vec_dot::vec_dot_tq1_0_q8_k(n, x, y)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: vs the scalar generic (bitwise -- the f32 op order is preserved),
 // + the tests-ggml C-vector crossval arms through THIS module's dispatchers
@@ -190,6 +343,14 @@ mod tests {
         }
     }
 
+    pub fn make_tq1_0(rng: &mut Rng) -> BlockTQ1_0 {
+        BlockTQ1_0 {
+            d: rng.f16_scale(),
+            qs: [(); 48].map(|_| rng.byte()),
+            qh: [(); 4].map(|_| rng.byte()),
+        }
+    }
+
     #[test]
     fn test_tq2_0_q8_k_neon_matches_generic() {
         // The dispatcher exercises the NEON path on dotprod hardware (the
@@ -211,6 +372,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_tq1_0_q8_k_neon_matches_generic() {
+        let mut rng = Rng::new(0x7CA7B);
+        for k in [256usize, 512, 4096, 11008] {
+            let x: Vec<BlockTQ1_0> = (0..k / 256).map(|_| make_tq1_0(&mut rng)).collect();
+            let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+            let want = super::super::vec_dot::vec_dot_tq1_0_q8_k(k, &x, &y);
+            let got = vec_dot_tq1_0_q8_k(k, &x, &y);
+            // BITWISE for the same reason as tq2_0: the halving-add trit
+            // cascade equals the scalar's fixed-point decode exactly, the
+            // bsums centering is integer-exact, and the per-block f32 order
+            // (isum_f32 * (f16(x.d) * y.d)) is preserved.
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "tq1_0_q8_k k={k}: NEON={got} generic={want}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +401,7 @@ mod tests {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod crossval {
-    use super::super::blocks::{BlockQ8K, BlockTQ2_0};
+    use super::super::blocks::{BlockQ8K, BlockTQ1_0, BlockTQ2_0};
     use super::*;
 
     fn strict() -> bool {
@@ -253,20 +434,19 @@ mod crossval {
     /// BITWISE against ggml's generic-kernel result (the same oracle the
     /// vec_dot.rs scalar crossval cites; the NEON kernels preserve the
     /// generic's per-block f32 order, so ulps=0 is required, not a band).
-    fn check_dot_neon_tq2_0(case: &str, n: usize, weights_file: &str, acts_file: &str, dot_file: &str) {
+    fn load_case(case: &str, weights_file: &str, acts_file: &str, dot_file: &str) -> Option<(Vec<u8>, Vec<u8>, f32)> {
         let (Some(w), Some(a)) = (load_bin(weights_file), load_bin(acts_file)) else {
             skip_or_fail(case);
-            return;
+            return None;
         };
         let Some(expected) = load_f32(dot_file) else {
             skip_or_fail(case);
-            return;
+            return None;
         };
-        let nb = n / 256;
-        let x: &[BlockTQ2_0] = super::super::vec_dot::cast_blocks(&w, nb);
-        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
-        let mut got = 0.0f32;
-        got = vec_dot_tq2_0_q8_k(n, x, y);
+        Some((w, a, expected))
+    }
+
+    fn assert_bitexact(case: &str, got: f32, expected: f32) {
         let bit_exact = got.to_bits() == expected.to_bits();
         let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
         eprintln!(
@@ -283,24 +463,70 @@ mod crossval {
 
     #[test]
     fn ggml_crossval_dot_tq2_0_neon() {
-        check_dot_neon_tq2_0(
-            "TQ2_0 x Q8_K NEON dot",
-            256,
+        let case = "TQ2_0 x Q8_K NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
             "tq2_0_quantized.bin",
             "tq2_0_q8k_activations.bin",
             "tq2_0_ggml_dot.bin",
-        );
+        ) else {
+            return;
+        };
+        let nb = 256 / 256;
+        let x: &[BlockTQ2_0] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_tq2_0_q8_k(256, x, y), expected);
     }
 
     #[test]
     fn ggml_crossval_dot_tq2_0_mb_neon() {
-        check_dot_neon_tq2_0(
-            "TQ2_0 x Q8_K NEON mb dot",
-            1024,
+        let case = "TQ2_0 x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
             "tq2_0_mb_weights.bin",
             "tq2_0_mb_activations.bin",
             "tq2_0_mb_ggml_dot.bin",
-        );
+        ) else {
+            return;
+        };
+        let nb = 1024 / 256;
+        let x: &[BlockTQ2_0] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_tq2_0_q8_k(1024, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_tq1_0_neon() {
+        let case = "TQ1_0 x Q8_K NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "tq1_0_quantized.bin",
+            "tq1_0_q8k_activations.bin",
+            "tq1_0_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 256 / 256;
+        let x: &[BlockTQ1_0] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_tq1_0_q8_k(256, x, y), expected);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_tq1_0_mb_neon() {
+        let case = "TQ1_0 x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "tq1_0_mb_weights.bin",
+            "tq1_0_mb_activations.bin",
+            "tq1_0_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let nb = 1024 / 256;
+        let x: &[BlockTQ1_0] = super::super::vec_dot::cast_blocks(&w, nb);
+        let y: &[BlockQ8K] = super::super::vec_dot::cast_blocks(&a, nb);
+        assert_bitexact(case, vec_dot_tq1_0_q8_k(1024, x, y), expected);
     }
 }
 
@@ -311,7 +537,7 @@ mod crossval {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod neon_bench_tq {
-    use super::tests::{make_q8k, make_tq2_0, Rng};
+    use super::tests::{make_q8k, make_tq1_0, make_tq2_0, Rng};
     use super::*;
     use std::time::Instant;
 
@@ -341,6 +567,33 @@ mod neon_bench_tq {
             let bytes = (k / 256) * 66; // TQ2_0 weight traffic
             println!(
                 "tq2_0_q8_k k={k}: scalar {s_ns:.1} ns ({s_gb:.2} GB/s), \
+                 neon {n_ns:.1} ns ({n_gb:.2} GB/s), speedup {sp:.2}x, ok={ok}",
+                s_ns = t_scalar * 1e9,
+                s_gb = bytes as f64 / 1e9 / t_scalar,
+                n_ns = t_neon * 1e9,
+                n_gb = bytes as f64 / 1e9 / t_neon,
+                sp = t_scalar / t_neon,
+                ok = (got - want).abs() < 1e-3 * want.abs().max(1.0)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_tq1_0_q8_k_neon_vs_scalar() {
+        let mut rng = Rng::new(0xBEEF);
+        for k in [4096usize, 11008] {
+            let x: Vec<crate::ggml::blocks::BlockTQ1_0> =
+                (0..k / 256).map(|_| make_tq1_0(&mut rng)).collect();
+            let y: Vec<crate::ggml::blocks::BlockQ8K> =
+                (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+
+            let (t_scalar, want) = bench(|| super::super::vec_dot::vec_dot_tq1_0_q8_k(k, &x, &y), 200);
+            let (t_neon, got) = bench(|| vec_dot_tq1_0_q8_k(k, &x, &y), 2000);
+
+            let bytes = (k / 256) * 54; // TQ1_0 weight traffic
+            println!(
+                "tq1_0_q8_k k={k}: scalar {s_ns:.1} ns ({s_gb:.2} GB/s), \
                  neon {n_ns:.1} ns ({n_gb:.2} GB/s), speedup {sp:.2}x, ok={ok}",
                 s_ns = t_scalar * 1e9,
                 s_gb = bytes as f64 / 1e9 / t_scalar,
