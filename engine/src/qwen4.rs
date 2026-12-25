@@ -1277,7 +1277,8 @@ fn q4_kv_cksum_words(pre: u64, m: usize, name: &str, words: &[u32]) {
         h ^= w as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={words.len()} ck={h:016x}");
+    let n = words.len();
+    eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={n} ck={h:016x}");
 }
 
 #[cfg(feature = "cutile")]
