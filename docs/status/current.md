@@ -1,3 +1,107 @@
+**STATUS 2026-12-25 (branch `ignition-loop-closeout` off 3b22a5ac,
+issue #23 — the ignition loop close-out session, fishtank GPU
+01:49-~10:30 CET): THE LOOP DOES NOT CLOSE — IT REOPENS SHARPER. The
+two recorded next-discriminators ran to verdict, and BOTH recorded
+attributions of the #23 mechanism are REFUTED at the landed tree: the
+qsa take-time channel is pinned AND unprovableable (Arm 2), and the
+churn ignition is path-independent (graph or eager: 41.7%/33%) and
+pool-independent (all-pools poison-pinned: 33%) — the fuel lives in
+the shared substrate (prefill/bridge, kernels under SM contention, or
+driver-level allocation nondeterminism), NOT in the m=1 decode-graph
+machinery, NOT in any take-time pool content. PLUS the empty-PTX
+fresh-worktree trap re-bitten tonight and fully characterized (the
+recorded remediation works; the tip's "envelope regression" was this
+trap, now RETRACTED).**
+
+- **(0) THE BINARY-LINEAGE WATTLE (recorded for the next
+  fresh-worktree builder).** The session's first builds (tip 7e21660
+  AND 3b22a5ac) OOMed the 35B warmup at free_vram=3.2GB and LOOKED
+  like a tip envelope regression (#24's open re-measure). Bisection
+  against the hunt's own binary (PASS, 4.4GB, same GPU/night) found
+  the real cause: the fresh worktree's kernels OUT_DIR held **0-byte
+  oxide_{q2,q4k,q6k}_gemv.ptx** — `ensure_ptx_file`'s empty-file
+  fallback (no tools/oxide-*/target binaries in a fresh checkout,
+  cargo-oxide 0.2.1 produced no extractable blob, crate-root PTXs not
+  committed). The empty q4k PTX silently disables the sm_120 q4k
+  modules → `maybe_upload` declines per-tensor → hybrid-attn never
+  arms (72 tensors stay off-GPU) → the envelope shifts ~1.2GB deeper
+  → warmup OOM. This is the build.rs-documented **2026-12-09
+  fresh-worktree trap**; the remediation (copy the real PTXs from a
+  warm OUT_DIR + touch/rm-first rebuild) restored byte-identical load
+  profiles (q4k=12336/q6k=18938, hybrid-attn armed, 4.4GB free,
+  PASS). The tip is INNOCENT (its OOM was this trap); #23 carries the
+  correction comments. A follow-up worth landing: commit the PTXs or
+  make the empty-file fallback LOUD (a stderr banner + a runtime
+  warning line when a PTX module is absent at eval time) — the
+  current silence turns a kernel-availability regression into a
+  misleading OOM three layers away.
+
+- **(1) ARM 2 (the per-replay-checksum discriminator): INCONCLUSIVE
+  for the site-name — DECISIVE that the recorded channel cannot be
+  provoked at the landed binary.** Instruments (branch
+  `ignition-loop-at-ign2` = 3b22a5ac + 5 commits):
+  TEMPURA_Q4_TAKE_LOG (#[track_caller] take registry: the warmup
+  capture's 32 takes are ALL pops — head_rmsnorm x9, imrope x9,
+  pool_scores_cap x5, gather_attn pacc/pm/pl x3 each; ZERO raws ever
+  fire; q4 pool confirmed unused) + TEMPURA_Q4_REPLAY_CKSUM (3,206
+  FNV-1a64 buffer checksums per run: every fingerprint-named
+  persistent cell + the capture-window take pointers under their
+  site names + the qsa LIFO pool + logits_buf, at
+  captured/pre/seg0/end phases) + the fail-closed differ. Six arms:
+  default clean-vs-qsa-poison 0/510 lp + 0/3,206 checksums; bisect
+  (NO_Q4_ZERO_TAKE) 0/510 + 0/3,206; instrument-free bisect 0/510;
+  poison verified live (6,910 events/240s probe). The recorded
+  245-position signature (pzc-ref vs pzp-qsa) is CONFIRMED in the
+  artifacts but reproduces in NO arm at the commit; the clean path is
+  bit-identical to the recorded reference — the signature is
+  attributable to the hunt session's mid-development working-tree
+  binary, not to the landed tree. The captured-read site CANNOT be
+  named (the divergence it would name does not exist here); the
+  write-before-read debt note stands as recorded (contained, not
+  removed).
+
+- **(2) ARM 1 (the churn-rate-on-fixed measurement): the fix does NOT
+  close the ignition — and the recorded attribution chain falls with
+  it.** All arms 2-chunk A/B pairs under dual churn
+  (CHURN_MAX_MB=2048), resume-safe driver, census per run (all 44
+  runs: cap=3, retry=0, stale=0, off=0, dl=0 — S2 stays exonerated;
+  the graph machinery operates nominally while the output diverges):
+  **default (fix ON) 5/12 = 41.7%** ignited (every one firstpos=0,
+  the recorded signature verbatim; large-delta AND small-delta
+  classes both present) vs the recorded pre-fix 25% (2/8);
+  **all-pools poison-pairs 2/6 = 33%** (every pool's take-time
+  content pinned on both sides — the rate does not move);
+  **NO_Q4_GRAPH=1 eager-only 2/6 = 33%** (zero captures — the
+  m=1-decode-graph attribution refuted); **vram-churn-only
+  (CHURN_BK=0, no SM-contention loop) 1/6 = 16.7%** (pair 6: 251
+  diffs, chunks=[2], Δlp −0.241, firstpos=0 — allocator recycling
+  ALONE triggers the ignition; the recorded "allocator churn alone: 0
+  in 6" does not reproduce at the landed tree, though the rate
+  suggests dual churn amplifies). The take-time
+  zero-fill is confirmed irrelevant to the churn ignition (strictly
+  weaker than the all-pools pinning, which also didn't help) — it
+  stands for what it was measured to do (bit-identical quiet-box,
+  contains the qsa write-before-read debt), NOT as the cure.
+
+- **(3) THE RECORDS + WHAT #23 NEEDS NEXT.** Per-arm comments on #23
+  (the PTX-trap correction pair, Arm 2, the default arm, the
+  all-pools arm, the eager arm, the wrap-up — issuecomments
+  8051773738, 8052297965, 8052969097, 8056467771, 8058230726,
+  8060138589 + the wrap-up); instruments + driver on
+  `ignition-loop-at-ign2` (56e481e5, pushed). The hunt's next
+  discriminators, in recorded order: (a) a KV-level A/B checksum
+  immediately after the prefill (the divergence enters the KV before
+  the first scored decode step in every ignited pair of every arm —
+  naming the entry stage is the next site-naming step; a small
+  instrument); (b) compute-sanitizer initcheck + racecheck on the
+  prefill/bridge path under churn (the recorded pre-fix initcheck 0
+  was run pre-fix and on a different tree state; the vram-only
+  ignition says an uninit/recycled read or a race exists OUTSIDE the
+  instrumented pools — the sanitizer is the tool that names it);
+  (c) the 32-chunk session-grain rate (6/64 recorded pre-fix) for the
+  per-session-rate comparison. The ppl gate's N>=3-run mean ± spread
+  recording discipline stays mandatory (#23 open).
+
 **STATUS 2026-12-24 (issue #33 fishtank legs, branch iq33-docs-fix off
 b6f9acb → 1b60bea on main): THE PPL GATE PASS ×2 (main AND the IQ tree)
 + THE ANCHOR RE-BASELINES MEASURED AND GATED — and the load-bearing
