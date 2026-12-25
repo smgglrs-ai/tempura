@@ -189,11 +189,33 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
             std::arch::is_aarch64_feature_detected!("dotprod")
                 && std::env::var("TEMPURA_NO_NEON_DOT").is_err()
         });
+        // TEMPURA_NO_NEON_IQ=1 bisects the round-3 registry arms (issue #47:
+        // the IQ family + TQ/mxfp4/nvfp4) to the scalar registry -- the
+        // TEMPURA_NO_AVX2_IQ4 per-family pattern. OnceLock for the per-row
+        // call rate (the same measurement as the NEON_DOT init above).
+        static NO_NEON_IQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_neon_iq = *NO_NEON_IQ.get_or_init(|| {
+            std::env::var("TEMPURA_NO_NEON_IQ")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+        });
         if use_neon {
             match weight_type {
                 GgmlType::Q2_0 => {
                     let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
                     *result = unsafe { super::vec_dot_neon::vec_dot_q2_0_q8_0_neon(n, vx, y) };
+                    return;
+                }
+                // The #47 shard-b rows (TQ1_0/TQ2_0 ternary + mxfp4/nvfp4
+                // micro-FP): the kernels live in vec_dot_neon_tq.rs behind
+                // their own runtime dotprod detection + scalar-generic
+                // fallback, so the rows here stay trivial. NOTE: the
+                // shard-a IQ rows land at this same anchor on the sibling
+                // branch -- the merge interleaves both row groups.
+                GgmlType::TQ2_0 if !no_neon_iq => {
+                    let x = cast_blocks::<BlockTQ2_0>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
+                    *result = super::vec_dot_neon_tq::vec_dot_tq2_0_q8_k(n, x, y);
                     return;
                 }
                 _ => {}
