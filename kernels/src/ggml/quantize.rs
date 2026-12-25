@@ -604,10 +604,7 @@ mod tests {
         let mut avx2 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }];
         quantize_row_q8_0(&src, &mut scalar);
         unsafe { quantize_row_q8_0_avx2(&src, &mut avx2) };
-        assert_eq!(
-            scalar[0].qs[0], 1,
-            "scalar roundf(0.5) must round away from zero"
-        );
+        assert_eq!(scalar[0].qs[0], 1, "scalar roundf(0.5) must round away from zero");
         assert_eq!(avx2[0].qs[0], 0, "AVX2 cvtps(0.5) must round to even");
     }
 

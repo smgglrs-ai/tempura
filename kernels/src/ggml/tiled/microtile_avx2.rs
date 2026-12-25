@@ -24,7 +24,7 @@
 //! lesson: without it rustc cannot fuse the epilogue and emits call+
 //! vzeroupper overhead; the family precedent is vec_dot_avx2).
 
-use super::tile::{TileAcc, TileSrc0, TileSrc1, MICRO, TILE_K};
+use super::tile::{MICRO, TILE_K, TileAcc, TileSrc0, TileSrc1};
 use super::unpack::NB_IQ4_XS;
 
 #[cfg(target_arch = "x86_64")]
@@ -214,12 +214,7 @@ pub unsafe fn run_microtile_avx2_kq<
     j0: usize,
     acc: &mut TileAcc<AW>,
 ) {
-    const {
-        assert!(
-            NB == 8 || NB == 16,
-            "the landed K-quant classes are SUBBLK=32/16"
-        )
-    };
+    const { assert!(NB == 8 || NB == 16, "the landed K-quant classes are SUBBLK=32/16") };
     let subblk = TILE_K / NB;
     const GROUP: usize = 8;
     debug_assert!(i0 + MICRO <= AW && j0 + MICRO <= AW);
@@ -254,8 +249,7 @@ pub unsafe fn run_microtile_avx2_kq<
                     };
                     let scales16 = _mm256_set1_epi16(scales[s] as i16);
                     for t in 0..GROUP {
-                        let q1_32 =
-                            _mm256_loadu_si256(q1_row[g + t].add(s * subblk) as *const __m256i);
+                        let q1_32 = _mm256_loadu_si256(q1_row[g + t].add(s * subblk) as *const __m256i);
                         let product = if BIAS == 0 {
                             _mm256_maddubs_epi16(q0_32, q1_32)
                         } else {
@@ -270,7 +264,7 @@ pub unsafe fn run_microtile_avx2_kq<
                         // `... + j0 + g`, missed on first port and caught
                         // by the band table's row-8 divergence)
                         let mut bsums_v = _mm256_loadu_si256(
-                            t1.bsums[0][s * 2].as_ptr().add(j0 + g) as *const __m256i,
+                            t1.bsums[0][s * 2].as_ptr().add(j0 + g) as *const __m256i
                         );
                         bsums_v = _mm256_add_epi32(
                             bsums_v,
@@ -296,8 +290,7 @@ pub unsafe fn run_microtile_avx2_kq<
                         _mm_set1_epi16(scales[sp] as i16),
                     );
                     for t in 0..GROUP {
-                        let q1_32 =
-                            _mm256_loadu_si256(q1_row[g + t].add(sp * subblk) as *const __m256i);
+                        let q1_32 = _mm256_loadu_si256(q1_row[g + t].add(sp * subblk) as *const __m256i);
                         let product = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(q1_32, w));
                         accv[t] = _mm256_add_epi32(accv[t], _mm256_madd_epi16(scalesv, product));
                     }
@@ -307,14 +300,20 @@ pub unsafe fn run_microtile_avx2_kq<
                         );
                         s2 = _mm256_add_epi32(
                             s2,
-                            _mm256_mullo_epi32(bsums_v, _mm256_set1_epi32(mins[sp])),
+                            _mm256_mullo_epi32(
+                                bsums_v,
+                                _mm256_set1_epi32(mins[sp]),
+                            ),
                         );
                         let bsums_v2 = _mm256_loadu_si256(
                             t1.bsums[0][sp + 1].as_ptr().add(j0 + g) as *const __m256i
                         );
                         s2 = _mm256_add_epi32(
                             s2,
-                            _mm256_mullo_epi32(bsums_v2, _mm256_set1_epi32(mins[sp + 1])),
+                            _mm256_mullo_epi32(
+                                bsums_v2,
+                                _mm256_set1_epi32(mins[sp + 1]),
+                            ),
                         );
                     }
                 }
@@ -335,7 +334,11 @@ pub unsafe fn run_microtile_avx2_kq<
             let src1_d_vec = _mm256_loadu_ps(t1.d[0][j0 + g..].as_ptr());
             let mut res_vec = _mm256_mul_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(s1_vec));
             if HAS_MIN {
-                res_vec = _mm256_fnmadd_ps(_mm256_set1_ps(dmin0), _mm256_cvtepi32_ps(s2), res_vec);
+                res_vec = _mm256_fnmadd_ps(
+                    _mm256_set1_ps(dmin0),
+                    _mm256_cvtepi32_ps(s2),
+                    res_vec,
+                );
             }
             let buf_ptr = acc_row.add(j0 + g);
             let current = _mm256_loadu_ps(buf_ptr);
@@ -414,11 +417,10 @@ mod tests {
                     max_rel = max_rel.max(rel);
                 }
             }
-            eprintln!("avx2 microtile @({i0},{j0}): max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
-            assert!(
-                max_rel <= 1e-4,
-                "reassociation band exceeded: {max_rel:.3e}"
+            eprintln!(
+                "avx2 microtile @({i0},{j0}): max_abs={max_abs:.3e} max_rel={max_rel:.3e}"
             );
+            assert!(max_rel <= 1e-4, "reassociation band exceeded: {max_rel:.3e}");
         }
     }
 
@@ -475,17 +477,12 @@ mod tests {
         unsafe { run_microtile_avx2::<16, 256>(&t0, &t1, 0, 0, &mut acc_avx2_2) };
         for i in 0..MICRO {
             for j in 0..MICRO {
-                assert_eq!(
-                    acc_avx2.v[i][j].to_bits(),
-                    acc_avx2_2.v[i][j].to_bits(),
-                    "det"
-                );
+                assert_eq!(acc_avx2.v[i][j].to_bits(), acc_avx2_2.v[i][j].to_bits(), "det");
                 let d = (acc_avx2.v[i][j] - acc_scalar.v[i][j]).abs();
                 assert!(
                     d <= 1e-4 * acc_scalar.v[i][j].abs().max(1e-3),
                     "iq2_xs band exceeded at ({i},{j}): avx2={} scalar={}",
-                    acc_avx2.v[i][j],
-                    acc_scalar.v[i][j]
+                    acc_avx2.v[i][j], acc_scalar.v[i][j]
                 );
             }
         }
@@ -562,11 +559,11 @@ mod tests {
             #[test]
             #[cfg(target_arch = "x86_64")]
             fn $test_name() {
+                use rand::{Rng, SeedableRng};
                 use super::super::microtile::run_microtile_scalar_kq;
                 use super::super::tile::{TileAcc, TileSrc0, TileSrc1, NB_MAX};
                 use super::super::unpack::{unpack_src1_q8_k, $unpack};
-                use crate::ggml::blocks::{$blkty, BlockQ8K};
-                use rand::{Rng, SeedableRng};
+                use crate::ggml::blocks::{BlockQ8K, $blkty};
                 if !tiled_avx2_supported() {
                     eprintln!("SKIP: host lacks AVX2+FMA");
                     return;
@@ -578,10 +575,7 @@ mod tests {
                 let mut q8rows: Vec<Vec<BlockQ8K>> = Vec::new();
                 for r in 0..16 {
                     let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }];
-                    crate::ggml::quantize::quantize_row_q8_k(
-                        &acts[r * 256..(r + 1) * 256],
-                        &mut blocks,
-                    );
+                    crate::ggml::quantize::quantize_row_q8_k(&acts[r * 256..(r + 1) * 256], &mut blocks);
                     q8rows.push(blocks);
                 }
                 let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(|r| r.as_slice()).collect();
@@ -594,11 +588,7 @@ mod tests {
 
                 let mut acc_scalar = TileAcc::<256>::zeroed();
                 run_microtile_scalar_kq::<256, 256, 256, $nb, $bias, $has_min>(
-                    &t0,
-                    &t1,
-                    0,
-                    0,
-                    &mut acc_scalar,
+                    &t0, &t1, 0, 0, &mut acc_scalar,
                 );
 
                 // (a) the doc-formula mirror, element by element
@@ -645,11 +635,7 @@ mod tests {
                 // SAFETY: gated on the runtime AVX2 probe above
                 unsafe {
                     run_microtile_avx2_kq::<$nb, 256, $bias, $has_min>(
-                        &t0,
-                        &t1,
-                        0,
-                        0,
-                        &mut acc_avx2,
+                        &t0, &t1, 0, 0, &mut acc_avx2,
                     )
                 };
                 let mut worst = 0.0f32;

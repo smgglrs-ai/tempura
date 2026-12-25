@@ -189,8 +189,8 @@ fn rmsnorm_env_flag(name: &str) -> bool {
 /// the host's SIMD class.
 #[cfg(feature = "cpu")]
 fn rmsnorm_mul_arm() -> RmsNormMulArm {
-    let enabled =
-        *RMSNORM_MUL_SIMD_ENABLED.get_or_init(|| !rmsnorm_env_flag("TEMPURA_NO_RMSNORM_MUL_SIMD"));
+    let enabled = *RMSNORM_MUL_SIMD_ENABLED
+        .get_or_init(|| !rmsnorm_env_flag("TEMPURA_NO_RMSNORM_MUL_SIMD"));
     if !enabled {
         return RmsNormMulArm::Scalar;
     }
@@ -1044,11 +1044,7 @@ mod tests {
             let mut reference = vec![0.0f32; rows * h];
             crate::ggml::ops_llama::rms_norm_mul_rows_f32(&x, &w, &mut reference, h, 1e-5);
 
-            for arm in [
-                RmsNormMulArm::Scalar,
-                RmsNormMulArm::Avx2,
-                RmsNormMulArm::Avx512,
-            ] {
+            for arm in [RmsNormMulArm::Scalar, RmsNormMulArm::Avx2, RmsNormMulArm::Avx512] {
                 if arm == RmsNormMulArm::Avx2 && !host_avx2 {
                     continue;
                 }
@@ -1101,7 +1097,14 @@ mod tests {
         let cd = RMSNORM_MUL_SCALAR_CALLS.load(Ordering::Relaxed) - c0;
 
         let mut forced_scalar = vec![0.0f32; rows * h];
-        rms_norm_mul_rows_forced(RmsNormMulArm::Scalar, &x, &w, &mut forced_scalar, h, 1e-5);
+        rms_norm_mul_rows_forced(
+            RmsNormMulArm::Scalar,
+            &x,
+            &w,
+            &mut forced_scalar,
+            h,
+            1e-5,
+        );
         assert_eq!(stock, forced_scalar, "stock != forced scalar");
 
         #[cfg(target_arch = "x86_64")]
@@ -1116,14 +1119,8 @@ mod tests {
             assert!(cd >= 1, "bisected child: the scalar arm must serve");
             assert_eq!(sd, 0, "bisected child: the SIMD arm must not serve");
         } else if host_simd {
-            assert!(
-                sd >= 1,
-                "armed child on a SIMD host: the SIMD arm must serve"
-            );
-            assert_eq!(
-                cd, 0,
-                "armed child on a SIMD host: the scalar arm must not serve"
-            );
+            assert!(sd >= 1, "armed child on a SIMD host: the SIMD arm must serve");
+            assert_eq!(cd, 0, "armed child on a SIMD host: the scalar arm must not serve");
             #[cfg(target_arch = "x86_64")]
             {
                 let arm = if is_x86_feature_detected!("avx512f")
@@ -1139,10 +1136,7 @@ mod tests {
             }
         }
 
-        let fp: String = stock
-            .iter()
-            .map(|v| format!("{:08x}", v.to_bits()))
-            .collect();
+        let fp: String = stock.iter().map(|v| format!("{:08x}", v.to_bits())).collect();
         println!("RMSNORM_BISECT_FP {fp}");
         println!("RMSNORM_BISECT_COUNTS {sd} {cd}");
     }
@@ -1164,8 +1158,7 @@ mod tests {
         // arms SERVED different bodies that produced identical values.
         let exe = std::env::current_exe().expect("test binary path");
         let child_name = "rmsnorm::tests::rmsnorm_bisect_child";
-        let envs: [Option<[(&str, &str); 1]>; 2] =
-            [None, Some([("TEMPURA_NO_RMSNORM_MUL_SIMD", "1")])];
+        let envs: [Option<[(&str, &str); 1]>; 2] = [None, Some([("TEMPURA_NO_RMSNORM_MUL_SIMD", "1")])];
         let mut results = Vec::new();
         for env in envs.iter() {
             let mut cmd = std::process::Command::new(&exe);
@@ -1195,24 +1188,12 @@ mod tests {
             let fp = stdout
                 .lines()
                 .find(|l| l.contains("RMSNORM_BISECT_FP "))
-                .map(|l| {
-                    l.split_once("RMSNORM_BISECT_FP ")
-                        .unwrap()
-                        .1
-                        .trim()
-                        .to_string()
-                })
+                .map(|l| l.split_once("RMSNORM_BISECT_FP ").unwrap().1.trim().to_string())
                 .expect("child printed no fingerprint");
             let counts = stdout
                 .lines()
                 .find(|l| l.contains("RMSNORM_BISECT_COUNTS "))
-                .map(|l| {
-                    l.split_once("RMSNORM_BISECT_COUNTS ")
-                        .unwrap()
-                        .1
-                        .trim()
-                        .to_string()
-                })
+                .map(|l| l.split_once("RMSNORM_BISECT_COUNTS ").unwrap().1.trim().to_string())
                 .expect("child printed no counts");
             results.push((fp, counts));
         }

@@ -377,16 +377,14 @@ pub fn vec_dot_q2_k_q8_k(n: usize, x: &[BlockQ2K], y: &[BlockQ8K]) -> f32 {
                 is += 1;
                 let mut isuml = 0i32;
                 for l in 0..16 {
-                    isuml +=
-                        y[i].qs[q8base + l] as i32 * ((x[i].qs[q2base + l] >> shift) & 3) as i32;
+                    isuml += y[i].qs[q8base + l] as i32 * ((x[i].qs[q2base + l] >> shift) & 3) as i32;
                 }
                 isum += d * isuml;
                 let d = (sc[is] & 0xF) as i32;
                 is += 1;
                 let mut isuml = 0i32;
                 for l in 16..32 {
-                    isuml +=
-                        y[i].qs[q8base + l] as i32 * ((x[i].qs[q2base + l] >> shift) & 3) as i32;
+                    isuml += y[i].qs[q8base + l] as i32 * ((x[i].qs[q2base + l] >> shift) & 3) as i32;
                 }
                 isum += d * isuml;
                 shift += 2;
@@ -1281,12 +1279,14 @@ pub fn vec_dot(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: su
             *result = vec_dot_q5_k_q8_k(n, x, y);
         }
         TQ2_0 => {
-            let x = cast_blocks::<BlockTQ2_0>(vx, n / 256);
+            let x =
+                cast_blocks::<BlockTQ2_0>(vx, n / 256);
             let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_tq2_0_q8_k(n, x, y);
         }
         TQ1_0 => {
-            let x = cast_blocks::<BlockTQ1_0>(vx, n / 256);
+            let x =
+                cast_blocks::<BlockTQ1_0>(vx, n / 256);
             let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_tq1_0_q8_k(n, x, y);
         }
@@ -1296,17 +1296,20 @@ pub fn vec_dot(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: su
             *result = vec_dot_iq4_nl_q8_0(n, x, y);
         }
         IQ4XS => {
-            let x = cast_blocks::<BlockIQ4XS>(vx, n / 256);
+            let x =
+                cast_blocks::<BlockIQ4XS>(vx, n / 256);
             let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq4_xs_q8_k(n, x, y);
         }
         IQ2XXS => {
-            let x = cast_blocks::<BlockIQ2XXS>(vx, n / 256);
+            let x =
+                cast_blocks::<BlockIQ2XXS>(vx, n / 256);
             let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq2_xxs_q8_k(n, x, y);
         }
         IQ2XS => {
-            let x = cast_blocks::<BlockIQ2XS>(vx, n / 256);
+            let x =
+                cast_blocks::<BlockIQ2XS>(vx, n / 256);
             let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq2_xs_q8_k(n, x, y);
         }
@@ -1316,7 +1319,8 @@ pub fn vec_dot(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: su
             *result = vec_dot_iq2_s_q8_k(n, x, y);
         }
         IQ3XXS => {
-            let x = cast_blocks::<BlockIQ3XXS>(vx, n / 256);
+            let x =
+                cast_blocks::<BlockIQ3XXS>(vx, n / 256);
             let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq3_xxs_q8_k(n, x, y);
         }
@@ -2401,7 +2405,10 @@ mod q1_0_tests {
         }
         let mut rng = 2718281828u64;
         let nb = k / 128;
-        let mut w = vec![BlockQ1_0 { d: 0, qs: [0; 16] }; nb];
+        let mut w = vec![BlockQ1_0 {
+            d: 0,
+            qs: [0; 16],
+        }; nb];
         for blk in w.iter_mut() {
             blk.d = super::super::helpers::f32_to_f16(0.5 + rand_f32(&mut rng).abs() * 2.0);
             for j in 0..16 {
@@ -2455,9 +2462,7 @@ mod crossval {
     use super::super::GgmlType;
 
     fn strict() -> bool {
-        std::env::var("TEMPURA_CROSSVAL_STRICT")
-            .map(|v| v != "0")
-            .unwrap_or(false)
+        std::env::var("TEMPURA_CROSSVAL_STRICT").map(|v| v != "0").unwrap_or(false)
     }
 
     fn load_bin(name: &str) -> Option<Vec<u8>> {
@@ -2483,14 +2488,7 @@ mod crossval {
     /// Runs the registry vec_dot on `{tag}`-named vectors and compares
     /// against ggml's own generic-kernel result. `weights_file`/
     /// `acts_file`/`dot_file` are the tests-ggml basenames.
-    fn check_dot(
-        case: &str,
-        ty: GgmlType,
-        n: usize,
-        weights_file: &str,
-        acts_file: &str,
-        dot_file: &str,
-    ) {
+    fn check_dot(case: &str, ty: GgmlType, n: usize, weights_file: &str, acts_file: &str, dot_file: &str) {
         let (Some(w), Some(a)) = (load_bin(weights_file), load_bin(acts_file)) else {
             skip_or_fail(case);
             return;
@@ -3065,7 +3063,9 @@ mod crossval {
             };
             let bit_exact = got.to_bits() == expected.to_bits();
             let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
-            eprintln!("{case}: got={got:.8} arch={expected:.8} bit_exact={bit_exact} ulps={ulps}");
+            eprintln!(
+                "{case}: got={got:.8} arch={expected:.8} bit_exact={bit_exact} ulps={ulps}"
+            );
             assert!(
                 bit_exact,
                 "{case}: got {got:.8} ({:#x}) vs ggml arch {expected:.8} ({:#x}), ulps={ulps}",

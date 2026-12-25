@@ -10,7 +10,9 @@
 //! definition, re-imported by the gated module) makes them verifiable.
 
 use crate::ggml::helpers::f16_to_f32;
-use crate::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE};
+use crate::{
+    Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE,
+};
 
 pub const Q6K_QK: usize = 256;
 pub const Q6K_PACKED_U32S: usize = 53; // 1 (d) + 4 (scales) + 32 (ql) + 16 (qh) = 53
@@ -235,4 +237,5 @@ mod kani_proofs {
         let mut out = [0.0f32; 256];
         dequant_q6k_block(&block, &mut out);
     }
+
 }

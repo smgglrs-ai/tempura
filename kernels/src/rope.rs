@@ -42,7 +42,8 @@ pub enum CpuRopeArm {
 pub static ROPE_THETA_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 #[cfg(feature = "cpu")]
-pub static ROPE_POWF_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static ROPE_POWF_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "cpu")]
 static ROPE_CACHE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -216,7 +217,9 @@ impl RoPE for CpuRoPE {
             CpuRopeArm::ThetaProgression => {
                 ROPE_THETA_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             }
-            CpuRopeArm::Powf => ROPE_POWF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            CpuRopeArm::Powf => {
+                ROPE_POWF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
         };
         cpu_rope_forward_forced(
             arm,
@@ -2187,7 +2190,8 @@ mod tests {
                 let got_sin = input[pi * head_dim + i + half_dim];
                 let ref_cos = cos_ref[pi * head_dim + i];
                 let ref_sin = sin_ref[pi * head_dim + i];
-                if got_cos.to_bits() != ref_cos.to_bits() || got_sin.to_bits() != ref_sin.to_bits()
+                if got_cos.to_bits() != ref_cos.to_bits()
+                    || got_sin.to_bits() != ref_sin.to_bits()
                 {
                     n_mismatch += 1;
                     if first.is_none() {
@@ -2197,8 +2201,7 @@ mod tests {
             }
         }
         assert_eq!(
-            n_mismatch,
-            0,
+            n_mismatch, 0,
             "armed CpuRoPE arm is not bit-exact vs ggml rope_cache_init: \
              {n_mismatch} mismatches, first at (pos#{:?}, pair) = {first:?}",
             first.map(|(pi, _)| ROPE_R2_POSITIONS[pi])
@@ -2256,7 +2259,9 @@ mod tests {
                 let c_powf = x_powf[pi * head_dim + i];
                 let s_theta = x_theta[pi * head_dim + i + half_dim];
                 let s_powf = x_powf[pi * head_dim + i + half_dim];
-                if c_theta.to_bits() != c_powf.to_bits() || s_theta.to_bits() != s_powf.to_bits() {
+                if c_theta.to_bits() != c_powf.to_bits()
+                    || s_theta.to_bits() != s_powf.to_bits()
+                {
                     n_diff += 1;
                     if first.is_none() {
                         first = Some((ROPE_R2_POSITIONS[pi], i));
@@ -2325,10 +2330,7 @@ mod tests {
                 x_inline[pi * head_dim + d + half_dim] = x0 * sin_val + x1 * cos_val;
             }
         }
-        assert_eq!(
-            x_forced, x_inline,
-            "bisected arm drifted from the pre-R2 powf values"
-        );
+        assert_eq!(x_forced, x_inline, "bisected arm drifted from the pre-R2 powf values");
     }
 
     #[test]
@@ -2344,7 +2346,16 @@ mod tests {
         let half_dim = head_dim / 2;
         let max_pos = ROPE_R2_POSITIONS[n_pos - 1] as usize + 1;
         let cache = RopeCache::new(
-            half_dim, max_pos, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0, 4096, None,
+            half_dim,
+            max_pos,
+            10000.0,
+            1.0,
+            0.0,
+            1.0,
+            32.0,
+            1.0,
+            4096,
+            None,
         );
         cpu_rope_forward_forced(
             CpuRopeArm::ThetaProgression,
@@ -2495,10 +2506,7 @@ mod tests {
             "value classes collapsed -- vacuous wiring test"
         );
 
-        let fp: String = stock
-            .iter()
-            .map(|x| format!("{:08x}", x.to_bits()))
-            .collect();
+        let fp: String = stock.iter().map(|x| format!("{:08x}", x.to_bits())).collect();
         println!("ROPE_BISECT_FP {fp}");
         println!("ROPE_BISECT_COUNTS {td} {pd}");
     }
@@ -2554,11 +2562,8 @@ mod tests {
             let fp = fp.split_whitespace().next().unwrap_or(&fp).to_string();
             fps.push(fp);
         }
-        eprintln!(
-            "rope bisect fps: armed[0] head={}.., bisected[1] head={}..",
-            &fps[0][..16.min(fps[0].len())],
-            &fps[1][..16.min(fps[1].len())]
-        );
+        eprintln!("rope bisect fps: armed[0] head={}.., bisected[1] head={}..",
+            &fps[0][..16.min(fps[0].len())], &fps[1][..16.min(fps[1].len())]);
         assert_ne!(
             fps[0], fps[1],
             "armed and bisected fingerprints must differ (the value class is real)"
@@ -2587,10 +2592,7 @@ mod tests {
         };
         let small = make(8); // pos 8 >= max_positions 8 -> the fallback
         let large = make(9); // pos 8 < 9 -> the table row
-        assert_eq!(
-            small, large,
-            "boundary fallback diverged from the table class"
-        );
+        assert_eq!(small, large, "boundary fallback diverged from the table class");
         // Two past the boundary as well (the fallback generalizes).
         let positions = [9u32];
         let make2 = |max_pos: usize| {
@@ -2604,11 +2606,7 @@ mod tests {
                 .unwrap();
             x
         };
-        assert_eq!(
-            make2(8),
-            make2(10),
-            "fallback at pos 9 diverged from the table class"
-        );
+        assert_eq!(make2(8), make2(10), "fallback at pos 9 diverged from the table class");
     }
 
     mod prop_tests {

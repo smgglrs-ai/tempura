@@ -60,24 +60,14 @@ fn config() -> &'static Config {
     CONFIG.get_or_init(|| {
         let on = std::env::var("TEMPURA_Q4_POISON").as_deref() == Ok("1");
         let pools = std::env::var("TEMPURA_Q4_POISON_POOLS")
-            .map(|s| {
-                s.split(',')
-                    .map(|p| p.trim().to_ascii_lowercase())
-                    .collect()
-            })
+            .map(|s| s.split(',').map(|p| p.trim().to_ascii_lowercase()).collect())
             .unwrap_or_else(|_| DEFAULT_POOLS.iter().map(|s| s.to_string()).collect());
         let byte_override = std::env::var("TEMPURA_Q4_POISON_BYTE")
             .ok()
             .and_then(|s| u8::from_str_radix(s.trim_start_matches("0x"), 16).ok());
         let fresh = std::env::var("TEMPURA_Q4_POISON_FRESH").is_ok();
         let log = std::env::var("TEMPURA_Q4_POISON_LOG").is_ok();
-        Config {
-            on,
-            pools,
-            byte_override,
-            fresh,
-            log,
-        }
+        Config { on, pools, byte_override, fresh, log }
     })
 }
 
@@ -104,9 +94,7 @@ pub fn poison_fill(
     ptr: cuda_core::sys::CUdeviceptr,
     stream: &Arc<Stream>,
 ) {
-    let Some(byte) = pattern_byte(pool) else {
-        return;
-    };
+    let Some(byte) = pattern_byte(pool) else { return };
     if kind == "fresh" && !fresh_enabled(pool) {
         return;
     }
@@ -118,9 +106,9 @@ pub fn poison_fill(
         static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let sizes = SIZES.get_or_init(|| {
-            std::env::var("TEMPURA_Q4_POISON_SIZES")
-                .ok()
-                .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+            std::env::var("TEMPURA_Q4_POISON_SIZES").ok().map(|s| {
+                s.split(',').filter_map(|t| t.trim().parse().ok()).collect()
+            })
         });
         if let Some(list) = sizes {
             if !list.contains(&n_elems) {
@@ -128,14 +116,10 @@ pub fn poison_fill(
             }
         } else {
             let min = *MIN.get_or_init(|| {
-                std::env::var("TEMPURA_Q4_POISON_MIN_N")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
+                std::env::var("TEMPURA_Q4_POISON_MIN_N").ok().and_then(|s| s.parse().ok())
             });
             let max = *MAX.get_or_init(|| {
-                std::env::var("TEMPURA_Q4_POISON_MAX_N")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
+                std::env::var("TEMPURA_Q4_POISON_MAX_N").ok().and_then(|s| s.parse().ok())
             });
             if min.map_or(false, |m| n_elems < m) || max.map_or(false, |m| n_elems > m) {
                 return;

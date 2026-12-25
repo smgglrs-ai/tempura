@@ -627,26 +627,10 @@ pub unsafe fn vec_dot_f32_avx512_raw(x: &[f32], y: &[f32]) -> f32 {
     let mut s3 = _mm512_setzero_ps();
     let mut i = 0;
     while i < np {
-        s0 = _mm512_fmadd_ps(
-            _mm512_loadu_ps(x.as_ptr().add(i)),
-            _mm512_loadu_ps(y.as_ptr().add(i)),
-            s0,
-        );
-        s1 = _mm512_fmadd_ps(
-            _mm512_loadu_ps(x.as_ptr().add(i + 16)),
-            _mm512_loadu_ps(y.as_ptr().add(i + 16)),
-            s1,
-        );
-        s2 = _mm512_fmadd_ps(
-            _mm512_loadu_ps(x.as_ptr().add(i + 32)),
-            _mm512_loadu_ps(y.as_ptr().add(i + 32)),
-            s2,
-        );
-        s3 = _mm512_fmadd_ps(
-            _mm512_loadu_ps(x.as_ptr().add(i + 48)),
-            _mm512_loadu_ps(y.as_ptr().add(i + 48)),
-            s3,
-        );
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i)), _mm512_loadu_ps(y.as_ptr().add(i)), s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 16)), _mm512_loadu_ps(y.as_ptr().add(i + 16)), s1);
+        s2 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 32)), _mm512_loadu_ps(y.as_ptr().add(i + 32)), s2);
+        s3 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 48)), _mm512_loadu_ps(y.as_ptr().add(i + 48)), s3);
         i += 64;
     }
     // GGML_F32x16_REDUCE: the offset-halving fold, then the reduce tree.

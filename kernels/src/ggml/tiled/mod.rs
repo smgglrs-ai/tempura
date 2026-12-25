@@ -17,19 +17,19 @@ pub mod tile;
 pub mod unpack;
 
 pub use driver::{
-    forced_nb16, forced_nb8, mul_mat_q_tiled, mul_mat_q_tiled_forced, tiled_eligible, TiledArm,
-    TiledAvx2GemmGrid, TiledAvx2GemmIq2S, TiledAvx2GemmIq2Xs, TiledAvx2GemmIq2Xxs,
-    TiledAvx2GemmIq3S, TiledAvx2GemmIq3Xxs, TiledAvx2GemmIq4xs, TiledAvx512VnniGemmGrid,
+    mul_mat_q_tiled, mul_mat_q_tiled_forced, tiled_eligible, TiledArm, TiledAvx2GemmGrid,
+    TiledAvx2GemmIq2S, TiledAvx2GemmIq2Xs, TiledAvx2GemmIq2Xxs, TiledAvx2GemmIq3S,
+    TiledAvx2GemmIq3Xxs, TiledAvx2GemmIq4xs, TiledAvx512VnniGemmGrid,
     TiledAvx512VnniGemmIq2S, TiledAvx512VnniGemmIq2Xs, TiledAvx512VnniGemmIq2Xxs,
-    TiledAvx512VnniGemmIq3S, TiledAvx512VnniGemmIq3Xxs, TiledAvx512VnniGemmIq4xs, TiledFormat,
-    TiledScalarGemmGrid, TiledScalarGemmIq4xs,
+    TiledAvx512VnniGemmIq3S, TiledAvx512VnniGemmIq3Xxs, TiledAvx512VnniGemmIq4xs,
+    TiledFormat, TiledScalarGemmGrid, TiledScalarGemmIq4xs, forced_nb16, forced_nb8,
 };
 pub use microtile::run_microtile_scalar_iq4xs;
 pub use microtile_avx2::tiled_avx2_supported;
 pub use microtile_avx512::{repack_src1_band_scalar, tiled_vnni_supported};
 pub use tile::{
-    TileAcc, TileSrc0, TileSrc1, TiledFormatSpec, IQ2_S_SPEC, IQ2_XS_SPEC, IQ2_XXS_SPEC,
-    IQ3_S_SPEC, IQ3_XXS_SPEC, IQ4_XS_SPEC, MICRO, NB_MAX, TILE_K, TILE_ROWS, WS_SLOT,
+    NB_MAX, TILE_K, TILE_ROWS, TileAcc, TiledFormatSpec, TileSrc0, TileSrc1, IQ2_S_SPEC,
+    IQ2_XS_SPEC, IQ2_XXS_SPEC, IQ3_S_SPEC, IQ3_XXS_SPEC, IQ4_XS_SPEC, MICRO, WS_SLOT,
 };
 pub use unpack::{
     unpack_iq2_s, unpack_iq2_s_block, unpack_iq2_xs, unpack_iq2_xs_block, unpack_iq2_xxs,

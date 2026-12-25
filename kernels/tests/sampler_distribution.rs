@@ -68,7 +68,11 @@ const ELEMENT_TOL: f64 = 1e-4;
 // it, so callers can refuse exact-math comparisons on
 // tie-unspecified configs.
 
-fn reference_chain(logits: &[f32], params: &SamplingParams, priors: &[u32]) -> (Vec<f64>, f64) {
+fn reference_chain(
+    logits: &[f32],
+    params: &SamplingParams,
+    priors: &[u32],
+) -> (Vec<f64>, f64) {
     let n = logits.len();
     let mut x: Vec<f64> = logits.iter().map(|&v| v as f64).collect();
     let mut margin = f64::INFINITY;
@@ -262,36 +266,11 @@ fn chain_distribution_matches_analytic_reference() {
     // case table fail loudly instead of comparing across an
     // order-unspecified tie.
     let cases: &[(&str, &[f32], SamplingParams, &[u32])] = &[
-        (
-            "temperature only",
-            &base,
-            params(0.7, 8, 1.0, 0.0, 1.0, 0.0, 0.0),
-            &[],
-        ),
-        (
-            "min_p only",
-            &base,
-            params(1.0, 8, 1.0, 0.1, 1.0, 0.0, 0.0),
-            &[],
-        ),
-        (
-            "top_k only",
-            &base,
-            params(1.0, 3, 1.0, 0.0, 1.0, 0.0, 0.0),
-            &[],
-        ),
-        (
-            "top_p only",
-            &base,
-            params(1.0, 8, 0.6, 0.0, 1.0, 0.0, 0.0),
-            &[],
-        ),
-        (
-            "typical_p only",
-            &base,
-            params(1.0, 8, 1.0, 0.0, 0.75, 0.0, 0.0),
-            &[],
-        ),
+        ("temperature only", &base, params(0.7, 8, 1.0, 0.0, 1.0, 0.0, 0.0), &[]),
+        ("min_p only", &base, params(1.0, 8, 1.0, 0.1, 1.0, 0.0, 0.0), &[]),
+        ("top_k only", &base, params(1.0, 3, 1.0, 0.0, 1.0, 0.0, 0.0), &[]),
+        ("top_p only", &base, params(1.0, 8, 0.6, 0.0, 1.0, 0.0, 0.0), &[]),
+        ("typical_p only", &base, params(1.0, 8, 1.0, 0.0, 0.75, 0.0, 0.0), &[]),
         (
             "penalties only",
             &base,
@@ -398,7 +377,10 @@ fn sampler_chain_distribution_matches_analytic_reference() {
     // (all params filters off).
     let mut chain = SamplerChain::new();
     chain.push(Box::new(RepetitionPenalizer { penalty, last_n }));
-    chain.push(Box::new(MinPSampler { min_p, min_keep: 1 }));
+    chain.push(Box::new(MinPSampler {
+        min_p,
+        min_keep: 1,
+    }));
     let mut penalized = logits.to_vec();
     chain.apply_all(&mut penalized, &priors);
     let mut out = vec![0.0f32; n];

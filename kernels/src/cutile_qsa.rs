@@ -327,8 +327,13 @@ impl CutileQsa {
             // (the ignition's fuel). Bisect: TEMPURA_NO_Q4_ZERO_TAKE=1.
             if std::env::var("TEMPURA_NO_Q4_ZERO_TAKE").is_err() {
                 unsafe {
-                    cuda_core::memset_d8_async(t.device_pointer().cu_deviceptr(), 0, n * 4, stream)
-                        .expect("qsa zero-take fill failed");
+                    cuda_core::memset_d8_async(
+                        t.device_pointer().cu_deviceptr(),
+                        0,
+                        n * 4,
+                        stream,
+                    )
+                    .expect("qsa zero-take fill failed");
                 }
             }
             crate::pool_poison::poison_fill(
@@ -1334,6 +1339,8 @@ mod tests {
         assert!(max <= 1e-5, "sigmoid_mul max diff {max:.3e}");
     }
 
+
+
     /// ignition2 (#23): the scores+topk chain must be stale-scratch
     /// insensitive: pool_scores_cap's output buffer is pooled (cap
     /// class) and the topk's cells output feeds the gather. Dirty the
@@ -1375,17 +1382,12 @@ mod tests {
             let scores = qa
                 .pool_scores_cap(&stream, &qi_t, &pooled_t, cap, n_idx_h, idx_dim)
                 .unwrap();
-            topk.topk(
-                &stream,
-                &cells_t,
-                &scores,
-                &meta_t,
-                n_visible,
-                top_pools,
-                kpool,
-                n_cells_fixed,
-            )
-            .unwrap();
+            topk
+                .topk(
+                    &stream, &cells_t, &scores, &meta_t, n_visible, top_pools, kpool,
+                    n_cells_fixed,
+                )
+                .unwrap();
             qa.ret_arc(scores);
             let cells = cells_t
                 .clone()
@@ -1416,6 +1418,7 @@ mod tests {
             );
         }
     }
+
 
     /// ignition2 (#23): pooled scratch handed out by take_buf must be
     /// write-before-read for EVERY consumer. Dirty the pool's buffers
@@ -1469,7 +1472,8 @@ mod tests {
         let run = || -> Vec<f32> {
             let out = qa
                 .gather_attn(
-                    &stream, &q_t, &k_t, &v_t, &cells_t, n_fixed, n_heads, hd, kv_dim, n_kv, scale,
+                    &stream, &q_t, &k_t, &v_t, &cells_t, n_fixed, n_heads, hd, kv_dim, n_kv,
+                    scale,
                 )
                 .unwrap();
             down(&stream, &out)

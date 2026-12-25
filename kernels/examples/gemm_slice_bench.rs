@@ -82,6 +82,7 @@ macro_rules! fmt_bench {
     }};
 }
 
+
 /// The K-quant bench arm (IQ-3b): typed block construction (d AND dmin
 /// controlled -- the raw-bytes trick leaves the min-bearing formats' dmin
 /// a random u16 with NaN/Inf classes). Random scale/codes bytes are
@@ -144,26 +145,10 @@ fn main() {
     );
     for (n_sh, k_sh) in [(n, k), (if n == 4096 { 14336 } else { n }, k)] {
         fmt_bench!("iq4_xs", GgmlType::IQ4XS, BlockIQ4XS, n_sh, k_sh, m, reps);
-        fmt_bench!(
-            "iq2_xxs",
-            GgmlType::IQ2XXS,
-            BlockIQ2XXS,
-            n_sh,
-            k_sh,
-            m,
-            reps
-        );
+        fmt_bench!("iq2_xxs", GgmlType::IQ2XXS, BlockIQ2XXS, n_sh, k_sh, m, reps);
         fmt_bench!("iq2_xs", GgmlType::IQ2XS, BlockIQ2XS, n_sh, k_sh, m, reps);
         fmt_bench!("iq2_s", GgmlType::IQ2S, BlockIQ2S, n_sh, k_sh, m, reps);
-        fmt_bench!(
-            "iq3_xxs",
-            GgmlType::IQ3XXS,
-            BlockIQ3XXS,
-            n_sh,
-            k_sh,
-            m,
-            reps
-        );
+        fmt_bench!("iq3_xxs", GgmlType::IQ3XXS, BlockIQ3XXS, n_sh, k_sh, m, reps);
         fmt_bench!("iq3_s", GgmlType::IQ3S, BlockIQ3S, n_sh, k_sh, m, reps);
         kq_bench!(
             "q4_k",

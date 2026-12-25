@@ -146,7 +146,9 @@ pub struct TileSrc0<const ROWS: usize, const SLABS: usize, const NB: usize> {
     pub mins: [[[i32; NB]; SLABS]; ROWS],
 }
 
-impl<const ROWS: usize, const SLABS: usize, const NB: usize> TileSrc0<ROWS, SLABS, NB> {
+impl<const ROWS: usize, const SLABS: usize, const NB: usize>
+    TileSrc0<ROWS, SLABS, NB>
+{
     /// All-zero tile (upstream's workspace slots are calloc'd).
     pub fn zeroed() -> Self {
         Self {
@@ -284,9 +286,7 @@ pub const TILE_ROWS: usize = 256;
 impl<const W: usize> TileAcc<W> {
     #[inline]
     pub fn zeroed() -> Self {
-        Self {
-            v: [[0.0f32; W]; W],
-        }
+        Self { v: [[0.0f32; W]; W] }
     }
 
     /// Zero the used rows (`n0` weight rows, full width). Columns past a
@@ -321,26 +321,11 @@ mod tests {
         // The table from ggml_tiled_matmul_type_dispatch (tiled.cpp) and
         // the explicit-instantiation comments in tiled-kernel.cpp:
         // <block, SUBBLK, HAS_MIN, BIAS, ACTBIAS>.
-        assert_eq!(
-            IQ4_XS_SPEC,
-            TiledFormatSpec {
-                subblk: 32,
-                bias: 128,
-                has_min: false,
-                actbias: false,
-                wmax: 127
-            }
-        );
+        assert_eq!(IQ4_XS_SPEC, TiledFormatSpec { subblk: 32, bias: 128, has_min: false, actbias: false, wmax: 127 });
         // Wmax facts pinned from the tables (iq2 grids max byte 43,
         // iq3xxs 62, iq3s 15 -- measured 2026-12-10j): the act-bias arm
         // requires Wmax <= 64.
-        for spec in [
-            IQ2_XXS_SPEC,
-            IQ2_XS_SPEC,
-            IQ2_S_SPEC,
-            IQ3_XXS_SPEC,
-            IQ3_S_SPEC,
-        ] {
+        for spec in [IQ2_XXS_SPEC, IQ2_XS_SPEC, IQ2_S_SPEC, IQ3_XXS_SPEC, IQ3_S_SPEC] {
             assert!(spec.actbias);
             assert!(spec.wmax <= 64);
         }

@@ -33,7 +33,7 @@
 //! is the same exact i32 in every arm. Only the f32 epilogue folds
 //! differ (see the driver docs for the band table).
 
-use super::tile::{TileAcc, TileSrc0, TileSrc1, MICRO, NB_MAX, TILE_K};
+use super::tile::{MICRO, NB_MAX, TILE_K, TileAcc, TileSrc0, TileSrc1};
 use super::unpack::NB_IQ4_XS;
 
 /// The MAC body atom (component 1 of the shard split, 2026-12-10l): the
@@ -216,12 +216,7 @@ fn microtile_cell_kq<const NB: usize, const BIAS: i32, const HAS_MIN: bool>(
     d1: f32,
     bsums_row: &[i32; NB_MAX],
 ) -> f32 {
-    const {
-        assert!(
-            NB == 8 || NB == 16,
-            "the landed K-quant classes are SUBBLK=32/16"
-        )
-    };
+    const { assert!(NB == 8 || NB == 16, "the landed K-quant classes are SUBBLK=32/16") };
     let subblk = subblk_of_nb(NB);
     let ns = subblk / 16;
     let mut macc = 0.0f32;
@@ -344,10 +339,8 @@ mod tests {
     /// the microtile_scalar_fold_matches_doc_formula pattern).
     #[test]
     fn microtile_scalar_grid_fold_matches_doc_formula() {
-        use super::super::unpack::{
-            unpack_iq2_s, unpack_iq2_xs, unpack_iq2_xxs, unpack_iq3_s, unpack_iq3_xxs,
-        };
         use crate::ggml::blocks::{BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS};
+        use super::super::unpack::{unpack_iq2_s, unpack_iq2_xs, unpack_iq2_xxs, unpack_iq3_s, unpack_iq3_xxs};
 
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x600D1);
         let d = |rng: &mut rand::rngs::StdRng| f32_to_f16(0.05 + rng.random::<f32>() * 0.5);
@@ -356,10 +349,7 @@ mod tests {
         // the tables are all-entries-defined, pinned by the IQ-0
         // no-panic harnesses)
         let w2xxs: Vec<BlockIQ2XXS> = (0..256)
-            .map(|_| BlockIQ2XXS {
-                d: d(&mut rng),
-                qs: std::array::from_fn(|_| rng.random::<u16>()),
-            })
+            .map(|_| BlockIQ2XXS { d: d(&mut rng), qs: std::array::from_fn(|_| rng.random::<u16>()) })
             .collect();
         let w2xs: Vec<BlockIQ2XS> = (0..256)
             .map(|_| BlockIQ2XS {
@@ -377,10 +367,7 @@ mod tests {
             })
             .collect();
         let w3xxs: Vec<BlockIQ3XXS> = (0..256)
-            .map(|_| BlockIQ3XXS {
-                d: d(&mut rng),
-                qs: std::array::from_fn(|_| rng.random::<u8>()),
-            })
+            .map(|_| BlockIQ3XXS { d: d(&mut rng), qs: std::array::from_fn(|_| rng.random::<u8>()) })
             .collect();
         let w3s: Vec<BlockIQ3S> = (0..256)
             .map(|_| BlockIQ3S {
@@ -541,8 +528,8 @@ mod tests {
                 for s in 0..NB_IQ4_XS {
                     let mut corr = 0i32;
                     for e in 0..32 {
-                        corr +=
-                            (t0.q[i][0][32 * s + e] as i32 - 128) * t1.q[j][0][32 * s + e] as i32;
+                        corr += (t0.q[i][0][32 * s + e] as i32 - 128)
+                            * t1.q[j][0][32 * s + e] as i32;
                     }
                     macc += d0 * (t0.scales[i][0][s] * corr) as f32;
                 }

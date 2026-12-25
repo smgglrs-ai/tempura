@@ -1,7 +1,7 @@
 pub use crate::Attention;
 use crate::Result;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 use cuda_core::DeviceBuffer;
@@ -1488,7 +1488,13 @@ pub fn par_attention_prefill_forced(
                 } * scale;
             }
             softmax_in.copy_from_slice(&scores);
-            crate::ggml::ops_llama::soft_max_rows_f32(&softmax_in, &mut scores, None, kv_len, 1.0);
+            crate::ggml::ops_llama::soft_max_rows_f32(
+                &softmax_in,
+                &mut scores,
+                None,
+                kv_len,
+                1.0,
+            );
             let o_offset = ((b * seq_len + s) * num_heads + h) * head_dim;
             let out_row =
                 unsafe { std::slice::from_raw_parts_mut(out_ptr.add(o_offset), head_dim) };
@@ -1500,7 +1506,8 @@ pub fn par_attention_prefill_forced(
             }
             for (kv_s, &score) in scores.iter().enumerate() {
                 let v_offset = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim;
-                let v_row = unsafe { std::slice::from_raw_parts(v_ptr.add(v_offset), head_dim) };
+                let v_row =
+                    unsafe { std::slice::from_raw_parts(v_ptr.add(v_offset), head_dim) };
                 match v_arm {
                     PrefillVArm::KvMajorScalar => {
                         for d in 0..head_dim {
@@ -1513,7 +1520,9 @@ pub fn par_attention_prefill_forced(
                             axpy_avx512(out_row, v_row, score)
                         },
                         #[cfg(target_arch = "x86_64")]
-                        Some(PrefillSimdClass::Avx2) => unsafe { axpy_avx2(out_row, v_row, score) },
+                        Some(PrefillSimdClass::Avx2) => unsafe {
+                            axpy_avx2(out_row, v_row, score)
+                        },
                         _ => {
                             for d in 0..head_dim {
                                 out_row[d] += score * v_row[d];
@@ -3635,12 +3644,7 @@ mod tests {
             // BINDING window (the m=1 SWA close — kv_start>0 must match the
             // contiguous windowed call bit-for-bit; window >= kv_len must
             // collapse to the full-cache bits).
-            for kv_start in [
-                0usize,
-                kv_len / 3,
-                kv_len.saturating_sub(2),
-                kv_len.saturating_sub(1),
-            ] {
+            for kv_start in [0usize, kv_len / 3, kv_len.saturating_sub(2), kv_len.saturating_sub(1)] {
                 let mut contig_w = vec![0.0f32; num_heads * head_dim];
                 par_attention_decode(
                     &q,
@@ -3764,19 +3768,7 @@ mod tests {
 
             let mut ref_out = vec![0.0f32; seq * nh * hd];
             naive_attention(
-                &q,
-                &k,
-                &v,
-                &mut ref_out,
-                1,
-                seq,
-                kv_len,
-                nh,
-                nkv,
-                hd,
-                scale,
-                window,
-                dot_f32,
+                &q, &k, &v, &mut ref_out, 1, seq, kv_len, nh, nkv, hd, scale, window, dot_f32,
             )
             .ok();
             let mut par_out = vec![0.0f32; seq * nh * hd];
@@ -3784,18 +3776,7 @@ mod tests {
                 PrefillDotArm::ScalarSeq,
                 PrefillVArm::KvMajorScalar,
                 None,
-                &q,
-                &k,
-                &v,
-                &mut par_out,
-                1,
-                seq,
-                kv_len,
-                nh,
-                nkv,
-                hd,
-                scale,
-                window,
+                &q, &k, &v, &mut par_out, 1, seq, kv_len, nh, nkv, hd, scale, window,
             );
             for (i, (a, b)) in par_out.iter().zip(&ref_out).enumerate() {
                 assert_eq!(
@@ -3841,18 +3822,7 @@ mod tests {
                 PrefillDotArm::ScalarSeq,
                 PrefillVArm::KvMajorScalar,
                 None,
-                &q,
-                &k,
-                &v,
-                &mut scalar_out,
-                1,
-                seq,
-                kv_len,
-                nh,
-                nkv,
-                hd,
-                scale,
-                window,
+                &q, &k, &v, &mut scalar_out, 1, seq, kv_len, nh, nkv, hd, scale, window,
             );
 
             let mut max_ref = 0.0f32;
@@ -3869,8 +3839,10 @@ mod tests {
             for (ai, (tag, dot_arm, v_arm)) in arms.iter().enumerate() {
                 let mut out = vec![0.0f32; seq * nh * hd];
                 par_attention_prefill_forced(
-                    *dot_arm, *v_arm, simd_class, &q, &k, &v, &mut out, 1, seq, kv_len, nh, nkv,
-                    hd, scale, window,
+                    *dot_arm,
+                    *v_arm,
+                    simd_class,
+                    &q, &k, &v, &mut out, 1, seq, kv_len, nh, nkv, hd, scale, window,
                 );
                 let mut max_abs = 0.0f32;
                 for (i, (a, b)) in out.iter().zip(&scalar_out).enumerate() {
@@ -3921,12 +3893,10 @@ mod tests {
         let k: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
         let v: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
 
-        let dot_bisected = std::env::var("TEMPURA_NO_ATTN_DOT_SIMD")
-            .map(|v| v != "0")
-            .unwrap_or(false);
-        let v_bisected = std::env::var("TEMPURA_NO_ATTN_V_AXPY")
-            .map(|v| v != "0")
-            .unwrap_or(false);
+        let dot_bisected =
+            std::env::var("TEMPURA_NO_ATTN_DOT_SIMD").map(|v| v != "0").unwrap_or(false);
+        let v_bisected =
+            std::env::var("TEMPURA_NO_ATTN_V_AXPY").map(|v| v != "0").unwrap_or(false);
         let simd_class = prefill_simd_class();
 
         let d0 = PAR_PREFILL_DOT_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -3939,11 +3909,13 @@ mod tests {
             &q, &k, &v, &mut stock, 1, seq, kv_len, nh, nkv, hd, scale, window,
         );
 
-        let d_simd = PAR_PREFILL_DOT_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed) - d0;
+        let d_simd =
+            PAR_PREFILL_DOT_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed) - d0;
         let d_scalar =
             PAR_PREFILL_DOT_SCALAR_CALLS.load(std::sync::atomic::Ordering::Relaxed) - d0s;
         let v_simd = PAR_PREFILL_V_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed) - v0;
-        let v_scalar = PAR_PREFILL_V_SCALAR_CALLS.load(std::sync::atomic::Ordering::Relaxed) - v0s;
+        let v_scalar =
+            PAR_PREFILL_V_SCALAR_CALLS.load(std::sync::atomic::Ordering::Relaxed) - v0s;
 
         // Exactly one call past the pool gate: the serving arm counts 1,
         // the other 0.
@@ -3955,33 +3927,12 @@ mod tests {
         assert_eq!(v_scalar, u64::from(!expect_v_simd), "v scalar counter");
 
         // Stock must equal the forced pair the env implies, bit-exact.
-        let forced_dot = if expect_dot_simd {
-            PrefillDotArm::Simd
-        } else {
-            PrefillDotArm::ScalarSeq
-        };
-        let forced_v = if expect_v_simd {
-            PrefillVArm::KvMajorSimd
-        } else {
-            PrefillVArm::KvMajorScalar
-        };
+        let forced_dot = if expect_dot_simd { PrefillDotArm::Simd } else { PrefillDotArm::ScalarSeq };
+        let forced_v = if expect_v_simd { PrefillVArm::KvMajorSimd } else { PrefillVArm::KvMajorScalar };
         let mut forced = vec![0.0f32; seq * nh * hd];
         par_attention_prefill_forced(
-            forced_dot,
-            forced_v,
-            simd_class,
-            &q,
-            &k,
-            &v,
-            &mut forced,
-            1,
-            seq,
-            kv_len,
-            nh,
-            nkv,
-            hd,
-            scale,
-            window,
+            forced_dot, forced_v, simd_class,
+            &q, &k, &v, &mut forced, 1, seq, kv_len, nh, nkv, hd, scale, window,
         );
         for (i, (a, b)) in stock.iter().zip(&forced).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "stock vs forced elem {i}");
@@ -3991,29 +3942,13 @@ mod tests {
         // bisected, or a host without SIMD), banded otherwise.
         let mut naive_out = vec![0.0f32; seq * nh * hd];
         naive_attention(
-            &q,
-            &k,
-            &v,
-            &mut naive_out,
-            1,
-            seq,
-            kv_len,
-            nh,
-            nkv,
-            hd,
-            scale,
-            window,
-            dot_f32,
+            &q, &k, &v, &mut naive_out, 1, seq, kv_len, nh, nkv, hd, scale, window, dot_f32,
         )
         .ok();
         let scalar_class = !expect_dot_simd && !expect_v_simd;
         if scalar_class {
             for (i, (a, b)) in stock.iter().zip(&naive_out).enumerate() {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "scalar-class stock vs naive elem {i}"
-                );
+                assert_eq!(a.to_bits(), b.to_bits(), "scalar-class stock vs naive elem {i}");
             }
         } else {
             let mut max_abs = 0.0f32;
@@ -4025,10 +3960,7 @@ mod tests {
             let rel = max_abs / max_ref.max(1e-30);
             assert!(rel <= 1e-4, "armed stock vs naive rel-to-max {rel:.3e}");
         }
-        let fp: String = stock
-            .iter()
-            .map(|x| format!("{:08x}", x.to_bits()))
-            .collect();
+        let fp: String = stock.iter().map(|x| format!("{:08x}", x.to_bits())).collect();
         println!("PAR_PREFILL_LEVER_FP {fp}");
     }
 
@@ -4057,18 +3989,9 @@ mod tests {
         let child_name = "attention::tests::par_prefill_lever_child";
         let envs: [Option<[(&str, &str); 2]>; 4] = [
             None,
-            Some([
-                ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
-                ("TEMPURA_NO_ATTN_V_AXPY", "0"),
-            ]),
-            Some([
-                ("TEMPURA_NO_ATTN_DOT_SIMD", "0"),
-                ("TEMPURA_NO_ATTN_V_AXPY", "1"),
-            ]),
-            Some([
-                ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
-                ("TEMPURA_NO_ATTN_V_AXPY", "1"),
-            ]),
+            Some([("TEMPURA_NO_ATTN_DOT_SIMD", "1"), ("TEMPURA_NO_ATTN_V_AXPY", "0")]),
+            Some([("TEMPURA_NO_ATTN_DOT_SIMD", "0"), ("TEMPURA_NO_ATTN_V_AXPY", "1")]),
+            Some([("TEMPURA_NO_ATTN_DOT_SIMD", "1"), ("TEMPURA_NO_ATTN_V_AXPY", "1")]),
         ];
         let mut fps = Vec::new();
         for env in envs.iter() {
@@ -4105,24 +4028,14 @@ mod tests {
         let simd_class = prefill_simd_class();
         eprintln!("lever wiring fps on simd_class={simd_class:?}:");
         for (i, fp) in fps.iter().enumerate() {
-            eprintln!(
-                "  arm[{i}] len={} head={}",
-                fp.len(),
-                &fp[..16.min(fp.len())]
-            );
+            eprintln!("  arm[{i}] len={} head={}", fp.len(), &fp[..16.min(fp.len())]);
         }
         if simd_class.is_some() {
-            assert_ne!(
-                fps[0], fps[3],
-                "armed and scalar-class fps must differ on a SIMD host"
-            );
+            assert_ne!(fps[0], fps[3], "armed and scalar-class fps must differ on a SIMD host");
             assert_ne!(fps[1], fps[3], "dot-only lever must shift the fingerprint");
             assert_ne!(fps[2], fps[3], "v-only lever must shift the fingerprint");
         } else {
-            assert_eq!(
-                fps[0], fps[3],
-                "scalar host: all arms collapse to the reference class"
-            );
+            assert_eq!(fps[0], fps[3], "scalar host: all arms collapse to the reference class");
         }
     }
 
@@ -4430,35 +4343,16 @@ mod tests {
         let mut ref_win = vec![0.0f32; seq_len * num_heads * head_dim];
         CpuAttentionSoftcap::new(cap)
             .forward_windowed(
-                &q,
-                &k,
-                &v,
-                &mut ref_win,
-                1,
-                seq_len,
-                kv_len,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                scale,
-                window,
+                &q, &k, &v, &mut ref_win, 1, seq_len, kv_len, num_heads, num_kv_heads,
+                head_dim, scale, window,
             )
             .unwrap();
         // Full-cache reference (the standing paged class).
         let mut ref_full = vec![0.0f32; seq_len * num_heads * head_dim];
         CpuAttentionSoftcap::new(cap)
             .forward(
-                &q,
-                &k,
-                &v,
-                &mut ref_full,
-                1,
-                seq_len,
-                kv_len,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                scale,
+                &q, &k, &v, &mut ref_full, 1, seq_len, kv_len, num_heads, num_kv_heads,
+                head_dim, scale,
             )
             .unwrap();
         // The window must actually BIND at this shape (non-vacuity of
@@ -4486,20 +4380,8 @@ mod tests {
             let mut out = vec![0.0f32; seq_len * num_heads * head_dim];
             CpuPagedAttention
                 .forward_paged(
-                    &q,
-                    kp,
-                    vp,
-                    &ident,
-                    block_size,
-                    &mut out,
-                    seq_len,
-                    kv_len,
-                    num_heads,
-                    num_kv_heads,
-                    head_dim,
-                    scale,
-                    cap,
-                    win,
+                    &q, kp, vp, &ident, block_size, &mut out, seq_len, kv_len, num_heads,
+                    num_kv_heads, head_dim, scale, cap, win,
                 )
                 .unwrap();
             out
@@ -4768,9 +4650,7 @@ mod tests {
         fn lcg_rows(seed: u64, n: usize) -> (Vec<f32>, Vec<f32>) {
             let mut s = seed;
             let mut nxt = move || {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 (((s >> 33) as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0
             };
             (

@@ -305,8 +305,8 @@ const QK_MXFP4: usize = 32;
 /// bug is percent-level.
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn vec_dot_mxfp4_q8_0_neon(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
-    use super::iq_tables::KVALUES_MXFP4;
     use std::arch::aarch64::*;
+    use super::iq_tables::KVALUES_MXFP4;
 
     let nb = n / QK_MXFP4;
 
@@ -346,8 +346,7 @@ unsafe fn vec_dot_mxfp4_q8_0_neon(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -
         let mut sumi2 = 0i32;
         for j in 0..QK_MXFP4 / 2 {
             sumi1 += y[i].qs[j] as i32 * KVALUES_MXFP4[(x[i].qs[j] & 0xF) as usize] as i32;
-            sumi2 +=
-                y[i].qs[j + QK_MXFP4 / 2] as i32 * KVALUES_MXFP4[(x[i].qs[j] >> 4) as usize] as i32;
+            sumi2 += y[i].qs[j + QK_MXFP4 / 2] as i32 * KVALUES_MXFP4[(x[i].qs[j] >> 4) as usize] as i32;
         }
         sumf += d * (sumi1 + sumi2) as f32;
     }
@@ -389,8 +388,8 @@ const QK_NVFP4_SUB: usize = 16;
 /// integer sumi lanes are exact.
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn vec_dot_nvfp4_q8_0_neon(n: usize, x: &[BlockNvfp4], y: &[BlockQ8_0]) -> f32 {
-    use super::iq_tables::KVALUES_MXFP4;
     use std::arch::aarch64::*;
+    use super::iq_tables::KVALUES_MXFP4;
 
     let nb = n / QK_NVFP4;
 
@@ -777,12 +776,7 @@ mod crossval {
     /// BITWISE against ggml's generic-kernel result (the same oracle the
     /// vec_dot.rs scalar crossval cites; the NEON kernels preserve the
     /// generic's per-block f32 order, so ulps=0 is required, not a band).
-    fn load_case(
-        case: &str,
-        weights_file: &str,
-        acts_file: &str,
-        dot_file: &str,
-    ) -> Option<(Vec<u8>, Vec<u8>, f32)> {
+    fn load_case(case: &str, weights_file: &str, acts_file: &str, dot_file: &str) -> Option<(Vec<u8>, Vec<u8>, f32)> {
         let (Some(w), Some(a)) = (load_bin(weights_file), load_bin(acts_file)) else {
             skip_or_fail(case);
             return None;
@@ -797,7 +791,9 @@ mod crossval {
     fn assert_bitexact(case: &str, got: f32, expected: f32) {
         let bit_exact = got.to_bits() == expected.to_bits();
         let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
-        eprintln!("{case}: got={got:.8} expected={expected:.8} bit_exact={bit_exact} ulps={ulps}");
+        eprintln!(
+            "{case}: got={got:.8} expected={expected:.8} bit_exact={bit_exact} ulps={ulps}"
+        );
         assert!(
             bit_exact,
             "{case}: NEON {got:.8} ({:#x}) vs ggml {expected:.8} ({:#x}), ulps={ulps} \
@@ -981,7 +977,9 @@ mod crossval {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod neon_bench_tq {
-    use super::tests::{make_mxfp4, make_nvfp4, make_q8_0, make_q8k, make_tq1_0, make_tq2_0, Rng};
+    use super::tests::{
+        make_mxfp4, make_nvfp4, make_q8_0, make_q8k, make_tq1_0, make_tq2_0, Rng,
+    };
     use super::*;
     use std::time::Instant;
 
@@ -1005,8 +1003,7 @@ mod neon_bench_tq {
             let y: Vec<crate::ggml::blocks::BlockQ8K> =
                 (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
 
-            let (t_scalar, want) =
-                bench(|| super::super::vec_dot::vec_dot_tq2_0_q8_k(k, &x, &y), 200);
+            let (t_scalar, want) = bench(|| super::super::vec_dot::vec_dot_tq2_0_q8_k(k, &x, &y), 200);
             let (t_neon, got) = bench(|| vec_dot_tq2_0_q8_k(k, &x, &y), 2000);
 
             let bytes = (k / 256) * 66; // TQ2_0 weight traffic
@@ -1033,8 +1030,7 @@ mod neon_bench_tq {
             let y: Vec<crate::ggml::blocks::BlockQ8K> =
                 (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
 
-            let (t_scalar, want) =
-                bench(|| super::super::vec_dot::vec_dot_tq1_0_q8_k(k, &x, &y), 200);
+            let (t_scalar, want) = bench(|| super::super::vec_dot::vec_dot_tq1_0_q8_k(k, &x, &y), 200);
             let (t_neon, got) = bench(|| vec_dot_tq1_0_q8_k(k, &x, &y), 2000);
 
             let bytes = (k / 256) * 54; // TQ1_0 weight traffic

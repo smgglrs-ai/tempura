@@ -49,7 +49,7 @@
 //! permutation (the round-trip oracle for the SIMD form, and the
 //! pure-integer subject of the born-split Kani shard).
 
-use super::tile::{TileAcc, TileSrc0, TileSrc1, MICRO, TILE_K};
+use super::tile::{MICRO, TILE_K, TileAcc, TileSrc0, TileSrc1};
 use super::unpack::NB_IQ4_XS;
 
 #[cfg(target_arch = "x86_64")]
@@ -141,8 +141,7 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
         // Phase 1: 1-element interleave, pairs (0,1), (2,3), ..., (14,15)
         {
             let idx_a = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
-            let idx_b =
-                _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+            let idx_b = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
             let mut i = 0;
             while i < MICRO {
                 let a = v[i];
@@ -155,8 +154,7 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
         // Phase 2: 2-element interleave, pairs (i,i+2), (i+1,i+3)
         {
             let idx_a = _mm512_setr_epi32(0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29);
-            let idx_b =
-                _mm512_setr_epi32(2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
+            let idx_b = _mm512_setr_epi32(2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
             let mut i = 0;
             while i < MICRO {
                 for j in 0..2 {
@@ -171,8 +169,7 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
         // Phase 3: 4-element interleave, pairs (i+j, i+4+j)
         {
             let idx_a = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23);
-            let idx_b =
-                _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31);
+            let idx_b = _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31);
             let mut i = 0;
             while i < MICRO {
                 for j in 0..4 {
@@ -187,8 +184,7 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
         // Phase 4: 8-element interleave, pairs (i, i+8)
         {
             let idx_a = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
-            let idx_b =
-                _mm512_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+            let idx_b = _mm512_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
             for i in 0..MICRO / 2 {
                 let a = v[i];
                 let b = v[i + 8];
@@ -226,13 +222,7 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
 /// gates on [`tiled_vnni_supported`]. The tile/acc dims are pinned by
 /// the debug_asserts and the driver's entry asserts.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(
-    enable = "avx512f",
-    enable = "avx512vl",
-    enable = "avx512dq",
-    enable = "avx512vnni",
-    enable = "fma"
-)]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
 pub unsafe fn run_microtile_vnni_8x16<const NB: usize, const AW: usize>(
     t0: &TileSrc0<256, 1, NB>,
     t1: &TileSrc1<256, 1>,
@@ -319,13 +309,7 @@ pub unsafe fn run_microtile_vnni_8x16<const NB: usize, const AW: usize>(
 /// # Safety
 /// See [`run_microtile_vnni_8x16`]; `t1` must be repacked at j0.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(
-    enable = "avx512f",
-    enable = "avx512vl",
-    enable = "avx512dq",
-    enable = "avx512vnni",
-    enable = "fma"
-)]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
 pub unsafe fn run_microtile_vnni_iq4xs<const AW: usize>(
     t0: &TileSrc0<256, 1, NB_IQ4_XS>,
     t1: &TileSrc1<256, 1>,
@@ -343,13 +327,7 @@ pub unsafe fn run_microtile_vnni_iq4xs<const AW: usize>(
 /// # Safety
 /// See [`run_microtile_vnni_8x16`]; `t1` must be repacked at j0.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(
-    enable = "avx512f",
-    enable = "avx512vl",
-    enable = "avx512dq",
-    enable = "avx512vnni",
-    enable = "fma"
-)]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
 pub unsafe fn run_microtile_vnni<const NB: usize, const AW: usize>(
     t0: &TileSrc0<256, 1, NB>,
     t1: &TileSrc1<256, 1>,
@@ -377,13 +355,7 @@ pub unsafe fn run_microtile_vnni<const NB: usize, const AW: usize>(
 /// AVX512F+VL+DQ+VNNI (+FMA) must be available at runtime; `t1` must
 /// carry the repacked band at j0.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(
-    enable = "avx512f",
-    enable = "avx512vl",
-    enable = "avx512dq",
-    enable = "avx512vnni",
-    enable = "fma"
-)]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
 pub unsafe fn run_microtile_vnni_8x16_kq<
     const NB: usize,
     const AW: usize,
@@ -396,12 +368,7 @@ pub unsafe fn run_microtile_vnni_8x16_kq<
     j0: usize,
     acc: &mut TileAcc<AW>,
 ) {
-    const {
-        assert!(
-            NB == 8 || NB == 16,
-            "the landed K-quant classes are SUBBLK=32/16"
-        )
-    };
+    const { assert!(NB == 8 || NB == 16, "the landed K-quant classes are SUBBLK=32/16") };
     let subblk = TILE_K / NB;
     let ns = subblk / MICRO;
     let ng = subblk / 4;
@@ -418,8 +385,7 @@ pub unsafe fn run_microtile_vnni_8x16_kq<
     let band_base = j0 * TILE_K;
 
     for s in 0..NB {
-        let mut bsums32 =
-            _mm512_loadu_si512(t1.bsums[0][s * ns].as_ptr().add(j0) as *const __m512i);
+        let mut bsums32 = _mm512_loadu_si512(t1.bsums[0][s * ns].as_ptr().add(j0) as *const __m512i);
         for u in 1..ns {
             bsums32 = _mm512_add_epi32(
                 bsums32,
@@ -462,8 +428,7 @@ pub unsafe fn run_microtile_vnni_8x16_kq<
     // results, computed after the band pass
     if HAS_MIN {
         for s in 0..NB {
-            let mut bsums32 =
-                _mm512_loadu_si512(t1.bsums[0][s * ns].as_ptr().add(j0) as *const __m512i);
+            let mut bsums32 = _mm512_loadu_si512(t1.bsums[0][s * ns].as_ptr().add(j0) as *const __m512i);
             for u in 1..ns {
                 bsums32 = _mm512_add_epi32(
                     bsums32,
@@ -501,13 +466,7 @@ pub unsafe fn run_microtile_vnni_8x16_kq<
 /// # Safety
 /// See [`run_microtile_vnni_8x16_kq`]; `t1` must be repacked at j0.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(
-    enable = "avx512f",
-    enable = "avx512vl",
-    enable = "avx512dq",
-    enable = "avx512vnni",
-    enable = "fma"
-)]
+#[target_feature(enable = "avx512f", enable = "avx512vl", enable = "avx512dq", enable = "avx512vnni", enable = "fma")]
 pub unsafe fn run_microtile_vnni_kq<
     const NB: usize,
     const AW: usize,
@@ -637,8 +596,8 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn microtile_vnni_matches_avx2_bitexact() {
-        use super::super::microtile::run_microtile_scalar_iq4xs;
         use super::super::microtile_avx2::tiled_avx2_supported;
+        use super::super::microtile::run_microtile_scalar_iq4xs;
         if !tiled_vnni_supported() || !tiled_avx2_supported() {
             eprintln!("SKIP: host lacks AVX512F+VNNI or AVX2+FMA");
             return;
@@ -654,11 +613,7 @@ mod tests {
         let mut acc_avx2: TileAcc<256> = TileAcc::zeroed();
         unsafe {
             super::super::microtile_avx2::run_microtile_avx2_iq4xs::<256>(
-                &t0,
-                &t1,
-                0,
-                0,
-                &mut acc_avx2,
+                &t0, &t1, 0, 0, &mut acc_avx2,
             )
         };
         // SAFETY: gated above; t1_v repacked at band 0
@@ -760,17 +715,12 @@ mod tests {
         // the reassociation band
         for i in 0..MICRO {
             for j in 0..MICRO {
-                assert_eq!(
-                    acc_vnni.v[i][j].to_bits(),
-                    acc_vnni2.v[i][j].to_bits(),
-                    "det ({i},{j})"
-                );
+                assert_eq!(acc_vnni.v[i][j].to_bits(), acc_vnni2.v[i][j].to_bits(), "det ({i},{j})");
                 let d = (acc_vnni.v[i][j] - acc_scalar.v[i][j]).abs();
                 assert!(
                     d <= 1e-4 * acc_scalar.v[i][j].abs().max(1e-3),
                     "iq2_xs band exceeded at ({i},{j}): vnni={} scalar={}",
-                    acc_vnni.v[i][j],
-                    acc_scalar.v[i][j]
+                    acc_vnni.v[i][j], acc_scalar.v[i][j]
                 );
             }
         }
@@ -793,10 +743,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            diff > 0,
-            "iq2_xs: corrupted bsums must diverge the VNNI arm"
-        );
+        assert!(diff > 0, "iq2_xs: corrupted bsums must diverge the VNNI arm");
 
         // (b) NB=8 grid geometry (iq3_xxs, SUBBLK=32)
         let w3xxs: Vec<BlockIQ3XXS> = (0..256)
@@ -836,11 +783,7 @@ mod tests {
             // SAFETY: gated on avx2 support just above
             unsafe {
                 super::super::microtile_avx2::run_microtile_avx2::<16, 256>(
-                    &t0,
-                    &t1,
-                    0,
-                    0,
-                    &mut acc_avx2_a,
+                    &t0, &t1, 0, 0, &mut acc_avx2_a,
                 )
             };
             for i in 0..MICRO {
@@ -856,11 +799,7 @@ mod tests {
             // SAFETY: gated on avx2 support just above
             unsafe {
                 super::super::microtile_avx2::run_microtile_avx2::<NB_IQ4_XS, 256>(
-                    &t0b,
-                    &t1b,
-                    0,
-                    0,
-                    &mut acc_avx2_b,
+                    &t0b, &t1b, 0, 0, &mut acc_avx2_b,
                 )
             };
             for i in 0..MICRO {
@@ -935,10 +874,7 @@ mod tests {
         let band1_after: Vec<u8> = (16..32)
             .flat_map(|r| t1.q[r][0].iter().map(|&b| b as u8))
             .collect();
-        assert_eq!(
-            band1_before, band1_after,
-            "the band-0 repack touched band 1"
-        );
+        assert_eq!(band1_before, band1_after, "the band-0 repack touched band 1");
     }
 }
 
