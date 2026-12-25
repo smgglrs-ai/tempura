@@ -1231,6 +1231,20 @@ fn q4_kv_cksum_next_pre() -> u64 {
     C.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The prefill ordinal the in-flight exec allocated (the snapshot at
+/// prefill exit reuses it so every line of one prefill shares `pre`).
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_set_current(pre: u64) {
+    static CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    CUR.store(pre, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_current() -> u64 {
+    static CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    CUR.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(feature = "cutile")]
 fn q4_kv_cksum_emit(pre: u64, m: usize, name: &str, elems: usize, bytes: &[u8]) {
     // FNV-1a 64 over the raw bytes (same walker contract as the
@@ -1272,7 +1286,7 @@ fn q4_kv_cksum_snapshot(
     logits: &[f32],
     m: usize,
 ) {
-    let pre = q4_kv_cksum_next_pre();
+    let pre = q4_kv_cksum_current();
     let seq_len = session.cache.seq_len;
     eprintln!(
         "[kv-cksum] pre={pre} m={m} nm=st:header n={seq_len} ck=0 (live kv prefix rows)"
@@ -1489,6 +1503,15 @@ fn forward_qwen4_exec(
     let p0 = session.position;
     let positions: Vec<u32> = (p0..p0 + m).map(|p| p as u32).collect();
     let layer_kinds = cfg.layer_kinds.as_ref().expect("qwen4: layer_kinds unset");
+    // ignition-loop #23 discriminator (a): this prefill's checksum
+    // ordinal is allocated HERE so the per-layer hidden-stream lines
+    // (below) and the prefill-exit snapshot share one `pre`.
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        let pre = q4_kv_cksum_next_pre();
+        q4_kv_cksum_set_current(pre);
+        eprintln!("[kv-cksum] pre={pre} m={m} nm=exec:entry n={m} ck=0 (prefill starts)");
+    }
     let mut q4state = match session.qwen4_state.take() {
         Some(st) => st,
         None => {
@@ -1545,6 +1568,10 @@ fn forward_qwen4_exec(
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("model.input_embed", &res_hc[..m * h]);
         td_dump("hc_init", &res_hc);
+    }
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_f32(q4_kv_cksum_current(), m, "embed:res_hc", &res_hc);
     }
 
     // -- PLE row gather (host-side hash, before the layer loop) ------------
@@ -1605,6 +1632,19 @@ fn forward_qwen4_exec(
 
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump(&format!("res_hc_post_ple_or_layer-{layer}"), &res_hc);
+        }
+        // the residual stream ENTERING this layer -- the per-layer grain
+        // of discriminator (a): the first divergent res_hc names the
+        // layer whose previous compute ignited (clean here + divergent
+        // writes below = the entry is INSIDE this layer's sublayer).
+        #[cfg(feature = "cutile")]
+        if q4_kv_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:res_hc"),
+                &res_hc,
+            );
         }
         // -- attention-side HC mixer ---------------------------------------
         let t0 = std::time::Instant::now();
@@ -1754,6 +1794,10 @@ fn forward_qwen4_exec(
 
     // -- final head mixer + lm_head ----------------------------------------
     let t0 = std::time::Instant::now();
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_f32(q4_kv_cksum_current(), m, "final:res_hc", &res_hc);
+    }
     let (mixed, _) = hc_mix(
         exec,
         qw,
@@ -1766,6 +1810,10 @@ fn forward_qwen4_exec(
         "model.hc_head_up.weight",
         None,
     );
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_f32(q4_kv_cksum_current(), m, "head:mixed", &mixed);
+    }
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("result_norm", &mixed);
     }

@@ -116,6 +116,21 @@ def main():
             pl, nml = layer_divs[0]
             loc = f"chunk {chunk_of.get(pl, '?')}" if pl in chunk_of else f"pre {pl} (warmup)"
             print(f"  KV-CKSUM FIRST DIVERGENT LAYER: pre={pl} ({loc}) nm={nml}")
+        # the res_hc boundary: the hidden stream entering each layer. The
+        # highest CLEAN res_hc layer + first DIVERGENT res_hc layer bracket
+        # the entry: entry is inside the layer AFTER the last clean entry.
+        resh = [(p, n) for (p, n) in divs if n.endswith(":res_hc")]
+        if resh:
+            p0r, nm0r = resh[0]
+            loc = f"chunk {chunk_of.get(p0r, '?')}" if p0r in chunk_of else f"pre {p0r} (warmup)"
+            entry_layer = nm0r.split(":")[0][1:]
+            clean_below = ""
+            prev = f"L{int(entry_layer) - 1}"
+            if (p0r, f"{prev}:res_hc") in A and A[(p0r, f"{prev}:res_hc")] == B[(p0r, f"{prev}:res_hc")]:
+                clean_below = f" (res_hc CLEAN entering {prev} -- the entry is INSIDE layer {entry_layer})"
+            print(f"  RES_HC FIRST DIVERGENCE: pre={p0r} ({loc}) nm={nm0r}{clean_below}")
+        else:
+            print("  RES_HC: no hidden-stream divergence (all res_hc bit-identical)")
         print(f"  total divergent buffers: {len(divs)}")
         by_pre = {}
         for p, nm in divs:
