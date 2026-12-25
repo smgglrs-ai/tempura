@@ -622,6 +622,7 @@ impl CutileDeltaNet {
         }
     }
 
+    #[track_caller]
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         let class = n.next_power_of_two();
         let (owner, kind) = match self
@@ -630,7 +631,19 @@ impl CutileDeltaNet {
             .get_mut(&class)
             .and_then(|v| v.pop())
         {
-            Some(t) => (t, "pop"),
+            Some(t) => {
+                let p = t.device_pointer().cu_deviceptr() as usize;
+                if self.in_use.borrow().contains_key(&p) {
+                    crate::pool_dbg::danger(
+                        "gdn",
+                        "POOLED-IN-FLIGHT (pop returned a ptr in_use still holds)",
+                        p,
+                        n,
+                        std::panic::Location::caller(),
+                    );
+                }
+                (t, "pop")
+            }
             None => {
                 if crate::q4_capture_active() {
                     // capture-legal raw alloc: plain cuMemAlloc (no stream op,
@@ -641,6 +654,13 @@ impl CutileDeltaNet {
                     let ctx = stream.context();
                     let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
                     crate::pool_poison::poison_fill("gdn", "raw", n, ptr, stream);
+                    crate::pool_dbg::log(
+                        "gdn",
+                        "alloc-raw (never re-pooled)",
+                        ptr as usize,
+                        n,
+                        std::panic::Location::caller(),
+                    );
                     let t: Tensor<f32> = unsafe {
                         Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
                     };
@@ -665,28 +685,65 @@ impl CutileDeltaNet {
                 vec![1],
             )
         };
-        self.in_use
-            .borrow_mut()
-            .insert(ptr as usize, owner);
+        {
+            let mut iu = self.in_use.borrow_mut();
+            if iu.contains_key(&(ptr as usize)) {
+                crate::pool_dbg::danger(
+                    "gdn",
+                    "STALE-INSERT (ptr already in_use: the old anchor was freed outside the protocol)",
+                    ptr as usize,
+                    n,
+                    std::panic::Location::caller(),
+                );
+            }
+            iu.insert(ptr as usize, owner);
+        }
+        crate::pool_dbg::log(
+            "gdn",
+            kind,
+            ptr as usize,
+            n,
+            std::panic::Location::caller(),
+        );
         Ok(view)
     }
 
+    #[track_caller]
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
+        let at = std::panic::Location::caller();
         let ptr = t.device_pointer().cu_deviceptr() as usize;
-        drop(t);
-        if let Some(owner) = self.in_use.borrow_mut().remove(&ptr) {
-            debug_assert!(owner.size() >= n);
-            let class = owner.size();
-            self.bufs
-                .borrow_mut()
-                .entry(class)
-                .or_default()
-                .push(owner);
+        let t_size = t.size();
+        if t_size != n {
+            crate::pool_dbg::danger(
+                "gdn",
+                "PUT-NONVIEW (put received a tensor sized != n: an owning/foreign tensor was ret'd; drop(t) frees memory the pool believes is anchored)",
+                ptr,
+                n,
+                at,
+            );
         }
-        // No in-flight anchor at this pointer: a capture-path raw view or
-        // a foreign tensor -- `ret` transfers ownership, so dropping is the
-        // contract (the raw capture scratch is reclaimed at context
-        // teardown, as before).
+        drop(t);
+        match self.in_use.borrow_mut().remove(&ptr) {
+            Some(owner) => {
+                debug_assert!(owner.size() >= n);
+                crate::pool_dbg::log("gdn", "put-hit (owner recovered+pooled)", ptr, n, at);
+                let class = owner.size();
+                self.bufs
+                    .borrow_mut()
+                    .entry(class)
+                    .or_default()
+                    .push(owner);
+            }
+            None => {
+                crate::pool_dbg::log(
+                    "gdn",
+                    "put-miss (raw view or foreign -- dropped)",
+                    ptr,
+                    n,
+                    at,
+                );
+            }
+        }
     }
 
     /// Instrumentation (TEMPURA_Q4_POOL_STATS): (size classes, pooled
@@ -918,15 +975,39 @@ impl CutileDeltaNet {
     /// [`Self::recurrent_ret`] from an Arc the consumer held (best effort:
     /// if a reference is still live the buffer is dropped and reallocated
     /// on the next call -- correct, just slower).
+    #[track_caller]
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
-        if let Ok(t) = Arc::try_unwrap(t) {
-            self.put_buf(t.size(), t);
+        if crate::pool_dbg::on() {
+            let sc = Arc::strong_count(&t);
+            crate::pool_dbg::log(
+                "gdn",
+                &format!("ret_arc sc={sc}"),
+                t.device_pointer().cu_deviceptr() as usize,
+                t.size(),
+                std::panic::Location::caller(),
+            );
+        }
+        match Arc::try_unwrap(t) {
+            Ok(t) => self.put_buf(t.size(), t),
+            Err(t) => {
+                if crate::pool_dbg::on() {
+                    let sc = Arc::strong_count(&t);
+                    crate::pool_dbg::log(
+                        "gdn",
+                        &format!("ret_arc DROP-LOSS (live clones, sc={sc})"),
+                        t.device_pointer().cu_deviceptr() as usize,
+                        t.size(),
+                        std::panic::Location::caller(),
+                    );
+                }
+            }
         }
     }
 
     /// Top every size class currently in the pool up to AT LEAST
     /// `extra` FREE buffers. DEPTH-BOUNDED, not additive (the
     /// 2026-12-09 multi-session OOM -- see CutileQwen4::deepen_pool).
+    #[track_caller]
     pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
         let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
         for n in keys {
@@ -944,6 +1025,13 @@ impl CutileDeltaNet {
                 let t = api::zeros::<f32>(&[n])
                     .sync_on(stream)
                     .expect("CutileDeltaNet::deepen_pool: alloc failed");
+                crate::pool_dbg::log(
+                    "gdn",
+                    "deepen-push",
+                    t.device_pointer().cu_deviceptr() as usize,
+                    n,
+                    std::panic::Location::caller(),
+                );
                 self.bufs.borrow_mut().entry(n).or_default().push(t);
             }
         }
