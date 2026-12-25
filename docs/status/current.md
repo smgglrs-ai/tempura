@@ -1,3 +1,119 @@
+**STATUS 2026-12-25a (branch verif-debt -> main, the verification-debt
+burn-down session, issues #34-#38): THE CLUSTER LANDED — 12 children
+across 3 waves + a fishtank arm round: ALL FIVE ISSUES' SCOPES
+DELIVERED (49/53 Kani arms PASS, 4 MEASURED walls SKIP-tabled, 0 FAIL;
+cutile leg 88/88 GREEN — the gpu_tests suite's first-ever run); FIVE
+production bugs surfaced by the new gates (two fixed in-round, three
+filed: #41/#43/#44); and the load-bearing tooling finding: THE GPU
+REGISTRY ROWS WERE STRUCTURALLY UNCOMPILABLE — kernel-verify's cutile
+feature never forwarded tempura-kernels/cuda, so no host, fishtank
+included, could have run them.**
+
+- **(0) PREFLIGHT:** base origin/main @ 2ee3254; fresh worktree under
+  /tmp/opencode (the mainfix checkout untouched throughout); the #39
+  landing observed at wave boundary 3 → integrated @ 9b37451
+  CONFLICT-FREE (the #39 delta was cutile_qsa/pool_poison/
+  cutile_gpu_forward + the status doc — zero overlap with this
+  round's surface; both-sides discipline held everywhere else: the
+  manifest appends ×4, the kani.yml job unions ×2, the registry-row
+  splice). Incident recorded: the laptop's tmpfs USRQUOTA (12624M hard)
+  blocked a merge mid-wave — 13 completed child worktrees pruned
+  (~270M, all tips merged+pushed first; other sessions' blobs in
+  /tmp/opencode untouched).
+- **(1) #37 (class D, MANIFEST): CLOSED — ZERO UNMANIFESTED HARNESSES
+  REPO-WIDE.** 234 rows seeded (the issue's 233 + q8_k_bsums_partition,
+  exposed by the kani_harnesses_in comment-skip awk fix — a fail-closed
+  hole where the completeness lint under-counted files); manifest 116 →
+  350 rows; full-tree check clean across kernels/engine/server/crates.
+  The 3 idiomatic/vec_dot.rs rows seeded by the orchestrator at wave-3
+  time (the owner's idiomatic-wave1 branch had not landed; dedupe at
+  its merge).
+- **(2) #35 (class B, VACUITY): CLOSED.** B1: the tautological trio →
+  3 fixed-dims harnesses driving the REAL BatchScheduler (TLA+
+  property shapes) — wave-3 MEASURED a symex wall through production
+  admit_new_requests' sort_by_key smallsort (1092+ unwindings @240s,
+  no VCCs) → plan-server SKIP table with levers named (unwind cap /
+  cfg(kani) sort shim). B2: all 6 restated-math harnesses re-pointed
+  at extracted pure fns production now calls — ALL PASS (24–37585
+  VCCs). B3: the twin inventory was 9/10 already complete (audit
+  overcounted); the lone gap (src1) filled. B4: the phantom-cited
+  e4m3_roundtrip_bounds proptest LANDED. B5: 5 fixed-dims instances +
+  a cheap symbolic core (987 VCCs PASS); the widened allgather harness
+  MEASURED its own checker-loop wall (SKIP-tabled);
+  chunk_range_bounds solo-PASSED at 72 VCCs — its recorded skip reason
+  DISCONFIRMED and the harness un-SKIPped.
+- **(3) #36 (class C, CI WIRING): WIRED, FIRST RUN = THIS MERGE PUSH.**
+  plan-server/kani-server + plan-tp-ring/kani-tp-ring (enumerate +
+  singleton shards, mirroring plan-engine; both SKIP tables carry
+  MEASURED reasons); the tp-ring run step carries --lib (the
+  required-features bins otherwise break featureless target selection
+  — caught by the arm round, not by review); the tempura-server filter
+  encodes the dependency edge (server+engine+kernels+kernel-api).
+  Per the org fail-closed rule the coverage claim waits for the
+  observed green run — the follow-up board comment records it.
+- **(4) #38 (class E, BLIND SPOTS): CLOSED, ALL SEVEN.** E1 sampler TV
+  gates (analytic f64 chain reference; full 0.0032 / fused 0.0053 vs
+  0.02); E2 streaming boundaries (4 E2E + PrefixDeltaAssembler
+  extraction); E3 long-context >4k (rope deep pins + both serving
+  routes past 4096, the R2 crash route); E4 claim CONFIRMED but
+  premise CORRECTED — no expert-cache state exists anywhere; the real
+  surface is preemption-contract × MoE forward (3 tests incl. a
+  preemption-OBSERVING engine loop); E5 tool-call fuzz (7); E6
+  tokenizer proptests (8); E7 e4m3/f16 KV proptests (4) + the fp8_sim
+  proptest. New gaps the tests exposed, filed: #41 (paged-FP8 e4m3
+  top-range collapse, worst rel err 0.806 @ x=248), #43 (streaming
+  ignores req.stop), #44 (SPM round-trip across special boundaries);
+  plus the E3 KV/admission arm (rides the standing R2 follow-up) and
+  the E4 CPU-loop finding (the loop steps its own sessions map —
+  preemption never interrupts a session; zombie-readmit class if ever
+  wired for real).
+- **(5) #34 (class A, REGISTRY): A1+A3 CLOSED, A2 NOT THIS ROUND'S.**
+  Registry 35 → 57 x86-visible kernels (65 under cutile). A1 root
+  cause: the cutile feature-forwarding fix (kernel-verify cutile →
+  tempura-kernels/cuda) — the 5 Cuda rows were uncompilable on any
+  host before it; cutile leg GREEN on the 5090 (88/88, 65-kernel
+  table, Verus citations verified). A3: 27 rows + 16 dual-pipeline
+  arms across 15 families; sampler_advanced honestly REFUTED (no
+  in-tree pair — the self-written-reference anti-pattern; llama.cpp
+  crossval is the follow-up). TWO PRODUCTION BUGS the new gates
+  caught, fixed in-round: repack_i2s_to_tl2 zero-weight tails +
+  i2s_extract_trit OOB (k%128!=0; engine callers fall back), and
+  flash_attn_llama's inverted rv2 (every MHA head read V head 0; GQA
+  read past the V buffer — the live TEMPURA_USE_FLASH_ATTN path).
+  Pending arms recorded in-rows: neon → #7 (aarch64), avx512vnni +
+  avx512 f32-dot → avx512 host.
+- **(6) THE ARMS (fishtank, probe-first per verify-delta's recipe,
+  ulimit -v 33400000, memgate ≥40 GB, 113–120 GB ambient):** 53 arms
+  — G1 the #35 core ×12, G2 the tl2+unpack same-file bill ×30 (the
+  repack fix + extraction offsets verified against their complete
+  file sets), G3 compile-probes ×11 (no --cfg kani breakage in any
+  touched kani-bearing file). 49 PASS / 4 walls / 0 FAIL. The 4 walls
+  are the B1 trio + the widened allgather — all SKIP-tabled @ 02c91be6
+  BEFORE this merge so the first CI runs don't burn 300-min shards on
+  known walls. The 113-harness verify-delta bill for the round split
+  per the contract's own merge-boundary clause: the 53 above ran on
+  fishtank; the test-only same-file-fallback remainder rides the CI
+  merge-boundary run (kernels+engine full suites on the push).
+- **(7) TOOLING the round left sounder:** the kani_harnesses_in awk
+  (comment-skip pend reset), the verify-delta probe grep (Kani 0.67
+  prints literal "VCC(s)" — the old pattern never matched, so no
+  survivor ever reached the solve stage), the --lib invocation, the
+  engine/** filter completion, and the SKIP-table discipline with
+  measured reasons.
+- **(8) BATTERY + GATES:** laptop workspace battery GREEN at the
+  integrated tip (30 suites, 1,309 tests, 0 failures — includes the
+  new E-class suites 3× for the randomized ones); kernel-verify 80
+  tests green plain + 88 green under cutile on the 5090. This entry
+  rides the merge commit; the merge push triggers the FIRST
+  kani-server/kani-tp-ring executions (observed-green claim deferred
+  to the board follow-up per fail-closed).
+- **(9) OPEN RESIDUE (all recorded on the board):** A2 idiomatic rows
+  (owner: idiomatic-wave1 — the branch had not landed by round end);
+  F1's standing cutile leg (first run green @ 34694cbe; no standing
+  runner yet); the neon aarch64 arm (#7); the avx512 host arms; the
+  B1/allgather wall levers; the E3 KV/admission server-side arm.
+
+
 **STATUS 2026-12-24g (branch landing-39 -> main, the epic #39 landing
 session): THE TWO OVERNIGHT BRANCHES LANDED — ignition2 (the #23 qsa
 take-time zero-fill, merge 7124be7) + q4-retention (the #24
