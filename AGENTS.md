@@ -165,11 +165,18 @@ default-affinity — re-measure pinned before comparing.
 (a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
 are arch-portable; check for foreign processes before loading it, and
-note the whole fleet went through a rolling-reboot cycle that day).
+note the whole fleet went through a rolling-reboot cycle that day);
+re-probed IDLE twice since (2026-12-23 org-level probe; 2026-12-24
+16:37 CET: load 0.09, 88 GB free, disk 54%, no vLLM) — the NEON kernel
+round (#7) built + gated on it.
 **aarch64 BUILDS GREEN since the port merge 33875ca (2026-12-08d)** —
 workspace 0 errors, kernels 536/0 on gx10-a772 dotprod hardware; the
 residual aarch64 debt is PERF + PROOF (scalar fallbacks where x86 has
-AVX2, NEON for only 5 of ~12 vec_dot families, nightly-bound f16
+AVX2 in vec_dot.rs's own IQ dispatch, NEON vec_dots COMPLETE since the
+#7 round 2026-12-24 — all 12 arch/arm/quants.c kernels ported
+(q4_K/q6_K/q8_0/q4_0 + q5_K/q3_K/q2_K/q4_1/q5_0/q5_1/q2_0/q1_0,
+runtime dotprod detection + generic fallback, gated on gx10-d33b),
+nightly-bound f16
 stdarch, f16 KV disabled) — the open item the ggml-displace line owns
 (see docs/status 2026-12-09b/c). Fabric: every
 node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
@@ -568,8 +575,9 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     file-by-file with C source line references (`ops_llama*.rs` ↔ ops.cpp,
     `repack_llama*.rs` ↔ repack.cpp, `flash_attn_llama.rs`, `iq_tables.rs`;
     `quants_llama.rs` ↔ arch/x86/quants.c (AVX2), `quants_llama_neon.rs` ↔
-    arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; replaces the
-    generic-scalar aliases one kernel at a time — q4_K/q6_K/q4_0/q8_0 done)).
+    arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; the full
+    alias list ported 2026-12-24: q4_K/q6_K/q4_0/q8_0/q5_K/q3_K/q2_K/
+    q4_1/q5_0/q5_1/q2_0/q1_0 — no generic-scalar aliases remain)).
     All ggml quant formats incl. IQ* importance-matrix quants.
     The never-wired completeness-wave translations (~26.8k lines:
     threadpool `cpu_llama*`, tinyBLAS `sgemm_llama*`, `simd_*`,

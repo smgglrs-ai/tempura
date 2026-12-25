@@ -256,6 +256,64 @@ tree.**
   the #24 "not on fishtank anymore" note was wrong). Record paths:
   fishtank /tmp/opencode/landing39/ (per-stage logs + battery.log).
 
+**STATUS 2026-12-24g (branch `neon-kernels`, issue #7 - THE ARM NEON
+VEC_DOT SET IS COMPLETE: all 12 arch/arm/quants.c kernels ported, one
+commit per kernel, every one gated bit-vs-generic on real aarch64
+hardware).** Session: subagent of the #39-landing master, autonomous
+window to 2026-12-25 ~10:00 CET; all build+test on **gx10-d33b**
+(Cortex-X925/A725, rustc 1.96.0-nightly = the repo's pinned
+nightly-2026-04-03, claimed via lab; synced from the laptop by git
+bundles into ~/git-bundles - the node has no GitHub access). THE
+EIGHT KERNELS THIS ROUND (landing order = model-usage value): q5_K
+(3d90ad4, 14.5-15.1x, 10.6 GB/s - the only remaining alias with a live
+engine hot path: kernel_table's TY_Q5K decode route), q3_K (a67aadb,
+12.5-13.4x), q2_K (6498229, 1.05x - parity-class like q8_0; the scalar
+generic's 2-bit path auto-vectorizes), q4_1 (f8dcd8c, 0.98x parity),
+q5_0 (3a425c5, 3.9-4.1x), q5_1 (6fd1a43, 1.2-1.3x), q2_0 (356dbe3,
+6.1x, upstream Q2_0 = the Bonsai format), q1_0 (6006b3f, 4.9x) - with
+round 1's q4_K/q6_K/q8_0/q4_0 that is the WHOLE alias list; the
+aarch64 generic-alias block in quants_llama.rs is now EMPTY. GATES per
+kernel: test vs the scalar generic (quants_llama_generic.rs, the
+llama.cpp scalar-reference translation) at k=block..11008 with fresh
+seeds, + the full kernels lib battery at each commit (574->581/581 as
+tests accreted), all on the node. NUMERICS CLASS, measured not
+assumed: the vec_dots are integer-exact in the quantized domain; the
+f32 reassociation differs (per-block/per-pair accumulators vs the
+generic's shapes) and rel-to-result INFLATES on near-cancelling draws -
+a 16-seed probe per kernel family set the gates: 1e-5 held for q3_K
+(no dmin term, band <=1.5e-6) but q5_K measured 1.4e-5 on a
+|result|=1643 draw, so the dmin-cancellation and pair-accumulator
+families (q5_K/q2_K/q4_1/q5_0/q5_1/q2_0/q1_0) gate at 1e-4 with the
+band documented in each test (measured <=2.1e-6..6.1e-6); a real decode
+bug is percent-level, so the gates stay bug-tight. BUG FOUND+FIXED
+IN-ROUND (the honest gate earn): the first q5_K had
+`utmp.as_ptr().add(8) as *const u8` - u32 pointer arithmetic walks 32
+bytes OOB before the cast; the poison propagated to an exact-0.0
+release result. Correct form casts to *const u8 FIRST (as the C's
+`(const uint8_t*)utmp + 8`). STRUCTURE: every kernel follows the
+round-1 pattern - #[target_feature(neon,dotprod)] inner kernel, plain
+entry point runtime-detecting dotprod with the generic as fallback;
+the q5_0/q5_1 5th-bit tables are const-built twins of the C's
+table_b2b_1/table_b2b_0; q2_0 uses the C's vqtbl1q replicate+negated-
+shift unpack; odd-tail scalars mirror the generic's exact f32 order
+(exercised at k=33*32 / 2*block). AGENTS.md: the d33b line refreshed
+(cleared 2026-12-09, re-probed idle 2026-12-23 + 2026-12-24 16:37 CET
+- load 0.09, 88 GB free, disk 54%, no vLLM), the "NEON for only 5 of
+~12 vec_dot families" residual-debt line updated to COMPLETE. OPEN
+(recorded, bounded): (a) the IQ family (iq2_xxs/xs/s, iq3_xxs/s,
+iq1_s/m, iq4_nl/xs) is NOT in the quants_llama.rs alias surface - it
+dispatches through ggml/vec_dot.rs's own arch-neutral scalar match;
+NEON ports there are follow-up scope (the arm/quants.c NEON branches
+exist for all of them); (b) TQ1_0/TQ2_0 (bitnet) and mxfp4/nvfp4 also
+dispatch outside quants_llama.rs - same class; (c) SVE variants
+(arm/quants.c has __ARM_FEATURE_SVE branches incl. mmla for q4_1
+nrc==2) are unported - GB10 CPUs are SVE-capable; recorded for the
+SVE/SVE2 program (issue #7's broader NEON/SVE phase). Branch tip
+`neon-kernels` @ 6006b3f + this docs commit; NOT merged to main (the
+master integrates after the #39 landing, per the round's mandate).
+Issue #7 carries per-kernel comments with the gate numbers.
+
+---
 **STATUS 2026-12-24f (branch `q4-retention`, issue #24 — the overnight
 wave-3 retention fix): THE RAGGED-PREFILL-m LADDER LANDED FOR THE
 ENGINE MAPS (the structures literally keyed by m) — gated green on the

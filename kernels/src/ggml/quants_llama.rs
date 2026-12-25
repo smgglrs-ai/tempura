@@ -1897,20 +1897,11 @@ pub use super::quants_llama_generic::{
     ggml_vec_dot_q8_0_q8_0_generic as ggml_vec_dot_q8_0_q8_0,
 };
 // aarch64: kernels with a NEON port (runtime dotprod detection, generic
-// fallback inside quants_llama_neon.rs)
+// fallback inside quants_llama_neon.rs) -- the full quants.c alias list is
+// ported; no generic-scalar aliases remain on this target.
 #[cfg(target_arch = "aarch64")]
 pub use super::quants_llama_neon::{
-    ggml_vec_dot_q4_0_q8_0, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q6_k_q8_k, ggml_vec_dot_q8_0_q8_0,
-};
-// aarch64: everything not yet ported still aliases the generic scalar impl
-#[cfg(target_arch = "aarch64")]
-pub use super::quants_llama_generic::{
-    ggml_vec_dot_q1_0_q8_0_generic as ggml_vec_dot_q1_0_q8_0,
-    ggml_vec_dot_q2_0_q8_0_generic as ggml_vec_dot_q2_0_q8_0,
-    ggml_vec_dot_q2_k_q8_k_generic as ggml_vec_dot_q2_k_q8_k,
-    ggml_vec_dot_q3_k_q8_k_generic as ggml_vec_dot_q3_k_q8_k,
-    ggml_vec_dot_q4_1_q8_1_generic as ggml_vec_dot_q4_1_q8_1,
-    ggml_vec_dot_q5_0_q8_0_generic as ggml_vec_dot_q5_0_q8_0,
-    ggml_vec_dot_q5_1_q8_1_generic as ggml_vec_dot_q5_1_q8_1,
-    ggml_vec_dot_q5_k_q8_k_generic as ggml_vec_dot_q5_k_q8_k,
+    ggml_vec_dot_q1_0_q8_0, ggml_vec_dot_q2_0_q8_0, ggml_vec_dot_q2_k_q8_k, ggml_vec_dot_q3_k_q8_k,
+    ggml_vec_dot_q4_0_q8_0, ggml_vec_dot_q4_1_q8_1, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q5_0_q8_0,
+    ggml_vec_dot_q5_1_q8_1, ggml_vec_dot_q5_k_q8_k, ggml_vec_dot_q6_k_q8_k, ggml_vec_dot_q8_0_q8_0,
 };
