@@ -171,11 +171,13 @@ re-probed IDLE twice since (2026-12-23 org-level probe; 2026-12-24
 round (#7) built + gated on it.
 **aarch64 BUILDS GREEN since the port merge 33875ca (2026-12-08d)** —
 workspace 0 errors, kernels 536/0 on gx10-a772 dotprod hardware; the
-residual aarch64 debt is PERF + PROOF (scalar fallbacks where x86 has
-AVX2 in vec_dot.rs's own IQ dispatch, NEON vec_dots COMPLETE since the
-#7 round 2026-12-24 — all 12 arch/arm/quants.c kernels ported
-(q4_K/q6_K/q8_0/q4_0 + q5_K/q3_K/q2_K/q4_1/q5_0/q5_1/q2_0/q1_0,
-runtime dotprod detection + generic fallback, gated on gx10-d33b),
+residual aarch64 debt is PERF + PROOF + SVE/SVE2 (NEON vec_dots
+COMPLETE since the #7 round 2026-12-24 — all 12 arch/arm/quants.c
+kernels ported (q4_K/q6_K/q8_0/q4_0 + q5_K/q3_K/q2_K/q4_1/q5_0/q5_1/
+q2_0/q1_0, runtime dotprod detection + generic fallback, gated on
+gx10-d33b) — plus the #47 round-3 shard-b quartet TQ1_0/TQ2_0/mxfp4/
+nvfp4 in vec_dot_neon_tq.rs on this branch (neon-kernels3-tq), gated
+on gx10-9b99; the IQ family rides the sibling shard-a branch),
 nightly-bound f16
 stdarch, f16 KV disabled) — the open item the ggml-displace line owns
 (see docs/status 2026-12-09b/c). Fabric: every
