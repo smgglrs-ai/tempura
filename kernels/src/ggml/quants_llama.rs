@@ -1908,8 +1908,8 @@ pub use crate::idiomatic::{
 #[cfg(target_arch = "aarch64")]
 pub use super::quants_llama_neon::{
     ggml_vec_dot_q1_0_q8_0, ggml_vec_dot_q2_0_q8_0, ggml_vec_dot_q2_k_q8_k, ggml_vec_dot_q3_k_q8_k,
-    ggml_vec_dot_q4_1_q8_1, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q5_1_q8_1,
-    ggml_vec_dot_q5_k_q8_k, ggml_vec_dot_q6_k_q8_k,
+    ggml_vec_dot_q4_1_q8_1, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q5_k_q8_k,
+    ggml_vec_dot_q6_k_q8_k,
 };
 // aarch64 SVE round (#47 item c): kernels with an SVE (VL=128) port — the
 // SVE wrapper in quants_llama_sve.rs tries SVE first, then falls to the
@@ -1917,5 +1917,6 @@ pub use super::quants_llama_neon::{
 // unchanged). One alias moves here per gated commit.
 #[cfg(target_arch = "aarch64")]
 pub use super::quants_llama_sve::{
-    ggml_vec_dot_q4_0_q8_0, ggml_vec_dot_q5_0_q8_0, ggml_vec_dot_q8_0_q8_0,
+    ggml_vec_dot_q4_0_q8_0, ggml_vec_dot_q5_0_q8_0, ggml_vec_dot_q5_1_q8_1,
+    ggml_vec_dot_q8_0_q8_0,
 };
