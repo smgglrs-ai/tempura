@@ -1,0 +1,54 @@
+# TLC model checking for tempura's TLA+ specs (org #5 wiring).
+#
+# tla/ was previously checked MANUALLY -- a spec that stopped verifying
+# failed no CI run: a standing vacuous-pass gap under the org's fail-closed
+# law ("an UNRUN harness is a vacuous pass"). This job runs every config in
+# the manifest on every tla/ change via the shared reusable workflow
+# (smgglrs-ai/.github@v1, adopted 2026-12-25; see smgglrs-ai/org#5).
+#
+# MANIFEST mode (not auto): KvTransferLiveness.cfg is a variant config
+# pairing with the KvTransfer base spec (there is no sibling
+# KvTransferLiveness.tla), so auto-enumeration would hard-fail on it; the
+# manifest is the loud, checked expression of that pairing. A NEW cfg added
+# under tla/ is NOT picked up automatically -- it must be added to the
+# manifest below (that is the price of excluding nothing silently).
+#
+# Measured with the pinned jar (tla2tools v1.8.0, laptop, 2026-12-25,
+# evidence on org #5): KvTransfer 2,185 distinct states, seconds;
+# KvTransferLiveness same space under FairSpec, seconds; SpeculativeDecoding
+# 20 distinct states, seconds; BatchScheduler 8,030,622 generated /
+# 274,614 distinct / 7 min 39 s on 4 workers -- the one big model (the
+# tla/README's "149 states" describes the PRE-2026-12-10 model). Run order
+# is small-first so the fast gates' verdicts land in the job log before the
+# long run. timeout-minutes: 60 keeps >=2x headroom over the expected
+# ~16-25 min on this org's 2-core/7GB runners (2 TLC workers, ~1.75GB heap).
+
+name: TLC Model Checking
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tla/**'
+      - '.github/workflows/tlc.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tla/**'
+      - '.github/workflows/tlc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tlc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tlc:
+    uses: smgglrs-ai/.github/.github/workflows/tlc.yml@v1
+    with:
+      spec-dir: tla
+      configs: '["KvTransfer:KvTransfer", "KvTransfer:KvTransferLiveness", "SpeculativeDecoding:SpeculativeDecoding", "BatchScheduler:BatchScheduler"]'
+      timeout-minutes: 60
