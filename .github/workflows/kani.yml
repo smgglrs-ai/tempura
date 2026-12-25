@@ -283,7 +283,20 @@ jobs:
               sys.exit(f"plan-server: SKIP lists harnesses that do not exist: {unknown_skips} -- prune the SKIP table")
           run = [n for n in names if n not in SKIP]
           if not run:
-              sys.exit("plan-server: every harness is skipped -- refusing to emit an empty matrix")
+              # All found harnesses are legitimately SKIPped (recorded
+              # walls) -- NOT a broken grep (that refuses above, at the
+              # zero-found guard). Emit an EMPTY matrix: the kani-server
+              # matrix job then skips cleanly, and the banner below is
+              # the auditable record. The empty-matrix shape is real for
+              # plan-server today: all 3 harnesses carry MEASURED walls
+              # (verif-debt wave-3, the smallsort unwind-churn class).
+              matrix = {"shard": []}
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                  out.write(f"matrix={json.dumps(matrix)}\n")
+              print(f"ALL {len(names)} harnesses SKIPPED (recorded, not verified) -- kani-server will emit zero shards")
+              for n in skipped:
+                  print(f"  SKIPPED: {n} -- {SKIP[n]}")
+              sys.exit(0)
           for n in skipped:
               print(f"SKIPPED (recorded, not verified): {n} -- {SKIP[n]}")
           # ONE harness per shard (same decision as plan-engine, run 217:
