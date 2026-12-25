@@ -1,3 +1,92 @@
+**STATUS 2026-12-25b (the #32 landing round — main tip 58f21139 + 44c8bdce;
+the stranded/artifacts-2026-12-23 disposition EXECUTED per the owner
+GO-AHEAD on #32): THE CLASS-2 r34 ZCP SEND-SITE IS ON MAIN — DISCOVERED
+ALREADY LANDED VIA THE PINNED-D2H MERGE (3f0ff626), BYTE-VERIFIED, ALL
+LANDING GATES GREEN; THE BRANCH RETIRED; #2's tp-wire CROSS-NODE
+RE-MEASURE DONE; #28/#7 CLOSED, #47 SEEDED.**
+
+- **(0) THE DISCOVERY.** The recorded 4-step plan's premise (class-2 on
+  the stranded branch only) was overtaken by events: pinned-d2h
+  (e87100d7) was built ON the tp-zcp merge tree (51afa78d — #28's A/B
+  and #42's gates ran there), so the master's 3f0ff626 merge carried
+  the whole tp-zcp chain incl. the send-site commit 5ccfaa7c into main
+  hours after the 2026-12-24 disposition was written. Byte-verified at
+  main 58f21139 vs stranded 536bf01: engine/src/ep.rs,
+  engine/examples/ep_gate.rs, scripts/tp-gpu2/run-fabric3-gpu.sh,
+  run-wire-coh.sh all IDENTICAL; the kani_fill_frame_layout manifest
+  row present on main (a strict superset of the branch's manifest).
+  Class 1 re-verified (idiomatic twins + raw-legacy.c identical;
+  uverbs-oracle.c dedup landed) and class 3 CONFIRMED absent from the
+  branch by direct count (idiomatic refs in kernel-verify 8 vs main's
+  16; gen_test_vectors grid-dot arms 5 vs 17; ggml dispatch files 1 vs
+  3). The cherry-pick step was a verified no-op; nothing was merged
+  under #32's authority — the retirement alone executed.
+- **(1) THE GATES (all GREEN).** (a) Laptop CPU workspace battery
+  (--exclude tempura-bench-gpu): **1320/0 (+27 ignored)**. (b) The GB10
+  A/B control — #28's staged run-pair.sh protocol at the MAIN TIP
+  (branch landing32 on both GB10s; ep_gate rebuilt fresh: the
+  stale-build discipline applied, one tripped trap recorded — the
+  fresh rlib carries TEMPURA_SWA_FORCE but the ep_gate LINK GCs that
+  config fn, so the marker check must run against the rlib, not the
+  binary; TOK=32/64 completing at all is itself the #42-fix liveness
+  marker): **12 legs = both arms x TOK 16/32/64 x runs 21/22, every
+  leg LEG-COMPLETE, fp == standing on every leg** (7ef1ba9b71305857 /
+  d3fa6faaa390abfb / bb50f90d0aa46cdf, both ranks both arms identical),
+  zcp/copy posts exactly inverted (837/0 vs 0/837 per leg), wire bytes
+  identical across arms, COMPOSITE_ENGAGED every rank every leg;
+  prefill medians 2.47-2.52 / 3.81-3.86 / 6.18-6.27 s and decode
+  ~0.57-0.61 s/step — the standing fixed-tree classes, the decode edge
+  directionally preserved (zcp lower in every pair). (c) The
+  cutile-gated engine battery, **GB10 aarch64** (fishtank held by the
+  sibling track; the GB10 substitution per the mandate's standing-gate
+  clause — environment recorded honestly): **cargo test -p
+  tempura-engine --features cutile: 426/0 (+1 ignored), 128 s** on
+  gx10-9b99.
+- **(2) #2's tp-wire CROSS-NODE RE-MEASURE (the r23-baseline class at
+  the current tip; Qwen3-0.6B-Q8_0 f32-dequant, 128 tokens, DECODE=8,
+  SEG=65536, bench 3).** The premise correction first: the rank-on-peer
+  variant EXISTS — scripts/tp-wire/run-xnode.sh, landed round 27
+  (bc4ec2ce); the putbw session's "does not exist" note was stale. What
+  WAS missing is now landed: **PIN support (44c8bdce)** — the r27
+  script predates the 2026-12-11 big.LITTLE rule, so its perf legs ran
+  default-affinity; PIN (default empty, behavior unchanged) now applies
+  uniformly to ref/mono/rank0/rank1 incl. the remote rank command,
+  validated bit-exact twice. The numbers (fp 90b9e53460d05482 == ref ==
+  both ranks on ALL legs, greedy == mono, TP-WIRE-XNODE /
+  TP-WIRE-PIPELINE PASS every leg): r23 baseline (loopback a772,
+  default-affinity) 37.8 tok/s prefill / ~0.21 s/step decode →
+  current-tip LOOPBACK a772 **161.9 tok/s** (4.3x) / 0.21-0.32 s/step
+  (the first step holds the r23 class, then a contention ramp — two
+  local ranks' pools on one node; the vocab-parallel per-step allgather
+  is the r25+ mechanism candidate, unattributed) → current-tip
+  CROSS-NODE 9b99+a772 **119.6 tok/s / 0.12 s/step flat** (decode 1.75x
+  the r23 class — cross-node BEATS loopback at decode: no local pool
+  contention; prefill pays the fabric −26%) → PINNED cross-node **122.9
+  tok/s / 0.12 s/step** (mono pinned 223.9 vs 166.2 unpinned = the
+  1.35x X925 effect; TP=2 gains only ~3% — cross-node prefill is
+  RING-bound, decode is latency-bound). TP=2 vs mono at the current
+  tip: 0.72x unpinned / 0.55x pinned cross-node — the 0.6B shape no
+  longer pays for sharding (mono gained more from par_attention_prefill
+  + the NEON vec_dots than the half-width shards did); the r23-era
+  1.30x loopback advantage is inverted. That is the #2 answer: the ring
+  is NOT the wall at engine shapes (the #2 putbw verdict stands), and
+  the tp-wire deliverable is complete.
+- **(3) THE RETIREMENT + LEDGER.** origin/stranded/artifacts-2026-12-23
+  DELETED (tip 536bf01 recoverable from #32's record + the local ref;
+  class 1 on main, class 2 landed via 3f0ff626, class 3 never on the
+  branch — all three verified this round). #32 closed with the landing
+  comment + roll-up; #28 closed (mandate complete — the TOK=16/32/64
+  A/B verdict); #7 closed + the NEON round-3 follow-up seeded as #47
+  (IQ-family vec_dot.rs ports + TQ/mxfp4/nvfp4 + SVE/SVE2) and boarded.
+  Both GB10s drained clean at close (0 compute procs); gb10-9b99 +
+  gb10-a772 leases released. Raw: /tmp/opencode/zcpab/{zcp,zcpoff}-tok
+  {16,32,64}-run{21,22}/ + landing32-control-driver.log on 9b99;
+  /tmp/opencode/landing32-engine-cutile.log on 9b99; the tp-wire legs
+  under /tmp/opencode/tp-wire-x/ (9b99) + /tmp/opencode/tp-wire/
+  (a772); /tmp/opencode/landing32/ on the laptop. The Kani suite rides
+  CI on the 44c8bdce push (diff bill: scripts-only changes — no
+  kani-bearing file touched; harness counts unchanged).
+
 **STATUS 2026-12-25a (branch verif-debt -> main, the verification-debt
 burn-down session, issues #34-#38): THE CLUSTER LANDED — 12 children
 across 3 waves + a fishtank arm round: ALL FIVE ISSUES' SCOPES
