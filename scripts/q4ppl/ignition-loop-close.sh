@@ -67,9 +67,16 @@ one_run() { # $1=tag, $2..=extra env
         wrap=(timeout "${SAN_TIMEOUT:-3600}" /usr/local/cuda/bin/compute-sanitizer
              --tool "$SAN_TOOL" --error-exitcode 99)
     fi
+    # NOCPU=1 skips the bench's tempura-CPU arm (265s of host compute the
+    # discriminators never read; a protocol DEVIATION vs the recorded
+    # arms -- verify the ignition reproduces before trusting it)
+    local nocpu=()
+    if [ "${NOCPU:-0}" = "1" ]; then
+        nocpu=(TEMPURA_PPL_NO_CPU=1)
+    fi
     env TEMPURA_PPL_CHUNKS=${CHUNKS:-2} TEMPURA_NO_LLAMA=1 \
         TEMPURA_PPL_DUMP_LOGPROBS="$RD/$tag.lp.txt" \
-        "$@" nice -n 19 "${wrap[@]}" "$BIN" "$MODEL" "$CORPUS" > "$RD/$tag.log" 2>&1
+        "${nocpu[@]}" "$@" nice -n 19 "${wrap[@]}" "$BIN" "$MODEL" "$CORPUS" > "$RD/$tag.log" 2>&1
     grep -q "oxide-gemv-q4k: loaded sm_120 v4 PTX" "$RD/$tag.log" \
         || echo "  WARNING: $tag INVALID (no sm120 q4k module)"
 }
