@@ -1873,6 +1873,17 @@ pub struct CutileGpuModel {
     q4_moe_pf_test_off: Cell<bool>,
     /// Full MoE prefill device-arm call counter (layers).
     q4_moe_pf_calls: std::sync::atomic::AtomicU64,
+    /// Pinned D2H staging (#42): the cutile-path downloads stage through
+    /// ONE persistent page-locked, pre-faulted host buffer instead of a
+    /// fresh pageable `Vec` per call -- GB10's pageable-D2H copy path can
+    /// lose a copy's completion when the destination pages fault under
+    /// CUDA engagement (the m>=32 prefill wedge: empty stream, one
+    /// DtoHAsync into a fresh mmap'd Vec, sync spins forever). Byte-typed,
+    /// grows geometrically. `pageable_d2h` restores the direct pageable
+    /// download (A/B forensics).
+    d2h_staging: RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
+    /// TEMPURA_PAGEABLE_D2H=1 read once at construction (bisect).
+    pageable_d2h: Cell<bool>,
     /// Design capacity (elements) of each decode scratch slot, set by
     /// preallocate_scratch -- the slot-heal path reallocates at this size
     /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
@@ -6681,6 +6692,10 @@ impl CutileGpuModel {
             q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            d2h_staging: RefCell::new(None),
+            pageable_d2h: Cell::new(
+                std::env::var("TEMPURA_PAGEABLE_D2H").as_deref() == Ok("1"),
+            ),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: dw_mxfp4_tiled,
             mxfp4_gemm,
@@ -7188,6 +7203,10 @@ impl CutileGpuModel {
             q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            d2h_staging: RefCell::new(None),
+            pageable_d2h: Cell::new(
+                std::env::var("TEMPURA_PAGEABLE_D2H").as_deref() == Ok("1"),
+            ),
             is_hybrid: false,
             layer_kinds: None,
             hadamard: None,
@@ -7688,10 +7707,53 @@ impl CutileGpuModel {
         self.to_device(&padded, rows, padded_cols)
     }
 
+    /// Download `n` elements of type `T` from device address `src`
+    /// through the persistent pinned staging buffer: one `DtoHAsync`
+    /// into page-locked, pre-faulted host memory, stream sync, host
+    /// copy into a fresh `Vec` -- byte-identical to the pageable
+    /// `to_host_vec` download, different staging (#42).
+    fn download_pinned<T>(&self, src: cuda_core::sys::CUdeviceptr, n: usize) -> Vec<T> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let stream = self.matmul.stream();
+        let n_bytes = n * std::mem::size_of::<T>();
+        let mut staging = self.d2h_staging.borrow_mut();
+        if staging.as_ref().map(|b| b.len() < n_bytes).unwrap_or(true) {
+            let cur = staging.as_ref().map(|b| b.len()).unwrap_or(0);
+            let new_len = cur.saturating_mul(2).max(n_bytes);
+            let ctx = stream.context().clone();
+            *staging = Some(
+                cuda_core::PinnedHostBuffer::zeroed(&ctx, new_len)
+                    .expect("CutileGpuModel: pinned D2H staging alloc failed"),
+            );
+        }
+        let buf = staging.as_mut().expect("pinned D2H staging");
+        unsafe { cuda_core::memcpy_dtoh_async::<u8>(buf.as_mut_ptr(), src, n_bytes, stream) }
+            .expect("CutileGpuModel: pinned D->H copy failed");
+        stream
+            .synchronize()
+            .expect("CutileGpuModel: pinned D->H sync failed");
+        let mut out = Vec::with_capacity(n);
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<T>(), out.as_mut_ptr(), n);
+            out.set_len(n);
+        }
+        out
+    }
+
     fn download_device_tensor(&self, t: &Arc<Tensor<f32>>) -> Vec<f32> {
-        t.to_host_vec()
-            .sync_on(self.matmul.stream())
-            .expect("CutileGpuModel: device->host download failed")
+        let n = t.size();
+        if n == 0 {
+            return Vec::new();
+        }
+        if self.pageable_d2h.get() {
+            return t
+                .to_host_vec()
+                .sync_on(self.matmul.stream())
+                .expect("CutileGpuModel: device->host download failed");
+        }
+        self.download_pinned(t.device_pointer().cu_deviceptr(), n)
     }
 
     /// Download `[m, pad]` device rows as compact `[m, valid]` host rows
@@ -7719,64 +7781,73 @@ impl CutileGpuModel {
             let host = self.download_device_tensor(t);
             return host[(m - 1) * valid..].to_vec();
         }
-        let mut out = vec![0.0f32; valid];
         let src = t.device_pointer().cu_deviceptr() + (((m - 1) * pad) * std::mem::size_of::<f32>()) as u64;
-        unsafe {
-            cuda_core::memcpy_dtoh_async::<f32>(
-                out.as_mut_ptr(),
-                src,
-                valid,
-                self.matmul.stream(),
-            )
+        if self.pageable_d2h.get() {
+            let mut out = vec![0.0f32; valid];
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    out.as_mut_ptr(),
+                    src,
+                    valid,
+                    self.matmul.stream(),
+                )
+            }
+            .expect("download_last_row_compact: D->H copy failed");
+            self.matmul
+                .stream()
+                .synchronize()
+                .expect("download_last_row_compact: sync failed");
+            return out;
         }
-        .expect("download_last_row_compact: D->H copy failed");
-        self.matmul
-            .stream()
-            .synchronize()
-            .expect("download_last_row_compact: sync failed");
-        out
+        self.download_pinned(src, valid)
     }
 
     /// Download a bare (non-Arc) device tensor reference (one D2H +
     /// sync).
     fn download_tensor_ref(&self, t: &Tensor<f32>) -> Vec<f32> {
         let n = t.size();
-        let mut out = vec![0.0f32; n];
-        unsafe {
-            cuda_core::memcpy_dtoh_async::<f32>(
-                out.as_mut_ptr(),
-                t.device_pointer().cu_deviceptr(),
-                n,
-                self.matmul.stream(),
-            )
+        if self.pageable_d2h.get() {
+            let mut out = vec![0.0f32; n];
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    out.as_mut_ptr(),
+                    t.device_pointer().cu_deviceptr(),
+                    n,
+                    self.matmul.stream(),
+                )
+            }
+            .expect("download_tensor_ref: D->H copy failed");
+            self.matmul
+                .stream()
+                .synchronize()
+                .expect("download_tensor_ref: sync failed");
+            return out;
         }
-        .expect("download_tensor_ref: D->H copy failed");
-        self.matmul
-            .stream()
-            .synchronize()
-            .expect("download_tensor_ref: sync failed");
-        out
+        self.download_pinned(t.device_pointer().cu_deviceptr(), n)
     }
 
     /// Download `n` elements at byte offset `off*4` of a flat device
     /// tensor (a row slice of a staging buffer; one D2H + sync).
     fn download_range(&self, t: &Arc<Tensor<f32>>, off: usize, n: usize) -> Vec<f32> {
-        let mut out = vec![0.0f32; n];
         let src = t.device_pointer().cu_deviceptr() + (off * std::mem::size_of::<f32>()) as u64;
-        unsafe {
-            cuda_core::memcpy_dtoh_async::<f32>(
-                out.as_mut_ptr(),
-                src,
-                n,
-                self.matmul.stream(),
-            )
+        if self.pageable_d2h.get() {
+            let mut out = vec![0.0f32; n];
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    out.as_mut_ptr(),
+                    src,
+                    n,
+                    self.matmul.stream(),
+                )
+            }
+            .expect("download_range: D->H copy failed");
+            self.matmul
+                .stream()
+                .synchronize()
+                .expect("download_range: sync failed");
+            return out;
         }
-        .expect("download_range: D->H copy failed");
-        self.matmul
-            .stream()
-            .synchronize()
-            .expect("download_range: sync failed");
-        out
+        self.download_pinned(src, n)
     }
 
     /// Download logits and apply Gemma-2 final logit softcapping
@@ -11735,10 +11806,14 @@ impl CutileGpuModel {
                     return out;
                 }
                 let t_hd = std::time::Instant::now();
-                let packed_host: Vec<u32> = Arc::clone(&dw.tensor)
-                    .to_host_vec()
-                    .sync_on(self.matmul.stream())
-                    .expect("Q4_K packed download failed");
+                let packed_host: Vec<u32> = if self.pageable_d2h.get() {
+                    Arc::clone(&dw.tensor)
+                        .to_host_vec()
+                        .sync_on(self.matmul.stream())
+                        .expect("Q4_K packed download failed")
+                } else {
+                    self.download_pinned(dw.tensor.device_pointer().cu_deviceptr(), dw.tensor.size())
+                };
                 // Detect format from block size: 42 u32 = packed, 36 u32 = raw GGUF.
                 let total_blocks = dw.n * dw.k_blocks;
                 let u32s_per_block = packed_host.len() / total_blocks;
@@ -11803,10 +11878,17 @@ impl CutileGpuModel {
             if m > 1 {
                 if let Some(dw) = self.device_weights_q6k.get(weight_name) {
                     let k = dw.k_blocks * Q6K_QK;
-                    let packed_host: Vec<u32> = Arc::clone(&dw.tensor)
-                        .to_host_vec()
-                        .sync_on(self.matmul.stream())
-                        .expect("Q6K packed download failed");
+                    let packed_host: Vec<u32> = if self.pageable_d2h.get() {
+                        Arc::clone(&dw.tensor)
+                            .to_host_vec()
+                            .sync_on(self.matmul.stream())
+                            .expect("Q6K packed download failed")
+                    } else {
+                        self.download_pinned(
+                            dw.tensor.device_pointer().cu_deviceptr(),
+                            dw.tensor.size(),
+                        )
+                    };
                     let mut f32_weights = vec![0.0f32; dw.n * k];
                     for row in 0..dw.n {
                         for blk in 0..dw.k_blocks {
@@ -11899,10 +11981,14 @@ impl CutileGpuModel {
             // Q2_0 prefill fallback: reconstruct f32 from packed GPU format.
             if let Some(dw) = self.device_weights_q2.get(weight_name) {
                 let k = dw.k_blocks * Q2_0_QK;
-                let packed_host: Vec<u32> = Arc::clone(&dw.tensor)
-                    .to_host_vec()
-                    .sync_on(self.matmul.stream())
-                    .expect("Q2_0 packed download failed");
+                let packed_host: Vec<u32> = if self.pageable_d2h.get() {
+                    Arc::clone(&dw.tensor)
+                        .to_host_vec()
+                        .sync_on(self.matmul.stream())
+                        .expect("Q2_0 packed download failed")
+                } else {
+                    self.download_pinned(dw.tensor.device_pointer().cu_deviceptr(), dw.tensor.size())
+                };
                 let mut f32_weights = vec![0.0f32; dw.n * k];
                 for n in 0..dw.n {
                     for blk in 0..dw.k_blocks {
@@ -12338,16 +12424,24 @@ impl CutileGpuModel {
                     w_scale,
                 )
                 .ok()?;
-            sel_e = se_cell
-                .clone()
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("q4 moe: sel_expert D->H failed");
-            sel_w = sw_cell
-                .clone()
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("q4 moe: sel_weight D->H failed");
+            sel_e = if self.pageable_d2h.get() {
+                se_cell
+                    .clone()
+                    .to_host_vec()
+                    .sync_on(stream)
+                    .expect("q4 moe: sel_expert D->H failed")
+            } else {
+                self.download_pinned(se_cell.device_pointer().cu_deviceptr(), se_cell.size())
+            };
+            sel_w = if self.pageable_d2h.get() {
+                sw_cell
+                    .clone()
+                    .to_host_vec()
+                    .sync_on(stream)
+                    .expect("q4 moe: sel_weight D->H failed")
+            } else {
+                self.download_pinned(sw_cell.device_pointer().cu_deviceptr(), sw_cell.size())
+            };
             se = se_cell.clone();
             *st.sel_expert.borrow_mut() = Some(se_cell);
             *st.sel_weight.borrow_mut() = Some(sw_cell);
@@ -14700,7 +14794,11 @@ impl CutileGpuModel {
             );
         }
         ga.launch(&logits_arc, out, cfg.vocab_size).ok()?;
-        let packed = out.to_host_vec().sync_on(stream).ok()?;
+        let packed: Vec<u32> = if self.pageable_d2h.get() {
+            out.to_host_vec().sync_on(stream).ok()?
+        } else {
+            self.download_pinned(out.device_pointer().cu_deviceptr(), out.size())
+        };
         if packed.len() < 2 {
             return None;
         }
@@ -24979,10 +25077,17 @@ impl CutileGpuModel {
                     .expect("batch greedy argmax launch");
                 }
             }
-            let tokens = argmax_out
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("batch argmax download");
+            let tokens: Vec<u32> = if self.pageable_d2h.get() {
+                argmax_out
+                    .to_host_vec()
+                    .sync_on(stream)
+                    .expect("batch argmax download")
+            } else {
+                self.download_pinned(
+                    argmax_out.device_pointer().cu_deviceptr(),
+                    argmax_out.size(),
+                )
+            };
             if all_greedy {
                 return (0..m)
                     .map(|r| crate::model::BatchDecodeOutput::Token(tokens[2 * r]))
@@ -25219,10 +25324,17 @@ impl CutileGpuModel {
                         vocab,
                     )
                     .expect("m=1 graph greedy argmax launch");
-                    let tokens = argmax_out
-                        .to_host_vec()
-                        .sync_on(stream)
-                        .expect("m=1 argmax download");
+                    let tokens: Vec<u32> = if self.pageable_d2h.get() {
+                        argmax_out
+                            .to_host_vec()
+                            .sync_on(stream)
+                            .expect("m=1 argmax download")
+                    } else {
+                        self.download_pinned(
+                            argmax_out.device_pointer().cu_deviceptr(),
+                            argmax_out.size(),
+                        )
+                    };
                     return vec![crate::model::BatchDecodeOutput::Token(tokens[0])];
                 }
                 let mut logits = self.download_logits(&logits_dev);
@@ -27107,10 +27219,17 @@ impl CutileGpuModel {
             eg.cfg.draft_vocab_size,
         )
         .expect("eagle argmax launch");
-        let tokens = Arc::clone(&eg.argmax_out)
-            .to_host_vec()
-            .sync_on(stream)
-            .expect("eagle argmax download");
+        let tokens: Vec<u32> = if self.pageable_d2h.get() {
+            Arc::clone(&eg.argmax_out)
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("eagle argmax download")
+        } else {
+            self.download_pinned(
+                eg.argmax_out.device_pointer().cu_deviceptr(),
+                eg.argmax_out.size(),
+            )
+        };
         let d = tokens[0] as usize;
         if d >= eg.d2t.len() {
             return None;
@@ -32584,10 +32703,17 @@ impl CutileGpuModel {
             }
             ga.launch(&g.logits_buf, out_buf, cfg.vocab_size)
                 .expect("q4 greedy argmax launch failed");
-            let packed = out_buf
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("q4 greedy argmax download failed");
+            let packed: Vec<u32> = if self.pageable_d2h.get() {
+                out_buf
+                    .to_host_vec()
+                    .sync_on(stream)
+                    .expect("q4 greedy argmax download failed")
+            } else {
+                self.download_pinned(
+                    out_buf.device_pointer().cu_deviceptr(),
+                    out_buf.size(),
+                )
+            };
             if packed.len() < 2 {
                 return None;
             }
