@@ -1233,16 +1233,23 @@ fn q4_kv_cksum_next_pre() -> u64 {
 
 /// The prefill ordinal the in-flight exec allocated (the snapshot at
 /// prefill exit reuses it so every line of one prefill shares `pre`).
+/// ONE shared static (the first cut had two function-local `static
+/// CUR`s -- set_current wrote one and current() read the other, so
+/// every snapshot line was mis-tagged pre=0).
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_shared_current() -> &'static std::sync::atomic::AtomicU64 {
+    static CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &CUR
+}
+
 #[cfg(feature = "cutile")]
 fn q4_kv_cksum_set_current(pre: u64) {
-    static CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    CUR.store(pre, std::sync::atomic::Ordering::SeqCst);
+    q4_kv_cksum_shared_current().store(pre, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(feature = "cutile")]
 fn q4_kv_cksum_current() -> u64 {
-    static CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    CUR.load(std::sync::atomic::Ordering::SeqCst)
+    q4_kv_cksum_shared_current().load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(feature = "cutile")]
@@ -1257,26 +1264,37 @@ fn q4_kv_cksum_emit(pre: u64, m: usize, name: &str, elems: usize, bytes: &[u8]) 
     eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={elems} ck={h:016x}");
 }
 
+/// Word-wise FNV-1a 64 (4-byte steps: the byte loop's ~10-17ms per
+/// 8.4MB res_hc stretched the mid-prefill inter-launch gaps enough to
+/// shift the allocator regime -- the observer effect measured
+/// 2026-12-25, kh-quiet run 1 igniting on a CPU-loaded box with NO
+/// churn). Same bits, same order, ~4x fewer iterations; both arms run
+/// the same walker so the A/B comparison stays exact.
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_words(pre: u64, m: usize, name: &str, words: &[u32]) {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &w in words {
+        h ^= w as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={words.len()} ck={h:016x}");
+}
+
 #[cfg(feature = "cutile")]
 fn q4_kv_cksum_f32(pre: u64, m: usize, name: &str, s: &[f32]) {
-    let bytes = if s.is_empty() {
-        &[][..]
-    } else {
-        // SAFETY: reading the slice's own bytes; both arms run on the
-        // same host, so any consistent byte order hashes identically.
-        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
-    };
-    q4_kv_cksum_emit(pre, m, name, s.len(), bytes);
+    if s.is_empty() {
+        q4_kv_cksum_emit(pre, m, name, 0, &[]);
+        return;
+    }
+    // SAFETY: f32 is 4-byte aligned; the word view covers the same bytes.
+    let words =
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u32, s.len()) };
+    q4_kv_cksum_words(pre, m, name, words);
 }
 
 #[cfg(feature = "cutile")]
 fn q4_kv_cksum_u32(pre: u64, m: usize, name: &str, s: &[u32]) {
-    let bytes = if s.is_empty() {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
-    };
-    q4_kv_cksum_emit(pre, m, name, s.len(), bytes);
+    q4_kv_cksum_words(pre, m, name, s);
 }
 
 #[cfg(feature = "cutile")]
