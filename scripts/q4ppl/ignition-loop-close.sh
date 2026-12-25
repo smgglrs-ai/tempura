@@ -78,10 +78,19 @@ pairs_loop() { # $1=prefix, $2..=extra env for BOTH runs of each pair
             [ -s "$RD/${pfx}${p}${s}.lp.txt" ] && continue
             one_run "${pfx}${p}${s}" "$@"
         done
-        R=$(diff_pair "${pfx}${p}a" "${pfx}${p}b"); set -- $R
-        echo "  pair $p: diffs=$1 chunks=$2 dlp=$3 firstpos=$4"
+        # guard: a failed run leaves no lp.txt -- record INVALID and
+        # continue (never clobber "$@" with the diff output: the
+        # ignition2-hunt.sh `set -- $R` pattern eats the env args and
+        # broke pair 2+ of the default arm, 2026-12-25)
+        if [ ! -s "$RD/${pfx}${p}a.lp.txt" ] || [ ! -s "$RD/${pfx}${p}b.lp.txt" ]; then
+            echo "  pair $p: INVALID (missing lp dump -- see the run log)"
+            continue
+        fi
+        local nd ch dlp firstpos
+        read -r nd ch dlp firstpos <<< "$(diff_pair "${pfx}${p}a" "${pfx}${p}b")"
+        echo "  pair $p: diffs=$nd chunks=$ch dlp=$dlp firstpos=$firstpos"
         census "${pfx}${p}a"; census "${pfx}${p}b"
-        if [ "$1" != "0" ] && [ ! -f "$RD/${pfx}-ignited-$p" ]; then
+        if [ "$nd" != "0" ] && [ ! -f "$RD/${pfx}-ignited-$p" ]; then
             ignited=$((ignited+1))
             touch "$RD/${pfx}-ignited-$p"
             echo "  >>> IGNITED pair $p"
