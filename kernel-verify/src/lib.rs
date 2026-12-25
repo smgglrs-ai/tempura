@@ -5635,7 +5635,10 @@ mod tests {
     /// scalar reference. Exercises the ENTRY (runtime avxvnni-probed --
     /// records which body ran), the direct avxvnni body, and the
     /// avx512vnni body when the host allows (PENDING HOST ARM on this
-    /// AVX2+avxvnni development laptop).
+    /// AVX2+avxvnni development laptop). x86-only: the repack_llama2 GEMM
+    /// bodies and the feature probes have no aarch64 surface (the
+    /// aarch64-port cfg discipline, applied late to the #34 batch).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn repack_q4k_gemm_vs_strided_scalar() {
         use tempura_kernels::ggml::blocks::*;
@@ -5706,7 +5709,9 @@ mod tests {
 
     /// #34 A3 repack_llama2 (Q4_0): the unwired AVX2 LUT GEMV vs the
     /// strided scalar reference (both sides share quantize_row_q8_0
-    /// activations -- pure lane-fold reassociation class).
+    /// activations -- pure lane-fold reassociation class). x86-only (the
+    /// aarch64-port cfg discipline, applied late to the #34 batch).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn repack_q4_0_gemv_vs_strided_scalar() {
         use tempura_kernels::ggml::blocks::*;
