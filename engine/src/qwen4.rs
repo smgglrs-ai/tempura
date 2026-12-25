@@ -1222,7 +1222,25 @@ pub fn forward_qwen4_ep_tp(
 #[cfg(feature = "cutile")]
 fn q4_kv_cksum_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_KV_CKSUM").is_ok())
+    *ON.get_or_init(|| {
+        std::env::var("TEMPURA_Q4_KV_CKSUM").is_ok()
+            || std::env::var("TEMPURA_Q4_SUB_CKSUM").is_ok()
+    })
+}
+
+/// Per-SUBLAYER grain of the prefill-exit A/B checksum (discriminator
+/// (a)'s recorded next step): TEMPURA_Q4_SUB_CKSUM=1 adds the in-layer
+/// checkpoints after each device-GEMM sublayer -- the attention- and
+/// FFN-side hc_mix outs (cur/inject, fcur/finject), the attn/GDN and
+/// MoE block_outs, and the end-of-block res_hc (`L<l>:res_hc:x`,
+/// which splits the layer's block from the NEXT layer's PLE apply --
+/// the kh arm's `L0-block ∪ PLE@1` bracket). SUB implies the KV
+/// stream: the pre-ordinal machinery is shared and the prefill-exit
+/// snapshot stays aligned.
+#[cfg(feature = "cutile")]
+fn q4_sub_cksum_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_SUB_CKSUM").is_ok())
 }
 
 #[cfg(feature = "cutile")]
@@ -1686,6 +1704,12 @@ fn forward_qwen4_exec(
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump(&format!("hc_mixed_attn-{layer}"), &cur);
         }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            let pre = q4_kv_cksum_current();
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_a"), &cur);
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_a:inj"), &inject);
+        }
         match layer_kinds[layer] {
             LayerKind::DeltaNet => {
                 let t0 = std::time::Instant::now();
@@ -1770,6 +1794,15 @@ fn forward_qwen4_exec(
         if td_enabled() {
             td_dump(&format!("block_attn-{layer}"), &block_out);
         }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:blk_a"),
+                &block_out,
+            );
+        }
         let t0 = std::time::Instant::now();
         hc_combine(&mut res_hc, &block_out, &inject, m, h, hc);
         if q4prof::enabled() {
@@ -1793,6 +1826,12 @@ fn forward_qwen4_exec(
         if q4prof::enabled() {
             q4prof::add(q4prof::HC_MIX, t0);
         }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            let pre = q4_kv_cksum_current();
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_f"), &fcur);
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_f:inj"), &finject);
+        }
         let t0 = std::time::Instant::now();
         moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out, ep.as_deref_mut());
         if q4prof::enabled() {
@@ -1801,6 +1840,15 @@ fn forward_qwen4_exec(
         if td_enabled() {
             td_dump(&format!("block_ffn-{layer}"), &block_out);
         }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:blk_f"),
+                &block_out,
+            );
+        }
         if td_num(layer) {
             td_dump("ffn_moe_out-0", &block_out);
         }
@@ -1808,6 +1856,19 @@ fn forward_qwen4_exec(
         hc_combine(&mut res_hc, &block_out, &finject, m, h, hc);
         if q4prof::enabled() {
             q4prof::add(q4prof::HC_COMBINE, t0);
+        }
+        // the block's exit state -- with the NEXT layer's entry
+        // checkpoint (`L{l+1}:res_hc`, emitted after that layer's PLE
+        // apply) this splits "inside layer l's block" from "the PLE
+        // apply at layer l+1": the kh arm's coarsest catch bracket.
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:res_hc:x"),
+                &res_hc,
+            );
         }
     }
 
