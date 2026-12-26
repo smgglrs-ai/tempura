@@ -49,17 +49,34 @@ with track_caller sites, on qsa/q4/gdn; no behavior change env-off).
 Instrumentation-only commits; no engine-path changes.
 
 **HOLD DISCIPLINE (the master's re-sequencing, honored):** the synthos
-sibling's tier-1 Kani battery owns the fishtank CPU surface (~3-4h from
-~20:30 CET); a navra build/test sibling appeared 21:04 (niced). Every
-qwen4-ignition-sensitive run (the #24 pd_eval ppl gate, the c=40
-retention stress, the #23 A/B arms) is HELD until the master signals
-the battery complete — co-resident CPU load is a recorded ignition
+sibling's tier-1 Kani battery owned the fishtank CPU surface (completed
+00:06 CET 12-26, 128/130 green; a navra build/test sibling appeared 21:04,
+done by 00:07). Every qwen4-ignition-sensitive run was HELD until the
+master's 00:07 signal — co-resident CPU load is a recorded ignition
 TRIGGER (the kh-quiet CPU-load-only ignition; dual churn sufficient but
-NOT necessary). Staged and ready: `~/pd-eval-tip.sh` (the four-arm
-pd_eval 4x512 vs the standing fingerprints nll 1741.468157 / bits
-409b35df64838b2a, nixl prefixes + LD_LIBRARY_PATH wired), `~/ks-arms.sh`,
-the guidellm c=40 retention invocation (MODEL_TAG=model SKIP_PREP=1 —
-the prepped sharegpt dataset verified present).
+NOT necessary).
+
+**#24 (a) — the pd_eval 4-chunk gate at the tip (00:08-01:15 CET):**
+internal verdict **PASS** — mono nll 1738.816213 (bits 409b2b43cd662828)
+ppl 5.4999, ALL FOUR ARMS BIT-EXACT vs mono (loopback-adversarial/paged/
+nixl/nixlpaged, count 1020, 0 NaN; the nixl arms on the capped 1 GiB
+arena). **The standing fingerprint DRIFTS** — 1741.468157/409b35df64838b2a
+→ 1738.816213/409b2b43cd662828 (−0.153%) — and the drift is qwen4-CPU-
+eval-WIDE: the standing 32-chunk anchor moves 14783.4942 → 14802.612319
+(ppl 6.1209 → 6.135218, +0.129%, 0 NaN, bisect-env clean) — opposite
+signs at the two shapes = the reduction-order/content-sampling class.
+Attribution decomposed: TEMPURA_NO_TILED_MM=1 at the 4-chunk shape →
+1738.445608 (the IQ-tiled wave contributes +0.37 of −2.65; residual
+−3.02 unattributed among the post-q4ppl landings — the pinned-d2h merge
+touched engine/src/tokenizer.rs in the window); the idiomatic vec_dot
+twins are OPT-IN (TEMPURA_IDIOMATIC_VEC_DOT) and exonerated; corpus +
+model byte-identical (297193 tokens / 580 chunks). **RE-BASELINE at the
+tip: pd_eval mono 1738.816213 / 32-chunk anchor 14802.612319** — the
+AGENTS.md "anchor is exact (14783.4942 reproducible)" line is stale at
+the tip; the PD transfer is lossless at both old and new fingerprints.
+Issuecomment-8079816259; artifacts `~/ppl-gate-runs/q4ppl/pd-eval-tip/`
+(pd-eval run.log, notiled.json, anchor32.{json,log}).
+
 
 ---
 
