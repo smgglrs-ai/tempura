@@ -20838,3 +20838,24 @@ validated as an instrument with its ppl-gate requirement recorded.)**
   channel DETERMINISTIC; it does NOT remove the captured read itself
   (a latent write-before-read violation in the captured body — the
   recorded debt, next discriminator (6)).
+
+---
+
+**STATUS 2026-12-26b (branch `ignition-loop-ign4`, issues #23/#24 — THE
+POOLDGB CAPTURE + THE ROUND CLOSE): the pool-half root cause is CAPTURED
+— run 1 of the pooldbg debug battery diverged (rc=101) with
+TEMPURA_POOL_DEBUG catching 7 paired POOLED-IN-FLIGHT/STALE-INSERT
+events at ONE site, the gdn pool's take path
+(kernels/src/cutile_deltanet.rs:893:26), the recorded stale-in_use
+signature made empirical in the CURRENT code; the first-event
+backtrace is preserved (ppl-gate-runs/q4ppl/pooldbg/run1.log on
+fishtank). The unification hypothesis: #23's hc-mixer ignition entry
+and #24's stale-in_use are plausibly ONE bug — a recycled-in-flight
+buffer read (stochastic, churn-dependent, initcheck-invisible — every
+recorded ignition property). The round's full roll-up: #23
+issuecomment-8088355633; the capture record: #24
+issuecomment-8088348548. The backtrace attribution is the immediate
+next step (laptop-safe; the trace exists); the pool-half re-landing
+stays gated on it. — the master close-out (the orchestrator's
+stall-watch takeover; all A worktrees clean+pushed at 8c4bafb9 /
+62c44563).**
