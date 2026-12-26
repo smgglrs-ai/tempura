@@ -1946,6 +1946,468 @@ pub unsafe fn ggml_vec_dot_q4_k_q8_k_nrc2(
     }
 }
 
+// -- ggml_vec_dot_q6_K_q8_K nrc == 2 -- arm/quants.c (SVE+MATMUL_INT8, case 128) --
+
+/// The q6_K nrc==2 SVE-MMLA body. Direct translation of llama.cpp
+/// arch/arm/quants.c `ggml_vec_dot_q6_K_q8_K`'s
+/// `#if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_MATMUL_INT8)`
+/// `case 128:` branch (@279ba5e94). Same decomposition as the q4_K nrc==2:
+/// the mins term (the C's svdot_s64/trn lane shuffle over the RAW bsums x
+/// the sign-extended i8 scales) runs SCALAR-EXACT in Rust; the j loop
+/// (2 iterations x 8 unrolled k-bodies: the 6-bit value assembly —
+/// (ql nibble) + (qhbits & (0x3 << qh_pos)) * (1 << (4 - qh_pos)) for
+/// qh_pos <= 4, the OR form for qh_pos == 6 — plus ZIP+SMMLA chains and
+/// per-k scale-byte MLAs) is the asm! block; the epilogue applies
+/// isum - 32*mins per lane then the super-block scales (the C's single
+/// fused FMLA — this adds one rounding per block, the documented class).
+/// LANE CONTRACT: the C's (r, l) MMLA order — [x0·y0, x1·y0, x0·y1,
+/// x1·y1], stored directly (the C's svst1/svext pair at :3405).
+#[target_feature(enable = "sve,i8mm")]
+unsafe fn ggml_vec_dot_q6_k_q8_k_nrc2_sve_vl128(
+    n: usize,
+    s: &mut [f32; 4],
+    x0: &[BlockQ6K],
+    x1: &[BlockQ6K],
+    y0: &[BlockQ8K],
+    y1: &[BlockQ8K],
+) {
+    let nb = n / QK_K;
+    let mut sum = [0.0f32; 4];
+
+    for i in 0..nb {
+        // the scale pairs: [[s0_k, s1_k] for k 0..16] (32 bytes; the
+        // sign-extended i8 scales of both rows interleaved)
+        let mut scale_pairs = [0i8; 32];
+        for k in 0..16 {
+            scale_pairs[2 * k] = x0[i].scales[k];
+            scale_pairs[2 * k + 1] = x1[i].scales[k];
+        }
+
+        // the mins term, scalar-exact (the C's svdot_s64 + trn shuffle):
+        // lanes [x0sc·y0bs, x1sc·y0bs, x0sc·y1bs, x1sc·y1bs]
+        let mins_bias = [
+            y0[i]
+                .bsums
+                .iter()
+                .zip(&x0[i].scales)
+                .map(|(&b, &sc)| b as i32 * sc as i32)
+                .sum::<i32>(),
+            y0[i]
+                .bsums
+                .iter()
+                .zip(&x1[i].scales)
+                .map(|(&b, &sc)| b as i32 * sc as i32)
+                .sum::<i32>(),
+            y1[i]
+                .bsums
+                .iter()
+                .zip(&x0[i].scales)
+                .map(|(&b, &sc)| b as i32 * sc as i32)
+                .sum::<i32>(),
+            y1[i]
+                .bsums
+                .iter()
+                .zip(&x1[i].scales)
+                .map(|(&b, &sc)| b as i32 * sc as i32)
+                .sum::<i32>(),
+        ];
+
+        // the super-block scales (the C's uzp1/zip1: [x0y0, x1y0, x0y1, x1y1])
+        let dx0 = f16_to_f32(x0[i].d);
+        let dx1 = f16_to_f32(x1[i].d);
+        let dy0 = y0[i].d;
+        let dy1 = y1[i].d;
+        let super_scales = [dx0 * dy0, dx1 * dy0, dx0 * dy1, dx1 * dy1];
+
+        let mut isum = [0i32; 4];
+        unsafe {
+            q6_k_nrc2_block_sve_vl128(
+                x0[i].qh.as_ptr(),
+                x1[i].qh.as_ptr(),
+                x0[i].ql.as_ptr(),
+                x1[i].ql.as_ptr(),
+                y0[i].qs.as_ptr(),
+                y1[i].qs.as_ptr(),
+                scale_pairs.as_ptr(),
+                &mut isum,
+            )
+        };
+
+        // the epilogue: isum - 32*mins per lane (integer-exact), then the
+        // super-block scale (the C's fused FMLA — one extra rounding here,
+        // the documented class)
+        for l in 0..4 {
+            let t = isum[l] - 32 * mins_bias[l];
+            sum[l] += super_scales[l] * t as f32;
+        }
+    }
+
+    s[0] = sum[0];
+    s[1] = sum[1];
+    s[2] = sum[2];
+    s[3] = sum[3];
+}
+
+/// The q6_K nrc==2 j loop: 8 unrolled k-bodies of value-assembly +
+/// ZIP+SMMLA chains with per-k scale MLAs.
+#[target_feature(enable = "sve,i8mm")]
+#[inline(never)]
+unsafe fn q6_k_nrc2_block_sve_vl128(
+    qh0_ptr: *const u8,
+    qh1_ptr: *const u8,
+    ql0_ptr: *const u8,
+    ql1_ptr: *const u8,
+    q80_ptr: *const i8,
+    q81_ptr: *const i8,
+    scale_pairs: *const i8,
+    isum: &mut [i32; 4],
+) {
+    unsafe {
+        core::arch::asm!(
+            "mov z19.s, #0",                 // isum_tmp
+            "ptrue p1.b",
+            "mov x11, {qh0}",
+            "mov x12, {qh1}",
+            "mov x13, {ql0}",
+            "mov x14, {ql1}",
+            "mov x15, {q80}",
+            "mov x16, {q81}",
+            "mov x17, {scp}",
+            "mov x20, #2",                   // j counter (QK_K/128)
+            "3:",
+            // -- k = 0 --
+            "ld1b {{z2.b}}, p1/z, [x11]",
+            "ld1b {{z3.b}}, p1/z, [x12]",
+            "ld1b {{z4.b}}, p1/z, [x13]",
+            "ld1b {{z5.b}}, p1/z, [x14]",
+            "and z4.b, z4.b, #0xf",
+            "and z5.b, z5.b, #0xf",
+            "and z2.b, z2.b, #0x3",
+            "and z3.b, z3.b, #0x3",
+            "mov z16.b, #16",
+            "mla z4.b, p1/m, z2.b, z16.b",
+            "mla z5.b, p1/m, z3.b, z16.b",
+            "ld1b {{z8.b}}, p1/z, [x15]",
+            "ld1b {{z9.b}}, p1/z, [x16]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #0]",
+            "ldrsb w22, [x17, #1]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // -- k = 1 --
+            "add x9, x11, #16",
+            "ld1b {{z2.b}}, p1/z, [x9]",
+            "add x9, x12, #16",
+            "ld1b {{z3.b}}, p1/z, [x9]",
+            "add x9, x13, #16",
+            "ld1b {{z4.b}}, p1/z, [x9]",
+            "add x9, x14, #16",
+            "ld1b {{z5.b}}, p1/z, [x9]",
+            "and z4.b, z4.b, #0xf",
+            "and z5.b, z5.b, #0xf",
+            "and z2.b, z2.b, #0x3",
+            "and z3.b, z3.b, #0x3",
+            "mov z16.b, #16",
+            "mla z4.b, p1/m, z2.b, z16.b",
+            "mla z5.b, p1/m, z3.b, z16.b",
+            "add x9, x15, #16",
+            "ld1b {{z8.b}}, p1/z, [x9]",
+            "add x10, x16, #16",
+            "ld1b {{z9.b}}, p1/z, [x10]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #2]",
+            "ldrsb w22, [x17, #3]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // -- k = 2 --
+            "ld1b {{z2.b}}, p1/z, [x11]",
+            "ld1b {{z3.b}}, p1/z, [x12]",
+            "add x9, x13, #32",
+            "ld1b {{z4.b}}, p1/z, [x9]",
+            "add x9, x14, #32",
+            "ld1b {{z5.b}}, p1/z, [x9]",
+            "and z4.b, z4.b, #0xf",
+            "and z5.b, z5.b, #0xf",
+            "and z2.b, z2.b, #0xc",
+            "and z3.b, z3.b, #0xc",
+            "mov z16.b, #4",
+            "mla z4.b, p1/m, z2.b, z16.b",
+            "mla z5.b, p1/m, z3.b, z16.b",
+            "add x9, x15, #32",
+            "ld1b {{z8.b}}, p1/z, [x9]",
+            "add x10, x16, #32",
+            "ld1b {{z9.b}}, p1/z, [x10]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #4]",
+            "ldrsb w22, [x17, #5]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // -- k = 3 --
+            "add x9, x11, #16",
+            "ld1b {{z2.b}}, p1/z, [x9]",
+            "add x9, x12, #16",
+            "ld1b {{z3.b}}, p1/z, [x9]",
+            "add x9, x13, #48",
+            "ld1b {{z4.b}}, p1/z, [x9]",
+            "add x9, x14, #48",
+            "ld1b {{z5.b}}, p1/z, [x9]",
+            "and z4.b, z4.b, #0xf",
+            "and z5.b, z5.b, #0xf",
+            "and z2.b, z2.b, #0xc",
+            "and z3.b, z3.b, #0xc",
+            "mov z16.b, #4",
+            "mla z4.b, p1/m, z2.b, z16.b",
+            "mla z5.b, p1/m, z3.b, z16.b",
+            "add x9, x15, #48",
+            "ld1b {{z8.b}}, p1/z, [x9]",
+            "add x10, x16, #48",
+            "ld1b {{z9.b}}, p1/z, [x10]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #6]",
+            "ldrsb w22, [x17, #7]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // -- k = 4 --
+            "ld1b {{z2.b}}, p1/z, [x11]",
+            "ld1b {{z3.b}}, p1/z, [x12]",
+            "ld1b {{z4.b}}, p1/z, [x13]",
+            "ld1b {{z5.b}}, p1/z, [x14]",
+            "lsr z4.b, z4.b, #4",
+            "lsr z5.b, z5.b, #4",
+            "and z2.b, z2.b, #0x30",
+            "and z3.b, z3.b, #0x30",
+            "mov z16.b, #1",
+            "mla z4.b, p1/m, z2.b, z16.b",
+            "mla z5.b, p1/m, z3.b, z16.b",
+            "add x9, x15, #64",
+            "ld1b {{z8.b}}, p1/z, [x9]",
+            "add x10, x16, #64",
+            "ld1b {{z9.b}}, p1/z, [x10]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #8]",
+            "ldrsb w22, [x17, #9]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // -- k = 5 --
+            "add x9, x11, #16",
+            "ld1b {{z2.b}}, p1/z, [x9]",
+            "add x9, x12, #16",
+            "ld1b {{z3.b}}, p1/z, [x9]",
+            "add x9, x13, #16",
+            "ld1b {{z4.b}}, p1/z, [x9]",
+            "add x9, x14, #16",
+            "ld1b {{z5.b}}, p1/z, [x9]",
+            "lsr z4.b, z4.b, #4",
+            "lsr z5.b, z5.b, #4",
+            "and z2.b, z2.b, #0x30",
+            "and z3.b, z3.b, #0x30",
+            "mov z16.b, #1",
+            "mla z4.b, p1/m, z2.b, z16.b",
+            "mla z5.b, p1/m, z3.b, z16.b",
+            "add x9, x15, #80",
+            "ld1b {{z8.b}}, p1/z, [x9]",
+            "add x10, x16, #80",
+            "ld1b {{z9.b}}, p1/z, [x10]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #10]",
+            "ldrsb w22, [x17, #11]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // -- k = 6 --
+            "ld1b {{z2.b}}, p1/z, [x11]",
+            "ld1b {{z3.b}}, p1/z, [x12]",
+            "add x9, x13, #32",
+            "ld1b {{z4.b}}, p1/z, [x9]",
+            "add x9, x14, #32",
+            "ld1b {{z5.b}}, p1/z, [x9]",
+            "lsr z4.b, z4.b, #4",
+            "lsr z5.b, z5.b, #4",
+            "and z2.b, z2.b, #0xc0",
+            "and z3.b, z3.b, #0xc0",
+            "lsr z2.b, z2.b, #2",
+            "lsr z3.b, z3.b, #2",
+            "orr z4.d, z4.d, z2.d",
+            "orr z5.d, z5.d, z3.d",
+            "add x9, x15, #96",
+            "ld1b {{z8.b}}, p1/z, [x9]",
+            "add x10, x16, #96",
+            "ld1b {{z9.b}}, p1/z, [x10]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #12]",
+            "ldrsb w22, [x17, #13]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // -- k = 7 --
+            "add x9, x11, #16",
+            "ld1b {{z2.b}}, p1/z, [x9]",
+            "add x9, x12, #16",
+            "ld1b {{z3.b}}, p1/z, [x9]",
+            "add x9, x13, #48",
+            "ld1b {{z4.b}}, p1/z, [x9]",
+            "add x9, x14, #48",
+            "ld1b {{z5.b}}, p1/z, [x9]",
+            "lsr z4.b, z4.b, #4",
+            "lsr z5.b, z5.b, #4",
+            "and z2.b, z2.b, #0xc0",
+            "and z3.b, z3.b, #0xc0",
+            "lsr z2.b, z2.b, #2",
+            "lsr z3.b, z3.b, #2",
+            "orr z4.d, z4.d, z2.d",
+            "orr z5.d, z5.d, z3.d",
+            "add x9, x15, #112",
+            "ld1b {{z8.b}}, p1/z, [x9]",
+            "add x10, x16, #112",
+            "ld1b {{z9.b}}, p1/z, [x10]",
+            "zip1 z6.d, z4.d, z5.d",   // l0
+            "zip2 z7.d, z4.d, z5.d",   // l1
+            "zip1 z10.d, z8.d, z9.d",  // r0
+            "zip2 z11.d, z8.d, z9.d",  // r1
+            "ldrsb w21, [x17, #14]",
+            "ldrsb w22, [x17, #15]",
+            "mov z20.s, w21",
+            "mov z21.s, w22",
+            "trn1 z22.s, z20.s, z21.s", // svscale = [s0,s1,s0,s1]
+            "mov z18.s, #0",
+            "smmla z18.s, z10.b, z6.b",
+            "smmla z18.s, z11.b, z7.b",
+            "mla z19.s, p1/m, z22.s, z18.s",
+            // advance per j
+            "add x11, x11, #32",
+            "add x12, x12, #32",
+            "add x13, x13, #64",
+            "add x14, x14, #64",
+            "add x15, x15, #128",
+            "add x16, x16, #128",
+            "add x17, x17, #16",
+            "sub x20, x20, #1",
+            "cbnz x20, 3b",
+            // isum_tmp, 4 lanes out
+            "mov {a0:w}, v19.s[0]",
+            "mov {a1:w}, v19.s[1]",
+            "mov {a2:w}, v19.s[2]",
+            "mov {a3:w}, v19.s[3]",
+            qh0 = in(reg) qh0_ptr,
+            qh1 = in(reg) qh1_ptr,
+            ql0 = in(reg) ql0_ptr,
+            ql1 = in(reg) ql1_ptr,
+            q80 = in(reg) q80_ptr,
+            q81 = in(reg) q81_ptr,
+            scp = in(reg) scale_pairs,
+            a0 = out(reg) isum[0],
+            a1 = out(reg) isum[1],
+            a2 = out(reg) isum[2],
+            a3 = out(reg) isum[3],
+            out("x9") _,
+            out("x10") _,
+            out("x11") _,
+            out("x12") _,
+            out("x13") _,
+            out("x14") _,
+            out("x15") _,
+            out("x16") _,
+            out("x17") _,
+            out("x20") _,
+            out("x21") _,
+            out("x22") _,
+            // every z-reg the asm touches, in its NEON v-reg identity
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v16") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+        );
+    }
+}
+
+/// The q6_K nrc==2 arch entry point: SVE+MMLA detection with the per-dot
+/// fallback. `TEMPURA_NO_MMLA=1` (or `TEMPURA_NO_SVE=1`) bisects to the
+/// fallback.
+pub unsafe fn ggml_vec_dot_q6_k_q8_k_nrc2(
+    n: usize,
+    s: &mut [f32; 4],
+    x0: &[BlockQ6K],
+    x1: &[BlockQ6K],
+    y0: &[BlockQ8K],
+    y1: &[BlockQ8K],
+) {
+    assert_eq!(n % QK_K, 0);
+    if sve_mmla_active() {
+        unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_sve_vl128(n, s, x0, x1, y0, y1) }
+    } else {
+        s[0] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x0, y0) };
+        s[1] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x1, y0) };
+        s[2] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x0, y1) };
+        s[3] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x1, y1) };
+    }
+}
+
 // -- ggml_vec_dot_q4_K_q8_K nrc == 2 -- arm/quants.c (SVE+MATMUL_INT8, case 128) --
 
 /// The q4_K nrc==2 SVE-MMLA body. Direct translation of llama.cpp
@@ -2734,6 +3196,94 @@ mod tests {
             raw.to_bits(),
             "the alias must return the SVE arm's exact bits on SVE hardware"
         );
+    }
+
+    #[test]
+    fn test_q6_k_q8_k_nrc2_matches_nrc1() {
+        if !sve_mmla_active() {
+            eprintln!("SKIP: SVE+MMLA arm inactive");
+            return;
+        }
+        let mut rng = Rng::new(0x6AC2D);
+        for k in [256usize, 512, 4096, 11008] {
+            let nb = k / 256;
+            let x0: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let x1: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let y0: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let y1: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let want = [
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x0, &y0) },
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x1, &y0) },
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x0, &y1) },
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x1, &y1) },
+            ];
+            let mut got = [0.0f32; 4];
+            unsafe { ggml_vec_dot_q6_k_q8_k_nrc2(k, &mut got, &x0, &x1, &y0, &y1) };
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                check_close(*g, *w, 1e-4, &format!("q6_K nrc2 tile lane {i} k={k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_mul_mat_q_q6k_batched_matches_perdot() {
+        if !sve_mmla_active() {
+            eprintln!("SKIP: SVE+MMLA arm inactive");
+            return;
+        }
+        // THE SEAM GATE for the Q6K arm
+        use crate::ggml::mul_mat::mul_mat_q;
+        use crate::ggml::GgmlType;
+        let mut rng = Rng::new(0x6AC2E);
+        let (m, n, k) = (4usize, 6usize, 4096);
+        let nb = n * (k / 256);
+        let mut w = Vec::with_capacity(nb * 210);
+        for _ in 0..nb {
+            let blk = make_q6k(&mut rng);
+            let bytes: [u8; 210] = unsafe { std::mem::transmute(blk) };
+            w.extend_from_slice(&bytes);
+        }
+        let src1: Vec<f32> = (0..m * k)
+            .map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let mut dst_batched = vec![0.0f32; m * n];
+        mul_mat_q(GgmlType::Q6K, &w, &src1, &mut dst_batched, m, n, k);
+
+        let act_row_bytes = crate::ggml::quantize::quantized_row_size(k, GgmlType::Q8K);
+        let mut act = vec![0u8; m * act_row_bytes];
+        for row in 0..m {
+            crate::ggml::quantize::quantize_activations(
+                &src1[row * k..(row + 1) * k],
+                &mut act[row * act_row_bytes..(row + 1) * act_row_bytes],
+                GgmlType::Q8K,
+            );
+        }
+        let mut dst_ref = vec![0.0f32; m * n];
+        for r in 0..m {
+            let y: &[BlockQ8K] = unsafe {
+                std::slice::from_raw_parts(
+                    act.as_ptr().add(r * act_row_bytes) as *const BlockQ8K,
+                    k / 256,
+                )
+            };
+            for c in 0..n {
+                let x: &[BlockQ6K] = unsafe {
+                    std::slice::from_raw_parts(
+                        w.as_ptr().add(c * 210 * (k / 256)) as *const BlockQ6K,
+                        k / 256,
+                    )
+                };
+                dst_ref[r * n + c] =
+                    unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, x, y) };
+            }
+        }
+        for (i, (g, wnt)) in dst_batched.iter().zip(&dst_ref).enumerate() {
+            let d = (g - wnt).abs();
+            assert!(
+                d <= 1e-4 * wnt.abs().max(1.0),
+                "batched mul_mat (Q6K) diverged at {i}: batched={g} per-dot={wnt}"
+            );
+        }
     }
 
     #[test]

@@ -350,7 +350,7 @@ pub fn mul_mat_q(
     // TEMPURA_NO_MMLA=1 bisects to the per-dot path below (identical
     // results within the standing reassociation band).
     #[cfg(target_arch = "aarch64")]
-    if (src0_type == GgmlType::Q4_1 || src0_type == GgmlType::Q4K)
+    if (src0_type == GgmlType::Q4_1 || src0_type == GgmlType::Q4K || src0_type == GgmlType::Q6K)
         && m % 2 == 0
         && n % 2 == 0
         && m >= 2
@@ -361,14 +361,35 @@ pub fn mul_mat_q(
         let act_ptr = act_quantized.as_ptr();
         let tiles = (m / 2) * (n / 2);
         let half_n = n / 2;
-        let blocks_per_row = if src0_type == GgmlType::Q4K { k / 256 } else { k / 32 };
+        let blocks_per_row = if src0_type == GgmlType::Q4_1 { k / 32 } else { k / 256 };
         crate::inference_pool::par_run(tiles, |start, end| {
             let mut tmp = [0.0f32; 4];
             for t in start..end {
                 let r = 2 * (t / half_n);
                 let c = 2 * (t % half_n);
                 unsafe {
-                    if src0_type == GgmlType::Q4K {
+                    if src0_type == GgmlType::Q6K {
+                        use super::blocks::{BlockQ6K, BlockQ8K};
+                        let x0 = std::slice::from_raw_parts(
+                            src0_ptr.add(c * weight_row_bytes) as *const BlockQ6K,
+                            blocks_per_row,
+                        );
+                        let x1 = std::slice::from_raw_parts(
+                            src0_ptr.add((c + 1) * weight_row_bytes) as *const BlockQ6K,
+                            blocks_per_row,
+                        );
+                        let y0 = std::slice::from_raw_parts(
+                            act_ptr.add(r * act_row_bytes) as *const BlockQ8K,
+                            blocks_per_row,
+                        );
+                        let y1 = std::slice::from_raw_parts(
+                            act_ptr.add((r + 1) * act_row_bytes) as *const BlockQ8K,
+                            blocks_per_row,
+                        );
+                        crate::ggml::quants_llama_sve::ggml_vec_dot_q6_k_q8_k_nrc2(
+                            k, &mut tmp, x0, x1, y0, y1,
+                        );
+                    } else if src0_type == GgmlType::Q4K {
                         use super::blocks::{BlockQ4K, BlockQ8K};
                         let x0 = std::slice::from_raw_parts(
                             src0_ptr.add(c * weight_row_bytes) as *const BlockQ4K,
