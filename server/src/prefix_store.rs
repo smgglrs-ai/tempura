@@ -317,6 +317,9 @@ impl PrefixSnapshotter {
 
 impl Drop for PrefixSnapshotter {
     fn drop(&mut self) {
+        // Final counters (the slot-exhaustion sweep's evidence line).
+        let (enq, ex) = self.stats();
+        eprintln!("[engine] prefix store shutting down: enqueued={enq} sync-fallback={ex}");
         // Dropping the sender closes the channel: the worker drains
         // every QUEUED job (each only waits on its own already-enqueued
         // copies) and exits on disconnect.  Join BEFORE freeing the

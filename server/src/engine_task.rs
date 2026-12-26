@@ -3087,6 +3087,17 @@ impl EngineTask {
                 #[cfg(not(feature = "cutile"))]
                 let free = 0;
                 #[cfg(feature = "cutile")]
+                let pfx = self
+                    .prefix_store
+                    .as_ref()
+                    .map(|s| {
+                        let (enq, ex) = s.stats();
+                        format!(" | pfx: enq={enq} exhausted={ex}")
+                    })
+                    .unwrap_or_default();
+                #[cfg(not(feature = "cutile"))]
+                let pfx = String::new();
+                #[cfg(feature = "cutile")]
                 let spec = {
                     let s = &self.spec_stats;
                     if s.cycles > 0 {
@@ -3135,10 +3146,11 @@ impl EngineTask {
                     })
                     .collect();
                 eprintln!(
-                    "[engine-tick {tick}] sess={} free_pages={}{} | {}",
+                    "[engine-tick {tick}] sess={} free_pages={}{}{} | {}",
                     sessions.len(),
                     free,
                     spec,
+                    pfx,
                     per_sess.join(" ")
                 );
             }
