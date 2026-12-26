@@ -102,9 +102,13 @@ run_tool() { # $1=tool
         return 1
     fi
     local tests summary
-    tests=$(grep -c '^test .* ok$' "$out" || true)
+    # the authoritative count is the harness "test result:" line -- with
+    # --nocapture the engine's eprintlns interleave with the per-test
+    # "ok" lines and a `^test .* ok$` count underreports (15 vs 27 in the
+    # first --nocapture run)
+    tests=$(grep "^test result:" "$out" | head -1)
     summary=$(grep -E "ERROR SUMMARY|RACECHECK SUMMARY" "$out" | sort | uniq -c | head -3)
-    echo "  tests passed: $tests"
+    echo "  $tests"
     echo "  $summary"
     # FAIL-CLOSED coverage proof: the module must actually LOAD in this
     # run. The first san-tiny pass was clean but VACUOUS on this surface
