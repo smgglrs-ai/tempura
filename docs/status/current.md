@@ -112,6 +112,21 @@ the hc-mix device arm; the intra-mixer checkpoint (per-GEMM) is the
 recorded next instrument. Issuecomment-8086961729; artifacts
 `ppl-gate-runs/q4ppl/ignloop/{ks*,s32s*}`.
 
+**#23 (b) san-tiny (07:50-08:05 CET): initcheck CLEAN (ERROR SUMMARY:
+0 errors) + racecheck CLEAN (RACECHECK SUMMARY: 0 hazards) over the
+27-test qwen4 tiny-config GPU prefill battery — INCLUDING the f32-
+armed hc_mix surface (the same kernel class the 35B entry runs: the
+mixer weights are small tensors, f32 on the 35B upload too). The
+Q4K-armed kernels were NOT covered — an ARM-CONFIGURATION gap (the
+engine test build ran `--features cutile` without oxide-gemv, so the
+oxide PTX modules were absent from the binary; the PTXs ARE staged —
+the bench arms loaded the sm_120 v4 module in the same tree); the
+bounded re-run (`--features cutile,oxide-gemv`) queues behind pooldbg.
+Read: no naive always-on uninit/race in the mixer kernels at rest —
+consistent with the envelope-dependent fuel picture.
+Issuecomment-8087681654; artifacts
+`ppl-gate-runs/q4ppl/ignloop/san-tiny/{initcheck,racecheck}.log`.
+
 
 ---
 
