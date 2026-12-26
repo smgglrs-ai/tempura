@@ -349,8 +349,15 @@ pub fn mul_mat_q(
     // streamed once — the prefill weight-traffic halfer).
     // TEMPURA_NO_MMLA=1 bisects to the per-dot path below (identical
     // results within the standing reassociation band).
+    // Q4K is DEFAULT-OFF (owner ruling 2026-12-26: the q4_K nrc==2 tile
+    // measured 0.89x vs the NEON nrc==1 per-dot route — an active
+    // pessimization; even m/n Q4K GEMMs fall through to the per-dot
+    // path). TEMPURA_Q4K_MMLA_SEAM=1 forces the q4_K tile back on for
+    // attribution.
     #[cfg(target_arch = "aarch64")]
     if (src0_type == GgmlType::Q4_1 || src0_type == GgmlType::Q4K || src0_type == GgmlType::Q6K)
+        && (src0_type != GgmlType::Q4K
+            || crate::ggml::quants_llama_sve::q4k_mmla_seam_active())
         && m % 2 == 0
         && n % 2 == 0
         && m >= 2

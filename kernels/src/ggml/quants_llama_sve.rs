@@ -82,6 +82,19 @@ pub fn mmla_batching_active() -> bool {
     mmla_arm_active()
 }
 
+/// Is the q4_K arm of the mul_mat 2x2 batching seam forced ON?
+/// DEFAULT OFF (owner ruling 2026-12-26: the q4_K nrc==2 tile measured
+/// 0.89x vs the NEON nrc==1 per-dot route on gx10-d33b — an active
+/// pessimization where the seam engages; q4_1 1.64–1.80x and q6_K 1.17x
+/// keep the seam). `TEMPURA_Q4K_MMLA_SEAM=1` forces the q4_K tile back on
+/// for attribution. Read per mul_mat_q call — per-GEMM rate, so no
+/// OnceLock (the vec_dot per-row-call convention does not apply here).
+pub fn q4k_mmla_seam_active() -> bool {
+    std::env::var("TEMPURA_Q4K_MMLA_SEAM")
+        .map(|v| v != "0")
+        .unwrap_or(false)
+}
+
 /// Is the SVE (VL=128) arm active on this machine? OnceLock-cached: the
 /// wrappers run per output row, and a per-call env read would hold the
 /// global environ lock (the NEON_DOT measurement). VL assumption: uniform
@@ -3315,12 +3328,20 @@ mod tests {
 
     #[test]
     fn test_mul_mat_q_q4k_batched_matches_perdot() {
-        if !sve_mmla_active() {
-            eprintln!("SKIP: SVE+MMLA arm inactive");
+        if !mmla_arm_active() {
+            eprintln!("SKIP: MMLA arm inactive");
             return;
         }
-        // THE SEAM GATE for the Q4K arm: mul_mat_q with even m/n batched
-        // vs the per-dot reference
+        // THE SEAM GATE for the Q4K arm. DEFAULT: the seam is OFF for Q4K
+        // (the measured 0.89x, owner ruling 2026-12-26) — this run
+        // exercises the per-dot fall-through (SVE/NEON nrc==1 wrappers vs
+        // the NEON nrc==1 reference, the documented band). With
+        // TEMPURA_Q4K_MMLA_SEAM=1 it exercises the 2x2 tile.
+        if crate::ggml::quants_llama_sve::q4k_mmla_seam_active() {
+            eprintln!("Q4K seam: FORCED ON (TEMPURA_Q4K_MMLA_SEAM)");
+        } else {
+            eprintln!("Q4K seam: default OFF — asserting the per-dot fall-through");
+        }
         use crate::ggml::mul_mat::mul_mat_q;
         use crate::ggml::GgmlType;
         let mut rng = Rng::new(0x4AC2E);
@@ -3372,6 +3393,23 @@ mod tests {
                 d <= 1e-4 * wnt.abs().max(1.0),
                 "batched mul_mat (Q4K) diverged at {i}: batched={g} per-dot={wnt}"
             );
+        }
+    }
+
+    #[test]
+    fn test_q4k_mmla_seam_gate() {
+        // the gate's default + force semantics (env-aware so the forced
+        // battery run stays green): unset/0 -> OFF (the owner ruling),
+        // 1 -> ON
+        match std::env::var("TEMPURA_Q4K_MMLA_SEAM") {
+            Ok(v) if v != "0" => assert!(
+                crate::ggml::quants_llama_sve::q4k_mmla_seam_active(),
+                "TEMPURA_Q4K_MMLA_SEAM={v} must force the Q4K seam on"
+            ),
+            _ => assert!(
+                !crate::ggml::quants_llama_sve::q4k_mmla_seam_active(),
+                "the Q4K seam must be OFF by default (the measured 0.89x)"
+            ),
         }
     }
 
