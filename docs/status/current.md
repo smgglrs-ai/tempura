@@ -92,6 +92,26 @@ and exactly what the blocked anchor-pool re-landing owns.
 Issuecomment-8082759577; report + server log under
 `/data/guidellm-datasets/data/model/{reports,server-20261226-011133.log}`.
 
+**#23 NEXT-GRAIN (03:45-07:45 CET, the ks/s32s arms on ignition-loop-ign4
+@ 95b8f65f): THE ENTRY IS THE HC-MIXER CALLS.** ks 2-chunk arms: 0/6
+pairs (the short-roll tail, P≈4-38% at the per-chunk rate — NOT
+instrument suppression: s32s 32-chunk arms ignited **2/2**, 8/64
+chunk-sessions = 12.5%, the recorded class; every divergent chunk
+firstpos=0, census all-zero, both Δlp classes). **The 8-entry site
+map: 4x `L<l>:hc_a` (L7/L12/L12/L14) + 4x `L<l>:hc_f` (L6/L6/L20/L25)
+— the first divergent buffer is ALWAYS inside a single hc_mix call**
+(norm/down_inject/up/inject through the q4_hc_mix_prefill_gpu +
+q4_hc_split_silu + q4_gemm_dev_d2d arm), with res_hc/hc_a/blk_a
+canonical at entry and the PLE apply NEVER in the bracket (kh1b's
+"L0-block ∪ PLE@1" resolves to the mixer half; the PLE half is
+exonerated). The kk/kh scattered-site picture UNIFIES: every block
+runs hc_mix twice, attention AND GDN alike — mixer-entry predicts
+exactly the recorded scatter. The sublayer kernels (QSA/GDN/MoE) are
+downstream-clean until a mixer diverges. Culprit surface narrowed to
+the hc-mix device arm; the intra-mixer checkpoint (per-GEMM) is the
+recorded next instrument. Issuecomment-8086961729; artifacts
+`ppl-gate-runs/q4ppl/ignloop/{ks*,s32s*}`.
+
 
 ---
 
