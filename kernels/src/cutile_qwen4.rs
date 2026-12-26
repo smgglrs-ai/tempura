@@ -437,6 +437,13 @@ impl CutileQwen4 {
                     n,
                     std::panic::Location::caller(),
                 );
+                // Fail loud, never corrupt silently: the insert below
+                // would REPLACE + DROP the registered owner -- freeing
+                // in-flight device memory (the #24 mid-flight free).
+                // Unreachable under the take/put protocol.
+                panic!(
+                    "q4 pool: take_buf stale-insert at ptr {ptr:#x} (n={n}) -- the in-flight anchor would be dropped mid-use; pool protocol violation"
+                );
             }
             iu.insert(ptr as usize, owner);
         }
