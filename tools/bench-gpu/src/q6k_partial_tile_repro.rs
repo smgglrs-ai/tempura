@@ -63,7 +63,7 @@ impl Rng {
 fn build_block(rng: &mut Rng, out: &mut [u32]) {
     assert_eq!(out.len(), 53);
     let d_f16 = f16(rng.f32_in(0.0005, 0.05));
-    out[0] = f16_to_f32_bits(d_f16);
+    out[0] = f16_to_f32_bits(d_f16).to_bits();
     for w in 1..53usize {
         out[w] = rng.next_u32();
     }
