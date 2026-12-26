@@ -176,10 +176,16 @@ arm-mix)
     # the resume-safe skip clear of the s32s artifacts. FAIL-CLOSED on
     # missing instrument coverage: a log without the module-load line
     # claims nothing (the san-tiny --nocapture lesson).
+    # ign6 (the one-env kernel A/B): MIX_ENV adds env carried by BOTH
+    # sides of every pair (e.g. TEMPURA_Q6K_PREFILL_KERNEL=sm120 -- the
+    # swap under test; an unset MIX_ENV is the recorded ign5 protocol
+    # unchanged), and MIX_COV names a grep pattern that must ALSO be
+    # present in every arm log (route coverage -- a silent fallback to
+    # the mma128 route claims nothing).
     N_PAIRS=${N_PAIRS:-2}
     MIX_PFX=${MIX_PFX:-mx}
     start_churn
-    pairs_loop "$MIX_PFX" TEMPURA_Q4_MIX_CKSUM=1
+    pairs_loop "$MIX_PFX" TEMPURA_Q4_MIX_CKSUM=1 ${MIX_ENV:-}
     stop_churn
     for p in $(seq 1 "$N_PAIRS"); do
         for s in a b; do
@@ -189,6 +195,10 @@ arm-mix)
                 || echo "  !!! ${MIX_PFX}${p}${s}: INVALID (no mix-cksum module-load line -- no verdict)"
             grep -q 'slot overflow' "$f" \
                 && echo "  !!! ${MIX_PFX}${p}${s}: INVALID (mix-cksum slot overflow -- truncated stream)"
+            if [ -n "${MIX_COV:-}" ]; then
+                grep -q "$MIX_COV" "$f" \
+                    || echo "  !!! ${MIX_PFX}${p}${s}: INVALID (missing route-coverage pattern: $MIX_COV)"
+            fi
         done
         [ -s "$RD/${MIX_PFX}${p}a.log" ] && [ -s "$RD/${MIX_PFX}${p}b.log" ] || continue
         echo "=== pair $p intra-mixer stage-ladder analysis ==="
@@ -231,7 +241,7 @@ arm2-cksum)
         "$RD/ck-clean.log" "$RD/ck-qsa.log"
     ;;
 *)
-    echo "usage: $0 arm1-default|arm1-poison|arm1-env|arm-kv|arm-mix|arm-san|arm2-cksum -- env: N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048, CHURN_BK=1, KV_ENV, MIX_PFX, SAN_TOOL=initcheck|racecheck, SAN_TIMEOUT=3600"
+    echo "usage: $0 arm1-default|arm1-poison|arm1-env|arm-kv|arm-mix|arm-san|arm2-cksum -- env: N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048, CHURN_BK=1, KV_ENV, MIX_PFX, MIX_ENV, MIX_COV, SAN_TOOL=initcheck|racecheck, SAN_TIMEOUT=3600"
     ;;
 esac
 echo "=== $MODE done $(date) ==="
