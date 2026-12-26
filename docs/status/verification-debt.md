@@ -16,10 +16,26 @@ memory cap + timeout) burn this file down.
 
 ## Open entries
 
-(none yet. Pre-2026-12-23 "recorded follow-up" verification gaps migrate
-here on first touch — cite the AGENTS.md / status entry that recorded the
-gap when migrating. Retroactive enumeration of all such gaps is itself a
-backlog item: the bulk audit happens in the first dedicated batch round.)
+- **WHAT** Kani bounded-safety harnesses for `PrefixBlockTable`
+  (engine/src/prefix_cache.rs): the chain-hash walk, `admit_prefix`
+  clone-simulation, `make_room` leaf-eviction arithmetic, and
+  `store_span` slice bounds under symbolic sizes.
+- **WHY deferred** the block-granular prefix table landed at Tier-0
+  shape (budget invariant that outlives one call) but no Kani-bearing
+  harness existed in the file to inherit, and the round's compute
+  hosts (GB10 d33b) carry no Kani install; fishtank was held by the
+  determinism track through the round (#25, branch prefix-block).
+- **HOLDING GATE** the exhaustive unit battery: 31 tests in
+  engine/src/prefix_cache.rs pinning roundtrip/partial-tail/reply-span
+  recovery/shared-prefix-single-store/churn-skip/leaf-only-eviction-
+  no-holes/exact-budget-accounting/admit-prefix-tight-budget/reassembly
+  bits + `KvSnapshot::push_into/slice_bits` bounds; the GPU pin
+  `test_prefix_snapshot_range_raw_bits` (all three pool dtypes,
+  fail-closed ranges) + the warm-vs-cold equivalence gate on the 8B.
+- **TRIGGER** a fishtank Kani slot (add harnesses + `scripts/
+  kani_manifest.tsv` rows for prefix_cache.rs at first touch), or the
+  next batch proof round.
+- **ADDED** 2026-12-26, #25 prefix-block.
 
 ## Closed
 
