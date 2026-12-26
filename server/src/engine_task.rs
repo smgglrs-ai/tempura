@@ -1432,7 +1432,8 @@ impl EngineTask {
             if gpu_run {
                 let kv = self.kv_caches.get_mut(id).expect("kv checked above");
                 if let Some(store) = self.prefix_store.as_ref() {
-                    if store.try_enqueue_blocks(kv, &tokens, span_start, specs, salt.clone()) {
+                    if store.try_enqueue_blocks(kv, &tokens, span_start, specs.clone(), salt.clone())
+                    {
                         return; // the snapshot thread completes the store
                     }
                     eprintln!(
@@ -1464,13 +1465,20 @@ impl EngineTask {
                     })
                 };
                 let span = tokens.len() - span_start;
-                let span_slice =
-                    |s: &[f32]| &s[span_start * kv_dim..(span_start + span) * kv_dim];
+                fn span_of<'a>(s: &'a [f32], from: usize, to: usize) -> &'a [f32] {
+                    &s[from..to]
+                }
                 let k_span: Vec<std::sync::Arc<tempura_engine::KvSnapshot>> = (0..n_layers)
-                    .map(|l| make(span_slice(kv.get_kv_host_slices(l, tokens.len()).0)))
+                    .map(|l| {
+                        let (k, _) = kv.get_kv_host_slices(l, tokens.len());
+                        make(span_of(k, span_start * kv_dim, (span_start + span) * kv_dim))
+                    })
                     .collect();
                 let v_span: Vec<std::sync::Arc<tempura_engine::KvSnapshot>> = (0..n_layers)
-                    .map(|l| make(span_slice(kv.get_kv_host_slices(l, tokens.len()).1)))
+                    .map(|l| {
+                        let (_, v) = kv.get_kv_host_slices(l, tokens.len());
+                        make(span_of(v, span_start * kv_dim, (span_start + span) * kv_dim))
+                    })
                     .collect();
                 let kv_dims = vec![kv_dim; n_layers];
                 if let Ok(mut table) = self.prefix_blocks.as_ref().unwrap().lock() {
