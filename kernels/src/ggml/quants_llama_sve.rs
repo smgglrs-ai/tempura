@@ -1312,6 +1312,175 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
     }
 }
 
+// -- ggml_vec_dot_q4_K_q8_K (nrc == 1) -- arm/quants.c (SVE, case 128) --
+
+/// SVE kernel, `vector_length == 128`, the nrc==1 body. Direct translation
+/// of llama.cpp arch/arm/quants.c `ggml_vec_dot_q4_K_q8_K`'s
+/// `__ARM_FEATURE_SVE` `case 128:` branch (@279ba5e94; the nrc==2 MMLA
+/// form is a separate path). The C's per-block mins term is NEON lane
+/// math in scalar dress (q8sums pairwise sums × the widened 6-bit mins,
+/// one `sumf -= dmin * sum(prod)`); the scales decode (kmask shuffle) is
+/// scalar — both transcribed in Rust exactly (integer-exact). The j loop
+/// (4 iterations × 4 SDOT+MLA sub-dots into FOUR i32 accumulators, the
+/// C's reassociation) is the asm! block, one call per block.
+#[target_feature(enable = "sve")]
+unsafe fn ggml_vec_dot_q4_k_q8_k_sve_vl128(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+
+    let nb = n / QK_K;
+    let mut sumf = 0.0f32;
+
+    for i in 0..nb {
+        let d = y[i].d * f16_to_f32(x[i].d);
+        let dmin = y[i].d * f16_to_f32(x[i].dmin);
+
+        // the C's NEON mins term, scalar-exact
+        let q8sums: [i32; 8] = std::array::from_fn(|k| {
+            y[i].bsums[2 * k] as i32 + y[i].bsums[2 * k + 1] as i32
+        });
+        let mut utmp = [0u32; 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(x[i].scales.as_ptr(), utmp.as_mut_ptr() as *mut u8, 12);
+        }
+        let mins8_lo = utmp[1] & KMASK1;
+        let mins8_hi = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
+        utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+        utmp[0] &= KMASK1;
+
+        let mut mins = [0i32; 8];
+        mins[..4].copy_from_slice(
+            &mins8_lo.to_le_bytes().map(|b| b as i32),
+        );
+        mins[4..].copy_from_slice(
+            &mins8_hi.to_le_bytes().map(|b| b as i32),
+        );
+        // prod lanes: (low + high fold), then the vaddvq sequential fold
+        // (integer-exact — the order is transcription, not numerics)
+        let total = (0..4).map(|k| q8sums[k] * mins[k] + q8sums[k + 4] * mins[k + 4]).sum::<i32>();
+        sumf -= dmin * total as f32;
+
+        // the 8 scale bytes for the j loop
+        let scales: [u8; 8] = {
+            let mut s = [0u8; 8];
+            s[..4].copy_from_slice(&utmp[0].to_le_bytes());
+            s[4..].copy_from_slice(&utmp[1].to_le_bytes());
+            s
+        };
+
+        let isum = unsafe { q4_k_block_sve_vl128(x[i].qs.as_ptr(), y[i].qs.as_ptr(), &scales) };
+        sumf += d * isum as f32;
+    }
+    sumf
+}
+
+/// The q4_K SVE j loop (4 × 4 SDOT+MLA sub-dots, four i32 accumulators).
+#[target_feature(enable = "sve")]
+#[inline(never)]
+unsafe fn q4_k_block_sve_vl128(q4_ptr: *const u8, q8_ptr: *const i8, scales: &[u8; 8]) -> i64 {
+    let isum: i64;
+    unsafe {
+        core::arch::asm!(
+            "mov z12.s, #0",                  // sumi1_1
+            "mov z14.s, #0",                  // sumi1_2
+            "mov z16.s, #0",                  // sumi2_1
+            "mov z18.s, #0",                  // sumi2_2
+            "ptrue p0.s",
+            "ptrue p1.b",
+            "mov x12, {q4}",                  // q4 walker (qs)
+            "mov x13, {q8}",                  // q8 walker (qs @4; passed direct)
+            "mov x14, {sc}",
+            "mov x15, #4",                    // j counter (QK_K/64)
+            "3:",
+            // the two scale broadcasts for this j (scales[2j], scales[2j+1])
+            "ldrb w20, [x14]",
+            "mov z20.s, w20",
+            "ldrb w21, [x14, #1]",
+            "mov z21.s, w21",
+            "add x14, x14, #2",
+            // q4bits halves
+            "ld1b {{z2.b}}, p1/z, [x12]",
+            "add x17, x12, #16",
+            "ld1b {{z3.b}}, p1/z, [x17]",
+            "add x12, x12, #32",
+            // -- sumi1_1: (q4lo & 0xf) · q8[0..16], scale_lo --
+            "ld1b {{z8.b}}, p1/z, [x13]",
+            "add x13, x13, #16",
+            "mov z10.d, z2.d",
+            "and z10.b, z10.b, #0xf",
+            "mov z22.s, #0",
+            "sdot z22.s, z10.b, z8.b",
+            "mla z12.s, p0/m, z22.s, z20.s",
+            // -- sumi1_2: (q4hi & 0xf) · q8[16..32], scale_lo --
+            "ld1b {{z8.b}}, p1/z, [x13]",
+            "add x13, x13, #16",
+            "mov z10.d, z3.d",
+            "and z10.b, z10.b, #0xf",
+            "mov z22.s, #0",
+            "sdot z22.s, z10.b, z8.b",
+            "mla z14.s, p0/m, z22.s, z20.s",
+            // -- sumi2_1: (q4lo >> 4) · q8[32..48], scale_hi --
+            "ld1b {{z8.b}}, p1/z, [x13]",
+            "add x13, x13, #16",
+            "lsr z10.b, z2.b, #4",
+            "mov z22.s, #0",
+            "sdot z22.s, z10.b, z8.b",
+            "mla z16.s, p0/m, z22.s, z21.s",
+            // -- sumi2_2: (q4hi >> 4) · q8[48..64], scale_hi --
+            "ld1b {{z8.b}}, p1/z, [x13]",
+            "add x13, x13, #16",
+            "lsr z10.b, z3.b, #4",
+            "mov z22.s, #0",
+            "sdot z22.s, z10.b, z8.b",
+            "mla z18.s, p0/m, z22.s, z21.s",
+            "sub x15, x15, #1",
+            "cbnz x15, 3b",
+            // isum = saddv(sumi1_1 + sumi1_2 + sumi2_1 + sumi2_2)
+            "add z12.s, z14.s, z12.s",
+            "add z16.s, z18.s, z16.s",
+            "add z12.s, z16.s, z12.s",
+            "saddv d20, p0, z12.s",
+            "mov {isum}, v20.d[0]",
+            q4 = in(reg) q4_ptr,
+            q8 = in(reg) q8_ptr,
+            sc = in(reg) scales.as_ptr(),
+            isum = out(reg) isum,
+            out("x12") _,
+            out("x13") _,
+            out("x14") _,
+            out("x15") _,
+            out("x17") _,
+            out("x20") _,
+            out("x21") _,
+            // every z-reg the asm touches, in its NEON v-reg identity
+            out("v2") _,
+            out("v3") _,
+            out("v8") _,
+            out("v10") _,
+            out("v12") _,
+            out("v14") _,
+            out("v16") _,
+            out("v18") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+        );
+    }
+    isum
+}
+
+/// Arch entry point: SVE (VL=128) → the NEON wrapper. `TEMPURA_NO_SVE=1`
+/// bisects to the NEON arm.
+pub unsafe fn ggml_vec_dot_q4_k_q8_k(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
+    assert_eq!(n % QK_K, 0);
+    if sve_arm_active() {
+        unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(n, x, y) }
+    } else {
+        unsafe { super::quants_llama_neon::ggml_vec_dot_q4_k_q8_k(n, x, y) }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: raw SVE kernel vs the scalar generic (k-ladder, fresh seed, the
 // standing reassociation band) + vs the NEON wrapper + the dispatch wiring
@@ -1320,8 +1489,8 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
 #[cfg(test)]
 mod tests {
     use super::super::quants_llama_neon::tests_support::{
-        make_q2k, make_q3k, make_q4_0, make_q5_0, make_q5_1, make_q8_0, make_q8_1, make_q8k,
-        Rng,
+        make_q2k, make_q3k, make_q4_0, make_q4k, make_q5_0, make_q5_1, make_q8_0, make_q8_1,
+        make_q8k, Rng,
     };
     use super::*;
 
@@ -1706,6 +1875,81 @@ mod tests {
     }
 
     #[test]
+    fn test_q4_k_q8_k_sve_matches_generic() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let mut rng = Rng::new(0x4A1C5);
+        for k in [256usize, 512, 4096, 11008] {
+            let x: Vec<BlockQ4K> = (0..k / 256).map(|_| make_q4k(&mut rng)).collect();
+            let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(k, &x, &y);
+            let got = unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(k, &x, &y) };
+            check_close(got, want, 1e-4, &format!("q4_K_q8_K SVE k={k}"));
+        }
+    }
+
+    #[test]
+    fn test_q4_k_q8_k_sve_matches_neon() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let mut rng = Rng::new(0x4A1C6);
+        for k in [256usize, 512, 4096, 11008] {
+            let x: Vec<BlockQ4K> = (0..k / 256).map(|_| make_q4k(&mut rng)).collect();
+            let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+            let want =
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q4_k_q8_k(k, &x, &y) };
+            let got = unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(k, &x, &y) };
+            check_close(got, want, 1e-4, &format!("q4_K_q8_K SVE-vs-NEON k={k}"));
+        }
+    }
+
+    #[test]
+    fn test_q4_k_q8_k_sve_dispatch() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let mut rng = Rng::new(0x4A1C7);
+        let k = 256;
+        let x: Vec<BlockQ4K> = (0..k / 256).map(|_| make_q4k(&mut rng)).collect();
+        let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+        let via_alias =
+            unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(k, &x, &y) };
+        let raw = unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(k, &x, &y) };
+        assert_eq!(
+            via_alias.to_bits(),
+            raw.to_bits(),
+            "the alias must return the SVE arm's exact bits on SVE hardware"
+        );
+    }
+
+    #[test]
+    fn test_q4_k_q8_k_sve_band_probe() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let mut worst = 0.0f64;
+        for seed in 0..16 {
+            let mut rng = Rng::new(0x4A1D0 + seed);
+            let k = 11008;
+            let x: Vec<BlockQ4K> = (0..k / 256).map(|_| make_q4k(&mut rng)).collect();
+            let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(k, &x, &y);
+            let got = unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(k, &x, &y) };
+            worst = worst.max(((got - want).abs() / want.abs().max(1.0)) as f64);
+        }
+        eprintln!("q4_K_q8_K SVE-vs-generic band: {worst:.3e} over 16 seeds (k=11008)");
+        assert!(worst < 1e-4, "band {worst:.3e} exceeds the 1e-4 class");
+    }
+
+    #[test]
     fn test_q3_k_q8_k_sve_band_probe() {
         if !sve_arm_active() {
             eprintln!("SKIP: SVE arm inactive");
@@ -1800,7 +2044,8 @@ mod tests {
 #[cfg(test)]
 mod crossval {
     use super::super::blocks::{
-        BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ5_0, BlockQ5_1, BlockQ8K, BlockQ8_0, BlockQ8_1,
+        BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5_0, BlockQ5_1, BlockQ8K, BlockQ8_0,
+        BlockQ8_1,
     };
     use super::*;
 
@@ -2106,6 +2351,72 @@ mod crossval {
         assert_band("Q3_K x Q8_K dot (SVE)", got, expected, 1e-4);
     }
 
+    /// The q4_K C-vector pair through the raw SVE kernel (both variants
+    /// exist for q4k).
+    #[test]
+    fn ggml_crossval_dot_q4k_sve() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q4k_quantized.bin"),
+            load_bin("q4k_q8k_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q4k vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q4k vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q4k_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q4k_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q4k dot vector not generated");
+            return;
+        };
+        let n = 256;
+        let x: &[BlockQ4K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ4K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(n, x, y) };
+        assert_band("Q4_K x Q8_K dot (SVE)", got, expected, 1e-4);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q4k_mb_sve() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q4k_mb_weights.bin"),
+            load_bin("q4k_mb_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q4k mb vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q4k mb vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q4k_mb_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q4k_mb_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q4k mb dot vector not generated");
+            return;
+        };
+        let n = 1024;
+        let x: &[BlockQ4K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ4K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(n, x, y) };
+        assert_band("Q4_K x Q8_K mb dot (SVE)", got, expected, 1e-4);
+    }
+
     #[test]
     fn ggml_crossval_dot_q8_0_sve() {
         if !sve_arm_active() {
@@ -2147,8 +2458,8 @@ mod crossval {
 #[cfg(test)]
 mod sve_bench {
     use super::super::quants_llama_neon::tests_support::{
-        make_q2k, make_q3k, make_q4_0, make_q5_0, make_q5_1, make_q8_0, make_q8_1, make_q8k,
-        Rng,
+        make_q2k, make_q3k, make_q4_0, make_q4k, make_q5_0, make_q5_1, make_q8_0, make_q8_1,
+        make_q8k, Rng,
     };
     use super::*;
     use std::time::Instant;
@@ -2350,6 +2661,46 @@ mod sve_bench {
             let bw = |t: f64| (nb * (110 + 292)) as f64 / t / 1e9;
             eprintln!(
                 "q3_K_q8_K k={k}: scalar {t_scalar:.3e}s ({sc_gb:.2} GB/s) | NEON \
+                 {t_neon:.3e}s ({n_gb:.2} GB/s, {n_x:.2}x vs scalar) | SVE {t_sve:.3e}s \
+                 ({s_gb:.2} GB/s, {s_x:.2}x vs scalar, {sn_x:.2}x vs NEON) | results: \
+                 scalar={want:.6} neon={got_n:.6} sve={got_s:.6}",
+                sc_gb = bw(t_scalar),
+                n_gb = bw(t_neon),
+                n_x = t_scalar / t_neon,
+                s_gb = bw(t_sve),
+                s_x = t_scalar / t_sve,
+                sn_x = t_neon / t_sve,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn sve_bench_q4_k() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        for k in [4096usize, 11008] {
+            let nb = k / 256;
+            let mut rng = Rng::new(0xBEEF40);
+            let x: Vec<BlockQ4K> = (0..nb).map(|_| make_q4k(&mut rng)).collect();
+            let y: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let (t_scalar, want) = bench(
+                || super::super::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(k, &x, &y),
+                500,
+            );
+            let (t_neon, got_n) = bench(
+                || unsafe { super::super::quants_llama_neon::ggml_vec_dot_q4_k_q8_k(k, &x, &y) },
+                500,
+            );
+            let (t_sve, got_s) = bench(
+                || unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(k, &x, &y) },
+                500,
+            );
+            let bw = |t: f64| (nb * (144 + 292)) as f64 / t / 1e9;
+            eprintln!(
+                "q4_K_q8_K k={k}: scalar {t_scalar:.3e}s ({sc_gb:.2} GB/s) | NEON \
                  {t_neon:.3e}s ({n_gb:.2} GB/s, {n_x:.2}x vs scalar) | SVE {t_sve:.3e}s \
                  ({s_gb:.2} GB/s, {s_x:.2}x vs scalar, {sn_x:.2}x vs NEON) | results: \
                  scalar={want:.6} neon={got_n:.6} sve={got_s:.6}",
