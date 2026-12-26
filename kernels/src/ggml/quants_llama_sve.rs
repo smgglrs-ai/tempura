@@ -2430,9 +2430,13 @@ unsafe fn q6_k_nrc2_block_sve_vl128(
     }
 }
 
-/// The q6_K nrc==2 arch entry point: SVE+MMLA detection with the per-dot
-/// fallback. `TEMPURA_NO_MMLA=1` (or `TEMPURA_NO_SVE=1`) bisects to the
-/// fallback.
+/// The q6_K nrc==2 arch entry point: tiered MMLA dispatch with the
+/// per-dot fallback. Tier order SVE-MMLA → NEON-MMLA — the SVE tier is
+/// the MEASURED production winner (1.17x vs 4x nrc==1, the SVE round's
+/// exit table) and stays the default until the on-node table says
+/// otherwise; the NEON tier (`TEMPURA_NO_SVE=1`, or non-SVE MMLA
+/// hardware) is the #elif translation this round adds.
+/// `TEMPURA_NO_MMLA=1` bisects the whole tile to the per-dot fallback.
 pub unsafe fn ggml_vec_dot_q6_k_q8_k_nrc2(
     n: usize,
     s: &mut [f32; 4],
@@ -2444,12 +2448,246 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k_nrc2(
     assert_eq!(n % QK_K, 0);
     if sve_mmla_active() {
         unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_sve_vl128(n, s, x0, x1, y0, y1) }
+    } else if neon_mmla_active() {
+        unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(n, s, x0, x1, y0, y1) }
     } else {
         s[0] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x0, y0) };
         s[1] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x1, y0) };
         s[2] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x0, y1) };
         s[3] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x1, y1) };
     }
+}
+
+// -- ggml_vec_dot_q6_K_q8_K nrc == 2, NEON-MMLA tier -- arm/quants.c
+//    (MATMUL_INT8 #elif, :3410) --
+
+/// The q6_K nrc==2 NEON-MMLA body. Direct translation of llama.cpp
+/// arch/arm/quants.c `ggml_vec_dot_q6_K_q8_K`'s
+/// `#elif defined(__ARM_FEATURE_MATMUL_INT8)` nrc==2 branch
+/// (@279ba5e94:3410). Same decomposition and asm! pattern as the q4_K
+/// NEON-MMLA tier above (everything stable stdarch except the two
+/// chained SMMLAs per 16-element block); the 6-bit value assembly is
+/// the nrc==1 wrapper's own (lo/hi ql nibbles OR the mone-masked qh
+/// planes at the four bit positions — qh bits 0-1 shift-left-4 for
+/// elements 0-31, bits 2-3 shift-left-2 for 32-63, bits 4-5 raw for
+/// 64-95, bits 6-7 shift-right-2 for 96-127 of each ql chunk).
+///
+/// LANE CONTRACT (transcribed exactly — ROW-MAJOR, the q4_K/q4_1 class,
+/// REVERSED from the SVE-MMLA bodies' (r,l) order): vr lanes
+/// [x0·y0, x0·y1, x1·y0, x1·y1]; `block_scale` =
+/// vcombine_s32(dup(x0s), dup(x1s)) = [x0s, x0s, x1s, x1s], the
+/// vibias/superblock lanes match, and the vzip1q+vextq epilogue
+/// unscrambles ABCD → ACBD into the landed s[0..2] = [x0·y0, x1·y0] /
+/// s[2..4] = [x0·y1, x1·y1] contract.
+///
+/// Numerics: the −32 offset is corrected in the INTEGER domain per
+/// block (`visum −= 32·Σ scales[j]·bsums[j]`, exact) and the single
+/// fused vmlaq folds the super-block scale — llama.cpp's own
+/// NEON-vs-generic reassociation class, gated at the standing 1e-4 band
+/// and measured by the band probe below. Overflow (the C's own note):
+/// `block_scale * sum(int6*int8) <= 2^(8+8+6+8) = 30 bits`.
+#[target_feature(enable = "neon,i8mm")]
+#[inline(never)]
+unsafe fn ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(
+    n: usize,
+    s: &mut [f32; 4],
+    x0: &[BlockQ6K],
+    x1: &[BlockQ6K],
+    y0: &[BlockQ8K],
+    y1: &[BlockQ8K],
+) {
+    use std::arch::aarch64::*;
+
+    let nb = n / QK_K;
+
+    let mone = vdupq_n_u8(0x30);
+    let m4b = vdupq_n_u8(0x0F);
+    let mut vfsum = vdupq_n_f32(0.0);
+
+    // the C's s64 zip: [a bytes 0-7 | b bytes 0-7] (which=0) /
+    // [a bytes 8-15 | b bytes 8-15] (which=1) — the SMMLA row pairing
+    let zip64 = |a: int8x16_t, b: int8x16_t, which: u32| -> int8x16_t {
+        let a = vreinterpretq_s64_s8(a);
+        let b = vreinterpretq_s64_s8(b);
+        let z = if which == 0 {
+            vzip1q_s64(a, b)
+        } else {
+            vzip2q_s64(a, b)
+        };
+        vreinterpretq_s8_s64(z)
+    };
+
+    for i in 0..nb {
+        let mut visum = vdupq_n_s32(0);
+
+        // process 8 blocks per iteration, totally 16 blocks
+        let mut qh_off = 0usize;
+        let mut ql_off = 0usize;
+        let mut qy_off = 0usize;
+        for j in 0..2usize {
+            // de-quantize vx0[8]
+            let vx0 = {
+                let qh_bits = vld1q_u8_x2(x0[i].qh.as_ptr().add(qh_off));
+                let ql_bits = vld1q_u8_x4(x0[i].ql.as_ptr().add(ql_off));
+                let q6h_0 = vandq_u8(mone, vshlq_n_u8(qh_bits.0, 4));
+                let q6h_1 = vandq_u8(mone, vshlq_n_u8(qh_bits.1, 4));
+                let q6h_2 = vandq_u8(mone, vshlq_n_u8(qh_bits.0, 2));
+                let q6h_3 = vandq_u8(mone, vshlq_n_u8(qh_bits.1, 2));
+                [
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.0, m4b), q6h_0)),
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.1, m4b), q6h_1)),
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.2, m4b), q6h_2)),
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.3, m4b), q6h_3)),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.0, 4),
+                        vandq_u8(mone, qh_bits.0),
+                    )),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.1, 4),
+                        vandq_u8(mone, qh_bits.1),
+                    )),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.2, 4),
+                        vandq_u8(mone, vshrq_n_u8(qh_bits.0, 2)),
+                    )),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.3, 4),
+                        vandq_u8(mone, vshrq_n_u8(qh_bits.1, 2)),
+                    )),
+                ]
+            };
+            // de-quantize vx1[8]
+            let vx1 = {
+                let qh_bits = vld1q_u8_x2(x1[i].qh.as_ptr().add(qh_off));
+                let ql_bits = vld1q_u8_x4(x1[i].ql.as_ptr().add(ql_off));
+                let q6h_0 = vandq_u8(mone, vshlq_n_u8(qh_bits.0, 4));
+                let q6h_1 = vandq_u8(mone, vshlq_n_u8(qh_bits.1, 4));
+                let q6h_2 = vandq_u8(mone, vshlq_n_u8(qh_bits.0, 2));
+                let q6h_3 = vandq_u8(mone, vshlq_n_u8(qh_bits.1, 2));
+                [
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.0, m4b), q6h_0)),
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.1, m4b), q6h_1)),
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.2, m4b), q6h_2)),
+                    vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql_bits.3, m4b), q6h_3)),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.0, 4),
+                        vandq_u8(mone, qh_bits.0),
+                    )),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.1, 4),
+                        vandq_u8(mone, qh_bits.1),
+                    )),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.2, 4),
+                        vandq_u8(mone, vshrq_n_u8(qh_bits.0, 2)),
+                    )),
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql_bits.3, 4),
+                        vandq_u8(mone, vshrq_n_u8(qh_bits.1, 2)),
+                    )),
+                ]
+            };
+
+            // process 16 elements (one block with same scale) per
+            // iteration — vy = the interleaved rows; r lanes
+            // [x0·y0, x0·y1, x1·y0, x1·y1]
+            for k in 0..8usize {
+                let blk = j * 8 + k;
+                let vy0 = vld1q_s8(y0[i].qs.as_ptr().add(qy_off + 16 * k));
+                let vy1 = vld1q_s8(y1[i].qs.as_ptr().add(qy_off + 16 * k));
+                let block_scale = vcombine_s32(
+                    vdup_n_s32(x0[i].scales[blk] as i32),
+                    vdup_n_s32(x1[i].scales[blk] as i32),
+                );
+                let vx_l = zip64(vx0[k], vx1[k], 0);
+                let vx_h = zip64(vx0[k], vx1[k], 1);
+                let vy_l = zip64(vy0, vy1, 0);
+                let vy_h = zip64(vy0, vy1, 1);
+
+                // calculate four results at once with outer product
+                // (the two chained SMMLAs — vmmlaq_s32 unstable in
+                // stdarch, one asm! block; integer-exact into vr)
+                let mut vr = vdupq_n_s32(0);
+                unsafe {
+                    core::arch::asm!(
+                        "smmla {acc}.4s, {l}.16b, {r}.16b",
+                        "smmla {acc}.4s, {h}.16b, {r2}.16b",
+                        acc = inout(vreg) vr,
+                        l = in(vreg) vx_l,
+                        r = in(vreg) vy_l,
+                        h = in(vreg) vx_h,
+                        r2 = in(vreg) vy_h,
+                    );
+                }
+                // apply block scale, will NOT overflow
+                // block_scale * sum_256(int6*int8) <= 2^(8+8+6+8) = 30 bits
+                visum = vmlaq_s32(visum, vr, block_scale);
+            }
+
+            qh_off += 32;
+            ql_off += 64;
+            qy_off += 128;
+        }
+
+        // adjust bias, apply superblock scale
+        {
+            // NEON doesn't support int16 dot product, fallback to
+            // separated mul and add (the C) — bias[i] = Σ_j
+            // bsums_y[j]·scales_x[j], exact in i32
+            let q8sums0 = vld1q_s16_x2(y0[i].bsums.as_ptr());
+            let q8sums1 = vld1q_s16_x2(y1[i].bsums.as_ptr());
+            let scales_s8 = vld1q_s8(x0[i].scales.as_ptr());
+            let q6scales0 = int16x8x2_t(
+                vmovl_s8(vget_low_s8(scales_s8)),
+                vmovl_s8(vget_high_s8(scales_s8)),
+            );
+            let scales_s8 = vld1q_s8(x1[i].scales.as_ptr());
+            let q6scales1 = int16x8x2_t(
+                vmovl_s8(vget_low_s8(scales_s8)),
+                vmovl_s8(vget_high_s8(scales_s8)),
+            );
+            let prod = |s: &int16x8x2_t, q: &int16x8x2_t| -> i32 {
+                vaddvq_s32(vaddq_s32(
+                    vaddq_s32(
+                        vmull_s16(vget_low_s16(s.0), vget_low_s16(q.0)),
+                        vmull_s16(vget_high_s16(s.0), vget_high_s16(q.0)),
+                    ),
+                    vaddq_s32(
+                        vmull_s16(vget_low_s16(s.1), vget_low_s16(q.1)),
+                        vmull_s16(vget_high_s16(s.1), vget_high_s16(q.1)),
+                    ),
+                ))
+            };
+            let bias = [
+                prod(&q8sums0, &q6scales0),
+                prod(&q8sums1, &q6scales0),
+                prod(&q8sums0, &q6scales1),
+                prod(&q8sums1, &q6scales1),
+            ];
+            let vibias = vmulq_n_s32(vld1q_s32(bias.as_ptr()), 32);
+
+            let superblock_scale = [
+                f16_to_f32(x0[i].d) * y0[i].d,
+                f16_to_f32(x0[i].d) * y1[i].d,
+                f16_to_f32(x1[i].d) * y0[i].d,
+                f16_to_f32(x1[i].d) * y1[i].d,
+            ];
+
+            visum = vsubq_s32(visum, vibias);
+            vfsum = vmlaq_f32(
+                vfsum,
+                vcvtq_f32_s32(visum),
+                vld1q_f32(superblock_scale.as_ptr()),
+            );
+        }
+    }
+
+    // vfsum = ABCD -> ACBD
+    // AC -> s, BD -> (s+2) (the C's s / s+bs)
+    let vfsum1 = vextq_f32(vfsum, vfsum, 2);
+    let vfsum2 = vzip1q_f32(vfsum, vfsum1);
+    vst1_f32(s.as_mut_ptr(), vget_low_f32(vfsum2));
+    vst1_f32(s.as_mut_ptr().add(2), vget_high_f32(vfsum2));
 }
 
 // -- ggml_vec_dot_q4_K_q8_K nrc == 2 -- arm/quants.c (SVE+MATMUL_INT8, case 128) --
@@ -3483,10 +3721,13 @@ mod tests {
 
     #[test]
     fn test_q6_k_q8_k_nrc2_matches_nrc1() {
-        if !sve_mmla_active() {
-            eprintln!("SKIP: SVE+MMLA arm inactive");
+        if !mmla_arm_active() {
+            eprintln!("SKIP: MMLA arm inactive");
             return;
         }
+        // the ENTRY's default tier (SVE-MMLA first on SVE hardware;
+        // TEMPURA_NO_SVE exercises the NEON-MMLA tier — the attribution
+        // run) vs four nrc==1 dots
         let mut rng = Rng::new(0x6AC2D);
         for k in [256usize, 512, 4096, 11008] {
             let nb = k / 256;
@@ -3509,12 +3750,108 @@ mod tests {
     }
 
     #[test]
-    fn test_mul_mat_q_q6k_batched_matches_perdot() {
-        if !sve_mmla_active() {
-            eprintln!("SKIP: SVE+MMLA arm inactive");
+    fn test_q6_k_q8_k_nrc2_neon_matches_nrc1() {
+        if !neon_mmla_active() {
+            eprintln!("SKIP: NEON-MMLA tier inactive (no i8mm / bisect env)");
             return;
         }
-        // THE SEAM GATE for the Q6K arm
+        // the RAW NEON-MMLA tier vs four nrc==1 dots (entry-independent:
+        // stable under every bisect combination)
+        let mut rng = Rng::new(0x6D2A1);
+        for k in [256usize, 512, 4096, 11008] {
+            let nb = k / 256;
+            let x0: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let x1: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let y0: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let y1: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let want = [
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x0, &y0) },
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x1, &y0) },
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x0, &y1) },
+                unsafe { super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x1, &y1) },
+            ];
+            let mut got = [0.0f32; 4];
+            unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(k, &mut got, &x0, &x1, &y0, &y1) };
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                check_close(*g, *w, 1e-4, &format!("q6_K nrc2-NEON tile lane {i} k={k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_q6_k_q8_k_nrc2_neon_matches_generic() {
+        if !neon_mmla_active() {
+            eprintln!("SKIP: NEON-MMLA tier inactive (no i8mm / bisect env)");
+            return;
+        }
+        // the vs-scalar k-ladder (fresh seed): the tile's four dots vs the
+        // generic — the integer-domain −32·bsums correction + single fused
+        // vmlaq fold vs the generic's sequential per-element adds
+        let mut rng = Rng::new(0x6D2A2);
+        for k in [256usize, 512, 4096, 11008] {
+            let nb = k / 256;
+            let x0: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let x1: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let y0: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let y1: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let want = [
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x0, &y0),
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x1, &y0),
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x0, &y1),
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x1, &y1),
+            ];
+            let mut got = [0.0f32; 4];
+            unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(k, &mut got, &x0, &x1, &y0, &y1) };
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                check_close(
+                    *g,
+                    *w,
+                    1e-4,
+                    &format!("q6_K nrc2-NEON-vs-generic lane {i} k={k}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_q6_k_q8_k_nrc2_neon_band_probe() {
+        if !neon_mmla_active() {
+            eprintln!("SKIP: NEON-MMLA tier inactive (no i8mm / bisect env)");
+            return;
+        }
+        let mut worst = 0.0f64;
+        for seed in 0..16 {
+            let mut rng = Rng::new(0x6D1D0 + seed);
+            let k = 11008;
+            let nb = k / 256;
+            let x0: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let x1: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let y0: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let y1: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let want = [
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x0, &y0),
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x1, &y0),
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x0, &y1),
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x1, &y1),
+            ];
+            let mut got = [0.0f32; 4];
+            unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(k, &mut got, &x0, &x1, &y0, &y1) };
+            for (g, w) in got.iter().zip(&want) {
+                worst = worst.max(((g - w).abs() / w.abs().max(1.0)) as f64);
+            }
+        }
+        eprintln!("q6_K_q8_K nrc2-NEON-vs-generic band: {worst:.3e} over 16 seeds (k=11008)");
+        assert!(worst < 1e-4, "band {worst:.3e} exceeds the 1e-4 class");
+    }
+
+    #[test]
+    fn test_mul_mat_q_q6k_batched_matches_perdot() {
+        if !mmla_arm_active() {
+            eprintln!("SKIP: MMLA arm inactive");
+            return;
+        }
+        // THE SEAM GATE for the Q6K arm (seam stays ON for Q6K — the
+        // measured 1.17x; the tile serves from the entry's tier order)
         use crate::ggml::mul_mat::mul_mat_q;
         use crate::ggml::GgmlType;
         let mut rng = Rng::new(0x6AC2E);
@@ -4568,6 +4905,92 @@ mod crossval {
         assert_band("Q6_K x Q8_K mb dot (SVE)", got, expected, 1e-4);
     }
 
+    /// The q6_K C-vector pair through the raw NEON-MMLA nrc==2 kernel as
+    /// a duplicated-row 2x2 tile (x0==x1, y0==y1): every lane must
+    /// reproduce the ggml-generic dot within the reassociation band.
+    /// The duplicated rows pin VALUES to the external oracle; the
+    /// DISTINCT-row lane contract is pinned by the tile tests vs
+    /// 4x nrc==1.
+    #[test]
+    fn ggml_crossval_dot_q6k_nrc2_neon() {
+        if !neon_mmla_active() {
+            eprintln!("SKIP: NEON-MMLA tier inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q6k_quantized.bin"),
+            load_bin("q6k_q8k_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q6k vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q6k vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q6k_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q6k_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q6k dot vector not generated");
+            return;
+        };
+        let n = 256;
+        let x: &[BlockQ6K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ6K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let mut got = [0.0f32; 4];
+        unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(n, &mut got, x, x, y, y) };
+        for (i, g) in got.iter().enumerate() {
+            assert_band(
+                &format!("Q6_K x Q8_K nrc2-NEON lane {i}"),
+                *g,
+                expected,
+                1e-4,
+            );
+        }
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q6k_mb_nrc2_neon() {
+        if !neon_mmla_active() {
+            eprintln!("SKIP: NEON-MMLA tier inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q6k_mb_weights.bin"),
+            load_bin("q6k_mb_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q6k mb vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q6k mb vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q6k_mb_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q6k_mb_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q6k mb dot vector not generated");
+            return;
+        };
+        let n = 1024;
+        let x: &[BlockQ6K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ6K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let mut got = [0.0f32; 4];
+        unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(n, &mut got, x, x, y, y) };
+        for (i, g) in got.iter().enumerate() {
+            assert_band(
+                &format!("Q6_K x Q8_K mb nrc2-NEON lane {i}"),
+                *g,
+                expected,
+                1e-4,
+            );
+        }
+    }
+
     #[test]
     fn ggml_crossval_dot_q8_0_sve() {
         if !sve_arm_active() {
@@ -5037,16 +5460,20 @@ mod sve_bench {
 
     #[test]
     #[ignore]
-    fn sve_bench_q6_k_nrc2() {
+    fn bench_q6_k_nrc2() {
         if !mmla_arm_active() {
             eprintln!("SKIP: MMLA arm inactive");
             return;
         }
-        // the nrc==2 2x2 tile vs FOUR nrc==1 dots (the weight-traffic
-        // comparison at prefill shapes)
+        // THE EXIT-TABLE PROBE (the round's 3-way instrument): 4x nrc1
+        // vs the RAW NEON-MMLA tile vs the RAW SVE-MMLA tile, k=4096/
+        // 11008. (Probe fix, recorded: the previous form used nb = k/32
+        // — 8x-oversized vecs for a 256-element format — so the printed
+        // GB/s was 8x inflated; the RATIOS were correct and the round's
+        // 1.17x stands.)
         for k in [4096usize, 11008] {
-            let nb = k / 32;
-            let mut rng = Rng::new(0xBEEF41);
+            let nb = k / 256;
+            let mut rng = Rng::new(0xBEEF61);
             let x0: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
             let x1: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
             let y0: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
@@ -5063,26 +5490,49 @@ mod sve_bench {
                 },
                 500,
             );
-            let (t_nrc2, got) = bench(
+            let (t_neon, got_n) = bench(
                 || {
                     let mut tmp = [0.0f32; 4];
-                    unsafe { ggml_vec_dot_q6_k_q8_k_nrc2(k, &mut tmp, &x0, &x1, &y0, &y1) };
+                    unsafe {
+                        ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(k, &mut tmp, &x0, &x1, &y0, &y1)
+                    };
                     tmp[0] + tmp[1] + tmp[2] + tmp[3]
                 },
                 500,
             );
-            // weight traffic: the nrc2 pass reads 2 weight rows once for
-            // 4 dots; the nrc1 path reads them once per dot = 2x
+            // weight traffic: the tile reads 2 weight rows once for 4
+            // dots; the nrc1 path reads them once per dot = 2x
             let bw1 = |t: f64| (4.0 * nb as f64 * 210.0) / t / 1e9;
             let bw2 = |t: f64| (2.0 * nb as f64 * 210.0) / t / 1e9;
             eprintln!(
-                "q6_K_nrc2 k={k}: 4x nrc1 {t_nrc1:.3e}s ({n1:.2} GB/s weight) | nrc2 tile \
-                 {t_nrc2:.3e}s ({n2:.2} GB/s weight, {x:.2}x vs 4x-nrc1) | results: \
-                 nrc1-sum={want:.6} nrc2-sum={got:.6}",
+                "q6_K_nrc2 k={k}: 4x nrc1 {t_nrc1:.3e}s ({n1:.2} GB/s weight) | NEON-MMLA tile \
+                 {t_neon:.3e}s ({n2:.2} GB/s weight, {x:.2}x vs 4x-nrc1) | results: \
+                 nrc1-sum={want:.6} neon-sum={got_n:.6}",
                 n1 = bw1(t_nrc1),
-                n2 = bw2(t_nrc2),
-                x = t_nrc1 / t_nrc2,
+                n2 = bw2(t_neon),
+                x = t_nrc1 / t_neon,
             );
+            if sve_mmla_active() {
+                let (t_sve, got_s) = bench(
+                    || {
+                        let mut tmp = [0.0f32; 4];
+                        unsafe {
+                            ggml_vec_dot_q6_k_q8_k_nrc2_sve_vl128(k, &mut tmp, &x0, &x1, &y0, &y1)
+                        };
+                        tmp[0] + tmp[1] + tmp[2] + tmp[3]
+                    },
+                    500,
+                );
+                eprintln!(
+                    "           SVE-MMLA tile {t_sve:.3e}s ({n3:.2} GB/s weight, {y:.2}x vs \
+                     4x-nrc1, {sn:.2}x vs NEON-MMLA) | sve-sum={got_s:.6}",
+                    n3 = bw2(t_sve),
+                    y = t_nrc1 / t_sve,
+                    sn = t_neon / t_sve,
+                );
+            } else {
+                eprintln!("           SVE-MMLA tier inactive (TEMPURA_NO_SVE / VL!=128)");
+            }
         }
     }
 
