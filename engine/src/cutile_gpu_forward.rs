@@ -10710,7 +10710,10 @@ impl CutileGpuModel {
     /// route defaults to the mmq-structured `q6k_mmq_batch_sm120` when
     /// available -- f16 (d*sc) pre-extraction, the q4k mmq class).
     /// Returns None when the kernel is unavailable or the activation is not
-    /// a compact `[m, k]` layout.
+    /// a compact `[m, k]` layout -- and, since ign7 (2026-12-26, #23), at
+    /// n % 8 != 0: partial-tile shapes fall through to the sm120 batch GEMV
+    /// (the kernel now masks its partial tiles too; this is the route
+    /// guardrail, and the one-time `[q6k-route]` line is its evidence).
     fn gemm_q6k_prefill_mma128(
         &self,
         a: &Arc<Tensor<f32>>,
@@ -10733,6 +10736,25 @@ impl CutileGpuModel {
             return None;
         }
         let n = dw.n;
+        // ign7 (#23, the December-11 prefill-ignition fix): the mma128
+        // kernel's epilogue stores were predicated on ROW only -- at
+        // n%8!=0 the partial CTA's pad-column stores landed on row r+1's
+        // lo[0..4) (a cross-CTA write race whose scheduling-dependent
+        // resolution was the named ignition mechanism) and 16 B past the
+        // cell per launch. The kernel now masks columns too (gated
+        // directly by q6k-partial-tile-repro + the probe's n=260 shape),
+        // but this route stays n%8-gated: partial-tile shapes run the
+        // sm120 batch GEMV -- the arm ign6 validated clean at n=260
+        // (0/3 s32s churn pairs, quiet canonical bit-identical). The
+        // one-time marker line is the arms' route-coverage evidence.
+        if n % 8 != 0 {
+            static GUARD_FIRED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !GUARD_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("[q6k-route] mma128 guardrail: n={n} (n%8!=0) -> sm120 batch GEMV");
+            }
+            return None;
+        }
         let stream = self.matmul.stream();
         let out = {
             let mut pool = self.prefill_scratch.borrow_mut();

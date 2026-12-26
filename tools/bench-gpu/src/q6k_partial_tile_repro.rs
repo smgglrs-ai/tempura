@@ -1,36 +1,37 @@
-// q6k-partial-tile-repro -- ignition-loop #23 ign6: probe the mma128
+// q6k-partial-tile-repro -- ignition-loop #23 ign6/ign7: probe the mma128
 // partial-tile geometry at n % 8 != 0 (the hc-mixer down_inject shape
 // n=260, k_blocks=32 -- the named ignition site).
 //
 // The kernel (`q6k_mma128_batch_sm120`) covers ceil(n/8) CTAs of 8
-// columns; its output stores are predicated on ROW only (row < m) with
-// the column index n_tile_base + 2*tid + {0,1} UNMASKED, and the
-// weight/B loads are likewise unmasked. At n=260 the last CTA
-// (n_tile_base=256) therefore:
-//   (a) READS past the packed weight tensor for its 4 pad columns
+// columns. PRE-fix (ign6, the bug proof) its output stores were
+// predicated on ROW only (row < m) with the column index
+// n_tile_base + 2*tid + {0,1} UNMASKED, and the weight/B loads were
+// likewise unmasked, so at n=260 the last CTA (n_tile_base=256):
+//   (a) READ past the packed weight tensor for its 4 pad columns
 //       (cols 260..263 -- ~25 KB past a 1.7 MB tensor), and
-//   (b) STORES those pad columns' results at out[r*n + 260..263] --
+//   (b) STORED those pad columns' results at out[r*n + 260..263] --
 //       which for n=260 aliases row r+1's columns [0,4), and for the
-//       LAST row of each launch writes 16 B past the m*n region.
-// (b)'s in-row alias races the REAL stores of CTA 0..0 at the same
-// addresses (a cross-CTA write race, order = CTA scheduling); the
-// tail write past m*n is UNCONDITIONAL.
+//       LAST row of each launch writes 16 B past the m*n region;
+//   (b)'s in-row alias raced the REAL stores of the same addresses (a
+//   cross-CTA write race, order = CTA scheduling -- the December-11
+//   prefill-ignition mechanism, #23). ign6 measured: TAIL 4/16 guard
+//   words nonzero, ALIAS 28/28 sampled pairs wrong vs the f64
+//   reference on a quiet box, FLIP 0 (bit-stable until scheduling
+//   perturbation).
 //
-// This repro separates the three observable effects:
-//   1. TAIL: out = zeros[m*n + GUARD]; after the launches, words
-//      [m*n, m*n+16) are read back. ANY nonzero word = the
-//      unconditional OOB store, no race involved. At n%8==0 these
-//      stay zero (full-tile control).
-//   2. ALIAS: rows 1..m-1, columns [0,4) are compared against the
-//      f64 CPU reference (the probe's reference math). On a quiet box
-//      the race may resolve benignly (pad store first, real store
-//      wins) -- the model's sane ppl says it does -- so a quiet
-//      mismatch would be a bonus find; the TAIL result carries the
-//      proof.
-//   3. FLIP: the whole launch sequence is repeated REPS times with
-//      fresh out buffers and the (r, 0..4) words diffed across reps
-//      -- run-to-run instability under this binary's own load is the
-//      race made visible.
+// POST-fix (ign7, the mask gate -- THIS binary) the kernel predicates
+// the header/B loads and the epilogue stores on the column validity,
+// so this repro ASSERTS the fixed behavior and exits nonzero on any
+// violation:
+//   1. TAIL: out = zeros[m*n + GUARD]; words [m*n, m*n+16) must stay
+//      ZERO after the launches (no OOB store, at any n).
+//   2. ALIAS: rows 1..m-1, columns [0,4) must match the f64 CPU
+//      reference within the probe band (1e-5*abssum + 1e-6) -- the
+//      masked partial tile leaves only real stores in the lo columns.
+//   3. FLIP: the launch sequence repeated REPS times must be
+//      bit-stable in both the aliased words and the tail words.
+//   Controls n=256/n=264 (full tiles) must stay clean and bit-identical
+//   to the pre-fix behavior (the masks are no-ops there).
 //
 // Run: cargo build -p tempura-bench-gpu --release --bin q6k-partial-tile-repro
 //      (fishtank; needs the oxide PTX in place like every q6k arm)
@@ -169,6 +170,7 @@ fn main() {
     let oxide = OxideQ6kGemv::try_load(stream.clone()).expect("oxide q6k load");
     let oxide4 = OxideQ4kGemv::try_load(stream.clone()).expect("oxide q4k load (quantize)");
     assert!(oxide.has_mma128_batch(), "q6k_mma128_batch_sm120 not loaded");
+    let mut fails = 0usize;
 
     // n=260 is the production down_inject shape (the ignition site);
     // n=256/n=264 are the full-tile controls below and above it.
@@ -239,26 +241,27 @@ fn main() {
                 reps.push(got);
             }
 
-            // (1) TAIL: the unconditional OOB store past m*n. The pad
-            // stores of each launch's LAST row land at [m*n, m*n+4)
-            // (single launch) or at the second launch's row-256 pad
-            // (= word m*n) for m=257 -- never overwritten by real
-            // stores because no row m exists.
+            // (1) TAIL: no store may land past m*n -- the unconditional OOB
+            // store is gone with the ign7 masks. Words [m*n, m*n+16) must
+            // stay exactly zero at every shape (pre-fix: 4/16 nonzero at
+            // n=260).
             let mut tail_nonzero = 0usize;
             for w in 0..16usize {
                 if reps[0][m * n + w].to_bits() != 0 {
                     tail_nonzero += 1;
                 }
             }
+            let tail_ok = tail_nonzero == 0;
             println!(
                 "  m={m} TAIL words [m*n, m*n+16): {tail_nonzero}/16 nonzero {}",
-                if tail_nonzero == 0 {
-                    "(clean -- full tiles, no OOB)"
+                if tail_ok {
+                    "(clean -- masked partial tile, no OOB)"
                 } else {
-                    "<<< OOB STORE PAST THE CELL -- UNCONDITIONAL"
+                    "<<< OOB STORE PAST THE CELL -- MASK REGRESSION"
                 }
             );
-            if tail_nonzero > 0 {
+            if !tail_ok {
+                fails += 1;
                 for w in 0..4usize {
                     println!("    tail[{w}] = {}", reps[0][m * n + w]);
                 }
@@ -297,18 +300,24 @@ fn main() {
                     }
                 }
             }
+            let alias_ok = alias_bad == 0;
             let note = if m > 128 {
                 "(single-launch arm only -- ref skipped at m=257)"
-            } else if alias_bad == 0 {
-                "(quiet race resolves benignly -- matches the model's sane quiet-box ppl)"
+            } else if alias_ok {
+                "(masked partial tile -- lo columns match the reference)"
             } else {
-                "<<< ALIASED WORDS CORRUPT EVEN ON A QUIET BOX"
+                "<<< ALIASED WORDS CORRUPT -- MASK REGRESSION"
             };
             println!(
                 "  m={m} ALIAS rows/cols[0..4) vs f64 ref: {alias_bad} bad (max err/gate {alias_max:.3e}) {note}"
             );
+            if !alias_ok && m <= 128 {
+                fails += 1;
+            }
 
-            // (3) FLIP: run-to-run instability of the aliased words.
+            // (3) FLIP: run-to-run bit-stability of the aliased and tail
+            // words (must hold pre- and post-fix -- with the race gone,
+            // nothing may move).
             let mut flips = 0usize;
             for rep in 1..REPS {
                 for r in 1..m.min(first_chunk_rows) {
@@ -327,15 +336,27 @@ fn main() {
                     }
                 }
             }
+            let flip_ok = flips + tail_flips == 0;
             println!(
                 "  m={m} FLIP over {REPS} reps: {flips} aliased-word flips, {tail_flips} tail-word flips {}",
-                if flips + tail_flips == 0 {
-                    "(bit-stable in this quiet loop)"
+                if flip_ok {
+                    "(bit-stable)"
                 } else {
-                    "<<< RUN-TO-RUN INSTABILITY -- THE RACE"
+                    "<<< RUN-TO-RUN INSTABILITY -- MASK REGRESSION"
                 }
             );
+            if !flip_ok {
+                fails += 1;
+            }
         }
     }
-    println!("=== q6k-partial-tile-repro done ===");
+    if fails == 0 {
+        println!(
+            "=== q6k-partial-tile-repro PASS: fixed behavior asserted \
+             (tail 0/16, alias clean at n=260, controls unchanged, bit-stable) ==="
+        );
+    } else {
+        println!("=== q6k-partial-tile-repro FAIL: {fails} violation(s) ===");
+        std::process::exit(1);
+    }
 }

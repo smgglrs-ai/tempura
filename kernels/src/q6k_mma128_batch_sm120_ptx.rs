@@ -32,6 +32,19 @@
 /// ppl, the fragment/layout mapping by bench-probe-q6k-batch's mma128 arm
 /// (random-data CPU reference computed from the same quantized activations
 /// -- uniform data cannot catch fragment bugs, the mxf4-gemv lesson).
+///
+/// # Partial-tile masks (ign7, #23)
+///
+/// Since 2026-12-26 the kernel masks its partial-tile geometry (n % 8 != 0):
+/// B/header loads predicated on `n_tile_base + col < n` (zero-filled), output
+/// stores on `row < m && n_tile_base + col < n`. Pre-ign7 the stores were
+/// row-predicated only, so at n=260 the last CTA's pad-column stores landed
+/// on row r+1's lo[0..4) -- a cross-CTA write race (the December-11 prefill
+/// ignition mechanism, #23) -- plus 16 B past the cell per launch, and the
+/// pad loads read ~25 KB past the packed weight tensor. On full tiles the
+/// masks are always-true and the PTX is bit-identical to the unmasked form.
+/// The engine additionally guards the route: `gemm_q6k_prefill_mma128`
+/// rejects n % 8 != 0 in favor of the sm120 batch GEMV.
 pub const MIN_CC: u32 = 1200;
 pub const ENTRY: &str = "q6k_mma128_batch_sm120";
 
@@ -50,7 +63,10 @@ pub const PTX: &str = r#"
 //   param_act_qs:     *const u32  -- Q8_1 INT8 activations [M * k_blocks * 64 u32]
 //   param_act_ds:     *const u32  -- Q8_1 block scales [M * k_blocks * 8 u32]
 //   param_out:        *mut f32    -- output [M * N]
-//   param_n:          u32         -- N (output neurons, multiple of 8)
+//   param_n:          u32         -- N (output neurons; partial tiles
+//                        n % 8 != 0 are MASKED since ign7: pad columns'
+//                        loads and stores are predicated off, so any n
+//                        is safe -- full tiles stay bit-identical)
 //   param_k_blocks:   u32         -- k_blocks (K = k_blocks * 256)
 //   param_m:          u32         -- M (actual activation rows, <= 128)
 .visible .entry q6k_mma128_batch_sm120(
@@ -66,7 +82,7 @@ pub const PTX: &str = r#"
     .reg .u32  %r<200>;
     .reg .u64  %rd<40>;
     .reg .f32  %f<140>;
-    .reg .pred %p<32>;
+    .reg .pred %p<36>;
     .reg .b16  %h<8>;
 
     // [0..31]:   smem_d8[8] f32 (super-scales per neuron)
@@ -114,6 +130,23 @@ pub const PTX: &str = r#"
 
     // B column (neuron) for this thread: col = n_tile_base + gid
     add.u32 %r12, %r4, %r9;
+
+    // ---- ign7 (#23) partial-tile column masks --------------------------------
+    // At n % 8 != 0 the last CTA owns pad columns: their B/header loads
+    // would read past the packed weight tensor and their stores would
+    // land at out[r*n + n..] = row r+1's lo[0..4) (a cross-CTA write
+    // race -- the December-11 prefill ignition mechanism) plus 16 B
+    // past the cell on the last row. col0/col0+1/B-col/header-col are
+    // tile- and loop-invariant per thread: compute the validity
+    // predicates ONCE. On full tiles (n % 8 == 0) they are always true
+    // and the kernel is bit-identical to the unmasked form.
+    add.u32 %r197, %r4, %r141;         // n_tile_base + col0
+    setp.lt.u32 %p30, %r197, %r0;      // col0 valid
+    add.u32 %r198, %r197, 1;
+    setp.lt.u32 %p31, %r198, %r0;      // col0+1 valid
+    add.u32 %r199, %r4, %r5;           // n_tile_base + tid (header col)
+    setp.lt.u32 %p32, %r199, %r0;      // header col valid
+    setp.lt.u32 %p33, %r12, %r0;       // B col (n_tile_base + gid) valid
 
     // ---- Zero the 32 register accumulators (8 tiles x 4 D) -------------------
     mov.f32 %f100, 0f00000000;
@@ -171,11 +204,17 @@ KB_LOOP:
     shl.b64    %rd6, %rd6, 2;      // * 4 bytes
     add.u64 %rd6, %rd0, %rd6;
 
-    ld.global.nc.f32 %f0, [%rd6 + 0];
-    ld.global.nc.b32 %r24, [%rd6 + 4];
-    ld.global.nc.b32 %r25, [%rd6 + 8];
-    ld.global.nc.b32 %r26, [%rd6 + 12];
-    ld.global.nc.b32 %r27, [%rd6 + 16];
+    // ign7: zero-fill + predicate the header loads -- a pad header column
+    // must never read past the weight tensor (its smem entry feeds only
+    // pad-column scale factors, never a stored column).
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r24, 0;  mov.u32 %r25, 0;
+    mov.u32 %r26, 0;  mov.u32 %r27, 0;
+    @%p32 ld.global.nc.f32 %f0, [%rd6 + 0];
+    @%p32 ld.global.nc.b32 %r24, [%rd6 + 4];
+    @%p32 ld.global.nc.b32 %r25, [%rd6 + 8];
+    @%p32 ld.global.nc.b32 %r26, [%rd6 + 12];
+    @%p32 ld.global.nc.b32 %r27, [%rd6 + 16];
 
     // smem_d8[t] at [t*4]; smem_scw[t][0..3] at 32 + t*16
     shl.b32 %r55, %r5, 2;
@@ -249,10 +288,15 @@ GW_LOOP:
     cvt.u64.u32 %rd28, %r135;  shl.b64 %rd28, %rd28, 2;  add.u64 %rd28, %rd9, %rd28;
     cvt.u64.u32 %rd29, %r136;  shl.b64 %rd29, %rd29, 2;  add.u64 %rd29, %rd9, %rd29;
     cvt.u64.u32 %rd30, %r137;  shl.b64 %rd30, %rd30, 2;  add.u64 %rd30, %rd9, %rd30;
-    ld.global.nc.b32 %r77, [%rd10];   // ql b0 word
-    ld.global.nc.b32 %r78, [%rd28];   // ql b1 word
-    ld.global.nc.b32 %r151, [%rd29];  // qh b0 word
-    ld.global.nc.b32 %r152, [%rd30];  // qh b1 word
+    // ign7: zero-fill + predicate the B loads on the column validity -- a
+    // pad column's fragments become exact zeros and its (masked) output
+    // is never stored; the loads never touch memory past the tensor.
+    mov.u32 %r77, 0;  mov.u32 %r78, 0;
+    mov.u32 %r151, 0; mov.u32 %r152, 0;
+    @%p33 ld.global.nc.b32 %r77, [%rd10];   // ql b0 word
+    @%p33 ld.global.nc.b32 %r78, [%rd28];   // ql b1 word
+    @%p33 ld.global.nc.b32 %r151, [%rd29];  // qh b0 word
+    @%p33 ld.global.nc.b32 %r152, [%rd30];  // qh b1 word
 
     // ---- Assemble B s8 bytes: value = (nibble | qhbits<<4) - 32 -------------
     mov.u32 %r98, 0;               // zero reg for the k16-split mma B halves
@@ -1004,23 +1048,25 @@ KB_DONE:
 
     add.u32 %r150, %r9, 0;
     add.u32 %r151, %r140, 0;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE0_RBYPASS:
     bar.sync 0;
@@ -1085,23 +1131,25 @@ TILE0_RDONE:
 
     add.u32 %r150, %r9, 16;
     add.u32 %r151, %r140, 16;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE1_RBYPASS:
     bar.sync 0;
@@ -1166,23 +1214,25 @@ TILE1_RDONE:
 
     add.u32 %r150, %r9, 32;
     add.u32 %r151, %r140, 32;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE2_RBYPASS:
     bar.sync 0;
@@ -1247,23 +1297,25 @@ TILE2_RDONE:
 
     add.u32 %r150, %r9, 48;
     add.u32 %r151, %r140, 48;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE3_RBYPASS:
     bar.sync 0;
@@ -1328,23 +1380,25 @@ TILE3_RDONE:
 
     add.u32 %r150, %r9, 64;
     add.u32 %r151, %r140, 64;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE4_RBYPASS:
     bar.sync 0;
@@ -1409,23 +1463,25 @@ TILE4_RDONE:
 
     add.u32 %r150, %r9, 80;
     add.u32 %r151, %r140, 80;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE5_RBYPASS:
     bar.sync 0;
@@ -1490,23 +1546,25 @@ TILE5_RDONE:
 
     add.u32 %r150, %r9, 96;
     add.u32 %r151, %r140, 96;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE6_RBYPASS:
     bar.sync 0;
@@ -1571,23 +1629,25 @@ TILE6_RDONE:
 
     add.u32 %r150, %r9, 112;
     add.u32 %r151, %r140, 112;
-    setp.lt.u32 %p21, %r150, %r2;
-    setp.lt.u32 %p22, %r151, %r2;
+    setp.lt.and.u32 %p21, %r150, %r2, %p30;   // ign7: row_lo AND col0
+    setp.lt.and.u32 %p22, %r150, %r2, %p31;   // row_lo AND col0+1
+    setp.lt.and.u32 %p23, %r151, %r2, %p30;   // row_hi AND col0
+    setp.lt.and.u32 %p24, %r151, %r2, %p31;   // row_hi AND col0+1
     mad.lo.u32 %r106, %r150, %r0, %r4;
     add.u32    %r106, %r106, %r141;
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64 %rd11, %rd3, %rd11;
     @%p21 st.global.f32 [%rd11 + 0], %f50;
-    @%p21 st.global.f32 [%rd11 + 4], %f58;
+    @%p22 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r4;
     add.u32    %r107, %r107, %r141;
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64 %rd16, %rd3, %rd16;
-    @%p22 st.global.f32 [%rd16 + 0], %f62;
-    @%p22 st.global.f32 [%rd16 + 4], %f66;
+    @%p23 st.global.f32 [%rd16 + 0], %f62;
+    @%p24 st.global.f32 [%rd16 + 4], %f66;
 
 TILE7_RBYPASS:
     bar.sync 0;
