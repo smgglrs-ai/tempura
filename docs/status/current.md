@@ -1,3 +1,91 @@
+**STATUS 2026-12-26g (branch `mmla-redesign` @ `b29201ec`, worktree
+`tempura-wt-mmla2`, issue #47 — THE q4_K/q6_K NEON-MMLA REDESIGN: llama.cpp's
+own `#elif` nrc==2 bodies ported, the on-node exit table measured, the
+dispatch defaults set per the acceptance law).** Session: subagent of the
+#47 master; laptop-authored (aarch64 cross-checked under the pinned
+nightly-2026-04-03 — the round's workflow upgrade, below), all gates on
+**gx10-d33b** (Cortex-X925/A725, pinned nightly-2026-04-03, claimed via
+lab; benches taskset-pinned to the X925 set 5-9,15-19); main (ign7 +
+mmla-q4_0) merged in BEFORE gating — the exit table measures the
+integrated surface. NOT merged — the master integrates.
+
+**The scope (the owner's A+B ruling), landed in order:** (B first, its own
+commit `9897ca3d`) the q4_K mul_mat_q tile-seam default flipped OFF — the
+SVE round's measured 0.89x; a force env kept the tile attributable. (A,
+per-format commits `290f61db`/`fff9339d`) the two `#elif defined
+(__ARM_FEATURE_MATMUL_INT8)` nrc==2 bodies translated — stable stdarch
+except `vmmlaq_s32` (unstable on the pin, rust#117223): the SMMLA chains
+ride one asm! block each (the landed q4_1 pattern). **Lane-contract
+finding for the record: the `#elif` bodies are ROW-MAJOR (vr =
+[x0y0, x0y1, x1y0, x1y1], the q4_1 class) — REVERSED from the SVE-MMLA
+bodies' (r,l) order; each body's own vzip1q+vextq epilogue lands the same
+s contract, so the seam is agnostic.** q4_K applies the 6-bit scale per
+32-element sub-block with the mins bias folded f32-side (two fused MLAs,
+the C's own class); q6_K corrects the −32 offset in the INTEGER domain
+per block (exact) with one fused vmlaq.
+
+**THE EXIT TABLE (release, X925-pinned, 500-iter means, k=4096/11008;
+the 3-way instruments `bench_q4_k_nrc2`/`bench_q6_k_nrc2`; re-run at the
+defaults tree with the same verdicts — 1.25/1.26x, 1.60/1.60x):**
+
+| kernel | 4x nrc1 (NEON) | NEON-MMLA tile | SVE-MMLA tile |
+|---|---|---|---|
+| q4_K | 7.23e-7s / 1.94e-6s (12.76 GB/s weight) | **5.76e-7s / 1.54e-6s — 1.25x / 1.27x** | 8.8e-7s / 2.26e-6s — 0.82–0.86x |
+| q6_K | 1.26e-6s / 3.36e-6s (10.70 GB/s) | **8.07e-7s / 2.11e-6s — 1.56x / 1.59x** | 1.08e-6s / 2.87e-6s — 1.17x / 1.17x |
+
+The SVE tier REPRODUCES the SVE round's recorded ratios (q6_K 1.17x
+exactly; q4_K 0.82-0.86x vs the recorded 0.89x — this probe is now
+pinned + nb-corrected). **The defaults (commit `b29201ec`, per the
+acceptance law and the pre-committed decision matrix): the q4_K seam
+flips back ON (min ratio 1.25x ≥ the 1.10 bar at both shapes — B's
+interim default-off superseded by the numbers; the force env retired);
+both nrc==2 entries go NEON-MMLA-first (q6_K: 1.56-1.60x displaces the
+1.17x SVE default). The SVE-MMLA bodies stay landed as the second tier
+(`TEMPURA_NO_NEON_MMLA=1` attribution; `TEMPURA_NO_MMLA` bisects the
+whole tile). The nrc==2 family ledger at the integrated tree: q4_0
+1.84-1.86x, q4_1 1.64-1.80x, q6_K 1.56-1.60x, q4_K 1.25-1.27x.**
+
+**Gates at the final tree (all on gx10-d33b):** kernels lib **688/688
+debug + 688/688 release (STRICT crossval)** — the raw-tier tests vs 4x
+nrc==1 and vs the scalar generic at k=256/512/4096/11008, the STRICT
+crossval arms (the duplicated-row 2x2 tile on the q4k/q6k single+mb
+C vectors — every lane vs the ggml-generic oracle; the distinct-row
+lane contract rides the tile tests), the seam gates for Q4K (default
+ON) + Q6K, the 16-seed band probes, the entry-tier tests; attribution
+runs green (TEMPURA_NO_NEON_MMLA=1: 18 nrc2 tests through the SVE
+tier; the forced-seam run: 37 q4k tests); **engine 399/399** (the
+seam-flip blast radius at the integration level).
+
+**In-round finds:** (1) the naive rel-to-result band bound
+false-positives on cancelling draws — the prop_tile/q6k-mmq class,
+measured 1.317e-4 on one of 16 q6_K seeds at k=11008 with every
+value-level gate green; fixed per the standing pattern
+(|got-want| ≤ 1e-5·Σ|terms|+1e-6, Σ|terms| oracle-pure from the
+generic's own per-block calls; measured margins 0.015/0.008 of the
+bound — commit `3f008f80`). (2) The SVE round's nrc2 bench probes
+sized their vecs at nb=k/32 for 256-element formats — 8x-oversized,
+the printed GB/s 8x-inflated; the RATIOS were correct (the recorded
+0.89x/1.17x stand); fixed in the rewritten 3-way probes. (3) The
+laptop aarch64 cross-check caught two authoring errors pre-node (a
+u8/i8 slice copy; a Python-ism `.4f` format spec).
+
+**THE WORKFLOW UPGRADE, recorded for every future aarch64 round:** the
+pinned nightly-2026-04-03 carries the aarch64-unknown-linux-gnu std on
+the laptop — `PATH=<nightly>/bin:$PATH rustup run nightly-2026-04-03
+cargo check --target aarch64-unknown-linux-gnu -p tempura-kernels
+--tests` type-checks the whole aarch64 surface (asm! operand
+constraints included) BEFORE any node claim. The SVE round's
+rsync-then-compile loop is retired.
+
+**Merge notes for the master:** main was integrated before gating
+(`1d2d9d88`); the two conflict anchors resolved as unions (the seam
+condition: their Q4_0 row + my Q4K gate, since retired by the defaults
+commit; the bench mod: their sve_bench_q4_0_nrc2 beside my 3-way
+probes). B's ruling is superseded BY THE TABLE, not overridden — the
+exit table's 1.25x satisfies the ruling's own "until they gate green"
+condition and the acceptance law. The workspace battery remains the
+master's merge gate (the SVE-round convention).
+
 **STATUS 2026-12-26f (branch `merge-ign7-gate-triage` off `merge-ign7` @
 `eddbcd1f` — THE ign7 MERGE-GATE TRIAGE: the merge battery's 7×
 DriverError(700) is NOT the ign7 delta. Attributed with hardware (Xid) +
