@@ -14,6 +14,8 @@ pub mod quants_llama_avx;
 pub mod quants_llama_generic;
 #[cfg(target_arch = "aarch64")]
 pub mod quants_llama_neon;
+#[cfg(target_arch = "aarch64")]
+pub mod quants_llama_sve;
 pub mod repack;
 pub mod repack_llama;
 pub mod repack_llama2;

@@ -1,3 +1,120 @@
+**STATUS 2026-12-26b (branch `neon-sve`, issue #47 item (c) — THE SVE/SVE2
+ROUND: all `__ARM_FEATURE_SVE` branches + the named q4_1 nrc==2
+MATMUL_INT8 path ported, one kernel per commit, every one gated on real
+SVE-capable hardware).** Session: subagent of the #47 master; all
+build+test on **gx10-d33b** (Cortex-X925 part 0xd85 / A725 part 0xd87,
+rustc 1.96.0-nightly = the pinned nightly-2026-04-03, claimed via lab,
+TTL refreshed mid-round); laptop authored, node built (the round-1/2
+pattern), the working tree synced by rsync (commit-after-green). New
+module `kernels/src/ggml/quants_llama_sve.rs` (~2600 lines: kernels +
+wrappers + tests + C-vector crossval arms + benches); the aarch64
+re-export aliases flip to the SVE wrappers per kernel; the mul_mat_q
+aarch64 seam gains the 2x2 MMLA tile path. **THE SCOPE (enumerated
+@279ba5e94 before porting): 8 nrc==1 SVE branches (q4_0, q8_0, q5_0,
+q5_1, q2_K, q3_K, q4_K, q6_K) + 3 nrc==2 MMLA paths (q4_1 NEON-MMLA —
+named by the mandate; q4_K/q6_K SVE-MMLA) + the 2-row seam; checked
+NO-SVE-branch and recorded out of scope: q1_0, q2_0, q4_1's nrc==1,
+mxfp4, nvfp4 (the :925 site is the load_as_svbool helper definition),
+tq1_0, tq2_0, the IQ nonet, and the arch/main/quants.c:382 f8_e4m3 guard.**
+
+**THE MECHANISM (the round's toolchain constraint, probed on the pin):
+core::arch::aarch64 on nightly-2026-04-03 has NO sve module
+(neon/mte/rand/prefetch only; vmmlaq_s32 unstable, rust#117223) — the
+kernels are inline asm! inside #[target_feature(enable = "sve"[,",i8mm"])
+fns, transcribed one-instruction-per-ACLE-call against clang 22's own
+codegen of the same C compiled on the node.** Transcription rules the
+probes+reference established, now recorded in the module docs: AND/SUB
+immediates are destructive; LSR is 3-op; the predicated FP FADD is the
+4-op destructive form; FADDV/SADDV predicates take no element suffix (and
+there is NO SADDV .d form — extract lanes + scalar add); predicated
+integer svadd_s32_x lowers to the UNPREDICATED 3-op form; the predicated
+DUP assembles only as its MOV alias; the SVE MMLA mnemonic is smmla;
+predicate BIC/ORR ride the unpredicated .d forms; SVE loads have tiny
+immediate ranges (ld1rqb 16-multiples, ld1b ±8) — register offsets and
+advancing walkers; x19 is LLVM-reserved; **the hard-coded z-regs overlap
+the NEON v-regs the release allocator uses — every touched v-reg is
+declared as an explicit out("vN") _ operand (debug passed by luck while
+release corrupted results + caller state — the release battery caught it
+before landing, 5 red tests)**.
+
+**THE VL FINDING (the round's scoping fact): the GB10s' SVE is 128-bit
+MAX on both core classes (dmesg: "maximum available vector length 16
+bytes"; prctl(PR_SVE_SET_VL,32) clamps to 16 even pinned to a X925;
+sysctl default 16).** Only the C's case-128 bodies are gateable here;
+the case-256/512 bodies stay UNPORTED (fail-closed: ungated code is
+worse than absent code — revisit when 256-bit SVE hardware enters the
+lab). sve_arm_active() = OnceLock(is_aarch64_feature_detected!("sve") &&
+cntb==16 && !TEMPURA_NO_SVE); mmla_arm_active() = OnceLock(i8mm &&
+!TEMPURA_NO_MMLA); the wrappers chain SVE → NEON → scalar (the existing
+TEMPURA_NO_NEON_DOT bisect intact).
+
+**THE LEDGER (SVE nrc==1 vs tempura's NEON arms, k=4096/11008, release,
+single-thread):** q4_0 **+16–18%** (2.10x vs scalar, 25.6–26.0 GB/s) —
+the only SVE win (decode-heavy pair form; the predicated full-vector
+loads beat NEON's split loads); q5_0 +1%; q5_1 −2 to −6%; q8_0 −5% (pure
+streamer); q2_K −25%; q3_K −48%; q4_K −50%; q6_K −38 to −39% — **at
+equal 128-bit width the C's SVE forms lose to tempura's NEON arms
+everywhere the integer sub-dot machinery dominates; the wrappers
+dispatch SVE-first anyway** (identical correctness class, uniform
+surface, the bisect chain intact) and the numbers are recorded per
+kernel. The nrc==2 MMLA tiles vs the 4x-nrc1 baseline: **q4_1
+1.64–1.80x** (the round's real win — the 2x2 tile halves weight
+traffic), q6_K 1.17x, q4_K 0.89x (a loss: the per-block predicate
+machinery + reloads cost more than the tile saves against the 38 GB/s
+NEON arm). **The honest finding: the MMLA batching lever pays where the
+per-dot baseline is slow and loses where it is already fast — the
+q4_K/q6_K NEON-MMLA redesign (llama.cpp's own #elif bodies) is the
+master's call on a future round.**
+
+**Gates per kernel** (all on gx10-d33b): vs scalar generic k-ladder
+(block..11008, fresh seeds, 1e-4 band; measured 16-seed bands
+6e-7..6e-6, an order below) + vs the NEON arm + the dispatch wiring pin
+(alias returns the SVE arm's exact bits) + C-vector crossval arms
+(STRICT, tests-ggml ggml-generic oracle) + the full kernels lib battery
+at each commit (627→673/673 debug + release as the arms accreted) + the
+nrc2 tile gates and the SEAM gates (mul_mat_q(m=4,n=6,k=4096) batched vs
+per-dot reference for Q4_1/Q4K/Q6K). Crossval ulps: q4_0/q2_K/q3_K/q4_K/
+q6_K/q8_0 **ulps=0**; q5_0/q5_1 **ulps=1** (the documented reassociation
+class); the q2k/q3k mb vectors DO NOT EXIST (the oracle gap — the arms
+are single-only, the iq1_s/iq1_m class from round 3). In-round finds
+(all caught by gates before landing, the trap list extended): the
+release-allocator v-reg overlap (above); the q5_1 LAYOUT-CLASS stride
+bug (q5_1's m pushes qh to +4/qs to +8 — four offsets off by 4,
+divergence 1.64 rel); the q3_K j==0 hmask-shift condition INVERTED
+(divergence 2.77 rel, sign flips); the q2k mb oracle arm asserting on
+nonexistent vectors under STRICT (repaired to single-only); the
+transcription mnemonics above. **In-round maintenance (pre-existing,
+proven outside the round's diff, fixed forward):** the
+prop_tile_K_k_identity proptest flake (result-relative band vs
+term-magnitude-scaled fold noise — Σ|terms|-aware bound, the 8 persisted
+seeds replay green); the kv_quant_sim test RACE (process-global atomics
+toggled by two tests under cargo test's parallel runner at a FIXED seed
+— a test-module Mutex now serializes them; 5 consecutive full release
+batteries green since). The rustfmt churn that accidentally rode
+kernel-1's commit was reverted forward (the tree diff vs be587817 is the
+round's intended six files); the commit-message/content crossing in the
+cleanup pair (c22c054f/66198f7a) is documented in the #47 comment trail.
+
+**The seam (mul_mat_q):** on even m/n with Q4_1/Q4K/Q6K weights and the
+MMLA gate, a tile-indexed par_run computes 2x2 output tiles per pass
+(2 weight rows x 2 activation rows, weights streamed once — the prefill
+weight-traffic halfer); odd dims fall through unchanged;
+TEMPURA_NO_MMLA=1 bisects the whole seam. NOTE for the master: the
+alias formats keep their SVE-first wrappers regardless of the nrc==1
+ledger (the mul_mat_q aarch64 match has no rows for the alias formats —
+they ride the quants_llama alias surface via quantized.rs callers and
+the mul_mat_q fall-through, unchanged from rounds 1–3).
+
+**Workspace battery:** kernels 673/673 debug + 673/673 release (STRICT
+crossval); the full --workspace run's numbers ride the round-close
+comment on #47 (the merge-time gate is the master's, the round-2
+1109/1109 pattern). Issue #47 carries per-kernel milestone comments
+with the gate numbers and commits; the round's commits live on
+`neon-sve` @ edafc4f2, NOT merged — the master integrates after gates.
+
+
+---
+
 **STATUS 2026-12-26 (branch `neon-kernels3-iq`, issue #47 — THE ARM NEON
 ROUND 3 SHARD-A CLOSE: the IQ family vec_dot ports, all 9 kernels, one
 commit per kernel, every one gated bit-exact-class on real aarch64

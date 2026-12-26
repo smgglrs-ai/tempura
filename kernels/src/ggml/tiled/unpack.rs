@@ -1615,6 +1615,15 @@ proptest! {
         // per subblock, then the bsum needs the per-16 activation sums)
         let mut recon = 0.0f32;
         let mut sumi = 0i32;
+        // Σ|terms| (the term-magnitude sum): the f32 fold noise between the
+        // two op orders scales with the TERM magnitudes, not |generic| — a
+        // cancelling draw (rare on random payloads; replayed seeds in
+        // proptest-regressions/ggml/tiled/unpack.txt) makes a
+        // result-relative band infeasibly tight (measured: d=1.12e-2 vs
+        // bound 1.09e-2 at |generic|=108.7 with terms ~1e4). A
+        // placement/scale bug still moves recon by ~mag, so the test's
+        // discrimination is unchanged.
+        let mut mag = 0.0f64;
         for sb in 0..NB_Q4_K {
             let mut corr = 0i32;
             for e in 0..32 {
@@ -1624,18 +1633,22 @@ proptest! {
             // generic AND the tiled arms consume -- the quantizer's
             // per-16 sums, not raw recomputation)
             let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
-            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            let term = f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            recon += term;
+            mag += term.abs() as f64;
             sumi += t.mins[0][0][sb] * bsum;
         }
-        recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
+        let min_term = f16_to_f32(blk.dmin) * yd * sumi as f32;
+        recon -= min_term;
+        mag += min_term.abs() as f64;
         let generic = vec_dot_q4_k_q8_k(TILE_K, &[blk], &[y]);
         // the overflow class (large finite d * yd exceeding f32 range on
         // random payloads) lands both sides at the same infinity -- the
         // identity holds trivially; only FINITE pairs carry the band
         if recon.is_finite() && generic.is_finite() {
-            let d = (recon - generic).abs();
-            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
-                "q4_k identity broken: generic={} recon={}", generic, recon);
+            let d = (recon - generic).abs() as f64;
+            prop_assert!(d <= 1e-4 * mag.max(generic.abs() as f64) + 1e-6,
+                "q4_k identity broken: generic={} recon={} mag={}", generic, recon, mag);
         }
     }
 
@@ -1669,6 +1682,8 @@ proptest! {
         }
         let mut recon = 0.0f32;
         let mut sumi = 0i32;
+        // Σ|terms| — see the q4_k twin for the class record
+        let mut mag = 0.0f64;
         for sb in 0..NB_Q5_K {
             let mut corr = 0i32;
             for e in 0..32 {
@@ -1678,18 +1693,22 @@ proptest! {
             // generic AND the tiled arms consume -- the quantizer's
             // per-16 sums, not raw recomputation)
             let bsum = y.bsums[2 * sb] as i32 + y.bsums[2 * sb + 1] as i32;
-            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            let term = f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            recon += term;
+            mag += term.abs() as f64;
             sumi += t.mins[0][0][sb] * bsum;
         }
-        recon -= f16_to_f32(blk.dmin) * yd * sumi as f32;
+        let min_term = f16_to_f32(blk.dmin) * yd * sumi as f32;
+        recon -= min_term;
+        mag += min_term.abs() as f64;
         let generic = vec_dot_q5_k_q8_k(TILE_K, &[blk], &[y]);
         // the overflow class (large finite d * yd exceeding f32 range on
         // random payloads) lands both sides at the same infinity -- the
         // identity holds trivially; only FINITE pairs carry the band
         if recon.is_finite() && generic.is_finite() {
-            let d = (recon - generic).abs();
-            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
-                "q5_k identity broken: generic={} recon={}", generic, recon);
+            let d = (recon - generic).abs() as f64;
+            prop_assert!(d <= 1e-4 * mag.max(generic.abs() as f64) + 1e-6,
+                "q5_k identity broken: generic={} recon={} mag={}", generic, recon, mag);
         }
     }
 
@@ -1726,21 +1745,25 @@ proptest! {
         // reconstruct: per 16-subblock, d*(sc*(Σ(code-32)*q8)) -- the
         // generic folds per-16 with int8 scales
         let mut recon = 0.0f32;
+        // Σ|terms| — see the q4_k twin for the class record
+        let mut mag = 0.0f64;
         for sb in 0..NB_Q6_K {
             let mut corr = 0i32;
             for e in 0..16 {
                 corr += (t.q[0][0][16 * sb + e] as i32 - 32) * q8[16 * sb + e] as i32;
             }
-            recon += f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            let term = f16_to_f32(blk.d) * yd * (t.scales[0][0][sb] * corr) as f32;
+            recon += term;
+            mag += term.abs() as f64;
         }
         let generic = vec_dot_q6_k_q8_k(TILE_K, &[blk], &[y]);
         // the overflow class (large finite d * yd exceeding f32 range on
         // random payloads) lands both sides at the same infinity -- the
         // identity holds trivially; only FINITE pairs carry the band
         if recon.is_finite() && generic.is_finite() {
-            let d = (recon - generic).abs();
-            prop_assert!(d <= 1e-4 * generic.abs().max(1e-3) + 1e-6,
-                "q6_k identity broken: generic={} recon={}", generic, recon);
+            let d = (recon - generic).abs() as f64;
+            prop_assert!(d <= 1e-4 * mag.max(generic.abs() as f64) + 1e-6,
+                "q6_k identity broken: generic={} recon={} mag={}", generic, recon, mag);
         }
     }
 }
