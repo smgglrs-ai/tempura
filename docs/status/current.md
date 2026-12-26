@@ -1,3 +1,38 @@
+**STATUS 2026-12-26a (branch `ignition-loop-ign4` @ `08c4d43b`, issue
+#23 — the san-tiny Q4K-armed re-run, fishtank window 09:18-10:53 CET,
+the master-session subagent): DISCRIMINATOR (b) IS CLOSED AT THE
+TINY-CONFIG ENVELOPE.** initcheck `ERROR SUMMARY: 0 errors` (27/27,
+11.63 s) + racecheck `RACECHECK SUMMARY: 0 hazards displayed (0
+errors, 0 warnings)` (27/27, 2742.88 s = 3.1x the f32-armed pass's
+871.6 s — the Q4K smem traffic, timing corroborating coverage) over
+the 27-test qwen4 tiny-config GPU prefill battery with the Q4K
+kernels COMPILED IN AND PROVEN LOADED (the runner's fail-closed
+coverage gate: the `oxide-gemv-q4k: loaded sm_120 v4 PTX` +
+oxide-embed 281,392-B lines visible in both tools' logs; q6k kpar
+too). The build fix: `--features cutile,oxide-gemv` (the recorded
+arm-configuration gap of the first pass); the crate roots pre-seeded
+with the real PTXs against the empty-embed trap; the runner
+(8573f5da -> f40d603b -> 08c4d43b) now fail-closes pre-run (empty
+out-dir gemv PTX) AND post-run (no load line = no verdict). TWO infra
+lessons recorded: (1) libtest DISCARDS passing tests' stderr — the
+module-load eprintlns are invisible without `--nocapture`; the first
+Q4K-armed pass ran 27/27 clean with the line swallowed and correctly
+claimed nothing (preserved as `*.run1-captured.log`; both passes
+agree on every number); (2) with --nocapture the per-test ok-line
+grep undercounts (engine eprintln interleaving) — the harness `test
+result:` line is the authoritative count. READ FOR THE HUNT: no
+always-on uninit/race in the prefill device-GEMM chain at rest, f32
+AND Q4K armed; the clean verdict does NOT touch the pool take/put
+protocol (the #24 unification's recycled-in-flight hypothesis —
+initcheck is blind to recycled pages BY DESIGN, racecheck models
+within-kernel smem only), so the suspect surface narrows to exactly
+what the pool hypothesis predicts. The 35B envelope wall stands; the
+intra-mixer per-GEMM checkpoints (ign5) and the pool root-cause
+attribution are the standing next discriminators.
+Issuecomment-8090189990; artifacts
+`ppl-gate-runs/q4ppl/ignloop/san-tiny-q4k/` (the f32-armed partial's
+logs stay at `san-tiny/`).
+
 **STATUS 2026-12-25c (branch `ignition-loop-ign4` off `ignition-loop-ign3`
 @ f0ea3428, issues #27/#24/#23 — the master's fishtank-arms track, evening
 window; the phi-swa TIP battery GREEN, the #23 next-grain instruments
@@ -126,6 +161,7 @@ Read: no naive always-on uninit/race in the mixer kernels at rest —
 consistent with the envelope-dependent fuel picture.
 Issuecomment-8087681654; artifacts
 `ppl-gate-runs/q4ppl/ignloop/san-tiny/{initcheck,racecheck}.log`.
+(The queued Q4K-armed re-run COMPLETED 2026-12-26a — the entry above.)
 
 
 ---
