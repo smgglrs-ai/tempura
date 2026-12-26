@@ -53,6 +53,6 @@ pub(crate) fn danger(
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
         eprintln!("[pool-dbg] first DANGER backtrace follows:");
-        eprintln!("{}", std::backtrace::Backtrace::force());
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
     });
 }
