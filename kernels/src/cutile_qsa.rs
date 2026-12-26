@@ -292,9 +292,64 @@ fn err(e: impl std::fmt::Display) -> KernelError {
     KernelError::InvalidConfig(e.to_string())
 }
 
-/// Host launcher with a size-keyed LIFO buffer pool (the CutileQwen4
-/// discipline: single-stream ordering makes pooled reuse safe; the pool
-/// keeps addresses stable across steps).
+/// ignition-loop (#23 follow-up, Arm 2): one `take_buf` checkout
+/// record -- the per-replay-checksum discriminator's baked-buffer
+/// registry. `site` is the take call site (`#[track_caller]`), `raw`
+/// distinguishes the capture-legal raw allocs (the S1 class), and
+/// `capture` marks takes that happened INSIDE the graph-capture
+/// window (their fills are recorded into the graph and re-execute on
+/// every replay; those buffers are the captured-read candidates).
+#[derive(Clone)]
+pub struct QsaTakeRec {
+    pub seq: u64,
+    pub capture: bool,
+    /// "pop" (pooled checkout), "raw" (capture-legal raw alloc, the
+    /// S1 recycled-page class), or "fresh" (creation alloc).
+    pub kind: &'static str,
+    pub n: usize,
+    pub ptr: u64,
+    pub site: (&'static str, u32),
+}
+
+static QSA_TAKE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QSA_TAKE_LOG: std::sync::OnceLock<std::sync::Mutex<Vec<QsaTakeRec>>> =
+    std::sync::OnceLock::new();
+
+fn qsa_take_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_TAKE_LOG").is_ok())
+}
+
+/// The take log so far (empty when TEMPURA_Q4_TAKE_LOG is unset).
+/// Seq order is global and deterministic, so a clean run and a poison
+/// run align record-for-record.
+pub fn qsa_take_log_snapshot() -> Vec<QsaTakeRec> {
+    match QSA_TAKE_LOG.get() {
+        Some(m) => m.lock().map(|g| g.clone()).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+fn qsa_take_log_push(kind: &'static str, n: usize, ptr: u64, site: (&'static str, u32)) {
+    if !qsa_take_log_enabled() {
+        return;
+    }
+    let log = QSA_TAKE_LOG.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut g) = log.lock() {
+        g.push(QsaTakeRec {
+            seq: QSA_TAKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            capture: crate::q4_capture_active(),
+            kind,
+            n,
+            ptr,
+            site,
+        });
+    }
+}
+
+/// Host launcher with a size-keyed LIFO buffer pool (the
+/// CutileQwen4 discipline: single-stream ordering makes pooled reuse
+/// safe; the pool keeps addresses stable across steps).
 ///
 /// SIZE CLASSES ARE THE pow2 LADDER of the request (issue #24, the
 /// qwen4oom round's ragged-prefill-m follow-up): a request for n pops a
@@ -359,8 +414,19 @@ impl CutileQsa {
                     // write-before-read within every step, so the uninitialized
                     // memory is fine; the view is non-owning and never
                     // re-pooled (a bounded permanent scratch buffer).
+                    // ignition2 (#23) FIX: zero-fill the raw allocation too
+                    // (stream-ordered; recorded into the graph when taken during
+                    // capture, matching the mla_take_buf discipline) -- recycled
+                    // pages carry allocator history (the churn trigger).
+                    // Bisect: TEMPURA_NO_Q4_ZERO_TAKE=1.
                     let ctx = stream.context();
                     let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
+                    if std::env::var("TEMPURA_NO_Q4_ZERO_TAKE").is_err() {
+                        unsafe {
+                            cuda_core::memset_d8_async(ptr, 0, n * 4, stream)
+                                .expect("qsa zero-take raw fill failed");
+                        }
+                    }
                     crate::pool_poison::poison_fill("qsa", "raw", n, ptr, stream);
                     crate::pool_dbg::log(
                         "qsa",
@@ -369,6 +435,12 @@ impl CutileQsa {
                         n,
                         std::panic::Location::caller(),
                     );
+                    // ignition-loop (#23 follow-up, Arm 2): record the raw
+                    // allocation (the S1 recycled-page class)
+                    qsa_take_log_push("raw", n, ptr, {
+                        let l = std::panic::Location::caller();
+                        (l.file(), l.line())
+                    });
                     let t: Tensor<f32> = unsafe {
                         Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
                     };
@@ -384,7 +456,27 @@ impl CutileQsa {
             }
         };
         let ptr = owner.device_pointer().cu_deviceptr();
+        // ignition2 (#23) FIX: zero-fill every pop. The captured
+        // body reads take-time content through a baked-pointer path
+        // it does not write first within the same replay (the
+        // culprit-#2 channel); pinning the content to zeros is
+        // BIT-IDENTICAL to the pre-fix quiet-box reference (which
+        // reads creation zeros here -- measured, 510/510 positions)
+        // and makes the channel deterministic under allocator churn
+        // (the ignition's fuel). Bisect: TEMPURA_NO_Q4_ZERO_TAKE=1.
+        if kind == "pop" && std::env::var("TEMPURA_NO_Q4_ZERO_TAKE").is_err() {
+            unsafe {
+                cuda_core::memset_d8_async(ptr, 0, n * 4, stream)
+                    .expect("qsa zero-take fill failed");
+            }
+        }
         crate::pool_poison::poison_fill("qsa", kind, n, ptr, stream);
+        // ignition-loop (#23 follow-up, Arm 2): record the checkout
+        // (pop/fresh; the raw arm records at its early return above)
+        qsa_take_log_push(kind, n, ptr, {
+            let l = std::panic::Location::caller();
+            (l.file(), l.line())
+        });
         let view = unsafe {
             Tensor::<f32>::borrow_raw_parts(
                 ptr,
@@ -457,6 +549,22 @@ impl CutileQsa {
         let n: usize = b.values().map(|v| v.len()).sum();
         let bytes: u64 = b.iter().map(|(k, v)| *k as u64 * v.len() as u64 * 4).sum();
         (b.len(), n, bytes)
+    }
+
+    /// ignition-loop (#23 follow-up, Arm 2): the pool's retained
+    /// buffers as (size class, slot index, device ptr, elems), sorted
+    /// class-then-slot so the per-replay checksum walker's names are
+    /// run-to-run stable (HashMap iteration order is not).
+    pub fn pool_cksum_entries(&self) -> Vec<(usize, usize, u64, usize)> {
+        let b = self.bufs.borrow();
+        let mut v: Vec<(usize, usize, u64, usize)> = Vec::new();
+        for (n, stack) in b.iter() {
+            for (i, t) in stack.iter().enumerate() {
+                v.push((*n, i, t.device_pointer().cu_deviceptr(), t.size()));
+            }
+        }
+        v.sort_unstable();
+        v
     }
 
     /// Return a pooled buffer once every consumer launch has been
@@ -1449,6 +1557,172 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max <= 1e-5, "sigmoid_mul max diff {max:.3e}");
+    }
+
+
+
+    /// ignition2 (#23): the scores+topk chain must be stale-scratch
+    /// insensitive: pool_scores_cap's output buffer is pooled (cap
+    /// class) and the topk's cells output feeds the gather. Dirty the
+    /// cap-class buffer with different patterns and demand identical
+    /// selected cells.
+    #[test]
+    fn qsa_scores_topk_stale_scratch_insensitive() {
+        use crate::qsa_topk_ptx::QsaTopkPtx;
+        let (_d, stream) = dev_stream();
+        let (idx_dim, n_idx_h, kpool, top_pools) = (128usize, 4usize, 4usize, 8usize);
+        let n_visible = 37usize;
+        let cap = 64usize;
+        let n_cells_fixed = top_pools * kpool + kpool - 1;
+        let qi = rand_vec(n_idx_h * idx_dim, 81);
+        let pooled = rand_vec(cap * idx_dim, 82);
+        let meta = vec![n_visible as i32, n_visible as i32 - 1];
+        let qa = CutileQsa::new();
+        let topk = QsaTopkPtx::try_load(&stream).expect("topk ptx");
+        let qi_t = up(&stream, &qi);
+        let pooled_t = up(&stream, &pooled);
+        let meta_t = up_i32(&stream, &meta);
+        let cells_t = Arc::new(
+            api::zeros::<i32>(&[n_cells_fixed])
+                .sync_on(&stream)
+                .unwrap(),
+        );
+
+        let dirty = |byte: u8| {
+            let n = cap;
+            let t = qa.take_buf(&stream, n).unwrap();
+            unsafe {
+                cuda_core::memset_d8_async(t.device_pointer().cu_deviceptr(), byte, n * 4, &stream)
+                    .expect("dirty fill failed");
+            }
+            qa.put_buf(n, t);
+        };
+
+        let run = |topk: &QsaTopkPtx| -> Vec<i32> {
+            let scores = qa
+                .pool_scores_cap(&stream, &qi_t, &pooled_t, cap, n_idx_h, idx_dim)
+                .unwrap();
+            topk
+                .topk(
+                    &stream, &cells_t, &scores, &meta_t, n_visible, top_pools, kpool,
+                    n_cells_fixed,
+                )
+                .unwrap();
+            qa.ret_arc(scores);
+            let cells = cells_t
+                .clone()
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            cells
+        };
+
+        dirty(0x5A);
+        let a = run(&topk);
+        dirty(0xC3);
+        let b = run(&topk);
+        dirty(0x00);
+        let c = run(&topk);
+        for (name, (x, y)) in [("5A-vs-C3", (&a, &b)), ("5A-vs-00", (&a, &c))] {
+            let bad: Vec<(usize, i32, i32)> = x
+                .iter()
+                .zip(y.iter())
+                .enumerate()
+                .filter(|(_, (u, v))| u != v)
+                .map(|(i, (u, v))| (i, *u, *v))
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "scores+topk stale-scratch sensitivity [{name}]: {bad:?}"
+            );
+        }
+    }
+
+
+    /// ignition2 (#23): pooled scratch handed out by take_buf must be
+    /// write-before-read for EVERY consumer. Dirty the pool's buffers
+    /// with two different nonzero patterns between calls and demand
+    /// bit-identical gather_attn output -- any stale-content read
+    /// escapes as a bit diff (the prefill-ignition class).
+    #[test]
+    fn qsa_gather_attn_stale_scratch_insensitive() {
+        let (_d, stream) = dev_stream();
+        let (n_heads, n_kv, hd, n_cells_total) = (16usize, 2usize, 256usize, 40usize);
+        let kv_dim = n_kv * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let q = rand_vec(n_heads * hd, 71);
+        let k_pool = rand_vec(n_cells_total * kv_dim, 72);
+        let v_pool = rand_vec(n_cells_total * kv_dim, 73);
+        let mut cells: Vec<i32> = (0..n_cells_total as i32).collect();
+        cells.retain(|&c| c % 3 != 0);
+        let n_fixed = n_cells_total;
+        cells.resize(n_fixed, -1);
+        let qa = CutileQsa::new();
+        let q_t = up(&stream, &q);
+        let k_t = up(&stream, &k_pool);
+        let v_t = up(&stream, &v_pool);
+        let cells_t = up_i32(&stream, &cells);
+
+        // dirty the pool at the gather's exact size classes. Push order
+        // is the reverse of the take order (LIFO): gather takes
+        // out(4096), pacc(262144), pm(1024), pl(1024).
+        let dirty = |byte: u8| {
+            for &(n, cnt) in &[
+                (n_heads * 64usize, 2usize), // pm, pl
+                (n_heads * 64 * hd, 1usize), // pacc
+                (n_heads * hd, 1usize),      // out
+            ] {
+                for _ in 0..cnt {
+                    let t = qa.take_buf(&stream, n).unwrap();
+                    unsafe {
+                        cuda_core::memset_d8_async(
+                            t.device_pointer().cu_deviceptr(),
+                            byte,
+                            n * 4,
+                            &stream,
+                        )
+                        .expect("dirty fill failed");
+                    }
+                    qa.put_buf(n, t);
+                }
+            }
+        };
+
+        let run = || -> Vec<f32> {
+            let out = qa
+                .gather_attn(
+                    &stream, &q_t, &k_t, &v_t, &cells_t, n_fixed, n_heads, hd, kv_dim, n_kv,
+                    scale,
+                )
+                .unwrap();
+            down(&stream, &out)
+        };
+
+        dirty(0x5A);
+        let a = run();
+        dirty(0xC3);
+        let b = run();
+        dirty(0x00);
+        let c = run();
+        for (name, (x, y)) in [("5A-vs-C3", (&a, &b)), ("5A-vs-00", (&a, &c))] {
+            let bad: Vec<(usize, f32, f32)> = x
+                .iter()
+                .zip(y.iter())
+                .enumerate()
+                .filter(|(_, (u, v))| u.to_bits() != v.to_bits())
+                .map(|(i, (u, v))| (i, *u, *v))
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "gather_attn stale-scratch sensitivity [{name}]: {} elems differ, first at {} (head {}): {:#?} vs {:#?}",
+                bad.len(),
+                bad[0].0,
+                bad[0].0 / hd,
+                bad[0].1,
+                bad[0].2
+            );
+        }
     }
 
     #[test]

@@ -1197,6 +1197,231 @@ pub fn forward_qwen4_ep_tp(
     forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep), Some(dims))
 }
 
+/// ignition-loop #23 discriminator (a): the prefill-exit A/B checksum.
+/// TEMPURA_Q4_KV_CKSUM=1 checksums the state a host-bridged prefill
+/// leaves behind -- per model layer, in model order -- so two runs of
+/// the same chunk under churn diff line-for-line and the FIRST
+/// divergent layer names the entry stage. Every ignited pair in every
+/// recorded arm diverges at the session's first scored position
+/// (dump pos 0 = the prefill logits' own logprob), so the divergence
+/// must already be present in this snapshot or in the logits
+/// themselves; a fully-clean snapshot with a divergent dump would
+/// instead indict the bridge/decode.
+///
+/// Every line: `[kv-cksum] pre=<ordinal> m=<m> nm=<name> n=<elems>
+/// ck=<fnv1a64>` -- `pre` counts EVERY instrumented prefill in call
+/// order (warm-up ladders included; both arms of a pair run the same
+/// deterministic protocol, so the ordinal aligns exactly). Names:
+/// `logits` (the returned row -- dump pos 0's direct input),
+/// `L<layer>:k`/`L<layer>:v` (the host KV live prefix) plus
+/// `:blk<b>` 64-token blocks, `L<layer>:gdn`/`L<layer>:gdn:conv`
+/// (the host DeltaNet state), `L<layer>:idx_raw`/`L<layer>:idx_pooled`
+/// (the QSA indexer caches), `ple:hist`/`ple:tokens` (the PLE
+/// n-gram state). Host data only -- zero device reads, zero stream
+/// syncs: the walk cannot perturb what it measures.
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TEMPURA_Q4_KV_CKSUM").is_ok()
+            || std::env::var("TEMPURA_Q4_SUB_CKSUM").is_ok()
+    })
+}
+
+/// Per-SUBLAYER grain of the prefill-exit A/B checksum (discriminator
+/// (a)'s recorded next step): TEMPURA_Q4_SUB_CKSUM=1 adds the in-layer
+/// checkpoints after each device-GEMM sublayer -- the attention- and
+/// FFN-side hc_mix outs (cur/inject, fcur/finject), the attn/GDN and
+/// MoE block_outs, and the end-of-block res_hc (`L<l>:res_hc:x`,
+/// which splits the layer's block from the NEXT layer's PLE apply --
+/// the kh arm's `L0-block ∪ PLE@1` bracket). SUB implies the KV
+/// stream: the pre-ordinal machinery is shared and the prefill-exit
+/// snapshot stays aligned.
+#[cfg(feature = "cutile")]
+fn q4_sub_cksum_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_SUB_CKSUM").is_ok())
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_next_pre() -> u64 {
+    static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    C.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The prefill ordinal the in-flight exec allocated (the snapshot at
+/// prefill exit reuses it so every line of one prefill shares `pre`).
+/// ONE shared static (the first cut had two function-local `static
+/// CUR`s -- set_current wrote one and current() read the other, so
+/// every snapshot line was mis-tagged pre=0).
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_shared_current() -> &'static std::sync::atomic::AtomicU64 {
+    static CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &CUR
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_set_current(pre: u64) {
+    q4_kv_cksum_shared_current().store(pre, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_current() -> u64 {
+    q4_kv_cksum_shared_current().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_emit(pre: u64, m: usize, name: &str, elems: usize, bytes: &[u8]) {
+    // FNV-1a 64 over the raw bytes (same walker contract as the
+    // [q4-cksum] instrument: NaN payloads hash bit-exactly).
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={elems} ck={h:016x}");
+}
+
+/// Word-wise FNV-1a 64 (4-byte steps: the byte loop's ~10-17ms per
+/// 8.4MB res_hc stretched the mid-prefill inter-launch gaps enough to
+/// shift the allocator regime -- the observer effect measured
+/// 2026-12-25, kh-quiet run 1 igniting on a CPU-loaded box with NO
+/// churn). Same bits, same order, ~4x fewer iterations; both arms run
+/// the same walker so the A/B comparison stays exact.
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_words(pre: u64, m: usize, name: &str, words: &[u32]) {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &w in words {
+        h ^= w as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let n = words.len();
+    eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={n} ck={h:016x}");
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_f32(pre: u64, m: usize, name: &str, s: &[f32]) {
+    if s.is_empty() {
+        q4_kv_cksum_emit(pre, m, name, 0, &[]);
+        return;
+    }
+    // SAFETY: f32 is 4-byte aligned; the word view covers the same bytes.
+    let words =
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u32, s.len()) };
+    q4_kv_cksum_words(pre, m, name, words);
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_u32(pre: u64, m: usize, name: &str, s: &[u32]) {
+    q4_kv_cksum_words(pre, m, name, s);
+}
+
+#[cfg(feature = "cutile")]
+fn q4_kv_cksum_snapshot(
+    cfg: &ModelConfig,
+    session: &InferenceSession,
+    logits: &[f32],
+    m: usize,
+) {
+    let pre = q4_kv_cksum_current();
+    let seq_len = session.cache.seq_len;
+    eprintln!(
+        "[kv-cksum] pre={pre} m={m} nm=st:header n={seq_len} ck=0 (live kv prefix rows)"
+    );
+    q4_kv_cksum_f32(pre, m, "logits", logits);
+    let kinds = match cfg.layer_kinds.as_ref() {
+        Some(k) => k.clone(),
+        None => {
+            // Non-hybrid: no layer map -- walk the cache slots directly
+            // (slot-ordinal names; the differ aligns them the same way).
+            for slot in 0..session.cache.k.len() {
+                let k = session.cache.k_data(slot, seq_len);
+                let v = session.cache.v_data(slot, seq_len);
+                q4_kv_cksum_f32(pre, m, &format!("k{slot}"), &k);
+                q4_kv_cksum_f32(pre, m, &format!("v{slot}"), &v);
+                let kv_dim = if seq_len > 0 { k.len() / seq_len } else { 0 };
+                let blk = 64 * kv_dim;
+                if blk > 0 {
+                    for (b, ks) in k.chunks(blk).enumerate() {
+                        q4_kv_cksum_f32(pre, m, &format!("k{slot}:blk{b}"), ks);
+                    }
+                    for (b, vs) in v.chunks(blk).enumerate() {
+                        q4_kv_cksum_f32(pre, m, &format!("v{slot}:blk{b}"), vs);
+                    }
+                }
+            }
+            if let Some(q4s) = session.qwen4_state.as_ref() {
+                q4_kv_cksum_f32(pre, m, "ple:hist", &q4s.ple_hist);
+                q4_kv_cksum_u32(pre, m, "ple:tokens", &q4s.tokens);
+            }
+            return;
+        }
+    };
+    let clm = cfg.cache_layer_map();
+    let mut dn_idx = 0usize;
+    let mut qsa_idx = 0usize;
+    for layer in 0..kinds.len() {
+        match kinds[layer] {
+            LayerKind::Attention => {
+                if let Some(slot) = clm[layer] {
+                    // The live prefix via the same accessor the decode
+                    // bridge consumes (Cow: f16/compressed modes decode
+                    // on the fly; the plain f32 path borrows).
+                    let k = session.cache.k_data(slot, seq_len);
+                    let v = session.cache.v_data(slot, seq_len);
+                    q4_kv_cksum_f32(pre, m, &format!("L{layer}:k"), &k);
+                    q4_kv_cksum_f32(pre, m, &format!("L{layer}:v"), &v);
+                    // 64-token blocks: WHICH positions' rows diverged
+                    // (a whole-tensor delta = a projection-GEMM-level
+                    // divergence; one block = a localized read).
+                    let kv_dim = if seq_len > 0 { k.len() / seq_len } else { 0 };
+                    let blk = 64 * kv_dim;
+                    if blk > 0 {
+                        for (b, ks) in k.chunks(blk).enumerate() {
+                            q4_kv_cksum_f32(pre, m, &format!("L{layer}:k:blk{b}"), ks);
+                        }
+                        for (b, vs) in v.chunks(blk).enumerate() {
+                            q4_kv_cksum_f32(pre, m, &format!("L{layer}:v:blk{b}"), vs);
+                        }
+                    }
+                }
+                if let Some(q4s) = session.qwen4_state.as_ref() {
+                    if qsa_idx < q4s.idx_raw.len() {
+                        q4_kv_cksum_f32(pre, m, &format!("L{layer}:idx_raw"), &q4s.idx_raw[qsa_idx]);
+                    }
+                    if qsa_idx < q4s.idx_pooled.len() {
+                        q4_kv_cksum_f32(
+                            pre,
+                            m,
+                            &format!("L{layer}:idx_pooled"),
+                            &q4s.idx_pooled[qsa_idx],
+                        );
+                    }
+                }
+                qsa_idx += 1;
+            }
+            LayerKind::DeltaNet => {
+                if let Some(dn) = session.deltanet_state.as_ref() {
+                    if dn_idx < dn.state_count() {
+                        q4_kv_cksum_f32(pre, m, &format!("L{layer}:gdn"), dn.state(dn_idx));
+                        q4_kv_cksum_f32(
+                            pre,
+                            m,
+                            &format!("L{layer}:gdn:conv"),
+                            dn.conv_state(dn_idx),
+                        );
+                    }
+                }
+                dn_idx += 1;
+            }
+        }
+    }
+    if let Some(q4s) = session.qwen4_state.as_ref() {
+        q4_kv_cksum_f32(pre, m, "ple:hist", &q4s.ple_hist);
+        q4_kv_cksum_u32(pre, m, "ple:tokens", &q4s.tokens);
+    }
+}
+
 /// Stage-1 GPU entry (TEMPURA_NO_Q4_GPU=1 bisects to the CPU forward):
 /// every projection GEMM runs on the device via
 /// [`CutileGpuModel::qwen4_gpu_qmm`]; the layer loop, state and all
@@ -1231,7 +1456,7 @@ pub fn forward_qwen4_on_gpu(
     // ahead (the decode steps owned it).
     gpu.q4_flush_session_gdn(session);
     gpu.q4_flush_session_ple(session);
-    forward_qwen4_exec(
+    let logits = forward_qwen4_exec(
         &Q4Exec {
             gpu: Some(gpu),
         },
@@ -1242,7 +1467,14 @@ pub fn forward_qwen4_on_gpu(
         token_ids,
         None,
         None,
-    )
+    );
+    // ignition-loop #23 discriminator (a): snapshot the state this
+    // prefill leaves behind (host KV + GDN + QSA/PLE + the returned
+    // logits) so an A/B pair under churn names the entry stage.
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_snapshot(cfg, session, &logits, token_ids.len());
+    }
+    logits
 }
 
 /// Greedy twin of [`forward_qwen4_on_gpu`] for PURE-GREEDY sessions
@@ -1308,6 +1540,15 @@ fn forward_qwen4_exec(
     let p0 = session.position;
     let positions: Vec<u32> = (p0..p0 + m).map(|p| p as u32).collect();
     let layer_kinds = cfg.layer_kinds.as_ref().expect("qwen4: layer_kinds unset");
+    // ignition-loop #23 discriminator (a): this prefill's checksum
+    // ordinal is allocated HERE so the per-layer hidden-stream lines
+    // (below) and the prefill-exit snapshot share one `pre`.
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        let pre = q4_kv_cksum_next_pre();
+        q4_kv_cksum_set_current(pre);
+        eprintln!("[kv-cksum] pre={pre} m={m} nm=exec:entry n={m} ck=0 (prefill starts)");
+    }
     let mut q4state = match session.qwen4_state.take() {
         Some(st) => st,
         None => {
@@ -1364,6 +1605,10 @@ fn forward_qwen4_exec(
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("model.input_embed", &res_hc[..m * h]);
         td_dump("hc_init", &res_hc);
+    }
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_f32(q4_kv_cksum_current(), m, "embed:res_hc", &res_hc);
     }
 
     // -- PLE row gather (host-side hash, before the layer loop) ------------
@@ -1425,6 +1670,19 @@ fn forward_qwen4_exec(
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump(&format!("res_hc_post_ple_or_layer-{layer}"), &res_hc);
         }
+        // the residual stream ENTERING this layer -- the per-layer grain
+        // of discriminator (a): the first divergent res_hc names the
+        // layer whose previous compute ignited (clean here + divergent
+        // writes below = the entry is INSIDE this layer's sublayer).
+        #[cfg(feature = "cutile")]
+        if q4_kv_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:res_hc"),
+                &res_hc,
+            );
+        }
         // -- attention-side HC mixer ---------------------------------------
         let t0 = std::time::Instant::now();
         let (cur, inject) = hc_mix(
@@ -1445,6 +1703,12 @@ fn forward_qwen4_exec(
 
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump(&format!("hc_mixed_attn-{layer}"), &cur);
+        }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            let pre = q4_kv_cksum_current();
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_a"), &cur);
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_a:inj"), &inject);
         }
         match layer_kinds[layer] {
             LayerKind::DeltaNet => {
@@ -1530,6 +1794,15 @@ fn forward_qwen4_exec(
         if td_enabled() {
             td_dump(&format!("block_attn-{layer}"), &block_out);
         }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:blk_a"),
+                &block_out,
+            );
+        }
         let t0 = std::time::Instant::now();
         hc_combine(&mut res_hc, &block_out, &inject, m, h, hc);
         if q4prof::enabled() {
@@ -1553,6 +1826,12 @@ fn forward_qwen4_exec(
         if q4prof::enabled() {
             q4prof::add(q4prof::HC_MIX, t0);
         }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            let pre = q4_kv_cksum_current();
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_f"), &fcur);
+            q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_f:inj"), &finject);
+        }
         let t0 = std::time::Instant::now();
         moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out, ep.as_deref_mut());
         if q4prof::enabled() {
@@ -1560,6 +1839,15 @@ fn forward_qwen4_exec(
         }
         if td_enabled() {
             td_dump(&format!("block_ffn-{layer}"), &block_out);
+        }
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:blk_f"),
+                &block_out,
+            );
         }
         if td_num(layer) {
             td_dump("ffn_moe_out-0", &block_out);
@@ -1569,10 +1857,27 @@ fn forward_qwen4_exec(
         if q4prof::enabled() {
             q4prof::add(q4prof::HC_COMBINE, t0);
         }
+        // the block's exit state -- with the NEXT layer's entry
+        // checkpoint (`L{l+1}:res_hc`, emitted after that layer's PLE
+        // apply) this splits "inside layer l's block" from "the PLE
+        // apply at layer l+1": the kh arm's coarsest catch bracket.
+        #[cfg(feature = "cutile")]
+        if q4_sub_cksum_on() {
+            q4_kv_cksum_f32(
+                q4_kv_cksum_current(),
+                m,
+                &format!("L{layer}:res_hc:x"),
+                &res_hc,
+            );
+        }
     }
 
     // -- final head mixer + lm_head ----------------------------------------
     let t0 = std::time::Instant::now();
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_f32(q4_kv_cksum_current(), m, "final:res_hc", &res_hc);
+    }
     let (mixed, _) = hc_mix(
         exec,
         qw,
@@ -1585,6 +1890,10 @@ fn forward_qwen4_exec(
         "model.hc_head_up.weight",
         None,
     );
+    #[cfg(feature = "cutile")]
+    if q4_kv_cksum_on() {
+        q4_kv_cksum_f32(q4_kv_cksum_current(), m, "head:mixed", &mixed);
+    }
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("result_norm", &mixed);
     }

@@ -98,6 +98,34 @@ pub fn poison_fill(
     if kind == "fresh" && !fresh_enabled(pool) {
         return;
     }
+    // ignition2: size-class filter -- TEMPURA_Q4_POISON_SIZES
+    // (comma list of element counts) takes precedence; else
+    // TEMPURA_Q4_POISON_MIN_N / _MAX_N (inclusive bounds in ELEMENTS).
+    {
+        static SIZES: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
+        static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let sizes = SIZES.get_or_init(|| {
+            std::env::var("TEMPURA_Q4_POISON_SIZES").ok().map(|s| {
+                s.split(',').filter_map(|t| t.trim().parse().ok()).collect()
+            })
+        });
+        if let Some(list) = sizes {
+            if !list.contains(&n_elems) {
+                return;
+            }
+        } else {
+            let min = *MIN.get_or_init(|| {
+                std::env::var("TEMPURA_Q4_POISON_MIN_N").ok().and_then(|s| s.parse().ok())
+            });
+            let max = *MAX.get_or_init(|| {
+                std::env::var("TEMPURA_Q4_POISON_MAX_N").ok().and_then(|s| s.parse().ok())
+            });
+            if min.map_or(false, |m| n_elems < m) || max.map_or(false, |m| n_elems > m) {
+                return;
+            }
+        }
+    }
     unsafe {
         cuda_core::memset_d8_async(ptr, byte, n_elems * 4, stream)
             .expect("pool_poison: fill failed");
