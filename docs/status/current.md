@@ -1,3 +1,103 @@
+**STATUS 2026-12-26f (branch `merge-ign7-gate-triage` off `merge-ign7` @
+`eddbcd1f` — THE ign7 MERGE-GATE TRIAGE: the merge battery's 7×
+DriverError(700) is NOT the ign7 delta. Attributed with hardware (Xid) +
+rate evidence; the merge is CLEAN to land, carrying the main-pre-existing
+parallel-battery flake AS RECORDED; #23 stays open, re-scoped to the
+decode-flush channel).** Session: subagent of the org master (the ign7
+merge-gate triage round); all runs on **fishtank** (RTX 5090, lease held
+14:44→close, SNO's CRC window shifts behind), the SAME battery command
+everywhere: `cargo test -p tempura-engine --features cutile,oxide-gemv`.
+
+**THE GATE EVENT (the master session's run, 14:38-14:41 CET):** merge tree
+`eddbcd1f` = main `f3010e61` + `origin/ignition-loop-ign7` (docs-only
+conflicts) → **419/7 FAILED, all DriverError(700)** — the 7 = the
+q4-decode-path tests (moe_grouped×2, decode_graph×2, gpu_forward,
+gdn_forward, hybrid_attn_forward). main @ `f3010e61` the same command →
+**425/1** (decode-graph numeric, step 10, 9.815e-3 — main's standing
+flake). The merge was BLOCKED on that delta.
+
+**THE TRIAGE LADDER (all evidence fishtank, logs under
+`/tmp/opencode/{ign7,main,ign7tip,merge-*}-cutile-gate.log` +
+`/tmp/opencode/{merge,main}-rep-*.log`):**
+
+1. **PTX freshness ELIMINATED as a cause** — the loaded MMA128 PTX byte
+   sizes (q4k 69483 / q6k 70740) are EXACTLY the fixed sources' const
+   lengths (pre-fix: 66032/67210); the merge binary ran the masked
+   kernels. No san-tiny-class stale-staging trap.
+2. **The ign7 TIP battery (`df850a97`): 389/0** — but a WEAK
+   discriminator: the older engine's battery is a different test set,
+   and libtest swallows passing tests' stderr (the san-tiny lesson), so
+   what it loaded is invisible; it cannot clear or convict the masks.
+3. **The merge tree SERIAL battery: 426/0 — fully clean** (heals
+   nothing; see 6: the flake is timing-dependent, not tree-dependent).
+   Single failing tests solo (blocking + async): PASS. So the 700s were
+   parallel-execution artifacts, not deterministic defects.
+4. **THE HARDWARE EVIDENCE (the 700s named):** the kernel journal holds
+   fishtank's ONLY-ever Xid 13/43 cluster at **14:41:22 — the gate
+   run's exact failure window**: `Xid 13 ... pid=1238671,
+   name=cutile_kv_cache, Graphics SM Warp Exception ... Out Of Range
+   Address` + `Xid 43 (channel 0x2)`. The name is a 15-char comm
+   truncation of a `cutile_kv_cache::tests::*` test thread (all 7 of
+   that module's tests PASSED in the gate log — an orphan/late async
+   kernel on its channel faulted); the channel teardown poisoned the 7
+   concurrently-running model::tests (sticky 700 at their next syncs).
+   `engine/src/cutile_kv_cache.rs` is UNTOUCHED by both merge sides
+   since base `3b22a5ac` — the faulting path predates the entire
+   ign7 delta. **Unreproduced in 12 subsequent battery runs (no
+   further Xids).**
+5. **THE NUMERIC FLAKE (the deeper find): repeat-run batteries** —
+   merge tree: 3 numeric fails / 7 parallel runs (decode-graph step 10
+   @2.333e-3; gpu_forward decode-after-flush @4.575e-1 and @6.452e-1);
+   **main tree: 3 numeric fails / 6 parallel runs** (decode-graph
+   `model.rs:17865/:17903`, incl. its own gate run) — the SAME test,
+   the SAME step, the SAME class, statistically indistinguishable
+   rates. BOTH trees serial: 426/0. The tests are SEEDED
+   (`qwen4_random_weights(cfg, 11)`) — the run-to-run variation is a
+   real timing-dependent corruption, not tolerance noise.
+6. **THE FLAKE'S SIGNATURE:** all merge-side divergences land at the
+   DECODE step after a bridged (host-bridged m>1) prefill — the
+   "decode-after-flush" phase (the GDN device-state flush/resync path;
+   prefill 9.2e-7 clean immediately before) — and the decode-graph-vs-
+   eager step-10 divergence on main. This is a SEPARATE channel from
+   the ign7-fixed prefill ignition (the hc down GEMM n=260 partial
+   tile): the falsification arms (s32s, 0/3 ignited) gated the PREFILL
+   protocol under serial bench conditions; the battery flake needs
+   32-way parallel GPU contention and lives in main's decode-flush
+   machinery. **The ign7 fix neither heals nor worsens it.**
+7. **THE ign7 DELTA IS EXONERATED:** (a) the masks are logically
+   all-true at full tiles (verified: register defs/uses are unique and
+   loop-invariant, `%p30-33` defined once pre-loop, no clobber — and
+   the q4k/q6k mask blocks are byte-identical edits); (b) the q4k
+   mma128 kernel mostly never RUNS in these tests (MMQ is the n%128==0
+   default; mma128 is the m>16 n%128!=0 fallback); (c) the n%8
+   guardrail never fired (zero `[q6k-route]` lines anywhere, incl.
+   --nocapture runs); (d) the ign5 cksum instruments are env-gated and
+   off (zero instrument lines); (e) the merge-vs-main engine diff is
+   exactly the branch's additions (cap_seq/replays fields, env-gated
+   cksum hooks, the guardrail) — the q4k prefill routing is IDENTICAL.
+
+**VERDICT: UNBLOCK THE MERGE.** The 7×700 = one hardware OOB in
+pre-base KV-path code under 32-way contention (collateral channel
+teardown), unreproduced in 12 runs; the numeric flake is main-
+pre-existing at equal rates on both trees. The merge carries the flake
+AS RECORDED, never silently: until the decode-flush channel is fixed,
+the engine cutile battery is only meaningful SERIAL (`--test-threads=1`)
+or as N-run mean±spread (the q4ppl discipline extended to the battery).
+The merge's own gates stand: serial 426/0 incl. every test main passes,
+the ign7 round's repro/probe/arms all green at the lineage.
+
+**#23 RE-SCOPED (the "CLOSE #23" recommendation of 2026-12-26e is
+AMENDED):** the prefill-ignition channel is closed and falsification-
+complete; the DECODE-FLUSH channel (decode-after-flush; decode-graph
+step 10; parallel-contention-triggered; ~50%/run at default test
+parallelism on BOTH main and the merge) is the live next grain — the
+#23/#24 unification hypothesis (the pools) is the standing lead, and
+the repro protocol is now cheap: repeat `cargo test -p tempura-engine
+--features cutile,oxide-gemv` (default threads) on fishtank. Comment
+posted on #23 with this triage.
+
+—
+
 **STATUS 2026-12-26b (branch `neon-sve`, issue #47 item (c) — THE SVE/SVE2
 ROUND: all `__ARM_FEATURE_SVE` branches + the named q4_1 nrc==2
 MATMUL_INT8 path ported, one kernel per commit, every one gated on real
