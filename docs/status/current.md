@@ -1,3 +1,100 @@
+**STATUS 2026-12-26d (branch `ignition-loop-ign6` @ `489cffcd`+, issue
+#23 — the ign6 one-env kernel A/B + the source read, fishtank window
+12:46-13:45 CET, the master-session subagent): THE IGNITION'S MECHANISM
+IS NAMED AND REPRODUCED — `q6k_mma128_batch_sm120` HAS AN UNGATED
+PARTIAL-TILE BUG AT n%8!=0 (the down_inject shape n=260): its output
+stores are predicated on ROW ONLY with the column index
+n_tile_base+2*tid+{0,1} UNMASKED, so the last CTA (n_tile_base=256)
+stores its 4 PAD COLUMNS at out[r*260+260..263] — aliasing row r+1's
+lo columns [0,4) (a cross-CTA write race against the real stores,
+scheduling-dependent) and writing 16 B past m*n for each launch's last
+row (unconditional). The one-env A/B (TEMPURA_Q6K_PREFILL_KERNEL=sm120,
+the f32-activation batch GEMV replacing the mma128 kernel at the SAME
+output cell, SAME staging, SAME dual churn, ign5 instrument armed)
+runs **0/3 s32s pairs ignited (0 events in 96 chunk-sessions + 3
+warmup prefills; every pair bit-identical at lp, KV-CKSUM, and
+MIX-BRACKET level; census all-zero)** vs ign5's 3/3 pairs / 20 events
+/ 19.8%-per-chunk baseline under the SAME dual churn, SAME instrument,
+SAME protocol — P(0 events | baseline) ≈ 1e-10 — the corruption
+signature ign5 localized (lo [0,256) hit, inj [256,260) never) is EXACTLY the
+alias's landing zone: the pad columns 260..263 alias the NEXT ROW's
+lo[0..4), the inj tail's stores (tid 0,1 of the partial CTA) are
+single-writer words.**
+
+**The repro (`tools/bench-gpu/src/q6k_partial_tile_repro.rs`, committed
++ run on fishtank):** n=260/k=8192 with random Q6K blocks and Q8_1
+activations, m=128 and m=257 (the production 128-row launch chunking),
+out = zeros[m*n+64] with a 16-word guard: **TAIL: 4/16 guard words
+past m*n are NONZERO after the launches — the unconditional OOB store,
+no race involved** (values are dot products against OOB weight reads,
+~1e4-1e5); **ALIAS: 28/28 sampled (row, col) pairs over rows 1..127 x
+cols [0..4) are WRONG vs the probe's f64 reference even on a quiet
+box (max err/gate 1.03e6)** — in the synthetic geometry the pad store
+lands after the real store; **FLIP: 0 flips over 8 reps — bit-stable
+when conditions are identical** (the race resolves the same way every
+time; SCHEDULING PERTURBATION is what flips it). Controls n=256 and
+n=264 (full tiles): tail 0/16, alias 0 bad (err/gate ~3e-3 = the f32
+accumulation band) — clean. **THE PROBE GAP: bench-probe-q6k-batch's
+shapes are n=1024/4096/128256 — ALL n%8==0; this geometry was never
+gated** (and the q4k sibling `q4k_mma128_batch_sm120` carries the
+identical skeleton — it is merely unexposed, its callers are all %8).
+
+**The A/B (arm-mix, prefix mx2):** TEMPURA_Q6K_PREFILL_KERNEL=sm120 on
+BOTH sides of every s32s churn pair — route-verified first
+(TEMPURA_Q4_GEMM_TRACE=1): default = `q6k batch path` (mma128 — n=260
+skips the mmq variant), env=sm120 = `q6k sm120_batch chunk ... n=260`
+(n printed directly); both routes sane (1-chunk nll 1.3575/1.3521).
+**3/3 pairs clean**: pair diffs 0/8160 logprobs each, census all-zero
+(cap=33/retry=0/stale=0/off=0/dl=0), KV-CKSUM 0 divergences (all
+prefills bit-identical), MIX-BRACKET 0 divergences (every intra-mixer
+checkpoint bit-identical) — 0 events in 96 chunk-sessions + 3 warmup
+prefills (99 prefill opportunities) vs ign5's 20-in-97 under the
+identical trigger (P≈1e-10).
+FAIL-CLOSED coverage held on all six arm logs (the mix-cksum
+module-load line + the `oxide-gemv-q6k: loaded sm120_batch variant`
+route line; MIX_COV, new this round). The QUIET CANONICAL (kh-ref
+pattern: a churn-free s32 with the same route, compared against every
+churned arm) matched bit-for-bit — with the mma128 kernel absent,
+churn perturbs NOTHING in the whole prefill chain.
+
+**The mechanism reading (why inj is immune, why down-only, why
+transient):** the pad columns 260..263 are computed from OOB weight
+reads (unmasked B/header loads, ~25 KB past the 1.7 MB tensor) and
+stored at out[r*260+260..263] = row r+1's lo[0..4) — the ONLY
+double-written words of the whole cell (CTA 0..0 writes the real
+values, CTA 32 the pad values). A scheduling flip corrupts exactly
+lo[0..4) of one row — inside the lo checksum, outside the inj
+checksum, in EVERY event (ign5's 20/20). The up GEMM (n=8192, %8
+full tiles + the mmq variant) and the head-mixer down (n=256) have no
+partial tile — structurally immune, matching ign5's P≈10⁻⁶ down-only
+localization with a mechanism, not a coincidence. The corruption is
+per-forward transient (the next prefill's stores re-land), matching
+the kk/kh precedent. The 16-B tail write past the cell per launch
+(80/prefill) lands in pool slack or the NEXT allocation — under
+allocator churn that neighbor changes — a second, independent hazard
+recorded for the fix.
+
+**The fix (the recorded next step):** (1) the KERNEL fix — mask the
+partial tile in `q6k_mma128_batch_sm120` (and the q4k sibling):
+predicate the B/header loads on n_tile_base+gid < n (zero-fill B
+regs) and the output stores on n_tile_base+2*tid+c < n; (2) the
+ENGINE GUARDRAIL (one line, immediate): reject n%8!=0 in
+gemm_q6k_prefill_mma128 → falls to the sm120 batch GEMV — exactly the
+arm this round validated clean at n=260; (3) the PROBE GAP CLOSURE:
+add an n%8=4 shape to bench-probe-q6k-batch's mma128 arm (this class
+of bug is invisible to every existing gate — uniform shapes cannot
+catch partial tiles). OPEN QUESTION (the task-4 follow-up): whether
+production-quiet resolves the race pad-first (fully clean) or
+pad-last (a standing corruption inside the recorded ~1.005x GPU/CPU
+nll ratio — the repro's synthetic geometry resolved pad-LAST); the
+sm120 route's own coarser numerics class (3-step lane-butterfly
+reduction, 6e-5..2.4e-4 rel) masks the nll comparison — the answer
+needs a per-site reference, not an end-to-end ppl draw.
+
+Artifacts: fishtank `ppl-gate-runs/q4ppl/ignloop/{rv-*,mx2*}` +
+`/tmp/opencode/ign6-{route-verify,mx2-arms}.{sh,out}`; the issue
+comment carries the full rate table.
+
 **STATUS 2026-12-26c (branch `ignition-loop-ign5` @ `3d30586b`+, issue
 #23 — the ign5 intra-mixer round, fishtank quiet window 11:53-13:30
 CET, the master-session subagent): THE IGNITION'S GEMM IS NAMED — 20/20
