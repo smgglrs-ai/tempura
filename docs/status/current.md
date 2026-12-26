@@ -1,3 +1,77 @@
+**STATUS 2026-12-26c (branch `ignition-loop-ign5` @ `3d30586b`+, issue
+#23 — the ign5 intra-mixer round, fishtank quiet window 11:53-13:30
+CET, the master-session subagent): THE IGNITION'S GEMM IS NAMED — 20/20
+diverged prefills enter at the hc-mixer DOWN-PROJECTION GEMM
+(`q6k_mma128_batch_sm120`, the f32-scale Q6K tensor-core batch kernel)
+with the normed input checksummed CLEAN at every entry, and the
+corruption is COLUMN-LOCALIZED: the lo column range [0,256) of the
+[m,260] output diverges while the 4-wide inj tail [256,260) stays
+bit-identical in every event.**
+
+The instrument (`kernels/src/cutile_cksum.rs` + the engine state +
+`arm-mix` driver mode): `TEMPURA_Q4_MIX_CKSUM=1` checksums each hc_mix
+internal output ON DEVICE — `norm` (hc_norm out), `down` (the
+down_inject GEMM out), `lo`/`inj` (split_silu), `up` (the up GEMM out),
+`mix` (the stream-mean output PRE-download; pairs with the post-D2H
+SUB checkpoint to implicate/exonerate the D2H crossings) — one
+hand-written sm_120 PTX launch per stage into a persistent slot array,
+folded and emitted at prefill exit as `[kv-cksum]` lines (MIX implies
+SUB+KV; the differ aligns all three streams unchanged). Probe-neutral
+by construction (no sync, no allocation, no host crossing mid-mixer;
+the mixer's pool sequence and launch order untouched) and VALIDATED:
+quiet 2-chunk pair 0/510 A/B AND 0/510 vs the recorded fx13a
+instrument-OFF reference; 1455/1455 distinct cks (live, no stale-slot
+artifact); 0/1455 ck mismatches between two quiet processes (the
+parallel kernel is bit-deterministic).
+
+**The arms: 3/3 s32s pairs ignited** (the recorded protocol: CHUNKS=32,
+NOCPU=1, dual churn 2048 MB + SM loop, both sides instrumented),
+**19/96 chunk-sessions + 1 warmup prefill = 20 events (19.8%/chunk —
+the recorded class; the instrument does NOT suppress)**, every
+divergent chunk firstpos=0, census all-zero (cap=33/retry=0/stale=0/
+off=0/dl=0), both Δlp classes (−0.348 large / −0.002 small). The
+stage ladder (`scripts/q4ppl/ignloop-mix-bracket.py`, logical pipeline
+order — the mx lines flush at prefill end, emission order is NOT
+ladder order): EVERY entry = `<site>:mx:down` with `<site>:mx:norm`
+CLEAN, at stochastic layers L1-L36, both mixer kinds (8x hc_a, 12x
+hc_f), chunk 11 in all three pairs (content-correlated susceptibility,
+recorded). NEVER the entry: the up GEMM (if both mixer GEMMs were
+equally susceptible, P(20/20 down) ≈ 10⁻⁶), split_silu, hc_mix, the
+H2D upload, the D2H crossings, the PLE apply, any sublayer.
+
+**The narrowing the signature forces:** the down GEMM at this shape is
+`q4_gemm_dev_d2d` → `gemm_any_d2d_slot` → `gemm_q6k_prefill_batch` →
+`gemm_q6k_prefill_mma128` (trace-proven: the 35B's mixer down_inject
+weights are Q6K-requant; n=260 is not %128 so the mmq variant is
+skipped — the f32-scale `q6k_mma128_batch_sm120` kernel, UNSPLIT,
+writing the PERSISTENT `prefill_scratch[SLOT_Q4_HC_DOWN]` cell shared
+by all 82 mixer calls; no activation pad staging at k=8192). The
+lo-only column locality (inj bit-identical over ALL m rows) EXONERATES
+the entire activation path — a corruption in xn2/x_qs/the quantize
+would hit all 260 output columns including inj — and any whole-buffer
+output-cell swap. What remains: the down kernel's WEIGHT/scale READ
+path or its output WRITE path over the [0,256) column range (a
+per-weight-row corruption — value or scale — is column-localized by
+construction; the [256,260) masked column tile is never hit in 20
+events). The up GEMM's immunity (mmq variant + S=8 split + n%128==0)
+is the kernel-family discriminator.
+
+**Recorded next discriminator (the ign6 candidate):** ONE env bisects
+the kernel at the named site — `TEMPURA_Q6K_PREFILL_KERNEL=sm120`
+s32s churn pairs (the oxide sm120 batch GEMV replaces mma128 for every
+Q6K prefill GEMM; rate → 0 implicates the mma128 kernel's read/write
+path, rate unchanged implicates the shared output cell / staging) +
+the `q6k_mma128_batch_sm120` source read (why the masked [256,260)
+column tile is immune — the tiling/write-path answer names the exact
+mechanism). The per-side attribution (which side of each pair
+diverged, vs a canonical quiet s32 reference) and the chunk-11
+content-correlation are the recorded follow-ups.
+
+Artifacts: fishtank `ppl-gate-runs/q4ppl/ignloop/{mxpf-*,mx1*,mx1-bracket.txt}`
+(+ /tmp/opencode/mx-trace.log, the route trace); the issue comment
+carries the full 20-event table. The fishtank lease was released at
+~13:40 CET (SNO's evening window untouched).
+
 **STATUS 2026-12-26a (branch `ignition-loop-ign4` @ `08c4d43b`, issue
 #23 — the san-tiny Q4K-armed re-run, fishtank window 09:18-10:53 CET,
 the master-session subagent): DISCRIMINATOR (b) IS CLOSED AT THE
