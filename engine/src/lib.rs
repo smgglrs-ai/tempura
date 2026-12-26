@@ -40,6 +40,10 @@ pub mod trace_diff;
 pub mod weights;
 
 pub use config::{ConfigError, ModelConfig, QuantConfig, QuantFormat};
+pub use prefix_cache::{
+    BlockSpec, PrefixBlockTable, PREFIX_BLOCK_SIZE, SharedPrefixBlockTable,
+    new_shared_prefix_block_table,
+};
 #[cfg(feature = "cutile")]
 pub use cutile_gpu_forward::CutileGpuModel;
 pub use kv_cache::{

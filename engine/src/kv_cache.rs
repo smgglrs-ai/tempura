@@ -390,6 +390,16 @@ impl KvCache {
         self.v_data_for_len(layer, total_len)
     }
 
+    /// This layer's KV width (tokens x this = elements; per-layer head
+    /// dims make this non-uniform on Gemma-4-class caches).
+    pub fn kv_dim_for_layer(&self, layer: usize) -> usize {
+        self.num_kv_heads * self.head_dims[layer]
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
     fn k_data_for_len(&self, layer: usize, num_tokens: usize) -> Cow<'_, [f32]> {
         if self.compressed {
             match &self.k_compressed[layer] {
@@ -785,6 +795,50 @@ impl KvSnapshot {
 
     pub fn from_f32(src: &[f32]) -> Self {
         KvSnapshot::F32(src.to_vec())
+    }
+
+    /// An empty snapshot of the same variant (the block-granular
+    /// reassembly destination allocator).
+    pub fn empty_like(&self) -> Self {
+        match self {
+            KvSnapshot::F32(_) => KvSnapshot::F32(Vec::new()),
+            KvSnapshot::F16(_) => KvSnapshot::F16(Vec::new()),
+            KvSnapshot::E4m3(_) => KvSnapshot::E4m3(Vec::new()),
+        }
+    }
+
+    /// Append `self`'s raw elements onto `dst` (both must carry the
+    /// same variant).  The block-granular reassembly: a pure
+    /// bit-concatenation of pool-dtype rows, no value conversion --
+    /// returns false (caller degrades to a miss) on variant mismatch.
+    pub fn push_into(&self, dst: &mut KvSnapshot) -> bool {
+        match (self, dst) {
+            (KvSnapshot::F32(s), KvSnapshot::F32(d)) => {
+                d.extend_from_slice(s);
+                true
+            }
+            (KvSnapshot::F16(s), KvSnapshot::F16(d)) => {
+                d.extend_from_slice(s);
+                true
+            }
+            (KvSnapshot::E4m3(s), KvSnapshot::E4m3(d)) => {
+                d.extend_from_slice(s);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Raw-bit sub-slice `[off_elems .. off_elems + n_elems)` as its own
+    /// snapshot (the async block store's per-block split).  None when
+    /// the range is out of bounds.
+    pub fn slice_bits(&self, off_elems: usize, n_elems: usize) -> Option<KvSnapshot> {
+        let end = off_elems.checked_add(n_elems)?;
+        match self {
+            KvSnapshot::F32(v) => v.get(off_elems..end).map(|s| KvSnapshot::F32(s.to_vec())),
+            KvSnapshot::F16(v) => v.get(off_elems..end).map(|s| KvSnapshot::F16(s.to_vec())),
+            KvSnapshot::E4m3(v) => v.get(off_elems..end).map(|s| KvSnapshot::E4m3(s.to_vec())),
+        }
     }
 }
 

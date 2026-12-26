@@ -441,6 +441,14 @@ impl CutileKvCache {
         self.run_pages
     }
 
+    /// True when the DEVICE run holds the live prefix (pooled: pages
+    /// allocated; dedicated: owned tensors).  False after `swap_out`
+    /// -- the prefix then lives only in the host mirror and any device
+    /// snapshot would read freed pages.
+    pub fn device_run_resident(&self) -> bool {
+        self.pool.is_none() || self.run_pages > 0
+    }
+
     /// Bytes a relocation (growth-realloc or compaction move) must copy
     /// for this cache: the LIVE PREFIX (seq_len tokens) across all
     /// layers, K and V, at the pool's storage width.  The compaction
@@ -1366,12 +1374,30 @@ impl CutileKvCache {
         dst: cuda_core::sys::CUdeviceptr,
         dst_bytes: usize,
     ) -> Result<usize, KernelError> {
-        if tokens == 0 || tokens > self.seq_len || tokens > self.gpu_max_seq_len {
+        self.enqueue_prefix_snapshot_range(0, tokens, dst, dst_bytes)
+    }
+
+    /// Range variant of [`Self::enqueue_prefix_snapshot`]: the D2D
+    /// covers `[start .. start + tokens)` of the live run (the
+    /// block-granular store snapshots only the span beyond the deepest
+    /// stored block; `start == 0` is the full-prefix original).
+    pub fn enqueue_prefix_snapshot_range(
+        &self,
+        start: usize,
+        tokens: usize,
+        dst: cuda_core::sys::CUdeviceptr,
+        dst_bytes: usize,
+    ) -> Result<usize, KernelError> {
+        let end = start
+            .checked_add(tokens)
+            .ok_or_else(|| KernelError::InvalidConfig("prefix snapshot: offset overflow".into()))?;
+        if tokens == 0 || end > self.seq_len || end > self.gpu_max_seq_len {
             return Err(KernelError::InvalidConfig(
                 "prefix snapshot: tokens out of range".into(),
             ));
         }
         let elem = self.k_device.elem_size();
+        let src_off = (start * self.kv_dim) as u64 * elem as u64;
         let tensor_bytes = tokens * self.kv_dim * elem;
         let total = tensor_bytes * 2 * self.n_layers;
         if dst_bytes < total {
@@ -1381,7 +1407,7 @@ impl CutileKvCache {
         }
         for layer in 0..self.n_layers {
             let (k_src, v_src) = self.kv_device_base_ptrs(layer);
-            for (ti, src) in [(2 * layer, k_src), (2 * layer + 1, v_src)] {
+            for (ti, src) in [(2 * layer, k_src + src_off), (2 * layer + 1, v_src + src_off)] {
                 unsafe {
                     let rc = cuda_core::sys::cuMemcpyDtoDAsync_v2(
                         dst + (ti * tensor_bytes) as cuda_core::sys::CUdeviceptr,

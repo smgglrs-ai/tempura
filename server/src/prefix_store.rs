@@ -37,7 +37,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use tempura_engine::cutile_kv_cache::{CutileKvCache, KvDtype};
-use tempura_engine::{KvSnapshot, SharedPrefixCache};
+use tempura_engine::{BlockSpec, KvSnapshot, SharedPrefixBlockTable};
+
+/// Which table the snapshotter feeds: the full-prompt-hash table
+/// (today's scheme) or the block-granular trie (#25).  The slot ring /
+/// staging / worker machinery is shared -- only the insert differs.
+#[derive(Clone)]
+pub enum SnapshotTable {
+    Full(tempura_engine::SharedPrefixCache),
+    Block(SharedPrefixBlockTable),
+}
 
 #[derive(Clone)]
 struct Slot {
@@ -50,9 +59,16 @@ struct Job {
     slot: usize,
     ptr: cuda_core::sys::CUdeviceptr,
     event: cuda_core::Event,
-    prompt: Vec<u32>,
+    /// Full token ids of the stored run: the prompt (full arm) or the
+    /// prompt + generated reply (block arm -- the chain walk's input).
+    token_ids: Vec<u32>,
     salt: Option<String>,
+    /// Snapshot span size (tokens): `token_ids.len() - start`.
     tokens: usize,
+    /// Block arm: span start + the pre-planned block specs.  The full
+    /// arm carries start = 0 and no specs.
+    start: usize,
+    specs: Vec<BlockSpec>,
     kv_dim: usize,
     n_layers: usize,
     dtype: KvDtype,
@@ -67,7 +83,7 @@ struct Inner {
     /// The worker's copy stream (created lazily -- the context is only
     /// reachable from the first store's engine stream).
     copy_stream: Mutex<Option<Arc<cuda_core::Stream>>>,
-    table: SharedPrefixCache,
+    table: SnapshotTable,
     /// Diagnostic: jobs handed to the snapshot thread.
     enqueued: AtomicU64,
     /// Diagnostic: stores that found no free slot and took the sync
@@ -91,7 +107,7 @@ const N_SLOTS: usize = 2;
 const MAX_SLOT_BYTES: usize = 256 * 1024 * 1024;
 
 impl PrefixSnapshotter {
-    pub fn new(table: SharedPrefixCache) -> Self {
+    pub fn new(table: SnapshotTable) -> Self {
         let (tx, rx) = mpsc::channel::<Job>();
         let inner = Arc::new(Inner {
             slots: Mutex::new(Vec::new()),
@@ -113,16 +129,44 @@ impl PrefixSnapshotter {
         }
     }
 
-    /// Enqueue an async store of `kv`'s live prefix `[0..prompt.len())`.
-    /// Returns false when the snapshotter cannot take the job (no free
-    /// slot, staging ceiling, enqueue error) -- the caller falls back
-    /// to the synchronous store.  On success the entry is guaranteed
-    /// to land in the table (or be refused by its budget) once the
-    /// in-flight copy completes; before that it is invisible to probes.
+    /// Enqueue an async store of `kv`'s live prefix `[0..token_ids.len())`
+    /// (the full-prompt arm).  Returns false when the snapshotter cannot
+    /// take the job (no free slot, staging ceiling, enqueue error) -- the
+    /// caller falls back to the synchronous store.  On success the entry
+    /// is guaranteed to land in the table (or be refused by its budget)
+    /// once the in-flight copy completes; before that it is invisible to
+    /// probes.
     pub fn try_enqueue(&self, kv: &CutileKvCache, prompt: &[u32], salt: Option<String>) -> bool {
-        let tokens = prompt.len();
-        if tokens == 0 || kv.seq_len() != tokens {
-            return false; // decode already advanced past the prompt
+        self.try_enqueue_span(kv, prompt, 0, Vec::new(), salt)
+    }
+
+    /// Block arm: enqueue the span `[start .. token_ids.len())` of the
+    /// completed run (prompt + reply), split per `specs` at insert.
+    pub fn try_enqueue_blocks(
+        &self,
+        kv: &CutileKvCache,
+        token_ids: &[u32],
+        start: usize,
+        specs: Vec<BlockSpec>,
+        salt: Option<String>,
+    ) -> bool {
+        self.try_enqueue_span(kv, token_ids, start, specs, salt)
+    }
+
+    fn try_enqueue_span(
+        &self,
+        kv: &CutileKvCache,
+        token_ids: &[u32],
+        start: usize,
+        specs: Vec<BlockSpec>,
+        salt: Option<String>,
+    ) -> bool {
+        if start > token_ids.len() {
+            return false;
+        }
+        let tokens = token_ids.len() - start;
+        if tokens == 0 || kv.seq_len() != token_ids.len() {
+            return false; // decode already advanced past the run
         }
         let kv_dim = kv.kv_dim();
         let n_layers = kv.n_layers();
@@ -211,7 +255,7 @@ impl PrefixSnapshotter {
         // the slot afterwards: same-stream ordering makes the stale
         // copies harmless).
         let ok = kv
-            .enqueue_prefix_snapshot(tokens, ptr, slots[si].bytes)
+            .enqueue_prefix_snapshot_range(start, tokens, ptr, slots[si].bytes)
             .map(|tb| tb == tensor_bytes)
             .unwrap_or(false)
             && event.record(stream).is_ok();
@@ -231,9 +275,11 @@ impl PrefixSnapshotter {
             slot: si,
             ptr,
             event,
-            prompt: prompt.to_vec(),
+            token_ids: token_ids.to_vec(),
             salt,
             tokens,
+            start,
+            specs,
             kv_dim,
             n_layers,
             dtype,
@@ -301,9 +347,11 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             slot,
             ptr,
             event,
-            prompt,
+            token_ids,
             salt,
             tokens,
+            start,
+            specs,
             kv_dim,
             n_layers,
             dtype,
@@ -391,8 +439,31 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                 v_data.push(std::sync::Arc::new(take()));
             }
             // Only NOW does the entry become probe-able.
-            if let Ok(mut table) = inner.table.lock() {
-                table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, tokens);
+            match &inner.table {
+                SnapshotTable::Full(table) => {
+                    if let Ok(mut table) = table.lock() {
+                        table.store_kv_with_salt(
+                            &token_ids,
+                            salt.as_deref(),
+                            k_data,
+                            v_data,
+                            tokens,
+                        );
+                    }
+                }
+                SnapshotTable::Block(table) => {
+                    if let Ok(mut table) = table.lock() {
+                        let kv_dims = vec![kv_dim; k_data.len()];
+                        table.store_span(
+                            &specs,
+                            start,
+                            &token_ids,
+                            &kv_dims,
+                            &k_data,
+                            &v_data,
+                        );
+                    }
+                }
             }
         }
         if let Ok(mut slots) = inner.slots.lock() {
