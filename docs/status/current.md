@@ -111,6 +111,420 @@ comment on #47 (the merge-time gate is the master's, the round-2
 1109/1109 pattern). Issue #47 carries per-kernel milestone comments
 with the gate numbers and commits; the round's commits live on
 `neon-sve` @ edafc4f2, NOT merged — the master integrates after gates.
+---
+**STATUS 2026-12-26e (branch `ignition-loop-ign7` @ `25e49276`, issue
+#23 — the ign7 fix round, fishtank window 13:50-14:40 CET, the
+master-session subagent): THE DECEMBER-11 PREFILL IGNITION IS FIXED AND
+THE FALSIFICATION CLOSES — `q6k_mma128_batch_sm120`'s ungated
+partial-tile geometry (ign6's named mechanism) is masked at the kernel
+level (both mma128 siblings), guarded at the engine level, and gated at
+the probe level, and the falsification-closing arms produce **0/3 s32s
+churn pairs ignited (0 events in 96 chunk-sessions + 3 warmup
+prefills; every pair bit-identical at lp, KV-CKSUM, and MIX-BRACKET
+level; census all-zero) with ALL SIX churned sides BIT-IDENTICAL to the
+quiet canonical (8160/8160 positions, ppl 6.1863 exactly on every
+run)** — vs ign5's identical-protocol baseline of 3/3 pairs / 20
+events / 19.8%-per-chunk. The fix's three layers: (1) KERNEL MASKS —
+predicated the header loads (`n_tile_base+tid < n`), the B loads
+(`n_tile_base+gid < n`, zero-filled), and the 8 tile-reduction store
+sites (`row < m AND n_tile_base+2*tid+c < n`; previously ROW only) in
+`q6k_mma128_batch_sm120` AND the q4k sibling `q4k_mma128_batch_sm120`
+(identical skeleton, unexposed); on full tiles the predicates are
+always-true — bit-identical numerics. (2) ENGINE GUARDRAIL —
+`gemm_q6k_prefill_mma128` rejects n%8!=0 and falls through to the
+sm120 batch GEMV (the arm ign6 validated clean at n=260); one-time
+`[q6k-route]` marker line = the arms' route coverage. (3) PROBE GAP
+CLOSURE — the hc down_inject geometry (260, 32) added to
+bench-probe-q6k-batch (n%8=4 was NEVER gated; pre-fix the mma128 arm
+fails it at the alias, post-fix it passes at the full-tile band), and
+`q6k-partial-tile-repro` converted to a FAIL-CLOSED gate asserting the
+fixed behavior.**
+
+**The gate table (fishtank, quiet box, PTX-complete builds —
+`q4k=12336 q6k=18938 (50.06 GB device)`):** repro PRE-fix re-confirmed
+on the same box (TAIL 4/16 guard words nonzero, ALIAS 28/28 bad at
+max err/gate 1.034e6 — ign6's numbers exactly) then POST-fix PASS
+(TAIL 0/16 at every shape, ALIAS clean at n=260 with err/gate 2.820e-3
+= the full-tile controls' band, FLIP 0, controls unchanged);
+bench-probe-q6k-batch PASS at every shape incl. the new n=260
+(mma128 OK 4.7-5.6e-3 at every m; mmq arms self-skip n%128!=0);
+bench-probe-q4k-batch PASS (the masked sibling's full-tile
+regression); kernels lib battery 643/0 debug + 643/0 release; **PERF
+A/B (practice 18, bench-probe-prefill-tc back-to-back at the same box
+state): q4k mma128_batch 0.831 → 0.818 ms/layer — inside the ±0.6%
+wobble of the UNTOUCHED mma128w control, with mmq/kpar controls at
+~0% — NO measurable mask cost at n%8==0 shapes** (the q6k kernel's
+masks are the same sites/pattern on the same skeleton; both kernels
+are fallback/bisect routes in production — mmq is the n%128==0
+default, the guardrail removes mma128 from the n=260 path). The
+guardrail's route cost at n=260 rides the sm120 GEMV ign6 already
+validated sane (1-chunk nll 1.3521); the arms' 32-chunk wall matches
+the quiet canonical's 139.9s/chunk-class.
+
+**The residual attribution (the (d) question ign6 left open): CLOSED.**
+Whether production-quiet resolved the race pad-first or pad-last is
+MOOT at the fixed tree — the guardrail removes the racy kernel from
+the n=260 route entirely, and the bit-identity of every churned run
+to the quiet canonical (all 8160 scored positions, all intra-mixer
+checkpoints, ppl identical to 4 decimals) proves churn now perturbs
+NOTHING in the prefill chain: the qwen4 cuda ppl arm's recorded
+run-to-run nondeterminism (the standing 2026-12-10f N>=3-run error
+bar) is GONE at this tree — the arm is single-draw deterministic
+under churn. Recorded follow-ups for the owner: (a) the q4k
+`q4k_mma_batch_sm120` (mma16) kernel carries the SAME skeleton defect
+(stores at :569-578 predicated `%p2`/`%p4` = row only) and is likewise
+unexposed (Q4K production n's are all %8==0) — mask-or-guard is a
+small follow-up, deliberately out of this round's validated scope; (b)
+the bench-probe-q4k-batch partial-tile gap: adding an n%8=4 shape
+there would gate mma16 too (its mma128 arm compares against chunked
+mma16) and go red until (a) lands; (c) the per-forward transient
+bookkeeping note (the contained write-before-read debt, ign2) stands
+as recorded; (d) the ign5 chunk-11 content-correlation observation is
+mooted by the fix (0 events) — it stands as a pre-fix datum only.
+
+Artifacts: fishtank `tempura-ign7/ppl-gate-runs/q4ppl/ignloop/
+{mx3-canonical.*, mx3[123][ab].*, mx3-ignited-* (none)}` +
+`/tmp/opencode/ign7-*` logs; the pre-fix A/B binaries at
+`tempura-ignloop-ign2` (ign6 tree). Branch `ignition-loop-ign7` pushed
+(fix commit `25e49276`; the merge question is the master's). — the
+ign7 fix round (master-session subagent, fishtank lease 13:52-14:40
+CET, released clean; SNO's CRC window untouched)
+
+**STATUS 2026-12-26d (branch `ignition-loop-ign6` @ `489cffcd`+, issue
+#23 — the ign6 one-env kernel A/B + the source read, fishtank window
+12:46-13:45 CET, the master-session subagent): THE IGNITION'S MECHANISM
+IS NAMED AND REPRODUCED — `q6k_mma128_batch_sm120` HAS AN UNGATED
+PARTIAL-TILE BUG AT n%8!=0 (the down_inject shape n=260): its output
+stores are predicated on ROW ONLY with the column index
+n_tile_base+2*tid+{0,1} UNMASKED, so the last CTA (n_tile_base=256)
+stores its 4 PAD COLUMNS at out[r*260+260..263] — aliasing row r+1's
+lo columns [0,4) (a cross-CTA write race against the real stores,
+scheduling-dependent) and writing 16 B past m*n for each launch's last
+row (unconditional). The one-env A/B (TEMPURA_Q6K_PREFILL_KERNEL=sm120,
+the f32-activation batch GEMV replacing the mma128 kernel at the SAME
+output cell, SAME staging, SAME dual churn, ign5 instrument armed)
+runs **0/3 s32s pairs ignited (0 events in 96 chunk-sessions + 3
+warmup prefills; every pair bit-identical at lp, KV-CKSUM, and
+MIX-BRACKET level; census all-zero)** vs ign5's 3/3 pairs / 20 events
+/ 19.8%-per-chunk baseline under the SAME dual churn, SAME instrument,
+SAME protocol — P(0 events | baseline) ≈ 1e-10 — the corruption
+signature ign5 localized (lo [0,256) hit, inj [256,260) never) is EXACTLY the
+alias's landing zone: the pad columns 260..263 alias the NEXT ROW's
+lo[0..4), the inj tail's stores (tid 0,1 of the partial CTA) are
+single-writer words.**
+
+**The repro (`tools/bench-gpu/src/q6k_partial_tile_repro.rs`, committed
++ run on fishtank):** n=260/k=8192 with random Q6K blocks and Q8_1
+activations, m=128 and m=257 (the production 128-row launch chunking),
+out = zeros[m*n+64] with a 16-word guard: **TAIL: 4/16 guard words
+past m*n are NONZERO after the launches — the unconditional OOB store,
+no race involved** (values are dot products against OOB weight reads,
+~1e4-1e5); **ALIAS: 28/28 sampled (row, col) pairs over rows 1..127 x
+cols [0..4) are WRONG vs the probe's f64 reference even on a quiet
+box (max err/gate 1.03e6)** — in the synthetic geometry the pad store
+lands after the real store; **FLIP: 0 flips over 8 reps — bit-stable
+when conditions are identical** (the race resolves the same way every
+time; SCHEDULING PERTURBATION is what flips it). Controls n=256 and
+n=264 (full tiles): tail 0/16, alias 0 bad (err/gate ~3e-3 = the f32
+accumulation band) — clean. **THE PROBE GAP: bench-probe-q6k-batch's
+shapes are n=1024/4096/128256 — ALL n%8==0; this geometry was never
+gated** (and the q4k sibling `q4k_mma128_batch_sm120` carries the
+identical skeleton — it is merely unexposed, its callers are all %8).
+
+**The A/B (arm-mix, prefix mx2):** TEMPURA_Q6K_PREFILL_KERNEL=sm120 on
+BOTH sides of every s32s churn pair — route-verified first
+(TEMPURA_Q4_GEMM_TRACE=1): default = `q6k batch path` (mma128 — n=260
+skips the mmq variant), env=sm120 = `q6k sm120_batch chunk ... n=260`
+(n printed directly); both routes sane (1-chunk nll 1.3575/1.3521).
+**3/3 pairs clean**: pair diffs 0/8160 logprobs each, census all-zero
+(cap=33/retry=0/stale=0/off=0/dl=0), KV-CKSUM 0 divergences (all
+prefills bit-identical), MIX-BRACKET 0 divergences (every intra-mixer
+checkpoint bit-identical) — 0 events in 96 chunk-sessions + 3 warmup
+prefills (99 prefill opportunities) vs ign5's 20-in-97 under the
+identical trigger (P≈1e-10).
+FAIL-CLOSED coverage held on all six arm logs (the mix-cksum
+module-load line + the `oxide-gemv-q6k: loaded sm120_batch variant`
+route line; MIX_COV, new this round). The QUIET CANONICAL (kh-ref
+pattern: a churn-free s32 with the same route, compared against every
+churned arm) matched bit-for-bit — with the mma128 kernel absent,
+churn perturbs NOTHING in the whole prefill chain.
+
+**The mechanism reading (why inj is immune, why down-only, why
+transient):** the pad columns 260..263 are computed from OOB weight
+reads (unmasked B/header loads, ~25 KB past the 1.7 MB tensor) and
+stored at out[r*260+260..263] = row r+1's lo[0..4) — the ONLY
+double-written words of the whole cell (CTA 0..0 writes the real
+values, CTA 32 the pad values). A scheduling flip corrupts exactly
+lo[0..4) of one row — inside the lo checksum, outside the inj
+checksum, in EVERY event (ign5's 20/20). The up GEMM (n=8192, %8
+full tiles + the mmq variant) and the head-mixer down (n=256) have no
+partial tile — structurally immune, matching ign5's P≈10⁻⁶ down-only
+localization with a mechanism, not a coincidence. The corruption is
+per-forward transient (the next prefill's stores re-land), matching
+the kk/kh precedent. The 16-B tail write past the cell per launch
+(80/prefill) lands in pool slack or the NEXT allocation — under
+allocator churn that neighbor changes — a second, independent hazard
+recorded for the fix.
+
+**The fix (the recorded next step):** (1) the KERNEL fix — mask the
+partial tile in `q6k_mma128_batch_sm120` (and the q4k sibling):
+predicate the B/header loads on n_tile_base+gid < n (zero-fill B
+regs) and the output stores on n_tile_base+2*tid+c < n; (2) the
+ENGINE GUARDRAIL (one line, immediate): reject n%8!=0 in
+gemm_q6k_prefill_mma128 → falls to the sm120 batch GEMV — exactly the
+arm this round validated clean at n=260; (3) the PROBE GAP CLOSURE:
+add an n%8=4 shape to bench-probe-q6k-batch's mma128 arm (this class
+of bug is invisible to every existing gate — uniform shapes cannot
+catch partial tiles). OPEN QUESTION (the task-4 follow-up): whether
+production-quiet resolves the race pad-first (fully clean) or
+pad-last (a standing corruption inside the recorded ~1.005x GPU/CPU
+nll ratio — the repro's synthetic geometry resolved pad-LAST); the
+sm120 route's own coarser numerics class (3-step lane-butterfly
+reduction, 6e-5..2.4e-4 rel) masks the nll comparison — the answer
+needs a per-site reference, not an end-to-end ppl draw.
+
+Artifacts: fishtank `ppl-gate-runs/q4ppl/ignloop/{rv-*,mx2*}` +
+`/tmp/opencode/ign6-{route-verify,mx2-arms}.{sh,out}`; the issue
+comment carries the full rate table.
+
+**STATUS 2026-12-26c (branch `ignition-loop-ign5` @ `3d30586b`+, issue
+#23 — the ign5 intra-mixer round, fishtank quiet window 11:53-13:30
+CET, the master-session subagent): THE IGNITION'S GEMM IS NAMED — 20/20
+diverged prefills enter at the hc-mixer DOWN-PROJECTION GEMM
+(`q6k_mma128_batch_sm120`, the f32-scale Q6K tensor-core batch kernel)
+with the normed input checksummed CLEAN at every entry, and the
+corruption is COLUMN-LOCALIZED: the lo column range [0,256) of the
+[m,260] output diverges while the 4-wide inj tail [256,260) stays
+bit-identical in every event.**
+
+The instrument (`kernels/src/cutile_cksum.rs` + the engine state +
+`arm-mix` driver mode): `TEMPURA_Q4_MIX_CKSUM=1` checksums each hc_mix
+internal output ON DEVICE — `norm` (hc_norm out), `down` (the
+down_inject GEMM out), `lo`/`inj` (split_silu), `up` (the up GEMM out),
+`mix` (the stream-mean output PRE-download; pairs with the post-D2H
+SUB checkpoint to implicate/exonerate the D2H crossings) — one
+hand-written sm_120 PTX launch per stage into a persistent slot array,
+folded and emitted at prefill exit as `[kv-cksum]` lines (MIX implies
+SUB+KV; the differ aligns all three streams unchanged). Probe-neutral
+by construction (no sync, no allocation, no host crossing mid-mixer;
+the mixer's pool sequence and launch order untouched) and VALIDATED:
+quiet 2-chunk pair 0/510 A/B AND 0/510 vs the recorded fx13a
+instrument-OFF reference; 1455/1455 distinct cks (live, no stale-slot
+artifact); 0/1455 ck mismatches between two quiet processes (the
+parallel kernel is bit-deterministic).
+
+**The arms: 3/3 s32s pairs ignited** (the recorded protocol: CHUNKS=32,
+NOCPU=1, dual churn 2048 MB + SM loop, both sides instrumented),
+**19/96 chunk-sessions + 1 warmup prefill = 20 events (19.8%/chunk —
+the recorded class; the instrument does NOT suppress)**, every
+divergent chunk firstpos=0, census all-zero (cap=33/retry=0/stale=0/
+off=0/dl=0), both Δlp classes (−0.348 large / −0.002 small). The
+stage ladder (`scripts/q4ppl/ignloop-mix-bracket.py`, logical pipeline
+order — the mx lines flush at prefill end, emission order is NOT
+ladder order): EVERY entry = `<site>:mx:down` with `<site>:mx:norm`
+CLEAN, at stochastic layers L1-L36, both mixer kinds (8x hc_a, 12x
+hc_f), chunk 11 in all three pairs (content-correlated susceptibility,
+recorded). NEVER the entry: the up GEMM (if both mixer GEMMs were
+equally susceptible, P(20/20 down) ≈ 10⁻⁶), split_silu, hc_mix, the
+H2D upload, the D2H crossings, the PLE apply, any sublayer.
+
+**The narrowing the signature forces:** the down GEMM at this shape is
+`q4_gemm_dev_d2d` → `gemm_any_d2d_slot` → `gemm_q6k_prefill_batch` →
+`gemm_q6k_prefill_mma128` (trace-proven: the 35B's mixer down_inject
+weights are Q6K-requant; n=260 is not %128 so the mmq variant is
+skipped — the f32-scale `q6k_mma128_batch_sm120` kernel, UNSPLIT,
+writing the PERSISTENT `prefill_scratch[SLOT_Q4_HC_DOWN]` cell shared
+by all 82 mixer calls; no activation pad staging at k=8192). The
+lo-only column locality (inj bit-identical over ALL m rows) EXONERATES
+the entire activation path — a corruption in xn2/x_qs/the quantize
+would hit all 260 output columns including inj — and any whole-buffer
+output-cell swap. What remains: the down kernel's WEIGHT/scale READ
+path or its output WRITE path over the [0,256) column range (a
+per-weight-row corruption — value or scale — is column-localized by
+construction; the [256,260) masked column tile is never hit in 20
+events). The up GEMM's immunity (mmq variant + S=8 split + n%128==0)
+is the kernel-family discriminator.
+
+**Recorded next discriminator (the ign6 candidate):** ONE env bisects
+the kernel at the named site — `TEMPURA_Q6K_PREFILL_KERNEL=sm120`
+s32s churn pairs (the oxide sm120 batch GEMV replaces mma128 for every
+Q6K prefill GEMM; rate → 0 implicates the mma128 kernel's read/write
+path, rate unchanged implicates the shared output cell / staging) +
+the `q6k_mma128_batch_sm120` source read (why the masked [256,260)
+column tile is immune — the tiling/write-path answer names the exact
+mechanism). The per-side attribution (which side of each pair
+diverged, vs a canonical quiet s32 reference) and the chunk-11
+content-correlation are the recorded follow-ups.
+
+Artifacts: fishtank `ppl-gate-runs/q4ppl/ignloop/{mxpf-*,mx1*,mx1-bracket.txt}`
+(+ /tmp/opencode/mx-trace.log, the route trace); the issue comment
+carries the full 20-event table. The fishtank lease was released at
+~13:40 CET (SNO's evening window untouched).
+
+**STATUS 2026-12-26a (branch `ignition-loop-ign4` @ `08c4d43b`, issue
+#23 — the san-tiny Q4K-armed re-run, fishtank window 09:18-10:53 CET,
+the master-session subagent): DISCRIMINATOR (b) IS CLOSED AT THE
+TINY-CONFIG ENVELOPE.** initcheck `ERROR SUMMARY: 0 errors` (27/27,
+11.63 s) + racecheck `RACECHECK SUMMARY: 0 hazards displayed (0
+errors, 0 warnings)` (27/27, 2742.88 s = 3.1x the f32-armed pass's
+871.6 s — the Q4K smem traffic, timing corroborating coverage) over
+the 27-test qwen4 tiny-config GPU prefill battery with the Q4K
+kernels COMPILED IN AND PROVEN LOADED (the runner's fail-closed
+coverage gate: the `oxide-gemv-q4k: loaded sm_120 v4 PTX` +
+oxide-embed 281,392-B lines visible in both tools' logs; q6k kpar
+too). The build fix: `--features cutile,oxide-gemv` (the recorded
+arm-configuration gap of the first pass); the crate roots pre-seeded
+with the real PTXs against the empty-embed trap; the runner
+(8573f5da -> f40d603b -> 08c4d43b) now fail-closes pre-run (empty
+out-dir gemv PTX) AND post-run (no load line = no verdict). TWO infra
+lessons recorded: (1) libtest DISCARDS passing tests' stderr — the
+module-load eprintlns are invisible without `--nocapture`; the first
+Q4K-armed pass ran 27/27 clean with the line swallowed and correctly
+claimed nothing (preserved as `*.run1-captured.log`; both passes
+agree on every number); (2) with --nocapture the per-test ok-line
+grep undercounts (engine eprintln interleaving) — the harness `test
+result:` line is the authoritative count. READ FOR THE HUNT: no
+always-on uninit/race in the prefill device-GEMM chain at rest, f32
+AND Q4K armed; the clean verdict does NOT touch the pool take/put
+protocol (the #24 unification's recycled-in-flight hypothesis —
+initcheck is blind to recycled pages BY DESIGN, racecheck models
+within-kernel smem only), so the suspect surface narrows to exactly
+what the pool hypothesis predicts. The 35B envelope wall stands; the
+intra-mixer per-GEMM checkpoints (ign5) and the pool root-cause
+attribution are the standing next discriminators.
+Issuecomment-8090189990; artifacts
+`ppl-gate-runs/q4ppl/ignloop/san-tiny-q4k/` (the f32-armed partial's
+logs stay at `san-tiny/`).
+
+**STATUS 2026-12-25c (branch `ignition-loop-ign4` off `ignition-loop-ign3`
+@ f0ea3428, issues #27/#24/#23 — the master's fishtank-arms track, evening
+window; the phi-swa TIP battery GREEN, the #23 next-grain instruments
+authored, the qwen4-sensitive arms HELD behind the synthos tier-1 Kani
+battery per the master's re-sequencing).** THE #27 OWED BATTERY AT THE
+MERGED MAIN TIP: the close-out gate had run at c358cedc — the phi-swa
+branch content on its PRE-EPIC base (ancestry verified: 7124be7/b59f049/
+e664bc00/20971569 all absent from c5544205) — so the merged tip 58f21139
+(phi-swa's model.rs delta + the full #39 epic through a conflict-resolving
+merge) had never touched the Phi ppl gate. Re-run there (staged clone
+fetched to the tip, rebuild verified non-stale by marker strings +
+0.09s no-op rebuild): ALL FOUR ARMS BIT-IDENTICAL to the c358cedc values —
+default nll 14706.345480 bits 0x1.cb92c38b35b10p+13 ≡ NO_SWA (the expected
+correct result: window 262144 > context 131072), SWA_FORCE=256 → ppl
+41.365777 (the liveness probe's class-band delta), llama/cpu 6.063264/
+5.960900 = 1.0172, 0 NaN everywhere. The merge is numerics-neutral on the
+Phi CPU path end-to-end; the exit criterion is satisfied at the tree that
+shipped. Records `~/phi-swa-gate-records-tip/` on fishtank (the morning
+c358cedc records untouched); issuecomment-8075745991.
+
+**THE #23 NEXT-GRAIN INSTRUMENTS (authored + pushed, runs HELD):**
+(1) `TEMPURA_Q4_SUB_CKSUM` (engine/src/qwen4.rs, the ignition-loop-ign4
+lineage): per-sublayer checkpoints inside the prefill layer loop — the
+attention- and FFN-side hc_mix outs (`L<l>:hc_a[+inj]`, `L<l>:hc_f[+inj]`),
+the attn/GDN and MoE block_outs (`L<l>:blk_a`, `L<l>:blk_f`), and the
+end-of-block `L<l>:res_hc:x` that splits "inside layer l's block" from
+"the PLE apply at l+1" — the kh arm's coarsest catch bracket (`L0-block ∪
+PLE@1`) resolves to ONE sublayer. SUB implies the KV stream (the pre
+ordinal machinery is shared); word-FNV, ~19 MB/layer extra per prefill
+(~0.2-0.4 s — the observer effect recorded, both arms run the same
+walker). Driver arm: `NOCPU=1 KV_ENV="TEMPURA_Q4_SUB_CKSUM=1" KV_PFX=ks
+ignition-loop-close.sh arm-kv` (staged `~/ks-arms.sh` on fishtank). (2)
+`scripts/q4ppl/ignloop-san-tiny.sh` — discriminator (b) at a fitting
+envelope: the qwen4 tiny-config GPU prefill battery (gdn/qsa/hc/moe device
+arms, typed-Q4K experts included) under compute-sanitizer initcheck AND
+racecheck, --error-exitcode 99, PTX-coverage check (the empty-PTX trap
+recorded), fail-closed on findings/timeout/build failure. The 35B cannot
+complete under the sanitizer (the recorded envelope wall); the tiny config
+runs the SAME kernel classes. (3) The s32 site-map extension rides the
+same arm at `CHUNKS=32` — per-chunk sublayer-grain entries for the
+distribution map. (4) `scripts/q4ppl/retention-curve.py` — the #24
+[q4-pool] extractor (pool bytes + live graphs + free VRAM over emission
+order; the flat-curve confirmation of the landed maps ladder under the
+c=40 stress). (5) `q4-retention-pooldbg` @ 07b3e475 (off the reverted
+anchor-pool tip 5945251): `TEMPURA_POOL_DEBUG` — the stale-in_use
+signature named live (STALE-INSERT / POOLED-IN-FLIGHT / PUT-NONVIEW
+dangers, first-occurrence backtrace, the take/put/ret_arc/deepen timeline
+with track_caller sites, on qsa/q4/gdn; no behavior change env-off).
+Instrumentation-only commits; no engine-path changes.
+
+**HOLD DISCIPLINE (the master's re-sequencing, honored):** the synthos
+sibling's tier-1 Kani battery owned the fishtank CPU surface (completed
+00:06 CET 12-26, 128/130 green; a navra build/test sibling appeared 21:04,
+done by 00:07). Every qwen4-ignition-sensitive run was HELD until the
+master's 00:07 signal — co-resident CPU load is a recorded ignition
+TRIGGER (the kh-quiet CPU-load-only ignition; dual churn sufficient but
+NOT necessary).
+
+**#24 (a) — the pd_eval 4-chunk gate at the tip (00:08-01:15 CET):**
+internal verdict **PASS** — mono nll 1738.816213 (bits 409b2b43cd662828)
+ppl 5.4999, ALL FOUR ARMS BIT-EXACT vs mono (loopback-adversarial/paged/
+nixl/nixlpaged, count 1020, 0 NaN; the nixl arms on the capped 1 GiB
+arena). **The standing fingerprint DRIFTS** — 1741.468157/409b35df64838b2a
+→ 1738.816213/409b2b43cd662828 (−0.153%) — and the drift is qwen4-CPU-
+eval-WIDE: the standing 32-chunk anchor moves 14783.4942 → 14802.612319
+(ppl 6.1209 → 6.135218, +0.129%, 0 NaN, bisect-env clean) — opposite
+signs at the two shapes = the reduction-order/content-sampling class.
+Attribution decomposed: TEMPURA_NO_TILED_MM=1 at the 4-chunk shape →
+1738.445608 (the IQ-tiled wave contributes +0.37 of −2.65; residual
+−3.02 unattributed among the post-q4ppl landings — the pinned-d2h merge
+touched engine/src/tokenizer.rs in the window); the idiomatic vec_dot
+twins are OPT-IN (TEMPURA_IDIOMATIC_VEC_DOT) and exonerated; corpus +
+model byte-identical (297193 tokens / 580 chunks). **RE-BASELINE at the
+tip: pd_eval mono 1738.816213 / 32-chunk anchor 14802.612319** — the
+AGENTS.md "anchor is exact (14783.4942 reproducible)" line is stale at
+the tip; the PD transfer is lossless at both old and new fingerprints.
+Issuecomment-8079816259; artifacts `~/ppl-gate-runs/q4ppl/pd-eval-tip/`
+(pd-eval run.log, notiled.json, anchor32.{json,log}).
+
+**#24 (b) — the c=40 retention curve at the tip (01:11-03:43 CET):**
+GuideLLM sharegpt c=40 (MAX_REQUESTS=800/DURATION=5400, ctx 4096,
+pool-stats on; 800 created, 37 ok / 97 empty-payload / 666 cancelled —
+the server exhausted VRAM ~336s in and degraded honestly). THE CURVE
+IS NOT FLAT — and the attribution is the POOLS (the reverted half):
+q +1687 MB / dn +1007 MB / qsa FLAT, classes 115 → 1302 (~1.4 MB/class
+= m·h·4 ragged-prefill tails), vram_free 3.4 → 0.0 GiB over ~134
+engine-admitted sessions (~20 MB/session). The maps ladder is NOT
+falsified (its structures aren't in the [q4-pool] line; the arithmetic
+probe holds it) — a runtime maps counter is the recorded follow-up;
+the pool half is now the MEASURED BINDING constraint on c=40 serving
+and exactly what the blocked anchor-pool re-landing owns.
+Issuecomment-8082759577; report + server log under
+`/data/guidellm-datasets/data/model/{reports,server-20261226-011133.log}`.
+
+**#23 NEXT-GRAIN (03:45-07:45 CET, the ks/s32s arms on ignition-loop-ign4
+@ 95b8f65f): THE ENTRY IS THE HC-MIXER CALLS.** ks 2-chunk arms: 0/6
+pairs (the short-roll tail, P≈4-38% at the per-chunk rate — NOT
+instrument suppression: s32s 32-chunk arms ignited **2/2**, 8/64
+chunk-sessions = 12.5%, the recorded class; every divergent chunk
+firstpos=0, census all-zero, both Δlp classes). **The 8-entry site
+map: 4x `L<l>:hc_a` (L7/L12/L12/L14) + 4x `L<l>:hc_f` (L6/L6/L20/L25)
+— the first divergent buffer is ALWAYS inside a single hc_mix call**
+(norm/down_inject/up/inject through the q4_hc_mix_prefill_gpu +
+q4_hc_split_silu + q4_gemm_dev_d2d arm), with res_hc/hc_a/blk_a
+canonical at entry and the PLE apply NEVER in the bracket (kh1b's
+"L0-block ∪ PLE@1" resolves to the mixer half; the PLE half is
+exonerated). The kk/kh scattered-site picture UNIFIES: every block
+runs hc_mix twice, attention AND GDN alike — mixer-entry predicts
+exactly the recorded scatter. The sublayer kernels (QSA/GDN/MoE) are
+downstream-clean until a mixer diverges. Culprit surface narrowed to
+the hc-mix device arm; the intra-mixer checkpoint (per-GEMM) is the
+recorded next instrument. Issuecomment-8086961729; artifacts
+`ppl-gate-runs/q4ppl/ignloop/{ks*,s32s*}`.
+
+**#23 (b) san-tiny (07:50-08:05 CET): initcheck CLEAN (ERROR SUMMARY:
+0 errors) + racecheck CLEAN (RACECHECK SUMMARY: 0 hazards) over the
+27-test qwen4 tiny-config GPU prefill battery — INCLUDING the f32-
+armed hc_mix surface (the same kernel class the 35B entry runs: the
+mixer weights are small tensors, f32 on the 35B upload too). The
+Q4K-armed kernels were NOT covered — an ARM-CONFIGURATION gap (the
+engine test build ran `--features cutile` without oxide-gemv, so the
+oxide PTX modules were absent from the binary; the PTXs ARE staged —
+the bench arms loaded the sm_120 v4 module in the same tree); the
+bounded re-run (`--features cutile,oxide-gemv`) queues behind pooldbg.
+Read: no naive always-on uninit/race in the mixer kernels at rest —
+consistent with the envelope-dependent fuel picture.
+Issuecomment-8087681654; artifacts
+`ppl-gate-runs/q4ppl/ignloop/san-tiny/{initcheck,racecheck}.log`.
+(The queued Q4K-armed re-run COMPLETED 2026-12-26a — the entry above.)
 
 
 ---
@@ -920,6 +1334,232 @@ aarch64 runs (cross-arch ring bit-exactness); r30-anchor-x86:
 harvest), fishtank `/tmp/opencode/wave2ft-*.log` + the anchor log;
 fishtank evidence-checkout records preserved at
 `~/tempura-records/iq33-20261224/` before the checkout removal.
+---
+**STATUS 2026-12-25b (branch `ignition-loop-ign3` off `ignition-loop-at-ign2`
+@ dbc2053d, issue #23 — the three recorded next-discriminators, fishtank GPU
+11:19-15:30 CET): THE ENTRY STAGE IS NAMED. The prefill-exit KV A/B checksum
+(a) caught the divergence entering the hidden stream DURING the chunk prefill
+at stochastic per-forward sites scattered across the prefill's layer blocks
+(attention AND GDN) — the decode/bridge path is EXONERATED as the entry, S2
+stays exonerated, and the fuel is per-forward transient. The 32-chunk
+session-grain rate (c): ignition RECURS uniformly through long sessions
+(~21% of chunk-sessions across 3/3 pairs, no chunk-1 concentration, every
+divergent chunk firstpos=0). (b) compute-sanitizer on the 35B GPU prefill
+path: the envelope DOES NOT FIT — the weight upload OOMs under the
+sanitizer and the engine's clean CPU fallback makes any "0 errors" verdict
+VACUOUS; the recorded pre-fix "initcheck 0" carries the same caveat
+unless it ran the CPU path.**
+
+- **(0) THE INSTRUMENT (all env-gated, off = bit-identical clean path,
+  verified 510/510 vs the recorded reference).** `TEMPURA_Q4_KV_CKSUM=1`
+  checksums, per prefill (`forward_qwen4_exec`), the state the
+  host-bridged prefill leaves behind — per model layer in model order:
+  the host KV live prefix + 64-token blocks, the host DeltaNet state,
+  the QSA idx_raw/idx_pooled, the PLE hist/tokens, the returned logits
+  row, and (second build) the residual stream itself (`L<l>:res_hc` at
+  every layer top + embed/final/head:mixed). Host data only, zero device
+  reads, zero stream syncs. Differ `ignloop-kv-diff.py` (alignment fails
+  closed on name/length mismatches) + `ignloop-kv-aggregate.py` (per
+  side vs canonical) + `ignloop-s32-chunks.py` (the (c) table). Driver:
+  `arm-kv` (KV_PFX for reruns), `arm-san` (SAN_TOOL wrapper), `NOCPU=1`
+  (skips the bench's 265s CPU arm — a RECORDED protocol deviation,
+  arm-validated at the same ignition-rate class).
+
+- **(1) ARM kk (8 pairs, dual churn, 2-chunk, instrument on): 3/8
+  ignited (37.5%) — the recorded rate class reproduces instrumented.**
+  5 diverged forwards of 48 prefills (10.4%): kk1a/kk7b in the DISCARDED
+  WARMUP prefill only (lp clean — the divergence is per-forward
+  transient, no carry into the eval sessions); kk2 BOTH sides
+  independently (a at L15:k, b at L3:k); kk4a one-sided at L27:k. All
+  entry witnesses are attention-layer write sets; downstream propagates
+  (kk2a: L3-L11 canonical, L15+ divergent); the host GDN/PLE state at
+  prefill ENTRY is always clean (no carry-in). All chunk-1, small-Δlp,
+  zero chunk-2 in this arm.
+
+- **(2) ARM kh (6 pairs, res_hc grain): 2/6 ignited, both one-sided,
+  both chunk-1 — the hidden stream is the sharper witness.** kh1b:
+  first divergence `L1:res_hc` (entry bracket = layer-0's block ∪
+  PLE@1; ple:hist/ple:tokens CLEAN); kh6b: `L22:res_hc` with L21
+  canonical (entry INSIDE layer 21's block — a GDN block: hc_mix ∪ GDN
+  sublayer ∪ MoE ∪ combine). The kk arm's L3/L15/L27 readings were the
+  first SESSION-STATE witnesses (no session witness exists between
+  attention layers — the GDN prefill advances the DEVICE copy; the host
+  state is pre-prefill); kk2a's L15 is genuinely later (L3/L7 K/V
+  canonical). **Across all 7 diverged forwards the entry scatters over
+  the prefill's layer blocks with NO fixed site — the common denominator
+  is the shared device-GEMM machinery every block runs through (the
+  exec.qmm bridge staging, the device sublayer arms, the hc mixers).**
+
+- **(3) ARM s32 (discriminator (c), 3 pairs × 32 chunks, dual churn):
+  3/3 pairs ignited, 8/9/3 divergent chunk-sessions of 32 — RECURRING,
+  uniform, no chunk-1 concentration (chunk 1 diverged in one run of
+  six), every divergent chunk firstpos=0 (each chunk-session's
+  divergence enters at ITS OWN prefill), full Δlp spectrum (small
+  ±0.0001 through large −0.50; the large class common at 32 chunks).
+  The recorded 2-chunk pair rate understates the fuel: each prefill is
+  an independent ~10-25% roll.**
+
+- **(4) ARM san (discriminator (b)): THE ENVELOPE FINDING.** Under
+  compute-sanitizer (initcheck), the 35B GPU prefill path cannot
+  complete on the 32GB card at ANY churn level — three attempts: (1)
+  dual churn: the weight upload OOMs (DriverError(2)) and the engine's
+  clean CPU fallback completes the run on the CPU path (ppl 4.8854 =
+  the CPU value; no hybrid-attn arm, no graph captures) — that "0
+  errors" is VACUOUS; (2) vram-only 2048MB churn: the weight upload
+  fits (50.06 GB device), the OOM cascade then panics at the
+  MLA-staging / GDN-state-sync sites (side b got hybrid-attn ARMED
+  before dying) — both runs crashed pre-eval; (3) no churn: the same
+  staging OOM panic. **The wall is the sanitizer's own tracking
+  footprint beside the ~28GB resident model, not the churn. Zero
+  uninit findings in everything that ran before the OOM point.**
+  Racecheck: not reached in the window (same wall, larger overhead).
+  The recorded next-round item: a reduced-footprint qwen4 config for a
+  real initcheck/racecheck verdict on the (a)-named surface. NOTE
+  initcheck is blind to RECYCLED-page reads by design (pages a previous
+  owner wrote) — the S1-generalized recycled-read class stays live even
+  under a genuine initcheck-0, and the recorded pre-fix "initcheck 0"
+  carries the same caveat unless it ran a smaller config.
+
+- **(5) TWO INSTRUMENT LESSONS (for the next builder).** (a) The
+  byte-wise FNV (~10-17ms per 8.4MB res_hc) stretched the mid-prefill
+  inter-launch gaps enough that a NO-CHURN run ignited on a box whose
+  only load was a co-resident CPU sweep — run 2 of the same binary was
+  fully canonical, so the clean path is intact and the DUAL CHURN IS
+  SUFFICIENT BUT NOT NECESSARY for ignition (a recorded finding: CPU
+  load alone + slowed prefill timing ignites). The landed build uses
+  word-wise FNV (4x less stretch). (b) Two function-local `static`
+  bindings made the pre-tagging read 0 (fixed; kk streams are
+  sequence-ordered, kh+ streams correct).
+
+- **(6) MECHANISM PICTURE (updated).** The churn ignition's entry is
+  the PREFILL's host-bridged layer-loop device-GEMM chain, at stochastic
+  per-forward sites, per-forward transient; a chunk-prefill hit leaves
+  the session KV/logits permanently divergent (firstpos=0, the
+  226-255-position ripple). The decode/bridge is exonerated as the
+  ENTRY; the census machinery stays exonerated (all runs today clean);
+  the host GDN/PLE entry state is never carry-in. The fuel class
+  narrows to: a recycled-page read or a race inside the prefill's
+  device-GEMM staging/kernel path (initcheck cannot see recycled reads;
+  the all-pools poison pinning already exonerated take-time pool
+  content). NEXT ROUND: per-sublayer checkpoints inside the L0/PLE and
+  L21 brackets (cur/block_out after each sublayer — splits hc_mix vs
+  the device arms vs the bridge staging), the D2H-vs-compute split
+  (hash the device buffers pre-download), and racecheck on a
+  reduced-footprint config. The N>=3-run ppl discipline stays
+  mandatory; the qwen4 cuda ppl arm's per-run variance is now
+  attributable to per-prefill dice (~10-25%/prefill at 32 chunks).
+
+Artifacts: `ppl-gate-runs/q4ppl/ignloop/{fx13,kk*,kh*,s32*,san-*}`;
+instruments + driver + analyses on branch `ignition-loop-ign3` (pushed);
+the #23 comments carry the per-discriminator evidence (8066508440 (a),
+8067192484 (c), 8067622895 (b)).
+
+**STATUS 2026-12-25 (branch `ignition-loop-at-ign2` = 3b22a5ac + the
+session's instruments, issue #23 — the ignition loop close-out
+session, fishtank GPU
+01:49-~10:30 CET): THE LOOP DOES NOT CLOSE — IT REOPENS SHARPER. The
+two recorded next-discriminators ran to verdict, and BOTH recorded
+attributions of the #23 mechanism are REFUTED at the landed tree: the
+qsa take-time channel is pinned AND unprovableable (Arm 2), and the
+churn ignition is path-independent (graph or eager: 41.7%/33%) and
+pool-independent (all-pools poison-pinned: 33%) — the fuel lives in
+the shared substrate (prefill/bridge, kernels under SM contention, or
+driver-level allocation nondeterminism), NOT in the m=1 decode-graph
+machinery, NOT in any take-time pool content. PLUS the empty-PTX
+fresh-worktree trap re-bitten tonight and fully characterized (the
+recorded remediation works; the tip's "envelope regression" was this
+trap, now RETRACTED).**
+
+- **(0) THE BINARY-LINEAGE WATTLE (recorded for the next
+  fresh-worktree builder).** The session's first builds (tip 7e21660
+  AND 3b22a5ac) OOMed the 35B warmup at free_vram=3.2GB and LOOKED
+  like a tip envelope regression (#24's open re-measure). Bisection
+  against the hunt's own binary (PASS, 4.4GB, same GPU/night) found
+  the real cause: the fresh worktree's kernels OUT_DIR held **0-byte
+  oxide_{q2,q4k,q6k}_gemv.ptx** — `ensure_ptx_file`'s empty-file
+  fallback (no tools/oxide-*/target binaries in a fresh checkout,
+  cargo-oxide 0.2.1 produced no extractable blob, crate-root PTXs not
+  committed). The empty q4k PTX silently disables the sm_120 q4k
+  modules → `maybe_upload` declines per-tensor → hybrid-attn never
+  arms (72 tensors stay off-GPU) → the envelope shifts ~1.2GB deeper
+  → warmup OOM. This is the build.rs-documented **2026-12-09
+  fresh-worktree trap**; the remediation (copy the real PTXs from a
+  warm OUT_DIR + touch/rm-first rebuild) restored byte-identical load
+  profiles (q4k=12336/q6k=18938, hybrid-attn armed, 4.4GB free,
+  PASS). The tip is INNOCENT (its OOM was this trap); #23 carries the
+  correction comments. A follow-up worth landing: commit the PTXs or
+  make the empty-file fallback LOUD (a stderr banner + a runtime
+  warning line when a PTX module is absent at eval time) — the
+  current silence turns a kernel-availability regression into a
+  misleading OOM three layers away.
+
+- **(1) ARM 2 (the per-replay-checksum discriminator): INCONCLUSIVE
+  for the site-name — DECISIVE that the recorded channel cannot be
+  provoked at the landed binary.** Instruments (branch
+  `ignition-loop-at-ign2` = 3b22a5ac + 5 commits):
+  TEMPURA_Q4_TAKE_LOG (#[track_caller] take registry: the warmup
+  capture's 32 takes are ALL pops — head_rmsnorm x9, imrope x9,
+  pool_scores_cap x5, gather_attn pacc/pm/pl x3 each; ZERO raws ever
+  fire; q4 pool confirmed unused) + TEMPURA_Q4_REPLAY_CKSUM (3,206
+  FNV-1a64 buffer checksums per run: every fingerprint-named
+  persistent cell + the capture-window take pointers under their
+  site names + the qsa LIFO pool + logits_buf, at
+  captured/pre/seg0/end phases) + the fail-closed differ. Six arms:
+  default clean-vs-qsa-poison 0/510 lp + 0/3,206 checksums; bisect
+  (NO_Q4_ZERO_TAKE) 0/510 + 0/3,206; instrument-free bisect 0/510;
+  poison verified live (6,910 events/240s probe). The recorded
+  245-position signature (pzc-ref vs pzp-qsa) is CONFIRMED in the
+  artifacts but reproduces in NO arm at the commit; the clean path is
+  bit-identical to the recorded reference — the signature is
+  attributable to the hunt session's mid-development working-tree
+  binary, not to the landed tree. The captured-read site CANNOT be
+  named (the divergence it would name does not exist here); the
+  write-before-read debt note stands as recorded (contained, not
+  removed).
+
+- **(2) ARM 1 (the churn-rate-on-fixed measurement): the fix does NOT
+  close the ignition — and the recorded attribution chain falls with
+  it.** All arms 2-chunk A/B pairs under dual churn
+  (CHURN_MAX_MB=2048), resume-safe driver, census per run (all 44
+  runs: cap=3, retry=0, stale=0, off=0, dl=0 — S2 stays exonerated;
+  the graph machinery operates nominally while the output diverges):
+  **default (fix ON) 5/12 = 41.7%** ignited (every one firstpos=0,
+  the recorded signature verbatim; large-delta AND small-delta
+  classes both present) vs the recorded pre-fix 25% (2/8);
+  **all-pools poison-pairs 2/6 = 33%** (every pool's take-time
+  content pinned on both sides — the rate does not move);
+  **NO_Q4_GRAPH=1 eager-only 2/6 = 33%** (zero captures — the
+  m=1-decode-graph attribution refuted); **vram-churn-only
+  (CHURN_BK=0, no SM-contention loop) 1/6 = 16.7%** (pair 6: 251
+  diffs, chunks=[2], Δlp −0.241, firstpos=0 — allocator recycling
+  ALONE triggers the ignition; the recorded "allocator churn alone: 0
+  in 6" does not reproduce at the landed tree, though the rate
+  suggests dual churn amplifies). The take-time
+  zero-fill is confirmed irrelevant to the churn ignition (strictly
+  weaker than the all-pools pinning, which also didn't help) — it
+  stands for what it was measured to do (bit-identical quiet-box,
+  contains the qsa write-before-read debt), NOT as the cure.
+
+- **(3) THE RECORDS + WHAT #23 NEEDS NEXT.** Per-arm comments on #23
+  (the PTX-trap correction pair, Arm 2, the default arm, the
+  all-pools arm, the eager arm, the wrap-up — issuecomments
+  8051773738, 8052297965, 8052969097, 8056467771, 8058230726,
+  8060138589 + the wrap-up); instruments + driver on
+  `ignition-loop-at-ign2` (the arms' binary lineage, pushed; the
+  main-tip instrument twin sits on `ignition-loop-closeout`). The
+  hunt's next
+  discriminators, in recorded order: (a) a KV-level A/B checksum
+  immediately after the prefill (the divergence enters the KV before
+  the first scored decode step in every ignited pair of every arm —
+  naming the entry stage is the next site-naming step; a small
+  instrument); (b) compute-sanitizer initcheck + racecheck on the
+  prefill/bridge path under churn (the recorded pre-fix initcheck 0
+  was run pre-fix and on a different tree state; the vram-only
+  ignition says an uninit/recycled read or a race exists OUTSIDE the
+  instrumented pools — the sanitizer is the tool that names it);
+  (c) the 32-chunk session-grain rate (6/64 recorded pre-fix) for the
+  per-session-rate comparison. The ppl gate's N>=3-run mean ± spread
+  recording discipline stays mandatory (#23 open).
 
 **STATUS 2026-12-24 (issue #33 fishtank legs, branch iq33-docs-fix off
 b6f9acb → 1b60bea on main): THE PPL GATE PASS ×2 (main AND the IQ tree)
@@ -23326,3 +23966,24 @@ validated as an instrument with its ppl-gate requirement recorded.)**
   channel DETERMINISTIC; it does NOT remove the captured read itself
   (a latent write-before-read violation in the captured body — the
   recorded debt, next discriminator (6)).
+
+---
+
+**STATUS 2026-12-26b (branch `ignition-loop-ign4`, issues #23/#24 — THE
+POOLDGB CAPTURE + THE ROUND CLOSE): the pool-half root cause is CAPTURED
+— run 1 of the pooldbg debug battery diverged (rc=101) with
+TEMPURA_POOL_DEBUG catching 7 paired POOLED-IN-FLIGHT/STALE-INSERT
+events at ONE site, the gdn pool's take path
+(kernels/src/cutile_deltanet.rs:893:26), the recorded stale-in_use
+signature made empirical in the CURRENT code; the first-event
+backtrace is preserved (ppl-gate-runs/q4ppl/pooldbg/run1.log on
+fishtank). The unification hypothesis: #23's hc-mixer ignition entry
+and #24's stale-in_use are plausibly ONE bug — a recycled-in-flight
+buffer read (stochastic, churn-dependent, initcheck-invisible — every
+recorded ignition property). The round's full roll-up: #23
+issuecomment-8088355633; the capture record: #24
+issuecomment-8088348548. The backtrace attribution is the immediate
+next step (laptop-safe; the trace exists); the pool-half re-landing
+stays gated on it. — the master close-out (the orchestrator's
+stall-watch takeover; all A worktrees clean+pushed at 8c4bafb9 /
+62c44563).**

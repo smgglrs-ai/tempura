@@ -46,6 +46,8 @@ pub mod cutile_qsa;
 #[cfg(feature = "cutile")]
 pub mod cutile_quantized_gemm;
 #[cfg(feature = "cutile")]
+pub mod cutile_cksum;
+#[cfg(feature = "cutile")]
 pub mod cutile_qwen4;
 #[cfg(feature = "cutile")]
 pub mod cutile_rmsnorm;

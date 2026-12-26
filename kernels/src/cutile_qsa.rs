@@ -292,6 +292,61 @@ fn err(e: impl std::fmt::Display) -> KernelError {
     KernelError::InvalidConfig(e.to_string())
 }
 
+/// ignition-loop (#23 follow-up, Arm 2): one `take_buf` checkout
+/// record -- the per-replay-checksum discriminator's baked-buffer
+/// registry. `site` is the take call site (`#[track_caller]`), `raw`
+/// distinguishes the capture-legal raw allocs (the S1 class), and
+/// `capture` marks takes that happened INSIDE the graph-capture
+/// window (their fills are recorded into the graph and re-execute on
+/// every replay; those buffers are the captured-read candidates).
+#[derive(Clone)]
+pub struct QsaTakeRec {
+    pub seq: u64,
+    pub capture: bool,
+    /// "pop" (pooled checkout), "raw" (capture-legal raw alloc, the
+    /// S1 recycled-page class), or "fresh" (creation alloc).
+    pub kind: &'static str,
+    pub n: usize,
+    pub ptr: u64,
+    pub site: (&'static str, u32),
+}
+
+static QSA_TAKE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QSA_TAKE_LOG: std::sync::OnceLock<std::sync::Mutex<Vec<QsaTakeRec>>> =
+    std::sync::OnceLock::new();
+
+fn qsa_take_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_TAKE_LOG").is_ok())
+}
+
+/// The take log so far (empty when TEMPURA_Q4_TAKE_LOG is unset).
+/// Seq order is global and deterministic, so a clean run and a poison
+/// run align record-for-record.
+pub fn qsa_take_log_snapshot() -> Vec<QsaTakeRec> {
+    match QSA_TAKE_LOG.get() {
+        Some(m) => m.lock().map(|g| g.clone()).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+fn qsa_take_log_push(kind: &'static str, n: usize, ptr: u64, site: (&'static str, u32)) {
+    if !qsa_take_log_enabled() {
+        return;
+    }
+    let log = QSA_TAKE_LOG.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut g) = log.lock() {
+        g.push(QsaTakeRec {
+            seq: QSA_TAKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            capture: crate::q4_capture_active(),
+            kind,
+            n,
+            ptr,
+            site,
+        });
+    }
+}
+
 /// Host launcher with a size-keyed LIFO buffer pool (the
 /// CutileQwen4 discipline: single-stream ordering makes pooled reuse
 /// safe; the pool keeps addresses stable across steps).
@@ -315,8 +370,14 @@ impl CutileQsa {
         }
     }
 
+    #[track_caller]
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
+            // ignition-loop (#23 follow-up, Arm 2): record the pop
+            qsa_take_log_push("pop", n, t.device_pointer().cu_deviceptr(), {
+                let l = std::panic::Location::caller();
+                (l.file(), l.line())
+            });
             // ignition2 (#23) FIX: zero-fill every pop. The captured
             // body reads take-time content through a baked-pointer path
             // it does not write first within the same replay (the
@@ -368,6 +429,12 @@ impl CutileQsa {
             let t: Tensor<f32> = unsafe {
                 Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
             };
+            // ignition-loop (#23 follow-up, Arm 2): record the raw
+            // allocation (the S1 recycled-page class)
+            qsa_take_log_push("raw", n, ptr, {
+                let l = std::panic::Location::caller();
+                (l.file(), l.line())
+            });
             return Ok(t);
         }
         if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
@@ -382,6 +449,12 @@ impl CutileQsa {
                 t.device_pointer().cu_deviceptr(),
                 stream,
             );
+            // ignition-loop (#23 follow-up, Arm 2): record the fresh
+            // creation alloc (kind=fresh)
+            qsa_take_log_push("fresh", n, t.device_pointer().cu_deviceptr(), {
+                let l = std::panic::Location::caller();
+                (l.file(), l.line())
+            });
             Ok(t)
         }
     }
@@ -398,6 +471,22 @@ impl CutileQsa {
         let n: usize = b.values().map(|v| v.len()).sum();
         let bytes: u64 = b.iter().map(|(k, v)| *k as u64 * v.len() as u64 * 4).sum();
         (b.len(), n, bytes)
+    }
+
+    /// ignition-loop (#23 follow-up, Arm 2): the pool's retained
+    /// buffers as (size class, slot index, device ptr, elems), sorted
+    /// class-then-slot so the per-replay checksum walker's names are
+    /// run-to-run stable (HashMap iteration order is not).
+    pub fn pool_cksum_entries(&self) -> Vec<(usize, usize, u64, usize)> {
+        let b = self.bufs.borrow();
+        let mut v: Vec<(usize, usize, u64, usize)> = Vec::new();
+        for (n, stack) in b.iter() {
+            for (i, t) in stack.iter().enumerate() {
+                v.push((*n, i, t.device_pointer().cu_deviceptr(), t.size()));
+            }
+        }
+        v.sort_unstable();
+        v
     }
 
     /// Return a pooled buffer once every consumer launch has been
