@@ -16,7 +16,7 @@ and, for every DANGER pair:
     1082-1087 / 1134-1139) -- so each such mismatch is one direct-push
     surfaced;
   * names the FREE: take_buf's replace-insert (`iu.insert`,
-    cutile_deltanet.rs:694) drops the still-registered owning anchor --
+    cutile_deltanet.rs:699) drops the still-registered owning anchor --
     HashMap::insert replaces the old value, whose Drop frees the device
     memory mid-flight.
 
@@ -285,7 +285,7 @@ def main() -> int:
     print(f"\n=== attribution (validated replay) ===")
     print(f"unlogged-push surfaces (norm_z/norm_z_sig direct pushes): {total_unlogged}")
     print(
-        f"frees at the replace-insert (iu.insert, cutile_deltanet.rs:694): {total_frees} "
+        f"frees at the replace-insert (iu.insert, cutile_deltanet.rs:699): {total_frees} "
         f"(owning fresh anchors dropped: {fresh_owner_frees}; views dropped: {view_frees})"
     )
     by_class = collections.Counter(f["n"] for r in replays.values() for f in r.frees)
