@@ -77,6 +77,21 @@ the tip; the PD transfer is lossless at both old and new fingerprints.
 Issuecomment-8079816259; artifacts `~/ppl-gate-runs/q4ppl/pd-eval-tip/`
 (pd-eval run.log, notiled.json, anchor32.{json,log}).
 
+**#24 (b) — the c=40 retention curve at the tip (01:11-03:43 CET):**
+GuideLLM sharegpt c=40 (MAX_REQUESTS=800/DURATION=5400, ctx 4096,
+pool-stats on; 800 created, 37 ok / 97 empty-payload / 666 cancelled —
+the server exhausted VRAM ~336s in and degraded honestly). THE CURVE
+IS NOT FLAT — and the attribution is the POOLS (the reverted half):
+q +1687 MB / dn +1007 MB / qsa FLAT, classes 115 → 1302 (~1.4 MB/class
+= m·h·4 ragged-prefill tails), vram_free 3.4 → 0.0 GiB over ~134
+engine-admitted sessions (~20 MB/session). The maps ladder is NOT
+falsified (its structures aren't in the [q4-pool] line; the arithmetic
+probe holds it) — a runtime maps counter is the recorded follow-up;
+the pool half is now the MEASURED BINDING constraint on c=40 serving
+and exactly what the blocked anchor-pool re-landing owns.
+Issuecomment-8082759577; report + server log under
+`/data/guidellm-datasets/data/model/{reports,server-20261226-011133.log}`.
+
 
 ---
 
