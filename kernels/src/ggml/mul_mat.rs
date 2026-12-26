@@ -346,11 +346,16 @@ pub fn mul_mat_q(
     // The aarch64 MMLA 2x2 batching seam (#47 item c — the nrc==2 MATMUL
     // path): on even m and n, the nrc==2 kernels compute a 2x2 output
     // tile per pass (2 weight rows x 2 activation rows, the weights
-    // streamed once — the prefill weight-traffic halfer).
+    // streamed once — the prefill weight-traffic halfer). Q4_0 is the
+    // #47 close-out's recorded follow-up (the q4_1 sibling; llama.cpp
+    // carries its own `__ARM_FEATURE_MATMUL_INT8` nrc==2 body).
     // TEMPURA_NO_MMLA=1 bisects to the per-dot path below (identical
     // results within the standing reassociation band).
     #[cfg(target_arch = "aarch64")]
-    if (src0_type == GgmlType::Q4_1 || src0_type == GgmlType::Q4K || src0_type == GgmlType::Q6K)
+    if (src0_type == GgmlType::Q4_0
+        || src0_type == GgmlType::Q4_1
+        || src0_type == GgmlType::Q4K
+        || src0_type == GgmlType::Q6K)
         && m % 2 == 0
         && n % 2 == 0
         && m >= 2
@@ -361,7 +366,11 @@ pub fn mul_mat_q(
         let act_ptr = act_quantized.as_ptr();
         let tiles = (m / 2) * (n / 2);
         let half_n = n / 2;
-        let blocks_per_row = if src0_type == GgmlType::Q4_1 { k / 32 } else { k / 256 };
+        let blocks_per_row = if src0_type == GgmlType::Q4_0 || src0_type == GgmlType::Q4_1 {
+            k / 32
+        } else {
+            k / 256
+        };
         crate::inference_pool::par_run(tiles, |start, end| {
             let mut tmp = [0.0f32; 4];
             for t in start..end {
@@ -408,6 +417,27 @@ pub fn mul_mat_q(
                             blocks_per_row,
                         );
                         crate::ggml::quants_llama_sve::ggml_vec_dot_q4_k_q8_k_nrc2(
+                            k, &mut tmp, x0, x1, y0, y1,
+                        );
+                    } else if src0_type == GgmlType::Q4_0 {
+                        use super::blocks::{BlockQ4_0, BlockQ8_0};
+                        let x0 = std::slice::from_raw_parts(
+                            src0_ptr.add(c * weight_row_bytes) as *const BlockQ4_0,
+                            blocks_per_row,
+                        );
+                        let x1 = std::slice::from_raw_parts(
+                            src0_ptr.add((c + 1) * weight_row_bytes) as *const BlockQ4_0,
+                            blocks_per_row,
+                        );
+                        let y0 = std::slice::from_raw_parts(
+                            act_ptr.add(r * act_row_bytes) as *const BlockQ8_0,
+                            blocks_per_row,
+                        );
+                        let y1 = std::slice::from_raw_parts(
+                            act_ptr.add((r + 1) * act_row_bytes) as *const BlockQ8_0,
+                            blocks_per_row,
+                        );
+                        crate::ggml::quants_llama_sve::ggml_vec_dot_q4_0_q8_0_nrc2(
                             k, &mut tmp, x0, x1, y0, y1,
                         );
                     } else {
