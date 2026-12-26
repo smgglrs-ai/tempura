@@ -6,7 +6,8 @@
 # triangle and runs separately via run-fabric3.sh on 9b99).
 #   1. cargo build --workspace (default features)
 #   2. cargo test --workspace --excl bench-gpu
-#   3. tp-ring default + nixl + uverbs unit batteries
+#   3. tp-ring dep edge (engine nixl+uverbs compile — the crate runs its
+#      own unit batteries in its own repo, org #7)
 #   4. engine nixl + server nixl test batteries
 #   5. pd-quality BOTH anchors — the x86 anchors are the ARMED rope class
 #      (re-recorded 2026-12-22b, SCAFFOLD SIMD R4: gemma nll 14536.398604
@@ -60,11 +61,8 @@ cargo build -q --workspace; check $? "workspace build"
 step "2: workspace tests (excl bench-gpu)"
 $PIN cargo test -q --workspace --exclude tempura-bench-gpu 2>&1 | tail -5; check ${PIPESTATUS[0]} "workspace tests"
 
-step "3: tp-ring default + nixl + uverbs unit"
-$PIN cargo test -q -p tp-ring; check $? "tp-ring default"
-$PIN cargo test -q -p tp-ring --features nixl; check $? "tp-ring nixl"
-$PIN cargo test -q -p tp-ring --features uverbs; check $? "tp-ring uverbs"
-$PIN cargo test -q -p tp-ring --features "nixl,uverbs"; check $? "tp-ring combined"
+step "3: tp-ring dep edge (org #7 flip: the crate's unit batteries run in the tp-ring repo; here the git dep's feature surface must compile through tempura's consumers)"
+$PIN cargo check -q -p tempura-engine --features "nixl uverbs"; check $? "tp-ring dep edge (engine nixl+uverbs)"
 
 step "4: engine nixl + server nixl"
 $PIN cargo test -q -p tempura-engine --features nixl; check $? "engine nixl"

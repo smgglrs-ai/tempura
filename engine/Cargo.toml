@@ -36,8 +36,12 @@ minijinja = { version = "2", features = ["json"] }
 vstd = { workspace = true }
 hf-chat-template = "0.2.1"
 libc = "0.2"
-nixl-sys = { path = "../vendor/nixl-sys", optional = true }
-tp-ring = { path = "../crates/tp-ring" }
+# The NIXL bindings, vendored upstream (ai-dynamo/nixl v1.5.2) — the crate
+# repo is their ONE home now (org #7): `links = "nixl"` forbids two sources
+# in one graph, and tp-ring's `nixl` feature pulls the same git package,
+# so engine and tp-ring share exactly one nixl-sys.
+nixl-sys = { git = "https://github.com/smgglrs-ai/tp-ring", tag = "v0.1.0", optional = true }
+tp-ring.workspace = true
 
 [package.metadata.verus]
 verify = true

@@ -24,7 +24,7 @@ cc = "1"
 [dependencies]
 tempura-kernel-api = { path = "../kernel-api" }
 staticpar = { path = "../crates/staticpar" }
-tp-ring = { path = "../crates/tp-ring" }
+tp-ring.workspace = true
 bitflags = "2"
 thiserror = "2"
 rand = "0.9"

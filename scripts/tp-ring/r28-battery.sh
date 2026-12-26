@@ -3,10 +3,11 @@
 # battery the spike's close-out ran, plus the uverbs-feature build check:
 #   1. cargo build --workspace (default features — uverbs must not regress)
 #   2. cargo test --workspace --exclude tempura-bench-gpu
-#   3. tp-ring default (no features) + nixl + uverbs unit tests
-#   4. TP-RING-LOCAL loopback N=2/3/4 (the NIXL wire gates)
-#   5. tp-ring uverbs BUILD (x86 has no RDMA device: build + unit gates
-#      only; the RUN gates live on the GB10s)
+#   3. tp-ring dep edge (engine nixl+uverbs compile — org #7: the crate's
+#      unit batteries + loopback gates run in the tp-ring repo)
+#   4. (moved to the tp-ring repo — TP-RING-LOCAL N=2/3/4 is its
+#      scripts/run-local.sh)
+#   5. (moved with 4 — the uverbs build check is the tp-ring repo's CI arm)
 #   6. engine nixl + server nixl test batteries
 #   7. pd-quality BOTH anchors (gemma 14536.398604 bits 40cc64330577bdf9,
 #      qwen3 13160.893604 bits 40c9b47261a060f3)
@@ -32,16 +33,10 @@ cargo build -q --workspace; check $? "workspace build"
 step "2: workspace tests (excl bench-gpu)"
 cargo test -q --workspace --exclude tempura-bench-gpu 2>&1 | tail -5; check ${PIPESTATUS[0]} "workspace tests"
 
-step "3: tp-ring default + nixl + uverbs unit"
-cargo test -q -p tp-ring; check $? "tp-ring default"
-cargo test -q -p tp-ring --features nixl; check $? "tp-ring nixl"
-cargo test -q -p tp-ring --features uverbs; check $? "tp-ring uverbs (unit; RDMA runs gated on GB10)"
-cargo build -q -p tp-ring --features "nixl uverbs"; check $? "tp-ring combined-feature build"
+step "3: tp-ring dep edge (org #7 flip: the crate's unit batteries + the TP-RING-LOCAL loopback gates run in the tp-ring repo — cargo test there + scripts/run-local.sh; here the git dep's feature surface must compile through tempura's own consumers)"
+cargo check -q -p tempura-engine --features "nixl uverbs"; check $? "tp-ring dep edge (engine nixl+uverbs)"
 
-step "4: TP-RING-LOCAL N=2/3/4 (loopback NIXL)"
-for n in 2 3 4; do
-    bash scripts/tp-ring/run-local.sh "$n" 2>&1 | tail -2; check $? "tp-ring local N=$n"
-done
+step "4: (moved to the tp-ring repo — TP-RING-LOCAL N=2/3/4 lives there as scripts/run-local.sh)"
 
 step "6: engine nixl + server nixl batteries"
 cargo test -q -p tempura-engine --features nixl 2>&1 | tail -3; check ${PIPESTATUS[0]} "engine nixl"

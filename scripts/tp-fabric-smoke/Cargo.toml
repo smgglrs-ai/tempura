@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-nixl-sys = { path = "../../vendor/nixl-sys" }
+# org #7: the vendored bindings' one home is the tp-ring crate repo.
+nixl-sys = { git = "https://github.com/smgglrs-ai/tp-ring", tag = "v0.1.0" }
 
 [workspace]

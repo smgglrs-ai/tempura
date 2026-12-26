@@ -519,7 +519,7 @@ commit.**
 
 ## Architecture
 
-Thirteen workspace crates (see root `Cargo.toml`), one standalone verification
+Twelve workspace crates plus the `tp-ring` git dep (see root `Cargo.toml`), one standalone verification
 crate, five standalone `cargo oxide` tool crates, plus TLA+ specs, C
 cross-validation vectors, and a Zola docs site.
 
@@ -528,11 +528,14 @@ kernel-api ──── traits only, zero impls (the verification contract)
     │
 kernels ─────── all kernel implementations (CPU ref + optimized + GPU)
     │             ├─ crates/staticpar: static-partition thread pool
-    │             └─ crates/tp-ring: the collectives — chunked ring
-                  allreduce/allgather (TP) + the EP all-to-all
-                  (dispatch + ordered combine) over NIXL/UCX and the
-                  pure-Rust uverbs UvWire; drivers are transport-agnostic
-                  (RingWire / A2aWire traits)
+    │             └─ tp-ring (git dep, smgglrs-ai/tp-ring @ v0.1.0): the
+                  collectives — chunked ring allreduce/allgather (TP) +
+                  the EP all-to-all (dispatch + ordered combine) over
+                  NIXL/UCX and the pure-Rust uverbs UvWire; drivers are
+                  transport-agnostic (RingWire / A2aWire traits). Lives
+                  in its own repo since org #7 (2026-12-26); the vendored
+                  nixl-sys seam moved with it (engine + tp-fabric-smoke
+                  git-dep it from there)
     │
 kernel-verify ─ DualPipeline numerical comparison of kernel impls
     │
@@ -645,15 +648,20 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   pattern), epoch GraphBarrier, raw-pointer graph dispatch. Used by kernels
   for decode GEMV parallelism.
 
-- **crates/tp-ring/** (`tp-ring`) — the collective engine: the chunked
-  ring allreduce/allgather (TP, rounds 22-28, `RingWire` over
+- **tp-ring** (git dep `smgglrs-ai/tp-ring`, tag `v0.1.0`; extracted
+  from this workspace org #7, 2026-12-26) — the collective engine: the
+  chunked ring allreduce/allgather (TP, rounds 22-28, `RingWire` over
   NIXL/UCX + the pure-Rust uverbs UvWire) AND the EP all-to-all
   (`alltoall.rs`, round 29: block expert placement, framed dispatch
   groups, the ordered-chain combine, `A2aWire` + MemA2a in-process
   transport; the `A2aCtx::pending` arrival reorder buffer is
   load-bearing — phases overlap). Gate/bench binaries: `tp-ring`,
-  `tp-uv`, `tp-uvring`; the engine rides these wires behind
-  `engine::ep::EpRun<W>` (all A2aWire) and kernels' `RingAllReduce<S>`.
+  `tp-uv`, `tp-uvring` — they build in the crate repo; the engine rides
+  these wires behind `engine::ep::EpRun<W>` (all A2aWire) and kernels'
+  `RingAllReduce<S>`. Its Kani harnesses + SKIP table verify in the
+  crate repo's CI (the org reusable kani-matrix); its loopback/fabric
+  gate scripts live there too (`scripts/run-local.sh`,
+  `run-fabric.sh`, `run-gb10-pipeline.sh`).
 
 - **kernel-verify/** (`tempura-kernel-verify`, ~2.3k lines) —
   `DualPipelineRunner`: runs two kernel implementations on identical inputs,
@@ -728,7 +736,8 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     order) into per-session assemblers — generic over a `SessionPageSink`
     trait so the contiguous and paged twins share the routing),
     `nixl_backend.rs` (feature
-    `nixl`: the NIXL/UCX byte-mover over `vendor/nixl-sys`; semantics
+    `nixl`: the NIXL/UCX byte-mover over the `nixl-sys` git dep — the
+    vendored seam's one home is the tp-ring crate repo (org #7); semantics
     live in net_transfer.rs above it — incl. `SeqTracker`, the round-6
     multi-flush sequencing/dedup tracker; the byte-mover's arena is
     DOUBLE-BUFFERED `[slot0|slot1|ack word]`, flushes are seq-numbered,
@@ -1265,7 +1274,8 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
     `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
-    `nixl` (network KV transfer via vendored `vendor/nixl-sys`, pinned to
+    `nixl` (network KV transfer via the `nixl-sys` git dep from the
+    tp-ring crate repo — the vendored seam's one home, pinned to
     ai-dynamo/nixl v1.5.2 (e72c52c7) since 2026-12-07, round 17 — needs a
     local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04),
     `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas)
@@ -2405,7 +2415,11 @@ cargo test               # 1,282 test functions (15 ignored)
                          # member, defaults to the cutile feature); on
                          # CPU-only hosts use --exclude tempura-bench-gpu
 cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
-                         # 326 Kani harnesses (kernels+engine+tp-ring+server). The flag is
+                         # The kernels/engine/server Kani harness sets (the
+                         # self-maintaining plan jobs in kani.yml are the
+                         # source of truth for the count; tp-ring's 9
+                         # harnesses verify in the tp-ring crate repo's own
+                         # CI since org #7). The flag is
                          # REQUIRED: the gemm->pulp dep contains global ASM
                          # that Kani 0.67 cannot compile (without it the
                          # job fails -- CI was silently red on this from
