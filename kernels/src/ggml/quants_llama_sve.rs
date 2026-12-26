@@ -53,14 +53,14 @@
 //! (__ARM_FEATURE_MATMUL_INT8)` branches, @279ba5e94:2802/:3410 — stable
 //! stdarch NEON except `vmmlaq_s32`, which rides one asm! block per chain,
 //! the q4_1 pattern) and the SVE-MMLA case-128 bodies (this module's
-//! originals). Tier order per the on-node exit table (see the #47
-//! comment): NEON-MMLA first, SVE-MMLA second, per-dot last;
-//! `TEMPURA_NO_NEON_MMLA=1` drops the NEON tier (SVE-MMLA attribution),
-//! `TEMPURA_NO_SVE=1` the SVE tier, `TEMPURA_NO_MMLA=1` the whole tile.
-//! The mul_mat_q seam batches Q4_0/Q4_1/Q6K by default (the q4_0 tile is
-//! the `mmla-q4_0` sibling round's, 1.84-1.86x); Q4K is DEFAULT-OFF
-//! (the SVE-MMLA 0.89x, owner ruling) — `TEMPURA_Q4K_MMLA_SEAM=1`
-//! forces it back on.
+//! originals). Tier order per the on-node exit table (gx10-d33b,
+//! X925-pinned, k=4096/11008, the #47 comment): **NEON-MMLA first** —
+//! q4_K 1.25–1.27x and q6_K 1.56–1.59x vs the 4x-nrc1 route, against the
+//! SVE tier's 0.82–0.86x / 1.17x; `TEMPURA_NO_NEON_MMLA=1` drops the
+//! NEON tier (SVE-MMLA attribution), `TEMPURA_NO_SVE=1` the SVE tier,
+//! `TEMPURA_NO_MMLA=1` the whole tile. The mul_mat_q seam batches
+//! Q4_0/Q4_1/Q4K/Q6K by default — Q4K re-enabled by the same table (the
+//! interim default-off after the SVE-MMLA 0.89x is superseded).
 //!
 //! Numerics: the SVE bodies carry llama.cpp's own SVE-vs-generic
 //! reassociation (per-block-pair fused FMLA into 4-lane f32 accumulators +
@@ -95,19 +95,6 @@ fn mmla_arm_active() -> bool {
 /// mul_mat.rs; the same OnceLock backs both).
 pub fn mmla_batching_active() -> bool {
     mmla_arm_active()
-}
-
-/// Is the q4_K arm of the mul_mat 2x2 batching seam forced ON?
-/// DEFAULT OFF (owner ruling 2026-12-26: the q4_K nrc==2 tile measured
-/// 0.89x vs the NEON nrc==1 per-dot route on gx10-d33b — an active
-/// pessimization where the seam engages; q4_1 1.64–1.80x and q6_K 1.17x
-/// keep the seam). `TEMPURA_Q4K_MMLA_SEAM=1` forces the q4_K tile back on
-/// for attribution. Read per mul_mat_q call — per-GEMM rate, so no
-/// OnceLock (the vec_dot per-row-call convention does not apply here).
-pub fn q4k_mmla_seam_active() -> bool {
-    std::env::var("TEMPURA_Q4K_MMLA_SEAM")
-        .map(|v| v != "0")
-        .unwrap_or(false)
 }
 
 /// Is the SVE (VL=128) arm active on this machine? OnceLock-cached: the
@@ -2109,10 +2096,13 @@ fn neon_mmla_active() -> bool {
 
 /// The q4_K nrc==2 arch entry point: tiered MMLA dispatch with the
 /// per-dot fallback (four nrc==1 wrapper calls — correct everywhere).
-/// Tier order NEON-MMLA → SVE-MMLA (the on-node exit table, gx10-d33b —
-/// see the round's #47 comment): `TEMPURA_NO_NEON_MMLA=1` drops the
-/// NEON tier (SVE-MMLA attribution); `TEMPURA_NO_SVE=1` drops the SVE
-/// tier; `TEMPURA_NO_MMLA=1` bisects the whole tile to the fallback.
+/// Tier order NEON-MMLA → SVE-MMLA per the on-node exit table
+/// (gx10-d33b, X925-pinned, k=4096/11008): the NEON-MMLA tier measures
+/// 1.25–1.27x vs the 4x-nrc1 route against the SVE tier's 0.82–0.86x —
+/// the SVE tier stays landed as the attribution arm.
+/// `TEMPURA_NO_NEON_MMLA=1` drops the NEON tier (SVE-MMLA attribution);
+/// `TEMPURA_NO_SVE=1` drops the SVE tier; `TEMPURA_NO_MMLA=1` bisects
+/// the whole tile to the fallback.
 pub unsafe fn ggml_vec_dot_q4_k_q8_k_nrc2(
     n: usize,
     s: &mut [f32; 4],
@@ -2575,12 +2565,12 @@ unsafe fn q6_k_nrc2_block_sve_vl128(
 }
 
 /// The q6_K nrc==2 arch entry point: tiered MMLA dispatch with the
-/// per-dot fallback. Tier order SVE-MMLA → NEON-MMLA — the SVE tier is
-/// the MEASURED production winner (1.17x vs 4x nrc==1, the SVE round's
-/// exit table) and stays the default until the on-node table says
-/// otherwise; the NEON tier (`TEMPURA_NO_SVE=1`, or non-SVE MMLA
-/// hardware) is the #elif translation this round adds.
-/// `TEMPURA_NO_MMLA=1` bisects the whole tile to the per-dot fallback.
+/// per-dot fallback. Tier order NEON-MMLA → SVE-MMLA per the on-node
+/// exit table (gx10-d33b, X925-pinned, k=4096/11008): the NEON-MMLA
+/// tier measures 1.56–1.59x vs the 4x-nrc1 route against the SVE
+/// tier's 1.17x — the SVE tier stays landed as the attribution arm.
+/// `TEMPURA_NO_NEON_MMLA=1` drops the NEON tier; `TEMPURA_NO_MMLA=1`
+/// bisects the whole tile to the per-dot fallback.
 pub unsafe fn ggml_vec_dot_q6_k_q8_k_nrc2(
     n: usize,
     s: &mut [f32; 4],
@@ -2590,10 +2580,10 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k_nrc2(
     y1: &[BlockQ8K],
 ) {
     assert_eq!(n % QK_K, 0);
-    if sve_mmla_active() {
-        unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_sve_vl128(n, s, x0, x1, y0, y1) }
-    } else if neon_mmla_active() {
+    if neon_mmla_active() {
         unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(n, s, x0, x1, y0, y1) }
+    } else if sve_mmla_active() {
+        unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_sve_vl128(n, s, x0, x1, y0, y1) }
     } else {
         s[0] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x0, y0) };
         s[1] = unsafe { super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(n, x1, y0) };
@@ -4260,16 +4250,8 @@ mod tests {
             eprintln!("SKIP: MMLA arm inactive");
             return;
         }
-        // THE SEAM GATE for the Q4K arm. DEFAULT: the seam is OFF for Q4K
-        // (the measured 0.89x, owner ruling 2026-12-26) — this run
-        // exercises the per-dot fall-through (SVE/NEON nrc==1 wrappers vs
-        // the NEON nrc==1 reference, the documented band). With
-        // TEMPURA_Q4K_MMLA_SEAM=1 it exercises the 2x2 tile.
-        if crate::ggml::quants_llama_sve::q4k_mmla_seam_active() {
-            eprintln!("Q4K seam: FORCED ON (TEMPURA_Q4K_MMLA_SEAM)");
-        } else {
-            eprintln!("Q4K seam: default OFF — asserting the per-dot fall-through");
-        }
+        // THE SEAM GATE for the Q4K arm (seam re-enabled by the exit
+        // table: the NEON-MMLA tile at 1.25-1.27x vs 4x nrc1)
         use crate::ggml::mul_mat::mul_mat_q;
         use crate::ggml::GgmlType;
         let mut rng = Rng::new(0x4AC2E);
@@ -4321,23 +4303,6 @@ mod tests {
                 d <= 1e-4 * wnt.abs().max(1.0),
                 "batched mul_mat (Q4K) diverged at {i}: batched={g} per-dot={wnt}"
             );
-        }
-    }
-
-    #[test]
-    fn test_q4k_mmla_seam_gate() {
-        // the gate's default + force semantics (env-aware so the forced
-        // battery run stays green): unset/0 -> OFF (the owner ruling),
-        // 1 -> ON
-        match std::env::var("TEMPURA_Q4K_MMLA_SEAM") {
-            Ok(v) if v != "0" => assert!(
-                crate::ggml::quants_llama_sve::q4k_mmla_seam_active(),
-                "TEMPURA_Q4K_MMLA_SEAM={v} must force the Q4K seam on"
-            ),
-            _ => assert!(
-                !crate::ggml::quants_llama_sve::q4k_mmla_seam_active(),
-                "the Q4K seam must be OFF by default (the measured 0.89x)"
-            ),
         }
     }
 
