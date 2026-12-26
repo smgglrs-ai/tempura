@@ -10,15 +10,20 @@
 # recorded coverage gap of the first san-tiny pass, whose clean
 # verdict covered only the f32-armed kernels because the build ran
 # `--features cutile` alone (issuecomment-8087681654). The PTX
-# coverage is FAIL-CLOSED at two layers: the embedded out-dir PTX
+# coverage is FAIL-CLOSED at both layers: the embedded out-dir PTX
 # must be non-empty BEFORE the run (the empty-PTX fresh-worktree
 # trap -- kernels/AGENTS.md: ensure_ptx_file's silent empty fallback
 # disables ALL q4k GPU kernels, OxideQ4kGemv::try_load gates on the
 # embed before the hand-written sm120 modules), and each tool's log
 # must show the `oxide-gemv-q4k: loaded sm_120 v4 PTX` line AFTER
-# (proof the module actually loaded and armed in that run). Artifacts
-# land in san-tiny-q4k/ -- the first pass's f32-armed partial logs
-# stay in san-tiny/ as the record of that partial.
+# (proof the module actually loaded and armed in that run). The run
+# passes --nocapture because libtest DISCARDS the stdout/stderr of
+# passing tests -- the load lines are eprintlns and the first Q4K-
+# armed run finished 27/27 clean with the coverage line swallowed,
+# failing its own gate (the diagnostic trail is preserved as
+# *.run1-captured.log). Artifacts land in san-tiny-q4k/ -- the first
+# pass's f32-armed partial logs stay in san-tiny/ as the record of
+# that partial.
 #
 # The 35B CANNOT complete under the sanitizer on the 32GB card (the
 # recorded envelope finding, 2026-12-25: three OOM classes, the
@@ -85,15 +90,20 @@ run_tool() { # $1=tool
     local tool=$1
     local out=$RD/$tool.log
     echo "=== $tool over the qwen4 tiny-config GPU prefill battery ==="
+    # --nocapture is LOAD-BEARING: libtest discards the stdout/stderr of
+    # passing tests, and the module-load coverage lines are eprintlns --
+    # the first Q4K-armed run was clean over the battery with the line
+    # swallowed, invisible to the gate. Forcing capture off makes the
+    # coverage evidence land in the sanitizer log where the gate reads it.
     if ! timeout "$SAN_TIMEOUT" /usr/local/cuda/bin/compute-sanitizer \
             --tool "$tool" --error-exitcode 99 \
-            "$BIN" "$FILTER" --test-threads 1 > "$out" 2>&1; then
+            "$BIN" "$FILTER" --test-threads 1 --nocapture > "$out" 2>&1; then
         echo "  $tool: run FAILED (timeout or exit != 0) -- see $out"
         return 1
     fi
     local tests summary
     tests=$(grep -c '^test .* ok$' "$out" || true)
-    summary=$(grep -E "ERROR SUMMARY" "$out" | sort | uniq -c | head -3)
+    summary=$(grep -E "ERROR SUMMARY|RACECHECK SUMMARY" "$out" | sort | uniq -c | head -3)
     echo "  tests passed: $tests"
     echo "  $summary"
     # FAIL-CLOSED coverage proof: the module must actually LOAD in this
