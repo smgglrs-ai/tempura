@@ -1,3 +1,81 @@
+**STATUS 2026-12-26e (branch `ignition-loop-ign7` @ `25e49276`, issue
+#23 — the ign7 fix round, fishtank window 13:50-14:40 CET, the
+master-session subagent): THE DECEMBER-11 PREFILL IGNITION IS FIXED AND
+THE FALSIFICATION CLOSES — `q6k_mma128_batch_sm120`'s ungated
+partial-tile geometry (ign6's named mechanism) is masked at the kernel
+level (both mma128 siblings), guarded at the engine level, and gated at
+the probe level, and the falsification-closing arms produce **0/3 s32s
+churn pairs ignited (0 events in 96 chunk-sessions + 3 warmup
+prefills; every pair bit-identical at lp, KV-CKSUM, and MIX-BRACKET
+level; census all-zero) with ALL SIX churned sides BIT-IDENTICAL to the
+quiet canonical (8160/8160 positions, ppl 6.1863 exactly on every
+run)** — vs ign5's identical-protocol baseline of 3/3 pairs / 20
+events / 19.8%-per-chunk. The fix's three layers: (1) KERNEL MASKS —
+predicated the header loads (`n_tile_base+tid < n`), the B loads
+(`n_tile_base+gid < n`, zero-filled), and the 8 tile-reduction store
+sites (`row < m AND n_tile_base+2*tid+c < n`; previously ROW only) in
+`q6k_mma128_batch_sm120` AND the q4k sibling `q4k_mma128_batch_sm120`
+(identical skeleton, unexposed); on full tiles the predicates are
+always-true — bit-identical numerics. (2) ENGINE GUARDRAIL —
+`gemm_q6k_prefill_mma128` rejects n%8!=0 and falls through to the
+sm120 batch GEMV (the arm ign6 validated clean at n=260); one-time
+`[q6k-route]` marker line = the arms' route coverage. (3) PROBE GAP
+CLOSURE — the hc down_inject geometry (260, 32) added to
+bench-probe-q6k-batch (n%8=4 was NEVER gated; pre-fix the mma128 arm
+fails it at the alias, post-fix it passes at the full-tile band), and
+`q6k-partial-tile-repro` converted to a FAIL-CLOSED gate asserting the
+fixed behavior.**
+
+**The gate table (fishtank, quiet box, PTX-complete builds —
+`q4k=12336 q6k=18938 (50.06 GB device)`):** repro PRE-fix re-confirmed
+on the same box (TAIL 4/16 guard words nonzero, ALIAS 28/28 bad at
+max err/gate 1.034e6 — ign6's numbers exactly) then POST-fix PASS
+(TAIL 0/16 at every shape, ALIAS clean at n=260 with err/gate 2.820e-3
+= the full-tile controls' band, FLIP 0, controls unchanged);
+bench-probe-q6k-batch PASS at every shape incl. the new n=260
+(mma128 OK 4.7-5.6e-3 at every m; mmq arms self-skip n%128!=0);
+bench-probe-q4k-batch PASS (the masked sibling's full-tile
+regression); kernels lib battery 643/0 debug + 643/0 release; **PERF
+A/B (practice 18, bench-probe-prefill-tc back-to-back at the same box
+state): q4k mma128_batch 0.831 → 0.818 ms/layer — inside the ±0.6%
+wobble of the UNTOUCHED mma128w control, with mmq/kpar controls at
+~0% — NO measurable mask cost at n%8==0 shapes** (the q6k kernel's
+masks are the same sites/pattern on the same skeleton; both kernels
+are fallback/bisect routes in production — mmq is the n%128==0
+default, the guardrail removes mma128 from the n=260 path). The
+guardrail's route cost at n=260 rides the sm120 GEMV ign6 already
+validated sane (1-chunk nll 1.3521); the arms' 32-chunk wall matches
+the quiet canonical's 139.9s/chunk-class.
+
+**The residual attribution (the (d) question ign6 left open): CLOSED.**
+Whether production-quiet resolved the race pad-first or pad-last is
+MOOT at the fixed tree — the guardrail removes the racy kernel from
+the n=260 route entirely, and the bit-identity of every churned run
+to the quiet canonical (all 8160 scored positions, all intra-mixer
+checkpoints, ppl identical to 4 decimals) proves churn now perturbs
+NOTHING in the prefill chain: the qwen4 cuda ppl arm's recorded
+run-to-run nondeterminism (the standing 2026-12-10f N>=3-run error
+bar) is GONE at this tree — the arm is single-draw deterministic
+under churn. Recorded follow-ups for the owner: (a) the q4k
+`q4k_mma_batch_sm120` (mma16) kernel carries the SAME skeleton defect
+(stores at :569-578 predicated `%p2`/`%p4` = row only) and is likewise
+unexposed (Q4K production n's are all %8==0) — mask-or-guard is a
+small follow-up, deliberately out of this round's validated scope; (b)
+the bench-probe-q4k-batch partial-tile gap: adding an n%8=4 shape
+there would gate mma16 too (its mma128 arm compares against chunked
+mma16) and go red until (a) lands; (c) the per-forward transient
+bookkeeping note (the contained write-before-read debt, ign2) stands
+as recorded; (d) the ign5 chunk-11 content-correlation observation is
+mooted by the fix (0 events) — it stands as a pre-fix datum only.
+
+Artifacts: fishtank `tempura-ign7/ppl-gate-runs/q4ppl/ignloop/
+{mx3-canonical.*, mx3[123][ab].*, mx3-ignited-* (none)}` +
+`/tmp/opencode/ign7-*` logs; the pre-fix A/B binaries at
+`tempura-ignloop-ign2` (ign6 tree). Branch `ignition-loop-ign7` pushed
+(fix commit `25e49276`; the merge question is the master's). — the
+ign7 fix round (master-session subagent, fishtank lease 13:52-14:40
+CET, released clean; SNO's CRC window untouched)
+
 **STATUS 2026-12-26d (branch `ignition-loop-ign6` @ `489cffcd`+, issue
 #23 — the ign6 one-env kernel A/B + the source read, fishtank window
 12:46-13:45 CET, the master-session subagent): THE IGNITION'S MECHANISM
