@@ -343,6 +343,107 @@ pub fn mul_mat_q(
         return;
     }
 
+    // The aarch64 MMLA 2x2 batching seam (#47 item c — the nrc==2 MATMUL
+    // path): on even m and n, the nrc==2 kernels compute a 2x2 output
+    // tile per pass (2 weight rows x 2 activation rows, the weights
+    // streamed once — the prefill weight-traffic halfer).
+    // TEMPURA_NO_MMLA=1 bisects to the per-dot path below (identical
+    // results within the standing reassociation band).
+    #[cfg(target_arch = "aarch64")]
+    if (src0_type == GgmlType::Q4_1 || src0_type == GgmlType::Q4K || src0_type == GgmlType::Q6K)
+        && m % 2 == 0
+        && n % 2 == 0
+        && m >= 2
+        && crate::ggml::quants_llama_sve::mmla_batching_active()
+    {
+        let dst_ptr = dst.as_mut_ptr();
+        let src0_ptr = src0.as_ptr();
+        let act_ptr = act_quantized.as_ptr();
+        let tiles = (m / 2) * (n / 2);
+        let half_n = n / 2;
+        let blocks_per_row = if src0_type == GgmlType::Q4_1 { k / 32 } else { k / 256 };
+        crate::inference_pool::par_run(tiles, |start, end| {
+            let mut tmp = [0.0f32; 4];
+            for t in start..end {
+                let r = 2 * (t / half_n);
+                let c = 2 * (t % half_n);
+                unsafe {
+                    if src0_type == GgmlType::Q6K {
+                        use super::blocks::{BlockQ6K, BlockQ8K};
+                        let x0 = std::slice::from_raw_parts(
+                            src0_ptr.add(c * weight_row_bytes) as *const BlockQ6K,
+                            blocks_per_row,
+                        );
+                        let x1 = std::slice::from_raw_parts(
+                            src0_ptr.add((c + 1) * weight_row_bytes) as *const BlockQ6K,
+                            blocks_per_row,
+                        );
+                        let y0 = std::slice::from_raw_parts(
+                            act_ptr.add(r * act_row_bytes) as *const BlockQ8K,
+                            blocks_per_row,
+                        );
+                        let y1 = std::slice::from_raw_parts(
+                            act_ptr.add((r + 1) * act_row_bytes) as *const BlockQ8K,
+                            blocks_per_row,
+                        );
+                        crate::ggml::quants_llama_sve::ggml_vec_dot_q6_k_q8_k_nrc2(
+                            k, &mut tmp, x0, x1, y0, y1,
+                        );
+                    } else if src0_type == GgmlType::Q4K {
+                        use super::blocks::{BlockQ4K, BlockQ8K};
+                        let x0 = std::slice::from_raw_parts(
+                            src0_ptr.add(c * weight_row_bytes) as *const BlockQ4K,
+                            blocks_per_row,
+                        );
+                        let x1 = std::slice::from_raw_parts(
+                            src0_ptr.add((c + 1) * weight_row_bytes) as *const BlockQ4K,
+                            blocks_per_row,
+                        );
+                        let y0 = std::slice::from_raw_parts(
+                            act_ptr.add(r * act_row_bytes) as *const BlockQ8K,
+                            blocks_per_row,
+                        );
+                        let y1 = std::slice::from_raw_parts(
+                            act_ptr.add((r + 1) * act_row_bytes) as *const BlockQ8K,
+                            blocks_per_row,
+                        );
+                        crate::ggml::quants_llama_sve::ggml_vec_dot_q4_k_q8_k_nrc2(
+                            k, &mut tmp, x0, x1, y0, y1,
+                        );
+                    } else {
+                        use super::blocks::{BlockQ4_1, BlockQ8_1};
+                        let x0 = std::slice::from_raw_parts(
+                            src0_ptr.add(c * weight_row_bytes) as *const BlockQ4_1,
+                            blocks_per_row,
+                        );
+                        let x1 = std::slice::from_raw_parts(
+                            src0_ptr.add((c + 1) * weight_row_bytes) as *const BlockQ4_1,
+                            blocks_per_row,
+                        );
+                        let y0 = std::slice::from_raw_parts(
+                            act_ptr.add(r * act_row_bytes) as *const BlockQ8_1,
+                            blocks_per_row,
+                        );
+                        let y1 = std::slice::from_raw_parts(
+                            act_ptr.add((r + 1) * act_row_bytes) as *const BlockQ8_1,
+                            blocks_per_row,
+                        );
+                        crate::ggml::quants_llama_sve::ggml_vec_dot_q4_1_q8_1_nrc2(
+                            k, &mut tmp, x0, x1, y0, y1,
+                        );
+                    }
+                    // tmp[0..2] = activation row r's pair (cols c, c+1);
+                    // tmp[2..4] = row r+1's pair (the kernel lane contract)
+                    *dst_ptr.add(r * n + c) = tmp[0];
+                    *dst_ptr.add(r * n + c + 1) = tmp[1];
+                    *dst_ptr.add((r + 1) * n + c) = tmp[2];
+                    *dst_ptr.add((r + 1) * n + c + 1) = tmp[3];
+                }
+            }
+        });
+        return;
+    }
+
     // SAFETY (the step-10 structural-unsafe map): the raw pointers below feed
     // par_run's closures, which the pool executes on multiple worker threads
     // and which therefore CANNOT borrow src0/act_quantized/dst directly (a

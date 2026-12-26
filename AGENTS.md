@@ -582,7 +582,13 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     `quants_llama.rs` ↔ arch/x86/quants.c (AVX2), `quants_llama_neon.rs` ↔
     arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; the full
     alias list ported 2026-12-24: q4_K/q6_K/q4_0/q8_0/q5_K/q3_K/q2_K/
-    q4_1/q5_0/q5_1/q2_0/q1_0 — no generic-scalar aliases remain)).
+    q4_1/q5_0/q5_1/q2_0/q1_0 — no generic-scalar aliases remain);
+    `quants_llama_sve.rs` ↔ arch/arm/quants.c (aarch64 SVE VL=128 +
+    MMLA, inline asm! — stdarch has no SVE module on the pin — one
+    instruction per ACLE call; the #47 item-c round 2026-12-26: 8 nrc==1
+    SVE branches + q4_1 NEON-MMLA + q4_K/q6_K SVE-MMLA nrc==2 + the
+    mul_mat_q 2x2 tile seam; case-256/512 UNPORTED — the GB10s' SVE is
+    128-bit max, fail-closed; TEMPURA_NO_SVE/TEMPURA_NO_MMLA bisects).
     All ggml quant formats incl. IQ* importance-matrix quants.
     The never-wired completeness-wave translations (~26.8k lines:
     threadpool `cpu_llama*`, tinyBLAS `sgemm_llama*`, `simd_*`,

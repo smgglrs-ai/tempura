@@ -112,8 +112,18 @@ mod tests {
 
     // The simulation must be BIT-IDENTICAL to the real compressor's
     // round-trip: any drift invalidates the go/no-go.
+    /// The sim state is PROCESS-GLOBAL (static atomics) — the tests that
+    /// toggle it must not interleave under cargo test's parallel runner
+    /// (caught as a rare full-battery flake on 2026-12-26: one test's
+    /// kv_sim_off() landed mid-roundtrip of the sibling, and a value
+    /// requantized under the other's (bits, group) — bits mismatch at a
+    /// FIXED seed, the tell of a race not a draw). Serialize on this lock
+    /// for each set..off window.
+    static SIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sim_matches_cpu_polar_quant_roundtrip() {
+        let _guard = SIM_LOCK.lock().unwrap();
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
         let mut rng = StdRng::seed_from_u64(7);
@@ -153,6 +163,7 @@ mod tests {
     fn roundtrip_is_idempotent() {
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
+        let _guard = SIM_LOCK.lock().unwrap();
         let mut rng = StdRng::seed_from_u64(11);
         let head_dim = 128;
         let data: Vec<f32> = (0..head_dim * 8)
