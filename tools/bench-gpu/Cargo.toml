@@ -62,6 +62,10 @@ name = "bench-probe-q6k-batch"
 path = "src/bench_probe_q6k_batch.rs"
 
 [[bin]]
+name = "q6k-partial-tile-repro"
+path = "src/q6k_partial_tile_repro.rs"
+
+[[bin]]
 name = "bench-probe-prefill-tc"
 path = "src/bench_probe_prefill_tc.rs"
 
