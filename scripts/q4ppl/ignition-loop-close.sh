@@ -168,6 +168,37 @@ arm-kv)
             "$RD/${KV_PFX}${p}a.lp.txt" "$RD/${KV_PFX}${p}b.lp.txt"
     done
     ;;
+arm-mix)
+    # ign5 (the intra-mixer grain): s32s-style A/B pairs under dual
+    # churn with TEMPURA_Q4_MIX_CKSUM on BOTH sides (implies SUB+KV) --
+    # the divergent chunks' FIRST divergent intra-mixer stage names the
+    # GEMM. CHUNKS=32 NOCPU=1 are the recorded protocol; MIX_PFX keeps
+    # the resume-safe skip clear of the s32s artifacts. FAIL-CLOSED on
+    # missing instrument coverage: a log without the module-load line
+    # claims nothing (the san-tiny --nocapture lesson).
+    N_PAIRS=${N_PAIRS:-2}
+    MIX_PFX=${MIX_PFX:-mx}
+    start_churn
+    pairs_loop "$MIX_PFX" TEMPURA_Q4_MIX_CKSUM=1
+    stop_churn
+    for p in $(seq 1 "$N_PAIRS"); do
+        for s in a b; do
+            f=$RD/${MIX_PFX}${p}${s}.log
+            [ -s "$f" ] || continue
+            grep -q '\[mix-cksum\] q4_cksum_partial module loaded' "$f" \
+                || echo "  !!! ${MIX_PFX}${p}${s}: INVALID (no mix-cksum module-load line -- no verdict)"
+            grep -q 'slot overflow' "$f" \
+                && echo "  !!! ${MIX_PFX}${p}${s}: INVALID (mix-cksum slot overflow -- truncated stream)"
+        done
+        [ -s "$RD/${MIX_PFX}${p}a.log" ] && [ -s "$RD/${MIX_PFX}${p}b.log" ] || continue
+        echo "=== pair $p intra-mixer stage-ladder analysis ==="
+        python3 scripts/q4ppl/ignloop-kv-diff.py \
+            "$RD/${MIX_PFX}${p}a.log" "$RD/${MIX_PFX}${p}b.log" \
+            "$RD/${MIX_PFX}${p}a.lp.txt" "$RD/${MIX_PFX}${p}b.lp.txt" | tail -20
+        python3 scripts/q4ppl/ignloop-mix-bracket.py \
+            "$RD/${MIX_PFX}${p}a.log" "$RD/${MIX_PFX}${p}b.log"
+    done
+    ;;
 arm-san)
     # discriminator (b): compute-sanitizer initcheck/racecheck on the
     # prefill/bridge path under churn (SAN_TOOL, default initcheck;
@@ -200,7 +231,7 @@ arm2-cksum)
         "$RD/ck-clean.log" "$RD/ck-qsa.log"
     ;;
 *)
-    echo "usage: $0 arm1-default|arm1-poison|arm1-env|arm-kv|arm-san|arm2-cksum -- env: N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048, CHURN_BK=1, KV_ENV, SAN_TOOL=initcheck|racecheck, SAN_TIMEOUT=3600"
+    echo "usage: $0 arm1-default|arm1-poison|arm1-env|arm-kv|arm-mix|arm-san|arm2-cksum -- env: N_PAIRS, CHUNKS=2, CHURN_MAX_MB=2048, CHURN_BK=1, KV_ENV, MIX_PFX, SAN_TOOL=initcheck|racecheck, SAN_TIMEOUT=3600"
     ;;
 esac
 echo "=== $MODE done $(date) ==="

@@ -86,6 +86,7 @@ use cuda_core::Stream;
 use cutile::api;
 use cutile::prelude::{DeviceOp, TileKernel, ToHostVec};
 use cutile::tensor::{IntoPartition, Reshape, Tensor};
+use tempura_kernels::cutile_cksum::{CksumGpu, CKSUM_BLOCKS, CKSUM_PARTIALS};
 use tempura_kernels::cutile_elementwise::CutileElementwise;
 use tempura_kernels::cutile_flash_attention::{CutileFlashAttention, PrefillAttnScratch};
 use tempura_kernels::cutile_matmul::CutileMatMul;
@@ -1786,6 +1787,63 @@ struct Qwen4PleGeom {
     hist_rows: usize,
 }
 
+/// ignition-loop #23 ign5: env gate for the intra-mixer device-side
+/// checksums (TEMPURA_Q4_MIX_CKSUM; qwen4.rs's KV/SUB gates imply it
+/// by reading the same env var).
+fn q4_mix_cksum_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_MIX_CKSUM").is_ok())
+}
+
+/// ignition-loop #23 ign5: the intra-mixer checksum walker's per-model
+/// state. Uninit until the first instrumented mixer call (the module
+/// load + the ONE persistent slot array happen there, never per
+/// prefill); Failed after a load failure (the loader's eprintln is the
+/// record -- no per-checkpoint retry storm); Ready afterwards.
+enum Q4MixCksum {
+    Uninit,
+    Failed,
+    Ready {
+        gpu: CksumGpu,
+        /// The persistent slot array: MAX_SLOTS * CKSUM_PARTIALS u32s.
+        /// Every launch fully rewrites its slot's partials, so no
+        /// zeroing between prefills is needed.
+        scratch: Arc<Tensor<u32>>,
+        /// (emitted name, n_words) per launched checkpoint, in launch
+        /// order -- the flush folds slot i and emits records[i].
+        records: Vec<(String, usize)>,
+        /// Set when a prefill exceeded MAX_SLOTS -- the flush prints a
+        /// loud warning (fail-visible; the differ's alignment check
+        /// also fails closed on the truncated stream).
+        overflowed: bool,
+    },
+}
+
+impl Q4MixCksum {
+    /// Slots per prefill: (2 mixers/layer + head) * 6 stages over any
+    /// shipped config, with slack.
+    const MAX_SLOTS: usize = 2048;
+
+    fn new(stream: &Arc<Stream>) -> Self {
+        match CksumGpu::try_load(stream.clone()) {
+            Some(gpu) => {
+                let scratch = Arc::new(
+                    api::zeros::<u32>(&[Self::MAX_SLOTS * CKSUM_PARTIALS])
+                        .sync_on(stream)
+                        .expect("mix-cksum: scratch alloc"),
+                );
+                Q4MixCksum::Ready {
+                    gpu,
+                    scratch,
+                    records: Vec::new(),
+                    overflowed: false,
+                }
+            }
+            None => Q4MixCksum::Failed,
+        }
+    }
+}
+
 pub struct CutileGpuModel {
     config: ModelConfig,
     /// Gemma-4 per-layer state (None for every other arch).
@@ -1836,6 +1894,10 @@ pub struct CutileGpuModel {
     q4_hc_pf_test_off: Cell<bool>,
     /// HC prefill device-arm call counter (mixers).
     q4_hc_pf_calls: std::sync::atomic::AtomicU64,
+    /// ignition-loop #23 ign5: intra-mixer checkpoint state (the
+    /// TEMPURA_Q4_MIX_CKSUM instrument). Uninit while the instrument
+    /// is off (zero cost).
+    q4_mix_cksum: RefCell<Q4MixCksum>,
     /// Test override that force-disables the full MoE prefill device arm.
     q4_moe_pf_test_off: Cell<bool>,
     /// Full MoE prefill device-arm call counter (layers).
@@ -6647,6 +6709,7 @@ impl CutileGpuModel {
             q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_hc_pf_test_off: Cell::new(false),
             q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_mix_cksum: RefCell::new(Q4MixCksum::Uninit),
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
             device_weights_mxfp4: HashMap::new(),
@@ -7155,6 +7218,7 @@ impl CutileGpuModel {
             q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_hc_pf_test_off: Cell::new(false),
             q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_mix_cksum: RefCell::new(Q4MixCksum::Uninit),
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
             is_hybrid: false,
@@ -30268,6 +30332,101 @@ impl CutileGpuModel {
         Some(self.gemm_any_d2d_slot(&a_use, name, m, slot))
     }
 
+    /// ignition-loop #23 ign5: checksum one mixer-stage output ON
+    /// DEVICE into the next slot (TEMPURA_Q4_MIX_CKSUM). Probe-neutral
+    /// by construction: no sync, no allocation, one async launch on
+    /// the mixer's own stream (see cutile_cksum.rs); the mixer's
+    /// take/put pool sequence and launch order are unchanged. Never
+    /// launches inside a graph capture (prefills are eager, but the
+    /// guard keeps the invariant local).
+    fn q4_mix_cksum(&self, site: &str, stage: &str, t: &Arc<Tensor<f32>>, n: usize) {
+        if n == 0 || tempura_kernels::q4_capture_active() {
+            return;
+        }
+        let mut guard = self.q4_mix_cksum.borrow_mut();
+        if matches!(&*guard, Q4MixCksum::Uninit) {
+            *guard = Q4MixCksum::new(&self.matmul.stream());
+        }
+        let Q4MixCksum::Ready {
+            gpu,
+            scratch,
+            records,
+            overflowed,
+        } = &mut *guard
+        else {
+            return;
+        };
+        if records.len() >= Q4MixCksum::MAX_SLOTS {
+            *overflowed = true;
+            return;
+        }
+        let slot = records.len();
+        let out_ptr = scratch.device_pointer().cu_deviceptr()
+            + (slot * CKSUM_PARTIALS * std::mem::size_of::<u32>()) as u64;
+        let src_ptr = t.device_pointer().cu_deviceptr();
+        if let Err(e) = gpu.launch(src_ptr, n, out_ptr) {
+            eprintln!("[mix-cksum] launch failed at {site}:mx:{stage}: {e}");
+            return;
+        }
+        records.push((format!("{site}:mx:{stage}"), n));
+    }
+
+    /// ign5: fold + emit the prefill's intra-mixer checkpoints. Called
+    /// at prefill exit (where the host-side snapshot walk already
+    /// runs): ONE small D2H + stream sync per prefill. Emits the same
+    /// `[kv-cksum]` line format as the SUB/KV walkers so
+    /// scripts/q4ppl/ignloop-kv-diff.py aligns all three streams.
+    pub(crate) fn q4_mix_cksum_flush(&self, pre: u64, m: usize) {
+        let mut guard = self.q4_mix_cksum.borrow_mut();
+        let Q4MixCksum::Ready {
+            scratch,
+            records,
+            overflowed,
+            ..
+        } = &mut *guard
+        else {
+            return;
+        };
+        if *overflowed {
+            eprintln!(
+                "[mix-cksum] WARNING: slot overflow -- {} checkpoints dropped this prefill",
+                records.len()
+            );
+            *overflowed = false;
+        }
+        if records.is_empty() {
+            return;
+        }
+        let n_u32 = records.len() * CKSUM_PARTIALS;
+        let mut host = vec![0u32; n_u32];
+        let src = scratch.device_pointer().cu_deviceptr();
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<u32>(
+                host.as_mut_ptr(),
+                src,
+                n_u32,
+                self.matmul.stream(),
+            )
+        }
+        .expect("mix-cksum: D2H failed");
+        self.matmul
+            .stream()
+            .synchronize()
+            .expect("mix-cksum: sync failed");
+        for (i, (name, n)) in records.iter().enumerate() {
+            let base = i * CKSUM_PARTIALS;
+            let mut sum = 0u32;
+            let mut hash = 0u32;
+            for b in 0..CKSUM_BLOCKS as usize {
+                sum = sum.wrapping_add(host[base + 2 * b]);
+                hash = hash.wrapping_add(host[base + 2 * b + 1]);
+            }
+            let ck = ((hash as u64) << 32) | (sum as u64);
+            eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={n} ck={ck:016x}");
+        }
+        records.clear();
+    }
+
     /// HC mixer for PREFILL chunks (stage 4, round 3): the elementwise
     /// chain on the device (grouped RMSNorm, the 1/hc-scaled lo/inject
     /// split + silu, the stream-mean mix) with both mixer GEMMs d2d --
@@ -30275,7 +30434,8 @@ impl CutileGpuModel {
     /// (mixed [m*h], inject [m*hc]); the head mixer (plain down, no
     /// inject) returns zero inject (the caller ignores it). A per-
     /// mixer fallback to the host path is safe (no state).
-    /// TEMPURA_NO_Q4_HC_PREFILL=1 bisects.
+    /// TEMPURA_NO_Q4_HC_PREFILL=1 bisects. `cksite` names this mixer
+    /// for the ign5 intra-mixer checksums (e.g. "L12:hc_a").
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn q4_hc_mix_prefill_gpu(
         &self,
@@ -30288,6 +30448,7 @@ impl CutileGpuModel {
         up_name: &str,
         res_hc: &[f32],
         head: bool,
+        cksite: &str,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
         if self.q4_hc_pf_test_off.get()
             || std::env::var("TEMPURA_NO_Q4_HC_PREFILL").as_deref() == Ok("1")
@@ -30322,12 +30483,24 @@ impl CutileGpuModel {
             .q
             .hc_norm(stream, &xn_src, &norm_w, m, h, hc, eps)
             .expect("q4_hc_mix_prefill_gpu: hc_norm");
+        // ign5 stage checkpoint: the grouped-RMSNorm output (with the
+        // canonical res_hc input, this splits the H2D upload + hc_norm
+        // kernel from the down GEMM).
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "norm", &xn, m * hc_dim);
+        }
         let xn2: Arc<Tensor<f32>> = xn
             .reshape(&[m, hc_dim])
             .expect("q4_hc_mix_prefill_gpu: xn reshape")
             .into();
         // 2. the down (or merged down_inject) GEMM, d2d
         let d = self.q4_gemm_dev_d2d(&xn2, down_name, m, hc_dim, SLOT_Q4_HC_DOWN)?;
+        // ign5 stage checkpoint: the down_inject GEMM output's valid
+        // prefix (pooled GEMM outputs may be capacity-larger; rows are
+        // packed at stride n_lo).
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "down", &d, m * n_lo);
+        }
         // 3. the lo/inject split (or the plain head-mixer lo)
         let (lo, inj) = if head {
             let lo = rs
@@ -30342,17 +30515,34 @@ impl CutileGpuModel {
                 .expect("q4_hc_mix_prefill_gpu: split_silu");
             (lo, Some(inj))
         };
+        // ign5 stage checkpoints: the split_silu outputs
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "lo", &lo, m * lr);
+            if let Some(inj) = &inj {
+                self.q4_mix_cksum(cksite, "inj", inj, m * hc);
+            }
+        }
         // 4. the up GEMM, d2d
         let lo2: Arc<Tensor<f32>> = lo
             .reshape(&[m, lr])
             .expect("q4_hc_mix_prefill_gpu: lo reshape")
             .into();
         let gate = self.q4_gemm_dev_d2d(&lo2, up_name, m, lr, SLOT_Q4_HC_UP)?;
+        // ign5 stage checkpoint: the up GEMM output's valid prefix
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "up", &gate, m * hc_dim);
+        }
         // 5. the stream-mean mix
         let mixed = rs
             .q
             .hc_mix(stream, &xn, &gate, m, h, hc)
             .expect("q4_hc_mix_prefill_gpu: hc_mix");
+        // ign5 stage checkpoint: the mix output PRE-DOWNLOAD (with the
+        // caller's post-D2H `L<l>:hc_a` SUB checkpoint this names the
+        // D2H crossing as the entry when they disagree)
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "mix", &mixed, m * h);
+        }
         rs.q.ret_arc(xn);
         rs.q.ret_arc(lo);
         let mixed_host = self.download_device_tensor(&mixed);

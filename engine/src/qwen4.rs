@@ -361,7 +361,9 @@ fn imrope_text(
 
 /// One hyper-connection mixer (llama.cpp build_hc_mix). Returns the mixed
 /// stream [m * h] and the inject weights [m * hc] (zeros when the mixer
-/// has no inject -- the final head mixer).
+/// has no inject -- the final head mixer). `cksite` names this mixer for
+/// the ign5 intra-mixer checkpoints (TEMPURA_Q4_MIX_CKSUM; empty when the
+/// caller has no site identity).
 fn hc_mix(
     exec: &Q4Exec,
     qw: &QuantizedWeights,
@@ -373,6 +375,7 @@ fn hc_mix(
     down_name: &str,
     up_name: &str,
     inject_name: Option<&str>,
+    cksite: &str,
 ) -> (Vec<f32>, Vec<f32>) {
     let h = cfg.hidden_size;
     let hc = q4.hc;
@@ -394,7 +397,7 @@ fn hc_mix(
     #[cfg(feature = "cutile")]
     if let Some(g) = exec.gpu {
         if let Some((mixed_d, inject_d)) = g.q4_hc_mix_prefill_gpu(
-            m, h, hc, lr, norm_name, down_name, up_name, res_hc, head,
+            m, h, hc, lr, norm_name, down_name, up_name, res_hc, head, cksite,
         ) {
             return (mixed_d, inject_d);
         }
@@ -403,6 +406,8 @@ fn hc_mix(
     // grouped RMSNorm: reduce over one stream, scale with the [h, hc] gamma
     let mut xn = vec![0.0f32; m * hc_dim];
     xn.copy_from_slice(res_hc);
+    // cksite is only read by the cutile device arm above
+    let _ = cksite;
     let norm_w = qw
         .get_f32(norm_name)
         .unwrap_or_else(|| panic!("qwen4: missing {norm_name}"));
@@ -1225,6 +1230,7 @@ fn q4_kv_cksum_on() -> bool {
     *ON.get_or_init(|| {
         std::env::var("TEMPURA_Q4_KV_CKSUM").is_ok()
             || std::env::var("TEMPURA_Q4_SUB_CKSUM").is_ok()
+            || std::env::var("TEMPURA_Q4_MIX_CKSUM").is_ok()
     })
 }
 
@@ -1240,7 +1246,10 @@ fn q4_kv_cksum_on() -> bool {
 #[cfg(feature = "cutile")]
 fn q4_sub_cksum_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_SUB_CKSUM").is_ok())
+    *ON.get_or_init(|| {
+        std::env::var("TEMPURA_Q4_SUB_CKSUM").is_ok()
+            || std::env::var("TEMPURA_Q4_MIX_CKSUM").is_ok()
+    })
 }
 
 #[cfg(feature = "cutile")]
@@ -1473,6 +1482,9 @@ pub fn forward_qwen4_on_gpu(
     // logits) so an A/B pair under churn names the entry stage.
     if q4_kv_cksum_on() {
         q4_kv_cksum_snapshot(cfg, session, &logits, token_ids.len());
+        // ign5: fold + emit this prefill's intra-mixer device
+        // checkpoints (no-op unless TEMPURA_Q4_MIX_CKSUM armed them).
+        gpu.q4_mix_cksum_flush(q4_kv_cksum_current(), token_ids.len());
     }
     logits
 }
@@ -1696,6 +1708,7 @@ fn forward_qwen4_exec(
             &format!("{prefix}.hc_attn_down_inject.weight"),
             &format!("{prefix}.hc_attn_up.weight"),
             Some(&format!("{prefix}.hc_attn_inject.weight")),
+            &format!("L{layer}:hc_a"),
         );
         if q4prof::enabled() {
             q4prof::add(q4prof::HC_MIX, t0);
@@ -1822,6 +1835,7 @@ fn forward_qwen4_exec(
             &format!("{prefix}.hc_ffn_down_inject.weight"),
             &format!("{prefix}.hc_ffn_up.weight"),
             Some(&format!("{prefix}.hc_ffn_inject.weight")),
+            &format!("L{layer}:hc_f"),
         );
         if q4prof::enabled() {
             q4prof::add(q4prof::HC_MIX, t0);
@@ -1889,6 +1903,7 @@ fn forward_qwen4_exec(
         "model.hc_head_down.weight",
         "model.hc_head_up.weight",
         None,
+        "head",
     );
     #[cfg(feature = "cutile")]
     if q4_kv_cksum_on() {
