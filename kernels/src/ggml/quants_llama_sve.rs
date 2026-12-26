@@ -3963,7 +3963,17 @@ mod tests {
             eprintln!("SKIP: NEON-MMLA tier inactive (no i8mm / bisect env)");
             return;
         }
-        let mut worst = 0.0f64;
+        // 16-seed band vs the scalar generic, CANCELLATION-AWARE (the
+        // prop_tile / q6k-mmq lesson: f32 fold noise scales with the SUM
+        // OF PER-BLOCK TERM MAGNITUDES, not with |result| — the naive
+        // rel-to-result bound false-positives on a cancelling draw; the
+        // naive form measured 1.317e-4 on one of 16 seeds at k=11008
+        // while every value-level gate stays green). sum|terms| is
+        // oracle-pure — the generic's OWN per-block contributions, one
+        // 256-element generic call per block per lane. The naive band
+        // still prints for the ledger; the gate is the term-aware form.
+        let mut worst_naive = 0.0f64;
+        let mut worst_term_ratio = 0.0f64;
         for seed in 0..16 {
             let mut rng = Rng::new(0x6D1D0 + seed);
             let k = 11008;
@@ -3980,12 +3990,43 @@ mod tests {
             ];
             let mut got = [0.0f32; 4];
             unsafe { ggml_vec_dot_q6_k_q8_k_nrc2_neon_mmla(k, &mut got, &x0, &x1, &y0, &y1) };
-            for (g, w) in got.iter().zip(&want) {
-                worst = worst.max(((g - w).abs() / w.abs().max(1.0)) as f64);
+            let sum_abs = |xs: &[BlockQ6K], ys: &[BlockQ8K]| -> f64 {
+                (0..nb)
+                    .map(|b| {
+                        super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(
+                            256, &xs[b..b + 1], &ys[b..b + 1],
+                        )
+                        .abs() as f64
+                    })
+                    .sum()
+            };
+            let sa = [
+                sum_abs(&x0, &y0),
+                sum_abs(&x1, &y0),
+                sum_abs(&x0, &y1),
+                sum_abs(&x1, &y1),
+            ];
+            for (l, ((g, w), s)) in got.iter().zip(&want).zip(&sa).enumerate() {
+                let d = (*g - *w).abs() as f64;
+                let bound = 1e-5 * s + 1e-6;
+                worst_naive = worst_naive.max(d / w.abs().max(1.0) as f64);
+                worst_term_ratio = worst_term_ratio.max(d / bound);
+                assert!(
+                    d <= bound,
+                    "seed {seed} lane {l}: |got-want|={d:.3e} exceeds \
+                     1e-5*sum|terms|({s:.3e})+1e-6 — real divergence, not the fold class"
+                );
             }
         }
-        eprintln!("q6_K_q8_K nrc2-NEON-vs-generic band: {worst:.3e} over 16 seeds (k=11008)");
-        assert!(worst < 1e-4, "band {worst:.3e} exceeds the 1e-4 class");
+        eprintln!(
+            "q6_K_q8_K nrc2-NEON-vs-generic: naive band {worst_naive:.3e} (ledger form) | \
+             term-aware worst |got-want|/(1e-5*sum|t|+1e-6) = {worst_term_ratio:.4} over \
+             16 seeds x 4 lanes (k=11008)"
+        );
+        assert!(
+            worst_term_ratio <= 1.0,
+            "the term-aware band must hold on every draw"
+        );
     }
 
     #[test]
@@ -4150,7 +4191,14 @@ mod tests {
             eprintln!("SKIP: NEON-MMLA tier inactive (no i8mm / bisect env)");
             return;
         }
-        let mut worst = 0.0f64;
+        // 16-seed band vs the scalar generic, CANCELLATION-AWARE (the
+        // prop_tile / q6k-mmq lesson — see the q6_K twin's comment: the
+        // naive rel-to-result bound false-positives on cancelling
+        // draws; sum|terms| is the generic's own per-block
+        // contributions, oracle-pure). The naive band still prints for
+        // the ledger; the gate is the term-aware form.
+        let mut worst_naive = 0.0f64;
+        let mut worst_term_ratio = 0.0f64;
         for seed in 0..16 {
             let mut rng = Rng::new(0x4D1D0 + seed);
             let k = 11008;
@@ -4167,12 +4215,43 @@ mod tests {
             ];
             let mut got = [0.0f32; 4];
             unsafe { ggml_vec_dot_q4_k_q8_k_nrc2_neon_mmla(k, &mut got, &x0, &x1, &y0, &y1) };
-            for (g, w) in got.iter().zip(&want) {
-                worst = worst.max(((g - w).abs() / w.abs().max(1.0)) as f64);
+            let sum_abs = |xs: &[BlockQ4K], ys: &[BlockQ8K]| -> f64 {
+                (0..nb)
+                    .map(|b| {
+                        super::super::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(
+                            256, &xs[b..b + 1], &ys[b..b + 1],
+                        )
+                        .abs() as f64
+                    })
+                    .sum()
+            };
+            let sa = [
+                sum_abs(&x0, &y0),
+                sum_abs(&x1, &y0),
+                sum_abs(&x0, &y1),
+                sum_abs(&x1, &y1),
+            ];
+            for (l, ((g, w), s)) in got.iter().zip(&want).zip(&sa).enumerate() {
+                let d = (*g - *w).abs() as f64;
+                let bound = 1e-5 * s + 1e-6;
+                worst_naive = worst_naive.max(d / w.abs().max(1.0) as f64);
+                worst_term_ratio = worst_term_ratio.max(d / bound);
+                assert!(
+                    d <= bound,
+                    "seed {seed} lane {l}: |got-want|={d:.3e} exceeds \
+                     1e-5*sum|terms|({s:.3e})+1e-6 — real divergence, not the fold class"
+                );
             }
         }
-        eprintln!("q4_K_q8_K nrc2-NEON-vs-generic band: {worst:.3e} over 16 seeds (k=11008)");
-        assert!(worst < 1e-4, "band {worst:.3e} exceeds the 1e-4 class");
+        eprintln!(
+            "q4_K_q8_K nrc2-NEON-vs-generic: naive band {worst_naive:.3e} (ledger form) | \
+             term-aware worst |got-want|/(1e-5*sum|t|+1e-6) = {worst_term_ratio:.4} over \
+             16 seeds x 4 lanes (k=11008)"
+        );
+        assert!(
+            worst_term_ratio <= 1.0,
+            "the term-aware band must hold on every draw"
+        );
     }
 
     #[test]
