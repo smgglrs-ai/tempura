@@ -346,11 +346,13 @@ pub fn mul_mat_q(
     // The aarch64 MMLA 2x2 batching seam (#47 item c — the nrc==2 MATMUL
     // path): on even m and n, the nrc==2 kernels compute a 2x2 output
     // tile per pass (2 weight rows x 2 activation rows, the weights
-    // streamed once — the prefill weight-traffic halfer). Q4_0 is the
-    // #47 close-out's recorded follow-up (the q4_1 sibling; llama.cpp
-    // carries its own `__ARM_FEATURE_MATMUL_INT8` nrc==2 body).
+    // streamed once — the prefill weight-traffic halfer).
     // TEMPURA_NO_MMLA=1 bisects to the per-dot path below (identical
     // results within the standing reassociation band).
+    // Q4K re-enabled by the 2026-12-26 redesign round's exit table
+    // (gx10-d33b, X925-pinned): the NEON-MMLA tile measures 1.25-1.27x
+    // vs the 4x-nrc1 route — the interim default-off (the SVE-MMLA
+    // tier's 0.89x, owner ruling) is superseded by the numbers.
     #[cfg(target_arch = "aarch64")]
     if (src0_type == GgmlType::Q4_0
         || src0_type == GgmlType::Q4_1

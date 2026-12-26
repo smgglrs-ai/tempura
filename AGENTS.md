@@ -587,8 +587,15 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     MMLA, inline asm! — stdarch has no SVE module on the pin — one
     instruction per ACLE call; the #47 item-c round 2026-12-26: 8 nrc==1
     SVE branches + q4_1 NEON-MMLA + q4_K/q6_K SVE-MMLA nrc==2 + the
-    mul_mat_q 2x2 tile seam; case-256/512 UNPORTED — the GB10s' SVE is
-    128-bit max, fail-closed; TEMPURA_NO_SVE/TEMPURA_NO_MMLA bisects).
+    mul_mat_q 2x2 tile seam; the 2026-12-26 redesign round adds
+    llama.cpp's own q4_K/q6_K NEON-MMLA `#elif` bodies as the nrc==2
+    FIRST tiers (measured on gx10-d33b vs the 4x-nrc1 route: q4_K
+    1.25-1.27x, q6_K 1.56-1.59x — the SVE-MMLA tiers stay landed as the
+    second) and re-enables the q4_K seam arm (the seam batches
+    Q4_0/Q4_1/Q4K/Q6K on even m/n); case-256/512 UNPORTED — the GB10s'
+    SVE is 128-bit max, fail-closed; the nrc==2 attribution bisect
+    chain is TEMPURA_NO_NEON_MMLA → TEMPURA_NO_SVE →
+    TEMPURA_NO_MMLA).
     All ggml quant formats incl. IQ* importance-matrix quants.
     The never-wired completeness-wave translations (~26.8k lines:
     threadpool `cpu_llama*`, tinyBLAS `sgemm_llama*`, `simd_*`,
