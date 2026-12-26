@@ -1,3 +1,87 @@
+**STATUS 2026-12-26c (branch `q4-pool-fix`, issues #24/#23 — THE POOL-PROTOCOL
+FIX + THE REFUTABLE-PREDICTION TEST: the 0-DANGER gate GREEN, the ignition
+prediction REFUTED, the bug SPLITS. The anchor-pool re-landing stays
+gated.)**
+
+**THE FIX (the attributed shape, implemented verbatim +
+hardened):** `norm_z`/`norm_z_sig` (`kernels/src/cutile_deltanet.rs`) now
+route the consumed `dn_out_t` view through `self.put_buf(dn_size, dn_back)`
+— the owner is recovered via the in-flight pointer map and pooled at its
+own class; the capture-path never-re-pooled invariant is restored
+(put-miss → dropped). The stale-insert at the `in_use` map now PANICS in
+all three pools (gdn/qsa/q4) after the pooldbg danger line — the
+replace-drop IS the mid-flight free; a residual violation must never
+corrupt silently. Branches: `q4-pool-fix` (aa8f41f3 = merge 80e01831 +
+fix), `q4-poolfix-b1` (d0bc46ae = pure ±fix), `q4-poolfix-ctrl`
+(80e01831 = the merge WITHOUT the fix — the arms' same-tree control).
+The merge carries the CKSUM instrument chain + the s32s drivers + the
+ignition2 qsa take-time zero-fill PORTED into the anchor-pool `take_buf`
+(funnel, gated kind=="pop"; the capture-raw arm; TEMPURA_NO_Q4_ZERO_TAKE
+bisect) so the arms run at baseline parity with the recorded 2/2.
+
+**GATE 2 — THE 0-DANGER BASELINE: GREEN (fishtank, quiet box, san-tiny
+released 10:56).** The pooldbg debug battery (run1's exact shape:
+`cargo test -p tempura-engine --features cutile,oxide-gemv qwen4 --
+--test-threads 1 --nocapture`, TEMPURA_POOL_DEBUG=1): run1 pre-fix — 24
+pass/3 FAIL, 576 DANGER lines (288 pairs), 84 frees/82 ptrs; at
+`q4-poolfix-b1` — **27/27, 0 DANGER lines over 64,175 pool events,
+attributor exit 0 (zero model divergences)**; at `q4-pool-fix` — the
+same. Non-vacuous: 496 live `put-hit (owner recovered+pooled)` at the
+fixed `norm_z_sig` (`cutile_deltanet.rs:1146`); exonerations held at
+zero. The fix alone removes run1's entire 288-pair corruption class.
+Issuecomment-8090360630 on #24.
+
+**GATE 3 — THE IGNITION PREDICTION: REFUTED. The bug SPLITS.** The s32s
+arms (2 pairs, 32 chunks, dual churn, TEMPURA_Q4_SUB_CKSUM, NOCPU) at
+the FIXED tree: **2/2 pairs ignited, 8/64 chunk-sessions = 12.5% — the
+EXACT recorded pre-fix rate** (the ign4/old-pool baseline @ 95b8f65f:
+2/2, 8/64). Site map at the fixed tree: pair 1 entry `L28:hc_a` AT THE
+WARMUP (pre=0, m=128; res_hc CLEAN entering L28), cascading to 7
+chunks; pair 2 entry `L19:hc_a` at chunk 19 (1 chunk). Every divergent
+chunk firstpos=0; both Δlp classes; census clean (cap=33/retry=0/
+stale=0/dl=0); 0 NaN; nll band 6.1862-6.1901 == the baseline band.
+**The entry class is IDENTICAL to the baseline's — INSIDE a single
+hc_mix call — and the rate tracks the envelope, not the code.**
+
+**THE VERDICT:** the #23 unification hypothesis (the ignition IS the
+pool's recycled-in-flight corruption) is REFUTED in its strong form.
+Two mechanism-distinct bugs, now cleanly separated:
+1. **#24 = the pool-protocol violation** — real, severe (288 corruption
+   pairs at the tiny envelope), FIXED, gated green (0-DANGER).
+2. **#23 = the hc_mix-entry residual** — survives the pool fix at the
+   unchanged rate; exists on BOTH pool designs (old-pool ign4 tree and
+   anchor-pool fixed tree); churn-triggered; initcheck/racecheck-
+   invisible (san-tiny Q4K-armed clean); envelope-determined. The
+   intra-mixer per-GEMM checkpoints (the ign5 round) own the next
+   grain; this round's site map feeds it.
+
+**Control arm (the same-tree ± one-commit attribution):** **Control arm (the same-tree ± one-commit attribution):** the pre-fix
+anchor-pool control (`q4-poolfix-ctrl` @ 80e01831, marker-verified
+pre-fix binary) at the same envelope: **2/2 pairs at 100% severity —
+ALL 64 chunk-sessions divergent from chunk 1 pos 1, 8159/8160
+positions, dlp −6.25/+0.74, ppl 10.89/18218/28335/15980 vs the fixed
+tree's 6.186-6.190 — 0 NaN, rc=0, clean capture census.** The pre-fix
+anchor pool at 35B is a TOTAL SILENT CORRUPTION; the fixed tree (one
+commit away) sits at the healthy band. Entries at the control:
+L21:hc_a / L0:blk_a at chunk 2 — the catastrophe signature, not the
+residual's.
+
+**The consequence (the mandate's step-4 rule):** gate 3 failed → the
+anchor-pool re-landing to main STAYS GATED; the c=40 retention
+re-measure does not run this round. The evidence the unblocking
+decision will want: (a) the fixed anchor-pool tree ran the 35B ppl
+end-to-end 4×32-chunk CLEANLY (0 NaN, the recorded nll band) — the
+first 35B-scale validation of the q4-retention engine; (b) the ignition
+is pool-design-INDEPENDENT (same rate/entry on both designs) — main
+carries it today; (c) the divergence that forced the 2026-12-24f revert
+WAS the pool bug (now fixed) — the revert's evidence base is
+superseded. The owner decides; the round records and stops.
+
+Artifacts: fishtank `~/Code/github.com/smgglrs-ai/tempura-poolfix/
+ppl-gate-runs/q4ppl/{pooldbg/{b1,b2}.log, ignloop/s32s*, ignloop/s32c*}`.
+— the pool-fix round (subagent; laptop git + fishtank gates, lease
+10:55-22:55)
+
 **STATUS 2026-12-25c (branch `ignition-loop-ign4` off `ignition-loop-ign3`
 @ f0ea3428, issues #27/#24/#23 — the master's fishtank-arms track, evening
 window; the phi-swa TIP battery GREEN, the #23 next-grain instruments
