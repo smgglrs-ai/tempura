@@ -2479,6 +2479,148 @@ mod tests {
         }
     }
 
+    /// The block-granular store's range snapshot (#25):
+    /// `enqueue_prefix_snapshot_range(start, n)` must produce exactly
+    /// the mirror's bits at positions [start..start+n) -- an offset
+    /// mistake would silently store WRONG KV and the reseed would
+    /// diverge warm-vs-cold only on real models.
+    #[test]
+    fn test_prefix_snapshot_range_raw_bits() {
+        for dtype in [KvDtype::F32, KvDtype::F16, KvDtype::E4M3] {
+            let config = ModelConfig::tiny_test();
+            let stream = make_stream();
+            let kv_dim = config.num_kv_heads * config.head_dim;
+            let n_layers = config.num_layers;
+            let tokens = 40;
+            let total_pages =
+                CutileKvCache::pages_for_tokens(tokens) + CutileKvCache::GROWTH_HEADROOM_PAGES + 8;
+            let pool = GpuKvPagePool::new_with_dims_dtype(
+                n_layers,
+                kv_dim,
+                total_pages,
+                stream.clone(),
+                dtype,
+            )
+            .unwrap();
+            let pool = std::sync::Arc::new(std::sync::Mutex::new(pool));
+            let mut cache =
+                CutileKvCache::new_pooled(&config, pool, tokens, stream.clone()).unwrap();
+            let elems = tokens * kv_dim;
+            let src: Vec<f32> = (0..elems * n_layers)
+                .map(|i| ((i * 37) % 211) as f32 * if i % 2 == 0 { 0.01 } else { -0.03 })
+                .collect();
+            for l in 0..n_layers {
+                let s = l * elems;
+                cache.append_host(l, &src[s..s + elems], &src[s..s + elems], tokens);
+            }
+            cache.advance(tokens);
+            cache.upload_host_prefix().unwrap();
+            cache.mark_host_stale();
+            cache.sync_host_from_device(tokens).unwrap();
+
+            let expected_q: Vec<f32> = match dtype {
+                KvDtype::F32 => src.clone(),
+                KvDtype::F16 => {
+                    let mut bits = vec![0u16; src.len()];
+                    crate::kv_cache::f32_slice_to_f16_bits(&src, &mut bits);
+                    let mut out = vec![0.0f32; src.len()];
+                    crate::kv_cache::f16_bits_to_f32_slice(&bits, &mut out);
+                    out
+                }
+                KvDtype::E4M3 => src
+                    .iter()
+                    .map(|&x| {
+                        tempura_kernels::e4m3::e4m3_bits_to_f32(
+                            tempura_kernels::e4m3::f32_to_e4m3_bits(x),
+                        )
+                    })
+                    .collect(),
+            };
+
+            let elem = match dtype {
+                KvDtype::F32 => 4,
+                KvDtype::F16 => 2,
+                KvDtype::E4M3 => 1,
+            };
+            let start = 24; // block-shaped span, not from 0
+            let span = tokens - start;
+            let span_elems = span * kv_dim;
+            let tensor_bytes = span_elems * elem;
+            let total_bytes = tensor_bytes * 2 * n_layers;
+            let mut stage = 0u64;
+            unsafe {
+                assert_eq!(
+                    cuda_core::sys::cuMemAllocAsync(
+                        &mut stage as *mut cuda_core::sys::CUdeviceptr,
+                        total_bytes,
+                        stream.cu_stream()
+                    ),
+                    0
+                );
+            }
+            let tb = cache
+                .enqueue_prefix_snapshot_range(start, span, stage, total_bytes)
+                .unwrap();
+            assert_eq!(tb, tensor_bytes);
+            let event = stream.context().new_event().unwrap();
+            event.record(&stream).unwrap();
+            event.synchronize().unwrap();
+            let mut dst = vec![0u8; total_bytes];
+            unsafe {
+                assert_eq!(
+                    cuda_core::sys::cuMemcpyDtoHAsync_v2(
+                        dst.as_mut_ptr() as *mut _,
+                        stage,
+                        total_bytes,
+                        stream.cu_stream()
+                    ),
+                    0
+                );
+            }
+            stream.synchronize().unwrap();
+
+            let mut conv = Vec::new();
+            for t in 0..2 * n_layers {
+                let l = t / 2;
+                let raw = &dst[t * tensor_bytes..(t + 1) * tensor_bytes];
+                let want_off = l * elems + start * kv_dim;
+                let want = &expected_q[want_off..want_off + span_elems];
+                let snap = match dtype {
+                    KvDtype::F32 => {
+                        let v: Vec<f32> = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const f32, span_elems)
+                                .to_vec()
+                        };
+                        crate::kv_cache::KvSnapshot::F32(v)
+                    }
+                    KvDtype::F16 => {
+                        let v: Vec<u16> = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const u16, span_elems)
+                                .to_vec()
+                        };
+                        crate::kv_cache::KvSnapshot::F16(v)
+                    }
+                    KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(raw[..span_elems].to_vec()),
+                };
+                let got = snap.read_f32(&mut conv);
+                assert_eq!(got, want, "dtype={dtype:?} tensor {t} range bits diverge");
+            }
+
+            // Range validation fails closed: past-the-run and
+            // overflowed starts must refuse, never snapshot garbage.
+            assert!(cache
+                .enqueue_prefix_snapshot_range(start, span + 1, stage, total_bytes)
+                .is_err());
+            assert!(cache
+                .enqueue_prefix_snapshot_range(tokens + 1, 1, stage, total_bytes)
+                .is_err());
+
+            unsafe {
+                cuda_core::sys::cuMemFreeAsync(stage, std::ptr::null_mut());
+            }
+        }
+    }
+
     #[test]
     fn test_gpu_kv_cache_append_device_roundtrip() {
         use cutile::prelude::ToHostVec;
