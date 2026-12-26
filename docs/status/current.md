@@ -1,3 +1,78 @@
+**STATUS 2026-12-26c (branch `mmla-q4_0`, issue #47 — the RECORDED FOLLOW-UP
+CLOSED: q4_0's nrc==2 — "same class as the landed q4_1").** Session:
+subagent of the #47 master; laptop authored, gated on **gx10-d33b**
+(Cortex-X925 part 0xd85 / A725 part 0xd87, pinned nightly-2026-04-03,
+claimed via lab; the node freed at its 16:31 lease expiry and was
+claimed for this round — the prefix-cache sibling had moved to
+fishtank). One commit: `7f63490a`.
+
+**ROUTE RECORDED (the mandate's either/or): llama.cpp DOES carry the
+q4_0 nrc==2 body** — the `__ARM_FEATURE_MATMUL_INT8` branch of
+`ggml_vec_dot_q4_0_q8_0` (@279ba5e94, arch/arm/quants.c :321-390) —
+so this is a **DIRECT C TRANSLATION** (the stronger precedent), not a
+tile-seam extrapolation from the landed q4_1. The kernel
+(`quants_llama_sve.rs`, beside its q4_1 sibling): 2x2 output tile per
+pass, four chained SMMLAs in one `asm!` block, stable NEON elsewhere;
+the q4_0 specifics transcribed exactly — the SIGNED-value −8 bias
+(`vsubq_s8(nibble, 0x8)`; q4_1 has none), NO min terms (no m/s block
+fields, no `summs` accumulator — the epilogue stores straight from the
+vext+vzip fold), Q8_0 activations. Lane contract identical to q4_1
+(scale row-major; `s[0..2]` = act-row-0's pair, `s[2..4]` = row-1's).
+The nrc==2 fallback is q4_0's own SVE-first nrc==1 wrapper chain (the
+fastest nrc==1 arm on the GB10s — q4_0 is the one format where SVE
+beats NEON, +16–18%); `TEMPURA_NO_MMLA=1` bisects the whole seam. The
+`mul_mat_q` seam gains the Q4_0 arm (even m/n, 32-el blocks); odd dims
+fall through unchanged.
+
+**Gates (gx10-d33b, STRICT crossval):**
+- kernels lib battery **678/678 PASS debug + 678/678 PASS release**
+  (the SVE round's 673 + this round's 5: the tile-vs-nrc1 k-ladder,
+  tile-vs-generic, the SEAM gate, and the two degenerate-tile crossval
+  arms). Release green = the v-reg-overlap class is clean (every
+  touched v-reg is an explicit asm! operand).
+- **C-vector crossval (the q4_0 oracle covers this one — both arms):
+  ulps=0 on ALL FOUR TILE LANES, single (k=256) AND mb (k=1024)** —
+  the tile lands bitwise on ggml's own generated dots (integer-exact
+  SMMLA + the C's per-block f32 sequence). Strongest crossval class in
+  the nrc==2 family: the q4_1 sibling has no crossval arm, q4_K/q6_K
+  landed ulps=0/0 on their (single-dot) arms.
+- The seam gate: `mul_mat_q(m=4,n=6,k=4096)` batched vs per-dot within
+  the 1e-4 band — PASS.
+
+**Perf (X925-pinned core 5, release, single-thread, k=4096/11008): the
+q4_0 nrc==2 tile is 1.84–1.86x vs 4×NEON-nrc1 and 1.60–1.62x vs
+4×SVE-nrc1** (the seam's true displacement — q4_0's default nrc==1
+chain is SVE-first, the fastest per-dot arm in the surface). The
+strongest tile ratio in the nrc==2 family (q4_1 1.64–1.80x vs its NEON
+baseline; q6_K 1.17x; q4_K 0.89x — the honest loss), and unlike q4_K
+the q4_0 seam arm beats even the fastest nrc==1 arm outright: **an
+unconditional win on even m/n prefill shapes.** Weight traffic per
+output pair halved (2 weight rows streamed per 4 outputs; 7.05–7.13
+GB/s weight-only, the nrc2-probe metric). Pinned per the 2026-12-11
+directive (pre-2026-12-11 GB10 numbers were default-affinity).
+
+**Kani bill (diff-scoped, recorded not skipped):** the manifest pulls
+the four `mul_mat_q`-naming harnesses (weight_row_bytes_no_overflow,
+dst_index_in_bounds, flat_index_decomposition_roundtrip,
+par_run_pointer_offsets_in_bounds) — but the changed region is
+entirely `#[cfg(target_arch = "aarch64")]`-gated and invisible to the
+x86 Kani target (the SVE-round's recorded class), and the x86-visible
+regions those harnesses cover are byte-identical in this diff.
+Fishtank (the only Kani host, per the standing ban) is held by the
+#25 overnight round until 04:18; the harnesses run in CI on the
+master's merge.
+
+**Workspace battery on-node:** 56 suites, **1389/0, exit 0** (the
+master's f3010e61 baseline 1384/0 + this round's 5; STRICT crossval,
+gx10-d33b at the exact branch tree).
+
+**NOT merged — the master integrates after gates** (branch
+`mmla-q4_0` @ `7f63490a` + this status commit; the aarch64 vec_dot
+surface is now complete end-to-end incl. the last recorded follow-up;
+the remaining #47 items are hardware-gated (case-256/512), the
+q4_K/q6_K NEON-MMLA redesign (an owner design decision), and the
+q2k/q3k mb-vector oracle gap).
+
 **STATUS 2026-12-26b (branch `neon-sve`, issue #47 item (c) — THE SVE/SVE2
 ROUND: all `__ARM_FEATURE_SVE` branches + the named q4_1 nrc==2
 MATMUL_INT8 path ported, one kernel per commit, every one gated on real
