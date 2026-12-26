@@ -695,6 +695,13 @@ impl CutileDeltaNet {
                     n,
                     std::panic::Location::caller(),
                 );
+                // Fail loud, never corrupt silently: the insert below
+                // would REPLACE + DROP the registered owner -- freeing
+                // in-flight device memory (the #24 mid-flight free).
+                // Unreachable under the take/put protocol.
+                panic!(
+                    "gdn pool: take_buf stale-insert at ptr {ptr:#x} (n={n}) -- the in-flight anchor would be dropped mid-use; pool protocol violation"
+                );
             }
             iu.insert(ptr as usize, owner);
         }
@@ -1080,11 +1087,11 @@ impl CutileDeltaNet {
             .map_err(err)?
         };
         let dn_back = Arc::try_unwrap(dn).expect("gdn_norm_z: dn Arc reclaim");
-        self.bufs
-            .borrow_mut()
-            .entry(dn_size)
-            .or_default()
-            .push(dn_back);
+        // Through the protocol: put_buf recovers the OWNING anchor by the
+        // view's in-flight pointer. A direct bufs push pools this view
+        // while in_use still holds the owner -- the next take's
+        // replace-insert frees the anchor mid-flight (#24 root cause).
+        self.put_buf(dn_size, dn_back);
         Ok(out_part.unpartition())
     }
 
@@ -1132,11 +1139,11 @@ impl CutileDeltaNet {
             .map_err(err)?
         };
         let dn_back = Arc::try_unwrap(dn).expect("gdn_norm_z_sig: dn Arc reclaim");
-        self.bufs
-            .borrow_mut()
-            .entry(dn_size)
-            .or_default()
-            .push(dn_back);
+        // Through the protocol: put_buf recovers the OWNING anchor by the
+        // view's in-flight pointer. A direct bufs push pools this view
+        // while in_use still holds the owner -- the next take's
+        // replace-insert frees the anchor mid-flight (#24 root cause).
+        self.put_buf(dn_size, dn_back);
         Ok(out_part.unpartition())
     }
 }
