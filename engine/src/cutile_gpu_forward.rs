@@ -86,6 +86,7 @@ use cuda_core::Stream;
 use cutile::api;
 use cutile::prelude::{DeviceOp, TileKernel, ToHostVec};
 use cutile::tensor::{IntoPartition, Reshape, Tensor};
+use tempura_kernels::cutile_cksum::{CksumGpu, CKSUM_BLOCKS, CKSUM_PARTIALS};
 use tempura_kernels::cutile_elementwise::CutileElementwise;
 use tempura_kernels::cutile_flash_attention::{CutileFlashAttention, PrefillAttnScratch};
 use tempura_kernels::cutile_matmul::CutileMatMul;
@@ -356,6 +357,9 @@ struct Qwen4DecodeGraph {
     /// The lm_head output buffer (pooled out_buf, kept alive by this
     /// Arc; the driver downloads the logits from it).
     logits_buf: Arc<Tensor<f32>>,
+    /// ignition-loop (#23 follow-up, Arm 2): this capture's ordinal
+    /// (the [q4-cksum] stream's capture key; 0 = the warmup graph).
+    cap_seq: u64,
 }
 
 impl Drop for Qwen4DecodeGraph {
@@ -408,6 +412,11 @@ pub struct Qwen4SessionGraph {
     pub warmups: usize,
     /// A capture failure disables the graph for this session's lifetime.
     pub unsupported: bool,
+    /// ignition-loop (#23 follow-up, Arm 2): replays executed by the
+    /// CURRENT graph (TEMPURA_Q4_REPLAY_CKSUM snapshots the first
+    /// TEMPURA_Q4_CKSUM_REPLAYS, default 2, per capture -- the warmup
+    /// graph's two replays plus each eval graph's first two).
+    pub replays: usize,
 }
 
 impl Default for Qwen4SessionGraph {
@@ -416,6 +425,7 @@ impl Default for Qwen4SessionGraph {
             graph: None,
             warmups: 0,
             unsupported: false,
+            replays: 0,
         }
     }
 }
@@ -1824,6 +1834,63 @@ struct Qwen4PleGeom {
     hist_rows: usize,
 }
 
+/// ignition-loop #23 ign5: env gate for the intra-mixer device-side
+/// checksums (TEMPURA_Q4_MIX_CKSUM; qwen4.rs's KV/SUB gates imply it
+/// by reading the same env var).
+fn q4_mix_cksum_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEMPURA_Q4_MIX_CKSUM").is_ok())
+}
+
+/// ignition-loop #23 ign5: the intra-mixer checksum walker's per-model
+/// state. Uninit until the first instrumented mixer call (the module
+/// load + the ONE persistent slot array happen there, never per
+/// prefill); Failed after a load failure (the loader's eprintln is the
+/// record -- no per-checkpoint retry storm); Ready afterwards.
+enum Q4MixCksum {
+    Uninit,
+    Failed,
+    Ready {
+        gpu: CksumGpu,
+        /// The persistent slot array: MAX_SLOTS * CKSUM_PARTIALS u32s.
+        /// Every launch fully rewrites its slot's partials, so no
+        /// zeroing between prefills is needed.
+        scratch: Arc<Tensor<u32>>,
+        /// (emitted name, n_words) per launched checkpoint, in launch
+        /// order -- the flush folds slot i and emits records[i].
+        records: Vec<(String, usize)>,
+        /// Set when a prefill exceeded MAX_SLOTS -- the flush prints a
+        /// loud warning (fail-visible; the differ's alignment check
+        /// also fails closed on the truncated stream).
+        overflowed: bool,
+    },
+}
+
+impl Q4MixCksum {
+    /// Slots per prefill: (2 mixers/layer + head) * 6 stages over any
+    /// shipped config, with slack.
+    const MAX_SLOTS: usize = 2048;
+
+    fn new(stream: &Arc<Stream>) -> Self {
+        match CksumGpu::try_load(stream.clone()) {
+            Some(gpu) => {
+                let scratch = Arc::new(
+                    api::zeros::<u32>(&[Self::MAX_SLOTS * CKSUM_PARTIALS])
+                        .sync_on(stream)
+                        .expect("mix-cksum: scratch alloc"),
+                );
+                Q4MixCksum::Ready {
+                    gpu,
+                    scratch,
+                    records: Vec::new(),
+                    overflowed: false,
+                }
+            }
+            None => Q4MixCksum::Failed,
+        }
+    }
+}
+
 pub struct CutileGpuModel {
     config: ModelConfig,
     /// Gemma-4 per-layer state (None for every other arch).
@@ -1846,6 +1913,11 @@ pub struct CutileGpuModel {
     /// qwen4 decode-graph replay counter (the engine test's
     /// actually-ran assertion).
     q4_graph_replays: std::sync::atomic::AtomicU64,
+    /// ignition-loop (#23 follow-up, Arm 2): capture ordinals handed
+    /// to Qwen4DecodeGraph::cap_seq (the [q4-cksum] stream's capture
+    /// key -- three captures exist per 2-chunk run: the warmup graph
+    /// + one per eval session).
+    q4_cksum_captures: std::sync::atomic::AtomicU64,
     /// Stage-B QSA device-path call counter (the engine test's
     /// eligibility assertion).
     q4_qsa_calls: std::sync::atomic::AtomicU64,
@@ -1869,6 +1941,10 @@ pub struct CutileGpuModel {
     q4_hc_pf_test_off: Cell<bool>,
     /// HC prefill device-arm call counter (mixers).
     q4_hc_pf_calls: std::sync::atomic::AtomicU64,
+    /// ignition-loop #23 ign5: intra-mixer checkpoint state (the
+    /// TEMPURA_Q4_MIX_CKSUM instrument). Uninit while the instrument
+    /// is off (zero cost).
+    q4_mix_cksum: RefCell<Q4MixCksum>,
     /// Test override that force-disables the full MoE prefill device arm.
     q4_moe_pf_test_off: Cell<bool>,
     /// Full MoE prefill device-arm call counter (layers).
@@ -6681,6 +6757,7 @@ impl CutileGpuModel {
             q4_res_calls: std::sync::atomic::AtomicU64::new(0),
             q4_graph_test_off: Cell::new(false),
             q4_graph_replays: std::sync::atomic::AtomicU64::new(0),
+            q4_cksum_captures: std::sync::atomic::AtomicU64::new(0),
             q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
             qwen4_moe_enabled: Cell::new(std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err()),
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -6690,6 +6767,7 @@ impl CutileGpuModel {
             q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_hc_pf_test_off: Cell::new(false),
             q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_mix_cksum: RefCell::new(Q4MixCksum::Uninit),
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
             d2h_staging: RefCell::new(None),
@@ -7192,6 +7270,7 @@ impl CutileGpuModel {
             q4_res_calls: std::sync::atomic::AtomicU64::new(0),
             q4_graph_test_off: Cell::new(false),
             q4_graph_replays: std::sync::atomic::AtomicU64::new(0),
+            q4_cksum_captures: std::sync::atomic::AtomicU64::new(0),
             q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
             qwen4_moe_enabled: Cell::new(true),
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -7201,6 +7280,7 @@ impl CutileGpuModel {
             q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_hc_pf_test_off: Cell::new(false),
             q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_mix_cksum: RefCell::new(Q4MixCksum::Uninit),
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
             d2h_staging: RefCell::new(None),
@@ -10760,7 +10840,10 @@ impl CutileGpuModel {
     /// route defaults to the mmq-structured `q6k_mmq_batch_sm120` when
     /// available -- f16 (d*sc) pre-extraction, the q4k mmq class).
     /// Returns None when the kernel is unavailable or the activation is not
-    /// a compact `[m, k]` layout.
+    /// a compact `[m, k]` layout -- and, since ign7 (2026-12-26, #23), at
+    /// n % 8 != 0: partial-tile shapes fall through to the sm120 batch GEMV
+    /// (the kernel now masks its partial tiles too; this is the route
+    /// guardrail, and the one-time `[q6k-route]` line is its evidence).
     fn gemm_q6k_prefill_mma128(
         &self,
         a: &Arc<Tensor<f32>>,
@@ -10783,6 +10866,25 @@ impl CutileGpuModel {
             return None;
         }
         let n = dw.n;
+        // ign7 (#23, the December-11 prefill-ignition fix): the mma128
+        // kernel's epilogue stores were predicated on ROW only -- at
+        // n%8!=0 the partial CTA's pad-column stores landed on row r+1's
+        // lo[0..4) (a cross-CTA write race whose scheduling-dependent
+        // resolution was the named ignition mechanism) and 16 B past the
+        // cell per launch. The kernel now masks columns too (gated
+        // directly by q6k-partial-tile-repro + the probe's n=260 shape),
+        // but this route stays n%8-gated: partial-tile shapes run the
+        // sm120 batch GEMV -- the arm ign6 validated clean at n=260
+        // (0/3 s32s churn pairs, quiet canonical bit-identical). The
+        // one-time marker line is the arms' route-coverage evidence.
+        if n % 8 != 0 {
+            static GUARD_FIRED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !GUARD_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("[q6k-route] mma128 guardrail: n={n} (n%8!=0) -> sm120 batch GEMV");
+            }
+            return None;
+        }
         let stream = self.matmul.stream();
         let out = {
             let mut pool = self.prefill_scratch.borrow_mut();
@@ -30430,6 +30532,101 @@ impl CutileGpuModel {
         Some(self.gemm_any_d2d_slot(&a_use, name, m, slot))
     }
 
+    /// ignition-loop #23 ign5: checksum one mixer-stage output ON
+    /// DEVICE into the next slot (TEMPURA_Q4_MIX_CKSUM). Probe-neutral
+    /// by construction: no sync, no allocation, one async launch on
+    /// the mixer's own stream (see cutile_cksum.rs); the mixer's
+    /// take/put pool sequence and launch order are unchanged. Never
+    /// launches inside a graph capture (prefills are eager, but the
+    /// guard keeps the invariant local).
+    fn q4_mix_cksum(&self, site: &str, stage: &str, t: &Arc<Tensor<f32>>, n: usize) {
+        if n == 0 || tempura_kernels::q4_capture_active() {
+            return;
+        }
+        let mut guard = self.q4_mix_cksum.borrow_mut();
+        if matches!(&*guard, Q4MixCksum::Uninit) {
+            *guard = Q4MixCksum::new(&self.matmul.stream());
+        }
+        let Q4MixCksum::Ready {
+            gpu,
+            scratch,
+            records,
+            overflowed,
+        } = &mut *guard
+        else {
+            return;
+        };
+        if records.len() >= Q4MixCksum::MAX_SLOTS {
+            *overflowed = true;
+            return;
+        }
+        let slot = records.len();
+        let out_ptr = scratch.device_pointer().cu_deviceptr()
+            + (slot * CKSUM_PARTIALS * std::mem::size_of::<u32>()) as u64;
+        let src_ptr = t.device_pointer().cu_deviceptr();
+        if let Err(e) = gpu.launch(src_ptr, n, out_ptr) {
+            eprintln!("[mix-cksum] launch failed at {site}:mx:{stage}: {e}");
+            return;
+        }
+        records.push((format!("{site}:mx:{stage}"), n));
+    }
+
+    /// ign5: fold + emit the prefill's intra-mixer checkpoints. Called
+    /// at prefill exit (where the host-side snapshot walk already
+    /// runs): ONE small D2H + stream sync per prefill. Emits the same
+    /// `[kv-cksum]` line format as the SUB/KV walkers so
+    /// scripts/q4ppl/ignloop-kv-diff.py aligns all three streams.
+    pub(crate) fn q4_mix_cksum_flush(&self, pre: u64, m: usize) {
+        let mut guard = self.q4_mix_cksum.borrow_mut();
+        let Q4MixCksum::Ready {
+            scratch,
+            records,
+            overflowed,
+            ..
+        } = &mut *guard
+        else {
+            return;
+        };
+        if *overflowed {
+            eprintln!(
+                "[mix-cksum] WARNING: slot overflow -- {} checkpoints dropped this prefill",
+                records.len()
+            );
+            *overflowed = false;
+        }
+        if records.is_empty() {
+            return;
+        }
+        let n_u32 = records.len() * CKSUM_PARTIALS;
+        let mut host = vec![0u32; n_u32];
+        let src = scratch.device_pointer().cu_deviceptr();
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<u32>(
+                host.as_mut_ptr(),
+                src,
+                n_u32,
+                self.matmul.stream(),
+            )
+        }
+        .expect("mix-cksum: D2H failed");
+        self.matmul
+            .stream()
+            .synchronize()
+            .expect("mix-cksum: sync failed");
+        for (i, (name, n)) in records.iter().enumerate() {
+            let base = i * CKSUM_PARTIALS;
+            let mut sum = 0u32;
+            let mut hash = 0u32;
+            for b in 0..CKSUM_BLOCKS as usize {
+                sum = sum.wrapping_add(host[base + 2 * b]);
+                hash = hash.wrapping_add(host[base + 2 * b + 1]);
+            }
+            let ck = ((hash as u64) << 32) | (sum as u64);
+            eprintln!("[kv-cksum] pre={pre} m={m} nm={name} n={n} ck={ck:016x}");
+        }
+        records.clear();
+    }
+
     /// HC mixer for PREFILL chunks (stage 4, round 3): the elementwise
     /// chain on the device (grouped RMSNorm, the 1/hc-scaled lo/inject
     /// split + silu, the stream-mean mix) with both mixer GEMMs d2d --
@@ -30437,7 +30634,8 @@ impl CutileGpuModel {
     /// (mixed [m*h], inject [m*hc]); the head mixer (plain down, no
     /// inject) returns zero inject (the caller ignores it). A per-
     /// mixer fallback to the host path is safe (no state).
-    /// TEMPURA_NO_Q4_HC_PREFILL=1 bisects.
+    /// TEMPURA_NO_Q4_HC_PREFILL=1 bisects. `cksite` names this mixer
+    /// for the ign5 intra-mixer checksums (e.g. "L12:hc_a").
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn q4_hc_mix_prefill_gpu(
         &self,
@@ -30450,6 +30648,7 @@ impl CutileGpuModel {
         up_name: &str,
         res_hc: &[f32],
         head: bool,
+        cksite: &str,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
         if self.q4_hc_pf_test_off.get()
             || std::env::var("TEMPURA_NO_Q4_HC_PREFILL").as_deref() == Ok("1")
@@ -30484,12 +30683,24 @@ impl CutileGpuModel {
             .q
             .hc_norm(stream, &xn_src, &norm_w, m, h, hc, eps)
             .expect("q4_hc_mix_prefill_gpu: hc_norm");
+        // ign5 stage checkpoint: the grouped-RMSNorm output (with the
+        // canonical res_hc input, this splits the H2D upload + hc_norm
+        // kernel from the down GEMM).
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "norm", &xn, m * hc_dim);
+        }
         let xn2: Arc<Tensor<f32>> = xn
             .reshape(&[m, hc_dim])
             .expect("q4_hc_mix_prefill_gpu: xn reshape")
             .into();
         // 2. the down (or merged down_inject) GEMM, d2d
         let d = self.q4_gemm_dev_d2d(&xn2, down_name, m, hc_dim, SLOT_Q4_HC_DOWN)?;
+        // ign5 stage checkpoint: the down_inject GEMM output's valid
+        // prefix (pooled GEMM outputs may be capacity-larger; rows are
+        // packed at stride n_lo).
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "down", &d, m * n_lo);
+        }
         // 3. the lo/inject split (or the plain head-mixer lo)
         let (lo, inj) = if head {
             let lo = rs
@@ -30504,17 +30715,34 @@ impl CutileGpuModel {
                 .expect("q4_hc_mix_prefill_gpu: split_silu");
             (lo, Some(inj))
         };
+        // ign5 stage checkpoints: the split_silu outputs
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "lo", &lo, m * lr);
+            if let Some(inj) = &inj {
+                self.q4_mix_cksum(cksite, "inj", inj, m * hc);
+            }
+        }
         // 4. the up GEMM, d2d
         let lo2: Arc<Tensor<f32>> = lo
             .reshape(&[m, lr])
             .expect("q4_hc_mix_prefill_gpu: lo reshape")
             .into();
         let gate = self.q4_gemm_dev_d2d(&lo2, up_name, m, lr, SLOT_Q4_HC_UP)?;
+        // ign5 stage checkpoint: the up GEMM output's valid prefix
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "up", &gate, m * hc_dim);
+        }
         // 5. the stream-mean mix
         let mixed = rs
             .q
             .hc_mix(stream, &xn, &gate, m, h, hc)
             .expect("q4_hc_mix_prefill_gpu: hc_mix");
+        // ign5 stage checkpoint: the mix output PRE-DOWNLOAD (with the
+        // caller's post-D2H `L<l>:hc_a` SUB checkpoint this names the
+        // D2H crossing as the entry when they disagree)
+        if q4_mix_cksum_on() {
+            self.q4_mix_cksum(cksite, "mix", &mixed, m * h);
+        }
         rs.q.ret_arc(xn);
         rs.q.ret_arc(lo);
         let mixed_host = self.download_device_tensor(&mixed);
@@ -32040,6 +32268,293 @@ impl CutileGpuModel {
         fp
     }
 
+    /// ignition-loop (#23 follow-up, Arm 2): per-replay checksums of
+    /// the decode graph's written buffers, poison-vs-clean -- the
+    /// recorded #23 close-out discriminator that NAMES the
+    /// captured-read site. TEMPURA_Q4_REPLAY_CKSUM=1 enables; the
+    /// first TEMPURA_Q4_CKSUM_REPLAYS (default 2) replays of each
+    /// capture are snapshotted at four points: `captured` (device
+    /// state right after the capture pass -- kernels recorded, not
+    /// executed), `pre` (after the pre-step refresh: the exact inputs
+    /// the replay reads), `seg<i>` (after each segment launch + its
+    /// break work), `end` (after the epilogue mirror/bookkeeping).
+    /// Every line: `[q4-cksum] rep=<r> pt=<phase> nm=<name> ptr=<hex>
+    /// n=<elems> ck=<fnv1a64>` -- a clean run and a poison run diff
+    /// line-for-line and the FIRST divergent buffer in phase order
+    /// names the kernel whose captured read saw take-time content.
+    /// Coverage: every fingerprint-named persistent buffer (the
+    /// graph's baked write set), the capture-window qsa take-log
+    /// pointers with their `#[track_caller]` site names (the
+    /// captured-read candidates), the qsa LIFO pool, and logits_buf.
+    fn q4_cksum_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("TEMPURA_Q4_REPLAY_CKSUM").is_ok())
+    }
+
+    fn q4_cksum_max_replays() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("TEMPURA_Q4_CKSUM_REPLAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2)
+        })
+    }
+
+    fn q4_cksum_emit(
+        cap: u64,
+        rep: usize,
+        phase: &str,
+        name: &str,
+        ptr: u64,
+        elems: usize,
+        bytes: &[u8],
+    ) {
+        // FNV-1a 64 over the raw bytes (NaN payloads hash bit-exactly)
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        eprintln!(
+            "[q4-cksum] cap={cap} rep={rep} pt={phase} nm={name} ptr={ptr:x} n={elems} ck={h:016x}"
+        );
+    }
+
+    /// Raw device read (4*elems bytes, hashed as opaque bits): bypasses
+    /// the Tensor API's owned receivers, works for every buffer the
+    /// walker names (cells, pools, capture-window take pointers).
+    /// Best-effort: a failed read (freed/moved buffer) hashes empty.
+    fn q4_cksum_read(stream: &Arc<Stream>, ptr: u64, elems: usize) -> Vec<u8> {
+        if elems == 0 || ptr == 0 {
+            return Vec::new();
+        }
+        let mut v: Vec<u32> = vec![0u32; elems];
+        let r = unsafe { cuda_core::memcpy_dtoh_async::<u32>(v.as_mut_ptr(), ptr, elems, stream) };
+        if r.is_err() {
+            return Vec::new();
+        }
+        let _ = stream.synchronize();
+        let bytes =
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        bytes.to_vec()
+    }
+
+    fn q4_cksum_ptr(
+        cap: u64,
+        rep: usize,
+        phase: &str,
+        name: &str,
+        stream: &Arc<Stream>,
+        ptr: u64,
+        elems: usize,
+    ) {
+        let bytes = Self::q4_cksum_read(stream, ptr, elems);
+        Self::q4_cksum_emit(cap, rep, phase, name, ptr, elems, &bytes);
+    }
+
+    fn q4_cksum_t_f32(
+        cap: u64,
+        rep: usize,
+        phase: &str,
+        name: &str,
+        stream: &Arc<Stream>,
+        t: &Tensor<f32>,
+    ) {
+        Self::q4_cksum_ptr(
+            cap,
+            rep,
+            phase,
+            name,
+            stream,
+            t.device_pointer().cu_deviceptr(),
+            t.size(),
+        );
+    }
+
+    fn q4_cksum_t_i32(
+        cap: u64,
+        rep: usize,
+        phase: &str,
+        name: &str,
+        stream: &Arc<Stream>,
+        t: &Tensor<i32>,
+    ) {
+        Self::q4_cksum_ptr(
+            cap,
+            rep,
+            phase,
+            name,
+            stream,
+            t.device_pointer().cu_deviceptr(),
+            t.size(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q4_cksum_snapshot(
+        &self,
+        cap: u64,
+        rep: usize,
+        phase: &str,
+        rs: &Qwen4ResGpu,
+        session: &InferenceSession,
+        g: &Qwen4DecodeGraph,
+    ) {
+        let stream = self.matmul.stream();
+        // the snapshot must reflect every launched op
+        let _ = stream.synchronize();
+        // -- model-level persistent cells (fingerprint push order) ----
+        if let Some(t) = rs.res.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:res", stream, t);
+        }
+        if let Some(t) = rs.block.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:block", stream, t);
+        }
+        if let Some(t) = rs.zeros_inj.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:zeros_inj", stream, t);
+        }
+        if let Some(t) = rs.qsa_cells.borrow().as_ref() {
+            Self::q4_cksum_t_i32(cap, rep, phase, "cell:qsa_cells", stream, t);
+        }
+        if let Some(t) = rs.qsa_table.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:qsa_table", stream, t);
+        }
+        if let Some(t) = rs.qsa_stage.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:qsa_stage", stream, t);
+        }
+        if let Some(t) = rs.qsa_kraw_stage.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:qsa_kraw_stage", stream, t);
+        }
+        if let Some(t) = rs.qsa_off.borrow().as_ref() {
+            Self::q4_cksum_t_i32(cap, rep, phase, "cell:qsa_off", stream, t);
+        }
+        if let Some(t) = rs.shared_silu.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:shared_silu", stream, t);
+        }
+        if let Some(t) = rs.qsa_meta.borrow().as_ref() {
+            Self::q4_cksum_t_i32(cap, rep, phase, "cell:qsa_meta", stream, t);
+        }
+        if let Some(t) = rs.qsa_pool_a.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:qsa_pool_a", stream, t);
+        }
+        if let Some(t) = rs.qsa_pool_b.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:qsa_pool_b", stream, t);
+        }
+        if let Some(t) = rs.qsa_table_pool.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:qsa_table_pool", stream, t);
+        }
+        if let Some(t) = rs.ple_emb.borrow().as_ref() {
+            Self::q4_cksum_t_f32(cap, rep, phase, "cell:ple_emb", stream, t);
+        }
+        // -- session-level buffers (also fingerprinted) ---------------
+        if let Some(sd) = session.q4_gdn_dev.as_ref() {
+            for gi in 0..rs.gdn_geom.len() {
+                if let Some(t) = sd.state.get(gi).and_then(|s| s.as_ref()) {
+                    Self::q4_cksum_t_f32(cap, rep, phase, &format!("gdn:state:{gi}"), stream, t);
+                }
+                for h in 0..2 {
+                    if let Some(t) = sd.hist.get(gi).and_then(|hh| hh[h].as_ref()) {
+                        Self::q4_cksum_t_f32(
+                            cap,
+                            rep,
+                            phase,
+                            &format!("gdn:hist{h}:{gi}"),
+                            stream,
+                            t,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(sd) = session.q4_ple_dev.as_ref() {
+            for h in 0..2 {
+                if let Some(t) = sd.hist[h].as_ref() {
+                    Self::q4_cksum_t_f32(cap, rep, phase, &format!("ple:hist{h}"), stream, t);
+                }
+            }
+        }
+        if let Some(sd) = session.q4_qsa_dev.as_ref() {
+            for (gi, slot) in sd.slots.iter().enumerate() {
+                Self::q4_cksum_t_f32(cap, rep, phase, &format!("qsa:k:{gi}"), stream, &slot.k);
+                Self::q4_cksum_t_f32(cap, rep, phase, &format!("qsa:v:{gi}"), stream, &slot.v);
+                Self::q4_cksum_t_f32(
+                    cap,
+                    rep,
+                    phase,
+                    &format!("qsa:pooled:{gi}"),
+                    stream,
+                    &slot.pooled,
+                );
+                Self::q4_cksum_t_f32(
+                    cap,
+                    rep,
+                    phase,
+                    &format!("qsa:idx_raw:{gi}"),
+                    stream,
+                    &slot.idx_raw,
+                );
+            }
+        }
+        // -- model-level MoE staging cells ----------------------------
+        if let Some(st) = self.qwen4s.borrow().as_ref() {
+            if let Some(t) = st.x.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:x", stream, t);
+            }
+            if let Some(t) = st.sel_expert.borrow().as_ref() {
+                Self::q4_cksum_t_i32(cap, rep, phase, "moe:sel_expert", stream, t);
+            }
+            if let Some(t) = st.sel_weight.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:sel_weight", stream, t);
+            }
+            if let Some(t) = st.route_bias.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:route_bias", stream, t);
+            }
+            if let Some(t) = st.g_out.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:g_out", stream, t);
+            }
+            if let Some(t) = st.u_out.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:u_out", stream, t);
+            }
+            if let Some(t) = st.silu_scratch.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:silu_scratch", stream, t);
+            }
+            if let Some(t) = st.down_stage.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:down_stage", stream, t);
+            }
+            if let Some(t) = st.slots.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:slots", stream, t);
+            }
+            if let Some(t) = st.router_out.borrow().as_ref() {
+                Self::q4_cksum_t_f32(cap, rep, phase, "moe:router_out", stream, t);
+            }
+        }
+        // -- the logits buffer + the take-time baked set + the pool ----
+        Self::q4_cksum_t_f32(cap, rep, phase, "logits_buf", stream, &g.logits_buf);
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for rec in tempura_kernels::cutile_qsa::qsa_take_log_snapshot() {
+            // capture-window takes only: their fills are recorded into
+            // the graph and re-execute per replay -- the baked set
+            if !rec.capture {
+                continue;
+            }
+            if !seen.insert(rec.ptr) {
+                continue;
+            }
+            let (file, line) = rec.site;
+            let short = file.rsplit('/').next().unwrap_or(file);
+            let name = format!("take:seq{}:{}:{}:{}", rec.seq, short, line, rec.kind);
+            Self::q4_cksum_ptr(cap, rep, phase, &name, stream, rec.ptr, rec.n);
+        }
+        for (class, slot, ptr, elems) in rs.qsa.pool_cksum_entries() {
+            if !seen.insert(ptr) {
+                continue;
+            }
+            let name = format!("pool:qsa:c{class}:s{slot}");
+            Self::q4_cksum_ptr(cap, rep, phase, &name, stream, ptr, elems);
+        }
+    }
+
     /// Refresh every per-step device input the captured segments read,
     /// BEFORE the replay: the embedding row (into the res cell), the
     /// IMROPE table content, the QSA pool capacity + append offsets,
@@ -32318,6 +32833,7 @@ impl CutileGpuModel {
             if let Some(sg) = session.q4_graph.as_mut() {
                 sg.graph = None;
                 sg.warmups = 0;
+                sg.replays = 0;
             }
             return None;
         }
@@ -32369,6 +32885,7 @@ impl CutileGpuModel {
                     let sg = session.q4_graph.as_mut().unwrap();
                     sg.graph = None;
                     sg.warmups = 0;
+                    sg.replays = 0;
                 }
             }
         }
@@ -32517,6 +33034,9 @@ impl CutileGpuModel {
                 ple_hist_read: cap.ple_hist_read,
                 qsa_sel_dev: cap.sel_dev,
                 logits_buf: cap.logits_buf.unwrap(),
+                cap_seq: self
+                    .q4_cksum_captures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             };
             session.q4_graph.as_mut().unwrap().graph = Some(graph);
             Q4_LIVE_GRAPHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -32526,6 +33046,22 @@ impl CutileGpuModel {
                 session.q4_graph.as_ref().unwrap().graph.as_ref().unwrap().segs.len(),
                 capture_attempts + 1
             );
+            // ignition-loop (#23 follow-up, Arm 2): post-capture device
+            // state (kernels recorded, not executed -- this is what the
+            // first replay's captured reads will see before any
+            // recorded fill lands)
+            if Self::q4_cksum_on() {
+                let rs_guard = self.q4_res.borrow();
+                let rs = rs_guard.as_ref().expect("q4 graph: rs (cksum)");
+                let g = session
+                    .q4_graph
+                    .as_ref()
+                    .unwrap()
+                    .graph
+                    .as_ref()
+                    .expect("q4 graph: fresh graph (cksum)");
+                self.q4_cksum_snapshot(g.cap_seq, 0, "captured", rs, session, g);
+            }
             // fall through: the first replay below executes THIS step
             break 'capture;
             }
@@ -32542,6 +33078,7 @@ impl CutileGpuModel {
                 // otherwise refused: drop the graph, re-warm, run eager
                 let sg = session.q4_graph.as_mut().unwrap();
                 sg.warmups = 0;
+                sg.replays = 0;
                 None
             }
         }
@@ -32566,11 +33103,24 @@ impl CutileGpuModel {
         let position = session.position;
         let rs_guard = self.q4_res.borrow();
         let rs = rs_guard.as_ref().expect("q4 replay: rs");
+        // ignition-loop (#23 follow-up, Arm 2): per-replay checksums
+        let ck_rep = if Self::q4_cksum_on() {
+            let sg = session.q4_graph.as_mut().unwrap();
+            sg.replays += 1;
+            sg.replays
+        } else {
+            0
+        };
+        let ck_do = Self::q4_cksum_on() && ck_rep <= Self::q4_cksum_max_replays();
+        let ck_cap = g.cap_seq;
         self.q4_graph_pre_step(rs, session, qw, cfg, q4x, token, position, g);
         // the pre-step may have grown a pool (a baked pointer moved)
         if self.q4_graph_fingerprint(rs, session) != g.fp {
             eprintln!("[q4-graph] pool growth moved a baked pointer -- re-capturing");
             return None;
+        }
+        if ck_do {
+            self.q4_cksum_snapshot(ck_cap, ck_rep, "pre", rs, session, g);
         }
         let mut q4state = session
             .qwen4_state
@@ -32642,7 +33192,7 @@ impl CutileGpuModel {
         let q4x_ref = cfg.qwen4.as_ref().unwrap();
         let n_cells_fixed =
             q4x_ref.indexer_top_k / q4x_ref.kpool * q4x_ref.kpool + q4x_ref.kpool - 1;
-        for seg in &g.segs {
+        for (si, seg) in g.segs.iter().enumerate() {
             unsafe {
                 cuda_core::sys::cuGraphLaunch(seg.cu_exec, cu_stream);
             }
@@ -32679,6 +33229,10 @@ impl CutileGpuModel {
                         n_cells_fixed,
                     );
                 }
+            }
+            if ck_do {
+                let _ = stream.synchronize();
+                self.q4_cksum_snapshot(ck_cap, ck_rep, &format!("seg{si}"), rs, session, g);
             }
         }
         stream.synchronize().expect("q4 replay: stream sync failed");
@@ -32767,6 +33321,9 @@ impl CutileGpuModel {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.q4_graph_replays.load(std::sync::atomic::Ordering::Relaxed) % 256 == 0 {
             self.q4_pool_note("replay");
+        }
+        if ck_do {
+            self.q4_cksum_snapshot(ck_cap, ck_rep, "end", rs, session, g);
         }
         drop(rs_guard);
         session.qwen4_state = Some(q4state);

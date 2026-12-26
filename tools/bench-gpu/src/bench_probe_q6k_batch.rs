@@ -314,6 +314,13 @@ fn main() {
         (1024, 16, "v_proj [n=1024, k=4096]"),
         (4096, 16, "proj [n=4096, k=4096]"),
         (4096, 56, "down [n=4096, k=14336]"),
+        // ign7 (#23) probe-gap closure: the hc-mixer down_inject geometry
+        // (n%8=4 partial tile) was NEVER gated -- uniform n%8==0 shapes
+        // structurally cannot catch partial-tile defects. Pre-ign7 this
+        // shape failed the mma128 arm's CPU-f64 gate (the pad-column
+        // stores alias row r+1's lo[0..4)); with the masks it must pass
+        // like any full tile. The mmq/mmq-split arms self-skip (n%128!=0).
+        (260, 32, "hc down_inject [n=260, k=8192] (partial tile n%8=4)"),
         (128256, 16, "lm_head [n=128256, k=4096]"),
     ];
     let device = Arc::new(cuda_core::Device::new(0).expect("device"));
