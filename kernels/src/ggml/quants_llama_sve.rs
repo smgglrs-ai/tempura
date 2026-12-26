@@ -4466,6 +4466,108 @@ mod sve_bench {
 
     #[test]
     #[ignore]
+    fn sve_bench_q4_k_nrc2() {
+        if !mmla_arm_active() {
+            eprintln!("SKIP: MMLA arm inactive");
+            return;
+        }
+        // the nrc==2 2x2 tile vs FOUR nrc==1 dots (the weight-traffic
+        // comparison at prefill shapes)
+        for k in [4096usize, 11008] {
+            let nb = k / 32;
+            let mut rng = Rng::new(0xBEEF41);
+            let x0: Vec<BlockQ4K> = (0..nb).map(|_| make_q4k(&mut rng)).collect();
+            let x1: Vec<BlockQ4K> = (0..nb).map(|_| make_q4k(&mut rng)).collect();
+            let y0: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let y1: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let (t_nrc1, want) = bench(
+                || {
+                    let s = unsafe {
+                        super::super::quants_llama_neon::ggml_vec_dot_q4_k_q8_k(k, &x0, &y0)
+                            + super::super::quants_llama_neon::ggml_vec_dot_q4_k_q8_k(k, &x1, &y0)
+                            + super::super::quants_llama_neon::ggml_vec_dot_q4_k_q8_k(k, &x0, &y1)
+                            + super::super::quants_llama_neon::ggml_vec_dot_q4_k_q8_k(k, &x1, &y1)
+                    };
+                    s
+                },
+                500,
+            );
+            let (t_nrc2, got) = bench(
+                || {
+                    let mut tmp = [0.0f32; 4];
+                    unsafe { ggml_vec_dot_q4_k_q8_k_nrc2(k, &mut tmp, &x0, &x1, &y0, &y1) };
+                    tmp[0] + tmp[1] + tmp[2] + tmp[3]
+                },
+                500,
+            );
+            // weight traffic: the nrc2 pass reads 2 weight rows once for
+            // 4 dots; the nrc1 path reads them once per dot = 2x
+            let bw1 = |t: f64| (4.0 * nb as f64 * 144.0) / t / 1e9;
+            let bw2 = |t: f64| (2.0 * nb as f64 * 144.0) / t / 1e9;
+            eprintln!(
+                "q4_K_nrc2 k={k}: 4x nrc1 {t_nrc1:.3e}s ({n1:.2} GB/s weight) | nrc2 tile \
+                 {t_nrc2:.3e}s ({n2:.2} GB/s weight, {x:.2}x vs 4x-nrc1) | results: \
+                 nrc1-sum={want:.6} nrc2-sum={got:.6}",
+                n1 = bw1(t_nrc1),
+                n2 = bw2(t_nrc2),
+                x = t_nrc1 / t_nrc2,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn sve_bench_q6_k_nrc2() {
+        if !mmla_arm_active() {
+            eprintln!("SKIP: MMLA arm inactive");
+            return;
+        }
+        // the nrc==2 2x2 tile vs FOUR nrc==1 dots (the weight-traffic
+        // comparison at prefill shapes)
+        for k in [4096usize, 11008] {
+            let nb = k / 32;
+            let mut rng = Rng::new(0xBEEF41);
+            let x0: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let x1: Vec<BlockQ6K> = (0..nb).map(|_| make_q6k(&mut rng)).collect();
+            let y0: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let y1: Vec<BlockQ8K> = (0..nb).map(|_| make_q8k(&mut rng)).collect();
+            let (t_nrc1, want) = bench(
+                || {
+                    let s = unsafe {
+                        super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x0, &y0)
+                            + super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x1, &y0)
+                            + super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x0, &y1)
+                            + super::super::quants_llama_neon::ggml_vec_dot_q6_k_q8_k(k, &x1, &y1)
+                    };
+                    s
+                },
+                500,
+            );
+            let (t_nrc2, got) = bench(
+                || {
+                    let mut tmp = [0.0f32; 4];
+                    unsafe { ggml_vec_dot_q6_k_q8_k_nrc2(k, &mut tmp, &x0, &x1, &y0, &y1) };
+                    tmp[0] + tmp[1] + tmp[2] + tmp[3]
+                },
+                500,
+            );
+            // weight traffic: the nrc2 pass reads 2 weight rows once for
+            // 4 dots; the nrc1 path reads them once per dot = 2x
+            let bw1 = |t: f64| (4.0 * nb as f64 * 210.0) / t / 1e9;
+            let bw2 = |t: f64| (2.0 * nb as f64 * 210.0) / t / 1e9;
+            eprintln!(
+                "q6_K_nrc2 k={k}: 4x nrc1 {t_nrc1:.3e}s ({n1:.2} GB/s weight) | nrc2 tile \
+                 {t_nrc2:.3e}s ({n2:.2} GB/s weight, {x:.2}x vs 4x-nrc1) | results: \
+                 nrc1-sum={want:.6} nrc2-sum={got:.6}",
+                n1 = bw1(t_nrc1),
+                n2 = bw2(t_nrc2),
+                x = t_nrc1 / t_nrc2,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn sve_bench_q8_0() {
         if !sve_arm_active() {
             eprintln!("SKIP: SVE arm inactive");
