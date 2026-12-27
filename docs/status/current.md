@@ -11,7 +11,8 @@ on the box, clean env (the runner refuses any TEMPURA_* var). Runner:
 per-run logs + summaries under fishtank `/tmp/opencode/49-*`).
 
 **THE MAIN ARM (`e242e414`, the current main; 443-test battery) ×12:
-6/12 FAILED (50.0% — the recorded ~50%/run class exactly), decomposed:**- **The numeric decode-flush channel (the #49 channel proper) 4/12:**
+6/12 FAILED (50.0% — the recorded ~50%/run class exactly), decomposed:**
+- **The numeric decode-flush channel (the #49 channel proper) 4/12:**
   `test_qwen4_gpu_forward_matches_cpu` decode-after-flush max|cpu-gpu|
   **1.919e-1 / 4.475e-1** (model.rs:17221; decode 5.886e-7 and
   prefill-after-decode 9.164e-7 CLEAN immediately before both times —
