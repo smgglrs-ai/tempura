@@ -1,3 +1,90 @@
+**STATUS 2026-12-27a (branch `mma16-mask` @ `03ea6549`, worktree
+`tempura-wt-mma16mask`, issue #23 — THE ign7 RESIDUAL (a) CLOSE-OUT: the
+mma16 sibling `q4k_mma_batch_sm120` masked, the q4k probe gap closed, the
+repro standing, AND a pre-existing `_into` launcher bug proven + fixed on
+the way).** Session: subagent of the master; laptop-authored, all gates on
+**gx10-d33b** (GB10 sm_121, lab-claimed, perf cores pinned); fishtank was
+held by the #49 sibling track all round — the aarch64 battery carried the
+correctness gates per the standing GB10 JIT-coverage record. NOT merged —
+the master integrates.
+
+**The audit (the residual, verified):** the mma16 kernel carries the exact
+mma128 skeleton defect ign7 fixed — the 4 epilogue stores at :569-578
+predicated `%p2`/`%p4` (ROW only, the column `n_tile_base+col0+{0,1}`
+unmasked), the header loads (`@%p1` = tid.x<8, the neuron column
+unmasked) and the B nibble loads (neuron `n_tile_base+gid` unmasked).
+NO guardrail protects it: the ign7 engine guardrail is q6k-only
+(`gemm_q6k_prefill_mma128`); the q4k paths (`gemm_q4k_prefill_batch`'s
+m<=16 DEFAULT route, the opt-in `TEMPURA_Q4K_BATCH_KERNEL=mma` arms, the
+streamk-shadowed `_into` batch-inner sites) take n straight from the GGUF
+tensor shape. Production is safe ONLY because every Q4K n is %8==0 today
+(the q6k n=260 requant class has no q4k analog).
+
+**The fix (commits `b5f700d8` + `03ea6549`):** the 4 epilogue store sites
+on row AND column (the ign7 `setp.lt.and` pattern, `%p11-%p14` over the
+column predicates `%p9-%p10`) — the load-bearing correctness gate; the
+LOAD side in the CLAMP form: the B neuron index and the header neuron
+index clamped to n-1 once per CTA (2 min + 1 sub, outside every loop), so
+every load reads valid memory at any n and the pad columns' garbage
+output is never stored. The first cut used ign7's zero-fill +
+predicated-load form and the 3-pair A/B measured a REAL +1.91% (all 20
+(shape, m) cells positive; untouched controls at ~0%) — the two B-load
+zero-fill movs sit in the hottest loop and ptxas cannot eliminate them;
+mma16 is a PRODUCTION route (the 2<=m<=16 prefill default), so practice
+18 failed and the clamp form replaced it: the inner loop returns to the
+pre-fix instruction stream byte-for-byte, full tiles bit-identical. No
+engine guardrail added — the masks make the kernel safe at any n (the
+mandate's mask-or-guard choice).
+
+**The `_into` launcher bug (pre-existing, PROVEN — commit `ea777089`'s
+story):** `forward_mma_batch_d2d_into` still launched the 8-warp PTX with
+block_dim=128 — the 4-warp occupancy pick from before the 2026-11-17
+8-warp conversion (`1b626bd8` fixed only the `_rows` sibling). MEASURED:
+a FRESH-PROCESS `_into` launch is 128/128 sampled words WRONG vs the f64
+reference (err/gate 1.5e4 — half the k-range, sub-blocks (kb*8+mw)%8 >= 4
+unowned, accumulated over UNINIT smem partials); the same launch AFTER a
+256-thread `_rows` run of the same GEMM measures CORRECT — the missing
+partials are supplied BY ACCIDENT by the prior launch's stale smem. That
+coincidence is how the bug survived every prior exercise AND made the
+repro's first `_into` arm (post-reps placement) a vacuous pass — the arm
+now runs BEFORE the reps and gates against the f64 reference (the
+fresh-process placement). Fixed to block_dim=256. Production-dead today
+(streamk preferred at both `_into` call sites); zero prior test coverage.
+
+**The gate table (gx10-d33b, both trees built PTX-complete via the
+crate-root fallback — the empty-PTX fresh-worktree trap hit and remediated
+per build.rs's own note):**
+
+| gate | verdict |
+|---|---|
+| repro PRE-fix (main @ e242e414) | **FAIL, 10 violations** — TAIL 4/16 nonzero at n=260 (m=16 AND m=17, NaN in the tail words), FLIP 180/96 aliased-word flips over 8 reps (the cross-CTA write race LIVE and run-to-run unstable on this box — a stronger signature than the q6k case's quiet-box bit-stability), INTO fresh-launch wrong at every shape (30-32/32 bad, err/gate 1.2e4-4.3e13); controls n=256/264 clean on TAIL/ALIAS/FLIP (the defect is geometry-local) but INTO wrong everywhere (the launcher bug is shape-independent) |
+| repro POST-fix (`03ea6549`, clamp form) | **PASS** — TAIL 0/16 every shape; ALIAS clean vs the f64 reference at n=260 (err/gate 1.757e-3 = the controls' band); FLIP 0; INTO ref-clean (1.782e-3-2.938e-3, identical to the zero-fill form — valid-column numerics unchanged) + bit-identical to `_rows` |
+| bench-probe-q4k-batch + the n=260 shape | **every mma16-related arm GREEN**: the `mma` arm OK 2.98e-8-4.47e-8 at every m (the full-tile band); the mma128 arm's chunked-mma16 bitwise comparison bit-identical at m<=16; kpar8 arms bit-identical at every m (per-neuron grids, safe at any n); streamk SKIP at n%8!=0 with the loud recorded note |
+| bench-probe-q4k-batch overall exit | **FAIL on PRE-EXISTING arms**: the m=64/128 mma128/mma128w/mmq arms mismatch on THIS BOX at every shape — **the pre-tree probe (unmodified main) fails IDENTICALLY (80 MISMATCHes vs the post tree's 82 = +2 for the added shape)**: the whole-window m>16 tensor-core class is broken on GB10/sm_121 while fishtank passes it (ign7's gate table) — a NEW box-specific finding, recorded as the follow-up; NOT this round's delta (the mma16 arm and every 16-chunked kernel pass at every m) |
+| kernels battery (gx10-d33b, aarch64) | **688/0 debug + 688/0 release** (20 ignored, 0 failed; zero FAILED/panicked lines in both logs) |
+| perf A/B (practice 18, 3 interleaved pre/post pairs, perf cores pinned) | the zero-fill form measured mma_batch mean **+1.91%** (all 20 cells positive) vs untouched controls at ~0% (kpar8 -0.05%, mmq -0.08%, mma128 +0.64%, streamk +0.84%) — a REAL cost, the round's practice-18 FAIL that drove the clamp rewrite. **The clamp-form re-run: mma_batch mean -8.25% (all 20 cells NEGATIVE, -5.2..-13.2%), controls still at ~0% (kpar8 +0.92%, mmq -0.00%, mma128 +0.49%, streamk -0.78%) — NO mask cost; the clamp form measured FASTER than pre-fix on this box** (a codegen-side effect — the mask block's restructuring removed a live range and the header split-multiply; mechanism unverified at SASS level, numerics proven bit-identical). fishtank (sm_120, the recorded perf box) can re-measure at the merge window; the same-box back-to-back with untouched-controls-at-0 is the round's practice-18 evidence |
+
+**The recorded residuals (the new list):**
+- **StreamK (`q4k_streamk_batch_sm120`) carries the SAME ungated partial-tile
+  skeleton** (row-only stores at :727-736, unmasked header/B loads) — found
+  by this round's audit, NOT fixed (one kernel, no scope creep); its probe
+  arm self-skips at n%8!=0 with a loud note. Mask-or-guard is the next
+  small follow-up.
+- **The GB10 m>16 whole-window failure**: mma128/mma128w/mmq all mismatch
+  vs the kpar ground truth AND the mmq CPU mirror at m=64/128 on
+  gx10-d33b (48/64, 96/128 bad rows; identical on unmodified main; the
+  16-row-chunked kernels all pass) — fishtank passes the same arms. The
+  next round should bisect box vs tree (a fresh fishtank probe + an sm_121
+  JIT check).
+- The empty-PTX fresh-worktree trap now also bites GB10 clones (no
+  cargo-oxide on the nodes) — the crate-root PTX fallback is the working
+  remediation; committing the PTXs or making the fallback loud stays the
+  recorded wish.
+
+— the mma16-mask round (master-session subagent; gx10-d33b lease held
+16:11→close, released clean)
+
+
 **STATUS 2026-12-26g (branch `mmla-redesign` @ `b29201ec`, worktree
 `tempura-wt-mmla2`, issue #47 — THE q4_K/q6_K NEON-MMLA REDESIGN: llama.cpp's
 own `#elif` nrc==2 bodies ported, the on-node exit table measured, the

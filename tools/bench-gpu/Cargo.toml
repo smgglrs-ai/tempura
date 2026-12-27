@@ -66,6 +66,10 @@ name = "q6k-partial-tile-repro"
 path = "src/q6k_partial_tile_repro.rs"
 
 [[bin]]
+name = "q4k-mma16-partial-tile-repro"
+path = "src/q4k_mma16_partial_tile_repro.rs"
+
+[[bin]]
 name = "bench-probe-prefill-tc"
 path = "src/bench_probe_prefill_tc.rs"
 

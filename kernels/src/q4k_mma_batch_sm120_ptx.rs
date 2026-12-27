@@ -92,7 +92,12 @@ pub const PTX: &str = r#"
 //   param_act_qs:     *const u32  -- Q8_1 INT8 activations [M * k_blocks * 64 u32]
 //   param_act_ds:     *const u32  -- Q8_1 block scales [M * k_blocks * 8 u32]
 //   param_out:        *mut f32    -- output [M * N]
-//   param_n:          u32         -- N (output neurons, multiple of 8)
+//   param_n:          u32         -- N (output neurons; partial tiles
+//                        n % 8 != 0 are MASKED (the mma16-mask round,
+//                        the #23 residual close-out): pad columns' loads
+//                        are index-CLAMPED to n-1 and their stores
+//                        predicated off, so any n is safe -- full tiles
+//                        stay bit-identical)
 //   param_k_blocks:   u32         -- k_blocks (K = k_blocks * 256)
 //   param_m:          u32         -- M (actual activation rows, <= 16)
 .visible .entry q4k_mma_batch_sm120(
@@ -109,7 +114,7 @@ pub const PTX: &str = r#"
     .reg .u32  %r<160>;
     .reg .u64  %rd<40>;
     .reg .f32  %f<80>;
-    .reg .pred %p<16>;
+    .reg .pred %p<15>;
     .reg .b16  %h<6>;
 
     // ---- Shared memory layout ------------------------------------------------
@@ -199,6 +204,27 @@ pub const PTX: &str = r#"
     // B column (neuron) for this thread: col = gid
     add.u32 %r12, %r4, %r9;       // n_tile_base + gid
 
+    // ---- mma16-mask (#23 residual close-out): partial-tile column masks --
+    // Same defect as the mma128 siblings (ign7), same store fix; the LOAD
+    // side uses the measured-cheaper CLAMP form (practice 18: the
+    // zero-fill + predicated-load form cost a uniform +1.9% on the GB10
+    // A/B -- the two movs sit in the hottest loop -- while the untouched
+    // controls centered at ~0%): at n % 8 != 0 the last CTA's pad columns
+    // CLAMP their neuron index to n-1, so every load reads VALID memory
+    // (the last neuron's) and the pad columns' garbage output is never
+    // stored (the epilogue store predicates below). Production Q4K
+    // callers are all n % 8 == 0 today; the masks make the kernel safe
+    // at any n. On full tiles the clamps are identity and the predicates
+    // always true -- bit-identical numerics, byte-identical inner loop.
+    sub.u32 %r154, %r0, 1;        // n - 1
+    min.u32 %r12, %r12, %r154;    // B neuron clamped (pad cols -> n-1)
+    add.u32 %r151, %r4, %r5;      // header neuron n_tile_base + tid.x
+    min.u32 %r151, %r151, %r154;  // header neuron clamped
+    add.u32 %r152, %r4, %r141;    // n_tile_base + col0
+    setp.lt.u32 %p9, %r152, %r0;  // col0 valid
+    add.u32 %r153, %r152, 1;      // n_tile_base + col0 + 1
+    setp.lt.u32 %p10, %r153, %r0; // col0+1 valid
+
     // ---- Outer loop: k_blocks Q4K blocks ------------------------------------
     mov.u32 %r21, 0;               // kb = 0
 
@@ -211,12 +237,13 @@ KB_LOOP:
     @!%p1 bra AFTER_HEADER;
 
     // Q4K block byte offset: (n_tile_base + tid) * k_blocks * 144 + kb * 144
-    mul.lo.u32 %r22, %r5, %r1;    // tid * k_blocks
-    mul.lo.u32 %r22, %r22, 144;   // * 144
+    // (mma16-mask: %r151 is the CLAMPED header neuron -- a pad column
+    // reads the last valid neuron's header instead of memory past the
+    // tensor; its smem entries feed only pad-column scales, never a
+    // stored column).
+    mul.lo.u32 %r22, %r151, %r1;    // clamped neuron * k_blocks
+    mul.lo.u32 %r22, %r22, 144;     // * 144
     mad.lo.u32 %r22, %r21, 144, %r22; // + kb*144
-    mul.lo.u32 %r23, %r4, %r1;    // n_tile_base * k_blocks
-    mul.lo.u32 %r23, %r23, 144;
-    add.u32    %r22, %r22, %r23;
     cvt.u64.u32 %rd6, %r22;
     add.u64 %rd6, %rd0, %rd6;     // Q4K block base for (n_tile_base+tid, kb)
 
@@ -407,6 +434,9 @@ MW_LOOP:
 
     cvt.u64.u32 %rd9,  %r75; add.u64 %rd9,  %rd0, %rd9;
     cvt.u64.u32 %rd10, %r76; add.u64 %rd10, %rd0, %rd10;
+    // (mma16-mask: %r12 is the CLAMPED B neuron -- the loads read valid
+    // memory at every n; a pad column's fragments are the last valid
+    // neuron's, and its output is never stored.)
     ld.global.nc.b32 %r77, [%rd9];   // raw nibbles for b0
     ld.global.nc.b32 %r78, [%rd10];  // raw nibbles for b1
 
@@ -561,21 +591,29 @@ KB_DONE:
 
     // Write out[row * N + n_tile_base + col]:
     //   d0 -> (gid, col0); d1 -> (gid, col0+1); d2 -> (gid+8, col0); d3 -> (gid+8, col0+1)
+    // mma16-mask: row AND column predicates (previously ROW only, %p2/%p4
+    // -- the column was unmasked, so at n % 8 != 0 the last CTA's pad
+    // stores aliased row r+1's lo columns and wrote past the cell on the
+    // last row).
+    setp.lt.and.u32 %p11, %r9,   %r2, %p9;   // row gid   AND col0
+    setp.lt.and.u32 %p12, %r9,   %r2, %p10;  // row gid   AND col0+1
+    setp.lt.and.u32 %p13, %r140, %r2, %p9;   // row gid+8 AND col0
+    setp.lt.and.u32 %p14, %r140, %r2, %p10;  // row gid+8 AND col0+1
     mad.lo.u32 %r106, %r9, %r0, %r4;    // gid * N + n_tile_base
     add.u32    %r106, %r106, %r141;     // + col0
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64    %rd11, %rd3, %rd11;
-    @%p2 st.global.f32 [%rd11 + 0], %f50;
-    @%p2 st.global.f32 [%rd11 + 4], %f58;
+    @%p11 st.global.f32 [%rd11 + 0], %f50;
+    @%p12 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r140, %r0, %r4;  // (gid+8) * N + n_tile_base
     add.u32    %r107, %r107, %r141;     // + col0
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64    %rd16, %rd3, %rd16;
-    @%p4 st.global.f32 [%rd16 + 0], %f62;
-    @%p4 st.global.f32 [%rd16 + 4], %f66;
+    @%p13 st.global.f32 [%rd16 + 0], %f62;
+    @%p14 st.global.f32 [%rd16 + 4], %f66;
 
 DONE:
     ret;
