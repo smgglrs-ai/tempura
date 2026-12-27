@@ -2388,7 +2388,7 @@ impl OxideQ4kGemv {
         }
 
         // Launch MMA batch kernel:
-        // Grid: (ceil(n/8), 1, 1), Block: (32, 1, 1) -- 1 warp per n8 tile.
+        // Grid: (ceil(n/8), 1, 1), Block: (256, 1, 1) -- 8 warps (see below).
         {
             let wt_ptr: u64 = packed.device_pointer().cu_deviceptr();
             let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
@@ -2407,13 +2407,17 @@ impl OxideQ4kGemv {
                 &m_u32 as *const _ as *mut c_void,
             ];
             let grid_x = n_u32.div_ceil(8);
-            // Warp count: largest divisor of k_blocks*8 that maximises sm_120 occupancy.
-            // Occupancy formula: floor(65536 / (regs * W * 32)) * W.
-            // W=4 (regs~39): floor(65536/4992)*4 = 52 warps/SM.
-            // W=8 (regs~42): floor(65536/10752)*8 = 48 warps/SM.
-            // W=4 wins; k_blocks*8 is always divisible by 4 for k_blocks >= 1.
-            let warps = if k_blocks * 8 % 4 == 0 { 4u32 } else { 2u32 };
-            let block_dim = warps * 32;
+            // 8 warps: the PTX stripes the 8 sub-blocks per k-block across
+            // 8 warps ((kb*8+mw) % 8 == warp_id) and the reduction sums 8
+            // per-warp partials -- block dim must be 256. (Pre-existing
+            // mismatch fixed in the mma16-mask round: this launch site
+            // still carried the 4-warp occupancy pick from before the
+            // 2026-11-17 8-warp conversion -- 1b626bd8 fixed only the
+            // _rows sibling -- so a launch here would have run half the
+            // k-range on uninit smem partials. Unreachable in production
+            // while streamk loads first at both call sites; gated by the
+            // q4k-mma16-partial-tile repro's _into bit-identity arm.)
+            let block_dim = 256u32;
             unsafe {
                 launch_kernel(
                     mma_fn,
