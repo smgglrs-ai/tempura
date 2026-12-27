@@ -350,8 +350,22 @@ fn qsa_take_log_push(kind: &'static str, n: usize, ptr: u64, site: (&'static str
 /// Host launcher with a size-keyed LIFO buffer pool (the
 /// CutileQwen4 discipline: single-stream ordering makes pooled reuse
 /// safe; the pool keeps addresses stable across steps).
+///
+/// SIZE CLASSES ARE THE pow2 LADDER of the request (issue #24, the
+/// qwen4oom round's ragged-prefill-m follow-up): a request for n pops a
+/// next_pow2(n)-sized OWNING anchor and hands out a non-owning [n] view
+/// of it (reshape cannot shrink, so the view wraps the anchor's pointer;
+/// launch grids come from the [n] views, so numerics are unchanged).
+/// Ragged prefill m collapses onto the ladder rungs -- retained classes
+/// are bounded by the rung count, not the distinct-m count.
 pub struct CutileQsa {
     bufs: RefCell<HashMap<usize, Vec<Tensor<f32>>>>,
+    /// In-flight anchors keyed by the handed-out view's device pointer:
+    /// `ret` recovers the owner and pushes it back onto its class stack.
+    /// A pointer absent here on put is a capture-path raw view (never
+    /// freed, never re-pooled) or a foreign tensor -- dropped either way
+    /// (`ret` is an ownership transfer).
+    in_use: RefCell<HashMap<usize, Tensor<f32>>>,
 }
 
 unsafe impl Send for CutileQsa {}
@@ -367,101 +381,172 @@ impl CutileQsa {
     pub fn new() -> Self {
         Self {
             bufs: RefCell::new(HashMap::new()),
+            in_use: RefCell::new(HashMap::new()),
         }
     }
 
     #[track_caller]
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
-        if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
-            // ignition-loop (#23 follow-up, Arm 2): record the pop
-            qsa_take_log_push("pop", n, t.device_pointer().cu_deviceptr(), {
-                let l = std::panic::Location::caller();
-                (l.file(), l.line())
-            });
-            // ignition2 (#23) FIX: zero-fill every pop. The captured
-            // body reads take-time content through a baked-pointer path
-            // it does not write first within the same replay (the
-            // culprit-#2 channel); pinning the content to zeros is
-            // BIT-IDENTICAL to the pre-fix quiet-box reference (which
-            // reads creation zeros here -- measured, 510/510 positions)
-            // and makes the channel deterministic under allocator churn
-            // (the ignition's fuel). Bisect: TEMPURA_NO_Q4_ZERO_TAKE=1.
-            if std::env::var("TEMPURA_NO_Q4_ZERO_TAKE").is_err() {
-                unsafe {
-                    cuda_core::memset_d8_async(
-                        t.device_pointer().cu_deviceptr(),
-                        0,
-                        n * 4,
-                        stream,
-                    )
-                    .expect("qsa zero-take fill failed");
-                }
-            }
-            crate::pool_poison::poison_fill(
-                "qsa",
-                "pop",
-                n,
-                t.device_pointer().cu_deviceptr(),
-                stream,
-            );
-            return t.reshape(&[n]).map_err(err);
-        }
-        if crate::q4_capture_active() {
-            // capture-legal raw alloc: plain cuMemAlloc (no stream op,
-            // no DeviceOp execution lock). The pooled scratch is
-            // write-before-read within every step, so the uninitialized
-            // memory is fine; the view is non-owning and the pool
-            // retains it (a bounded permanent scratch buffer).
-            // ignition2 (#23) FIX: zero-fill the raw allocation too
-            // (stream-ordered; recorded into the graph when taken during
-            // capture, matching the mla_take_buf discipline) -- recycled
-            // pages carry allocator history (the churn trigger).
-            // Bisect: TEMPURA_NO_Q4_ZERO_TAKE=1.
-            let ctx = stream.context();
-            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
-            if std::env::var("TEMPURA_NO_Q4_ZERO_TAKE").is_err() {
-                unsafe {
-                    cuda_core::memset_d8_async(ptr, 0, n * 4, stream)
-                        .expect("qsa zero-take raw fill failed");
-                }
-            }
-            crate::pool_poison::poison_fill("qsa", "raw", n, ptr, stream);
-            let t: Tensor<f32> = unsafe {
-                Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
-            };
-            // ignition-loop (#23 follow-up, Arm 2): record the raw
-            // allocation (the S1 recycled-page class)
-            qsa_take_log_push("raw", n, ptr, {
-                let l = std::panic::Location::caller();
-                (l.file(), l.line())
-            });
-            return Ok(t);
-        }
-        if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
-            eprintln!("[qsa-buf] MISS n={n} (stack empty)");
-        }
+        let class = n.next_power_of_two();
+        let (owner, kind) = match self
+            .bufs
+            .borrow_mut()
+            .get_mut(&class)
+            .and_then(|v| v.pop())
         {
-            let t = api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?;
-            crate::pool_poison::poison_fill(
-                "qsa",
-                "fresh",
-                n,
-                t.device_pointer().cu_deviceptr(),
-                stream,
-            );
-            // ignition-loop (#23 follow-up, Arm 2): record the fresh
-            // creation alloc (kind=fresh)
-            qsa_take_log_push("fresh", n, t.device_pointer().cu_deviceptr(), {
-                let l = std::panic::Location::caller();
-                (l.file(), l.line())
-            });
-            Ok(t)
+            Some(t) => {
+                let p = t.device_pointer().cu_deviceptr() as usize;
+                if self.in_use.borrow().contains_key(&p) {
+                    crate::pool_dbg::danger(
+                        "qsa",
+                        "POOLED-IN-FLIGHT (pop returned a ptr in_use still holds)",
+                        p,
+                        n,
+                        std::panic::Location::caller(),
+                    );
+                }
+                (t, "pop")
+            }
+            None => {
+                if crate::q4_capture_active() {
+                    // capture-legal raw alloc: plain cuMemAlloc (no stream op,
+                    // no DeviceOp execution lock). The pooled scratch is
+                    // write-before-read within every step, so the uninitialized
+                    // memory is fine; the view is non-owning and never
+                    // re-pooled (a bounded permanent scratch buffer).
+                    // ignition2 (#23) FIX: zero-fill the raw allocation too
+                    // (stream-ordered; recorded into the graph when taken during
+                    // capture, matching the mla_take_buf discipline) -- recycled
+                    // pages carry allocator history (the churn trigger).
+                    // Bisect: TEMPURA_NO_Q4_ZERO_TAKE=1.
+                    let ctx = stream.context();
+                    let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
+                    if std::env::var("TEMPURA_NO_Q4_ZERO_TAKE").is_err() {
+                        unsafe {
+                            cuda_core::memset_d8_async(ptr, 0, n * 4, stream)
+                                .expect("qsa zero-take raw fill failed");
+                        }
+                    }
+                    crate::pool_poison::poison_fill("qsa", "raw", n, ptr, stream);
+                    crate::pool_dbg::log(
+                        "qsa",
+                        "alloc-raw (never re-pooled)",
+                        ptr as usize,
+                        n,
+                        std::panic::Location::caller(),
+                    );
+                    // ignition-loop (#23 follow-up, Arm 2): record the raw
+                    // allocation (the S1 recycled-page class)
+                    qsa_take_log_push("raw", n, ptr, {
+                        let l = std::panic::Location::caller();
+                        (l.file(), l.line())
+                    });
+                    let t: Tensor<f32> = unsafe {
+                        Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
+                    };
+                    return Ok(t);
+                }
+                if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
+                    eprintln!("[qsa-buf] MISS n={n} (stack empty)");
+                }
+                (
+                    api::zeros::<f32>(&[class]).sync_on(stream).map_err(err)?,
+                    "fresh",
+                )
+            }
+        };
+        let ptr = owner.device_pointer().cu_deviceptr();
+        // ignition2 (#23) FIX: zero-fill every pop. The captured
+        // body reads take-time content through a baked-pointer path
+        // it does not write first within the same replay (the
+        // culprit-#2 channel); pinning the content to zeros is
+        // BIT-IDENTICAL to the pre-fix quiet-box reference (which
+        // reads creation zeros here -- measured, 510/510 positions)
+        // and makes the channel deterministic under allocator churn
+        // (the ignition's fuel). Bisect: TEMPURA_NO_Q4_ZERO_TAKE=1.
+        if kind == "pop" && std::env::var("TEMPURA_NO_Q4_ZERO_TAKE").is_err() {
+            unsafe {
+                cuda_core::memset_d8_async(ptr, 0, n * 4, stream)
+                    .expect("qsa zero-take fill failed");
+            }
         }
+        crate::pool_poison::poison_fill("qsa", kind, n, ptr, stream);
+        // ignition-loop (#23 follow-up, Arm 2): record the checkout
+        // (pop/fresh; the raw arm records at its early return above)
+        qsa_take_log_push(kind, n, ptr, {
+            let l = std::panic::Location::caller();
+            (l.file(), l.line())
+        });
+        let view = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                ptr,
+                owner.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        };
+        {
+            let mut iu = self.in_use.borrow_mut();
+            if iu.contains_key(&(ptr as usize)) {
+                crate::pool_dbg::danger(
+                    "qsa",
+                    "STALE-INSERT (ptr already in_use: the old anchor was freed outside the protocol)",
+                    ptr as usize,
+                    n,
+                    std::panic::Location::caller(),
+                );
+                // Fail loud, never corrupt silently: the insert below
+                // would REPLACE + DROP the registered owner -- freeing
+                // in-flight device memory (the #24 mid-flight free).
+                // Unreachable under the take/put protocol.
+                panic!(
+                    "qsa pool: take_buf stale-insert at ptr {ptr:#x} (n={n}) -- the in-flight anchor would be dropped mid-use; pool protocol violation"
+                );
+            }
+            iu.insert(ptr as usize, owner);
+        }
+        crate::pool_dbg::log(
+            "qsa",
+            kind,
+            ptr as usize,
+            n,
+            std::panic::Location::caller(),
+        );
+        Ok(view)
     }
 
+    #[track_caller]
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
-        debug_assert_eq!(t.size(), n);
-        self.bufs.borrow_mut().entry(n).or_default().push(t);
+        let at = std::panic::Location::caller();
+        let ptr = t.device_pointer().cu_deviceptr() as usize;
+        let t_size = t.size();
+        if t_size != n {
+            crate::pool_dbg::danger(
+                "qsa",
+                "PUT-NONVIEW (put received a tensor sized != n: an owning/foreign tensor was ret'd; drop(t) frees memory the pool believes is anchored)",
+                ptr,
+                n,
+                at,
+            );
+        }
+        drop(t);
+        match self.in_use.borrow_mut().remove(&ptr) {
+            Some(owner) => {
+                debug_assert!(owner.size() >= n);
+                crate::pool_dbg::log("qsa", "put-hit (owner recovered+pooled)", ptr, n, at);
+                let class = owner.size();
+                self.bufs.borrow_mut().entry(class).or_default().push(owner);
+            }
+            None => {
+                crate::pool_dbg::log(
+                    "qsa",
+                    "put-miss (raw view or foreign -- dropped)",
+                    ptr,
+                    n,
+                    at,
+                );
+            }
+        }
     }
 
     /// Instrumentation (TEMPURA_Q4_POOL_STATS): (size classes, pooled
@@ -491,10 +576,31 @@ impl CutileQsa {
 
     /// Return a pooled buffer once every consumer launch has been
     /// issued (stream-ordered).
+    #[track_caller]
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
+        if crate::pool_dbg::on() {
+            let sc = Arc::strong_count(&t);
+            crate::pool_dbg::log(
+                "qsa",
+                &format!("ret_arc sc={sc}"),
+                t.device_pointer().cu_deviceptr() as usize,
+                t.size(),
+                std::panic::Location::caller(),
+            );
+        }
         match Arc::try_unwrap(t) {
             Ok(t) => self.put_buf(t.size(), t),
             Err(t) => {
+                if crate::pool_dbg::on() {
+                    let sc = Arc::strong_count(&t);
+                    crate::pool_dbg::log(
+                        "qsa",
+                        &format!("ret_arc DROP-LOSS (live clones, sc={sc})"),
+                        t.device_pointer().cu_deviceptr() as usize,
+                        t.size(),
+                        std::panic::Location::caller(),
+                    );
+                }
                 if crate::q4_capture_active() {
                     let n = t.size();
                     eprintln!(
@@ -508,6 +614,7 @@ impl CutileQsa {
     /// Top every size class currently in the pool up to AT LEAST
     /// `extra` FREE buffers. DEPTH-BOUNDED, not additive (the
     /// 2026-12-09 multi-session OOM -- see CutileQwen4::deepen_pool).
+    #[track_caller]
     pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
         let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
         for n in keys {
@@ -520,10 +627,19 @@ impl CutileQsa {
                 if have >= extra {
                     break;
                 }
+                // Push the fresh anchor DIRECTLY (put_buf recovers owners
+                // by in-flight pointer; a fresh allocation has none).
                 let t = api::zeros::<f32>(&[n])
                     .sync_on(stream)
                     .expect("CutileQsa::deepen_pool: alloc failed");
-                self.put_buf(n, t);
+                crate::pool_dbg::log(
+                    "qsa",
+                    "deepen-push",
+                    t.device_pointer().cu_deviceptr() as usize,
+                    n,
+                    std::panic::Location::caller(),
+                );
+                self.bufs.borrow_mut().entry(n).or_default().push(t);
             }
         }
     }
@@ -951,6 +1067,28 @@ impl CutileQsa {
 mod tests {
     use super::*;
     use cutile::prelude::ToHostVec;
+
+    /// Issue #24: the pool's size classes are the pow2 LADDER of the
+    /// request -- one rung anchor recycles across a ragged take/ret run
+    /// (the CutileQwen4 twin test is the full protocol gate).
+    #[test]
+    fn qsa_pool_pow2_ladder_collapse() {
+        let (_d, stream) = dev_stream();
+        let p = CutileQsa::new();
+        let mut seen = std::collections::HashSet::new();
+        for m in 33..=64usize {
+            let n = m * 64;
+            let t = p.take_buf(&stream, n).unwrap();
+            assert_eq!(t.size(), n);
+            seen.insert(t.device_pointer().cu_deviceptr());
+            p.ret_arc(Arc::new(t));
+        }
+        assert_eq!(seen.len(), 1, "one anchor serves the whole rung");
+        let (classes, bufs, bytes) = p.pool_stats();
+        assert_eq!(classes, 1);
+        assert_eq!(bufs, 1);
+        assert_eq!(bytes, 4096 * 4);
+    }
 
     fn dev_stream() -> (Arc<cuda_core::Device>, Arc<Stream>) {
         let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
