@@ -290,8 +290,8 @@ keep their own 0.12 pins — reviewed lock coexistence, +354 lock
 lines incl. the rustls-platform-verifier chain, navra-model-hub
 pinned at b3571ff4).
 
-**THE GOLDEN SUITE (10 arms, all green, `cargo test -p tempura-model`
-13/0 + 1 pre-existing ignored):** manifest BYTES pinned (field
+**THE GOLDEN SUITE (11 arms, all green, `cargo test -p tempura-model`
+14/0 + 1 pre-existing ignored):** manifest BYTES pinned (field
 order, pretty format, null quantization, no trailing newline);
 size_bytes semantics (dir bytes at manifest time, manifest excluded,
 foreign sidecars counted — the /data/qwen4 sha.txt convention is the
@@ -308,12 +308,25 @@ HF_TOKEN support gained; the old fail-open quirk (total network
 failure → warn + unknown-format manifest) is KEPT for compat —
 hardening is a follow-up, not smuggled in.
 
-**Gates:** golden suite 13/0 (laptop, 25 s warm); `cargo check -p
-tempura -p tempura-server` clean (consumers compile; the two
-`cargo::unused_dependencies` warnings — server's core_affinity +
-tempura-model — are PRE-EXISTING dead deps, untouched); no Kani
-harness owed (store code is serde+fs; no harness exists on main —
-any debt goes to verification-debt.md). Flip plan: org #6.
+**Gates:** golden suite 14/0 (laptop, warm; + the runtime-safety
+arm) ; `cargo check -p tempura -p tempura-server` clean (consumers
+compile; the two `cargo::unused_dependencies` warnings — server's
+core_affinity + tempura-model — are PRE-EXISTING dead deps,
+untouched); no Kani harness owed (store code is serde+fs; no harness
+exists on main — any debt goes to verification-debt.md). **THE REAL
+E2E PULL (the plumbing gate) FOUND AND FIXED A BUG THE FIXTURES
+COULD NOT:** the CLI is `#[tokio::main]`, so `pull` runs on a runtime
+worker — the adapter's first shape created the tokio runtime on that
+worker and PANICKED ("cannot start a runtime from within a runtime").
+Fix: HubFetcher owns a DEDICATED thread + current-thread runtime
+(channel round-trip; safe from any calling context), pinned by
+`golden_fetcher_constructs_inside_ambient_runtime`. Post-fix e2e
+(`XDG_CACHE_HOME`-isolated): `tempura pull
+hf-internal-testing/tiny-random-bert` → the layout BYTE-EXACT
+(config/tokenizer/tokenizer_config/model.safetensors; manifest field
+order + `"architecture": null`; **size_bytes 534011 = the exact
+4-file sum, manifest excluded** — the pinned semantics on a real
+pull), `list` + `inspect` green. Flip plan: org #6.
 
 **STATUS 2026-12-26g (branch `mmla-redesign` @ `b29201ec`, worktree
 `tempura-wt-mmla2`, issue #47 — THE q4_K/q6_K NEON-MMLA REDESIGN: llama.cpp's

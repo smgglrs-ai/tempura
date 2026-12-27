@@ -23,22 +23,46 @@ trait RepoFileFetcher {
     fn fetch_to(&self, repo_id: &str, file: &str, dest: &Path) -> Result<(), ModelError>;
 }
 
-/// Production fetcher: navra-model-hub's HF transport behind a
-/// dedicated current-thread tokio runtime (the CLI is synchronous).
+/// Production fetcher: navra-model-hub's HF transport on a dedicated
+/// runtime thread. The CLI's `#[tokio::main]` worker cannot host a
+/// nested runtime ("cannot start a runtime from within a runtime" —
+/// found by the real end-to-end pull), so the adapter owns a thread
+/// whose sole job is driving the async transport; `fetch_to` is a
+/// blocking send + recv from any calling context.
 struct HubFetcher {
-    transport: navra_model_hub::HuggingFaceTransport,
-    rt: tokio::runtime::Runtime,
+    jobs: std::sync::mpsc::Sender<(navra_model_hub::ModelUri, PathBuf)>,
+    results: std::sync::mpsc::Receiver<Result<(), ModelError>>,
 }
 
 impl HubFetcher {
     fn new() -> Result<Self, ModelError> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| ModelError::Download(e.to_string()))?;
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<(navra_model_hub::ModelUri, PathBuf)>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<Result<(), ModelError>>();
+        std::thread::Builder::new()
+            .name("tempura-model-fetch".to_string())
+            .spawn(move || {
+                let transport = navra_model_hub::HuggingFaceTransport::new();
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok((uri, dest)) = job_rx.recv() {
+                    let res = rt
+                        .block_on(navra_model_hub::ModelTransport::pull_to_file(
+                            &transport, &uri, &dest, None,
+                        ))
+                        .map_err(|e| ModelError::Download(e.to_string()));
+                    if res_tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| ModelError::Io(e.to_string()))?;
         Ok(Self {
-            transport: navra_model_hub::HuggingFaceTransport::new(),
-            rt,
+            jobs: job_tx,
+            results: res_rx,
         })
     }
 }
@@ -47,10 +71,12 @@ impl RepoFileFetcher for HubFetcher {
     fn fetch_to(&self, repo_id: &str, file: &str, dest: &Path) -> Result<(), ModelError> {
         let uri = navra_model_hub::ModelUri::parse(&format!("hf://{repo_id}/{file}"))
             .map_err(|e| ModelError::Download(e.to_string()))?;
-        use navra_model_hub::ModelTransport;
-        self.rt
-            .block_on(self.transport.pull_to_file(&uri, dest, None))
-            .map_err(|e| ModelError::Download(e.to_string()))
+        self.jobs
+            .send((uri, dest.to_path_buf()))
+            .map_err(|e| ModelError::Io(e.to_string()))?;
+        self.results
+            .recv()
+            .map_err(|e| ModelError::Io(e.to_string()))?
     }
 }
 
@@ -645,5 +671,29 @@ mod tests {
         );
         assert!(!model_dir.join(".pulling-config.json").exists());
         drop(dir);
+    }
+
+    /// The CLI is `#[tokio::main]`, so `pull` runs on a runtime
+    /// worker: the production fetcher must never create a nested
+    /// runtime there (the real end-to-end pull's panic, pinned).
+    /// The fetch itself is the flip-day e2e gate — this pins the
+    /// construction + channel round-trip from inside an async
+    /// context without asserting on network results.
+    #[test]
+    fn golden_fetcher_constructs_inside_ambient_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let fetcher = HubFetcher::new().expect("construction must be runtime-safe");
+            // A nonexistent repo: the dedicated thread must answer
+            // with an error, never a nested-runtime panic.
+            let dest = std::env::temp_dir().join("org6-probe-never-written");
+            let res = fetcher.fetch_to("smgglrs-ai/org6-does-not-exist", "config.json", &dest);
+            assert!(res.is_err(), "nonexistent repo must error, not panic");
+            let _ = fs::remove_file(&dest);
+            drop(fetcher);
+        });
     }
 }
