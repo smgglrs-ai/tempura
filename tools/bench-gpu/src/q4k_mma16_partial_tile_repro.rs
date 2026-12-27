@@ -31,9 +31,16 @@
 //      bit-stable in both the aliased words and the tail words.
 //   4. INTO: the `forward_mma_batch_d2d_into` launch (whose block dim
 //      this round also fixes to 256 -- it still carried the pre-8-warp
-//      4-warp pick, so it would have run half the k-range on uninit
-//      smem partials) must be BIT-IDENTICAL to the chunked `_rows`
-//      output at m<=16.
+//      4-warp pick, so it ran half the k-range on uninit smem partials)
+//      must be f64-REFERENCE-CLEAN and BIT-IDENTICAL to the chunked
+//      `_rows` output at m<=16. LAUNCH ORDER IS LOAD-BEARING: the _into
+//      launch runs BEFORE the _rows reps -- a 128-thread launch of the
+//      8-warp PTX reads uninit smem for its missing warps, which a prior
+//      256-thread launch of the SAME GEMM seeds BY ACCIDENT with exactly
+//      the right partials (measured on gx10-d33b: fresh-process _into
+//      128/128 words bad at err/gate 1.5e4; the same launch after the
+//      reps: 0/128 bad -- the stale-smem coincidence that made this arm
+//      vacuous before the reorder).
 //   Controls n=256/n=264 (full tiles) must stay clean and bit-identical
 //   to the pre-fix behavior (the masks are no-ops there).
 //
@@ -233,6 +240,39 @@ fn main() {
             }
             let x = upload(&x_host, &stream);
 
+            // (4a) The _into launch runs FIRST -- before any 256-thread
+            // launch of this GEMM can seed the smem its missing warps
+            // would read (see the header note; the stale-smem coincidence
+            // made this arm vacuous pre-reorder).
+            let mut got2: Option<Vec<f32>> = None;
+            let mut qs2_h: Vec<u32> = Vec::new();
+            let mut ds2_h: Vec<u32> = Vec::new();
+            if m <= 16 {
+                let x_qs2 = Arc::new(
+                    api::zeros::<u32>(&[m * k / 4])
+                        .sync_on(&stream)
+                        .expect("qs2 alloc"),
+                );
+                let x_ds2 = Arc::new(
+                    api::zeros::<u32>(&[m * k.div_ceil(32)])
+                        .sync_on(&stream)
+                        .expect("ds2 alloc"),
+                );
+                let out2 = Arc::new(
+                    api::zeros::<f32>(&[m * n])
+                        .sync_on(&stream)
+                        .expect("out2 alloc"),
+                );
+                oxide
+                    .forward_mma_batch_d2d_into(
+                        &x, &packed, m, n, k_blocks, &x_qs2, &x_ds2, &out2,
+                    )
+                    .expect("mma16 into launch");
+                got2 = Some(out2.to_host_vec().sync_on(&stream).expect("out2 dl"));
+                qs2_h = x_qs2.to_host_vec().sync_on(&stream).expect("qs2 dl");
+                ds2_h = x_ds2.to_host_vec().sync_on(&stream).expect("ds2 dl");
+            }
+
             // Per-chunk Q8_1 scratch (the engine's chunk_rows_max=16 form).
             let chunk_rows_max = m.min(16);
             let x_qs = Arc::new(
@@ -368,34 +408,48 @@ fn main() {
             }
 
             // (4) INTO: the whole-window `forward_mma_batch_d2d_into`
-            // launch must be BIT-IDENTICAL to the chunked `_rows` output
-            // at m <= 16 (same kernel, same grid/block). This also gates
-            // the _into block-dim fix: pre-fix it launched 128 threads
-            // on the 8-warp PTX (half the k-range on uninit smem
-            // partials -- a pre-existing latent launcher bug this round
-            // fixes alongside the masks).
-            if m <= 16 {
-                let x_qs2 = Arc::new(
-                    api::zeros::<u32>(&[m * k / 4])
-                        .sync_on(&stream)
-                        .expect("qs2 alloc"),
+            // launch (run BEFORE the reps, see 4a) must be f64-reference-
+            // clean AND BIT-IDENTICAL to the chunked `_rows` output at
+            // m <= 16 (same kernel, same grid/block). This gates the
+            // _into block-dim fix: pre-fix it launched 128 threads on the
+            // 8-warp PTX -- half the k-range (sub-blocks (kb*8+mw)%8 >= 4
+            // unowned) accumulated over UNINIT smem partials (the
+            // fresh-process measurement: 128/128 words bad, err/gate
+            // 1.5e4), correct ONLY when a prior 256-thread launch of the
+            // same GEMM had seeded the smem by accident.
+            if let Some(got2) = got2 {
+                // (4b) f64-reference cleanliness of the fresh _into output.
+                let mut into_ref_bad = 0usize;
+                let mut into_ref_max = 0f64;
+                for &r in &[0usize, 1, 8, 15] {
+                    if r >= m {
+                        continue;
+                    }
+                    for c in 0..8usize {
+                        let (ref_v, abssum) =
+                            ref_value(&packed_host, &qs2_h, &ds2_h, r, c, k_blocks);
+                        let got = got2[r * n + c] as f64;
+                        let rel = (got - ref_v).abs() / (1e-5 * abssum + 1e-6);
+                        if rel > 1.0 {
+                            into_ref_bad += 1;
+                        }
+                        into_ref_max = into_ref_max.max(rel);
+                    }
+                }
+                let into_ref_ok = into_ref_bad == 0;
+                println!(
+                    "  m={m} INTO vs f64 ref (fresh launch): {into_ref_bad} bad (max err/gate {into_ref_max:.3e}) {}",
+                    if into_ref_ok {
+                        "(clean -- 256-thread launch)"
+                    } else {
+                        "<<< INTO LAUNCH WRONG -- BLOCK-DIM REGRESSION"
+                    }
                 );
-                let x_ds2 = Arc::new(
-                    api::zeros::<u32>(&[m * k.div_ceil(32)])
-                        .sync_on(&stream)
-                        .expect("ds2 alloc"),
-                );
-                let out2 = Arc::new(
-                    api::zeros::<f32>(&[m * n])
-                        .sync_on(&stream)
-                        .expect("out2 alloc"),
-                );
-                oxide
-                    .forward_mma_batch_d2d_into(
-                        &x, &packed, m, n, k_blocks, &x_qs2, &x_ds2, &out2,
-                    )
-                    .expect("mma16 into launch");
-                let got2 = out2.to_host_vec().sync_on(&stream).expect("out2 dl");
+                if !into_ref_ok {
+                    fails += 1;
+                }
+
+                // (4c) bit-identity vs the chunked _rows output.
                 let mut into_mismatch = 0usize;
                 for i in 0..m * n {
                     if got2[i].to_bits() != reps[0][i].to_bits() {
@@ -406,7 +460,7 @@ fn main() {
                 println!(
                     "  m={m} INTO vs ROWS bit-identity: {into_mismatch}/{m}*{n} mismatched words {}",
                     if into_ok {
-                        "(bit-identical -- 256-thread launch)"
+                        "(bit-identical)"
                     } else {
                         "<<< INTO LAUNCH MISMATCH -- BLOCK-DIM REGRESSION"
                     }
@@ -420,7 +474,7 @@ fn main() {
     if fails == 0 {
         println!(
             "=== q4k-mma16-partial-tile-repro PASS: fixed behavior asserted \
-             (tail 0/16, alias clean at n=260, controls unchanged, into == rows, bit-stable) ==="
+             (tail 0/16, alias clean at n=260, controls unchanged, into ref-clean + == rows, bit-stable) ==="
         );
     } else {
         println!("=== q4k-mma16-partial-tile-repro FAIL: {fails} violation(s) ===");
