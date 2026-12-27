@@ -18,10 +18,11 @@
 //   class as the December-11 prefill ignition, #23). Unexposed only
 //   because every production Q4K n is %8==0 today.
 //
-// POST-fix (the mma16-mask round -- THIS binary) the kernel predicates
-// the header/B loads and the epilogue stores on the column validity,
-// so this repro ASSERTS the fixed behavior and exits nonzero on any
-// violation:
+// POST-fix (the mma16-mask round -- THIS binary) the kernel CLAMPS the
+// header/B load neuron indices to n-1 (pad columns read the last valid
+// neuron's data -- never past the tensor) and predicates the epilogue
+// stores on the column validity, so this repro ASSERTS the fixed
+// behavior and exits nonzero on any violation:
 //   1. TAIL: out = zeros[m*n + GUARD]; words [m*n, m*n+16) must stay
 //      ZERO after the launches (no OOB store, at any n).
 //   2. ALIAS: rows 1..m-1, columns [0,4) must match the f64 CPU
