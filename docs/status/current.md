@@ -2022,8 +2022,6 @@ trap, now RETRACTED).**
   (c) the 32-chunk session-grain rate (6/64 recorded pre-fix) for the
   per-session-rate comparison. The ppl gate's N>=3-run mean ± spread
   recording discipline stays mandatory (#23 open).
-<<<<<<< HEAD
-=======
 
 **STATUS 2026-12-24f (branch `q4-retention`, issue #24 — the overnight
 wave-3 retention fix): THE RAGGED-PREFILL-m LADDER LANDED FOR THE
@@ -2185,7 +2183,6 @@ aarch64 runs (cross-arch ring bit-exactness); r30-anchor-x86:
 harvest), fishtank `/tmp/opencode/wave2ft-*.log` + the anchor log;
 fishtank evidence-checkout records preserved at
 `~/tempura-records/iq33-20261224/` before the checkout removal.
->>>>>>> origin/q4-pool-fix
 
 **STATUS 2026-12-24 (issue #33 fishtank legs, branch iq33-docs-fix off
 b6f9acb → 1b60bea on main): THE PPL GATE PASS ×2 (main AND the IQ tree)
