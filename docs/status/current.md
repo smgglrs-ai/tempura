@@ -1,3 +1,112 @@
+**STATUS 2026-12-27b (branch `issue-49-decode-flush`, issue #49 — THE
+DECODE-FLUSH CHANNEL REPRODUCED ON MAIN AND ELIMINATED AT THE FIXED-POOL
+TREE: the #24 pools-unification lands; the anchor-pool re-landing
+recommended as the closure path).** Session: subagent of the org master
+(the #49 round); all runs on **fishtank** (RTX 5090, lease claimed 16:01
+CET), the SAME battery command everywhere: `cargo test -p
+tempura-engine --features cutile,oxide-gemv`, default test-threads
+(=nproc=32, the recorded contention class), back-to-back, nothing else
+on the box, clean env (the runner refuses any TEMPURA_* var). Runner:
+`scripts/q4ppl/decode-flush-battery.sh` (committed on the round branch;
+per-run logs + summaries under fishtank `/tmp/opencode/49-*`).
+
+**THE MAIN ARM (`e242e414`, the current main; 443-test battery) ×12:
+6/12 FAILED (50.0% — the recorded ~50%/run class exactly), decomposed:**- **The numeric decode-flush channel (the #49 channel proper) 4/12:**
+  `test_qwen4_gpu_forward_matches_cpu` decode-after-flush max|cpu-gpu|
+  **1.919e-1 / 4.475e-1** (model.rs:17221; decode 5.886e-7 and
+  prefill-after-decode 9.164e-7 CLEAN immediately before both times —
+  the recorded 4.575e-1/6.452e-1 class) + `test_qwen4_
+  decode_graph_matches_eager` graph-vs-eager **step 7** max|diff|
+  **1.218e-2 / 6.245e-3** (model.rs:17865 — the recorded 17865/:17903
+  class; the entry step varies, the magnitude varies: timing-dependent
+  entry, cascade after).
+- **The Xid-13 OOB collateral class 2/12:** the 2026-12-26 gate event
+  ("unreproduced in 12 runs") reproduced TWICE — Xid 13+43,
+  `name=cutile_kv_cache`, Out-Of-Range-Address, channel 0x2, at
+  16:06:29 (pid 4156253) and 16:11:18 (pid 4176226), BOTH carrying the
+  SAME ESR faulting address **0x1c81fb60 (0x1174)** as the original
+  event — a deterministic fault site. All 9 `cutile_kv_cache::tests`
+  PASSED both times; the channel teardown poisoned 7 concurrently-
+  syncing model::tests with sticky DriverError(700) (the triage's
+  exact collateral signature).
+- Clean 6/12. **Serial control (main, --test-threads=1): 442/0 CLEAN
+  (114.8 s)** — the timing/parallel-contention signature confirmed at
+  this tree.
+
+**THE POOL-LEAD DECISIVE ARM (`q4-pool-fix` @ `4ffcaff5` — the
+anchor-pool protocol + the norm_z twins fix + the stale-insert panic
+tripwire; the tree whose 0-DANGER gate had only ever seen the SERIAL
+battery) ×12, same box, same window: 12/12 CLEAN (400/0 every run;
+zero numeric, zero 700s, zero Xids, zero stale-insert panics).**
+P(0/12 | main's 0.5 rate) ≈ 0.02% — decisive at the battery's own
+resolution. Serial control: 400/0 clean (103.4 s). **The parallel
+0-DANGER (the round's instrumented close): TEMPURA_POOL_DEBUG=1,
+--nocapture, default threads: 400/0 PASS over 66,895 LIVE pool events
+(23,343 put-hit / 22,671 pop / 19,279 ret_arc / 774 fresh / 528
+put-miss / 300 deepen-push) — ZERO DANGER lines.** METHODOLOGICAL
+TRAP (the san-tiny lesson, live a third time): WITHOUT --nocapture the
+instrumented run logs NOTHING — libtest discards passing tests' stderr
+— and the 0-DANGER is VACUOUS (the first pass measured exactly that:
+0 lines, a false clean; the grep must count pool-dbg lines, never
+trust a zero). The pre-fix control arm (`q4-poolfix-ctrl` @ 80e01831,
+the anchor pool WITHOUT the fix) under the same parallel battery:
+**3/3 CATASTROPHIC — 8-13 numeric failures per run** (every
+qwen4/hybrid GPU comparison class: decode_graph, gpu_forward,
+fresh_pool_first_token, gdn/qsa/hc/moe prefill arms, hybrid_attn,
+gdn_forward, mla_forward), all numeric (zero 700s), and the SOLO
+decode-graph test fails at **step 0, max|diff| 1.127e0** — the
+100%-severity class the 35B s32s control recorded, now at the battery
+envelope. The triangulation: main's old protocol = 50% contention
+flake; the pre-fix anchor pool = 100% catastrophe; the FIXED anchor
+pool = clean everywhere (12/12 parallel, serial, 66,895 instrumented
+events / 0 DANGER). The anchor-pool machinery is IN this battery's
+blast zone — the fix, not timing-profile luck, is what makes the
+fixed tree clean.
+
+**THE ATTRIBUTION LEDGER (every other tree delta, and why it cannot
+explain the flip):** the ignition fix (8fd77304, main-only) was proven
+rate-neutral for this channel (3/6 pre vs 3/7 post, the 2026-12-26f
+triage); prefix-block + NEON-MMLA (main-only) are CPU prefix-cache and
+aarch64-only code, and the flake predates both (3/6 at f3010e61); the
+retention ladder (6de51abc) is on BOTH trees; the q4-pool-fix battery
+is 401 tests vs main's 443 (~10% smaller — a marginal contention
+delta, not a mechanism). THE DELTA IS THE POOLS: main hands out
+OWNING tensors from exact-size LIFO stacks with NO in-flight
+tracking; q4-pool-fix hands out non-owning views over a pow2-class
+ladder with the in_use owner map, put-recovery, the
+POOLED-IN-FLIGHT/STALE-INSERT danger lines and the stale-insert PANIC.
+**The Xid detail corroborates the mechanism: both main-side Xids fault
+at the same ESR address — a freed-then-reread pooled buffer
+(deterministic allocation sequence), the #24 mid-flight-free class's
+catastrophic face; the numeric divergences are its silent face
+(recycled stale reads that stay mapped). Both faces vanish together at
+the fixed tree.**
+
+**VERDICT: the decode-flush channel is the pool take/put protocol's
+recycled-in-flight bug — main's decode-face manifestation of the #24
+class. The #23/#24/#49 unification lands: ONE mechanism class, three
+recorded faces (prefill-ignition = FIXED on main and pool-independent
+per the 2026-12-26c refutation; the parallel-battery flake =
+pool-dependent, main-live — this round; the 35B catastrophe = the
+pre-fix anchor pool, the standing control). RECOMMENDATION: the
+anchor-pool re-landing (the kernels-side pool protocol + the twins fix
++ the tripwire, landed ATOMICALLY — the pre-fix anchor pool is the
+proven 100%-severity control; never land the pool without the fix)
+closes #49; the re-landing's own gate set at the MERGED tree: this
+×12 parallel battery (both faces), the serial control, the parallel
+instrumented 0-DANGER (--nocapture), and the standing 35B gates. The
+merge is the master's/owner's call — this round produced the evidence,
+not the merge.** Honest caveat: a cross-tree comparison, not a
+±1-commit cherry-pick — the re-landing merge IS the ±-delta
+confirmation, and the runner makes that confirmation a ~10-minute
+command.
+
+Issues: #49 milestones 1+2 posted (issuecomment-8123500638 +
+issuecomment-8123724829); branch `issue-49-decode-flush` carries the
+runner. Until the re-landing, the battery discipline stands: serial
+or N-run mean±spread (the 2026-12-26f triage rule).
+
+—
 **STATUS 2026-12-26g (branch `mmla-redesign` @ `b29201ec`, worktree
 `tempura-wt-mmla2`, issue #47 — THE q4_K/q6_K NEON-MMLA REDESIGN: llama.cpp's
 own `#elif` nrc==2 bodies ported, the on-node exit table measured, the
