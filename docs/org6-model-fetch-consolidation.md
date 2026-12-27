@@ -66,9 +66,10 @@ adapter exists to avoid).
   wraps the hub transport behind a current-thread tokio runtime; the
   golden suite injects a fixture fetcher — no network, deterministic).
 - CLI (`pull`/`list`/`inspect`) and tempura-server links are
-  unchanged; `tempura-model` drops its direct `reqwest` dep (the last
-  user in the workspace — the fetch TLS stack becomes the hub's
-  reqwest 0.13 + rustls, a reviewed lock delta).
+  unchanged; `tempura-model` drops its direct `reqwest` dep (the
+  fetch stack becomes the hub's reqwest 0.13 + rustls — reviewed
+  lock delta; `tools/bench`/`compare`/`integration` keep their own
+  reqwest 0.12 blocking pins, so the two majors coexist).
 
 ## 3. The compatibility contract (what the golden suite pins)
 

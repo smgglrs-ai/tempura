@@ -261,6 +261,59 @@ per build.rs's own note):**
 — the mma16-mask round (master-session subagent; gx10-d33b lease held
 16:11→close, released clean)
 
+**STATUS 2026-12-27 (branch `org6-model-hub-flip`, org #6 — THE
+MODEL-FETCH CONSOLIDATION: tempura/model delegates fetch to
+navra-model-hub behind a store-layout adapter; the layout is pinned
+byte-for-byte by a golden suite).** Session: subagent of the org
+master (autonomy to 2026-12-28 14:00 CET), laptop-authored + gated
+(fishtank ran the #49 round; no compute hosts needed — the layouts
+are fixture-testable). NOT merged — branches only, the owner flips.
+Design + contract: `docs/org6-model-fetch-consolidation.md`.
+
+**The move:** noren's navra-model-hub (2,100 LOC: ModelTransport,
+streaming pull_to_file, HF/OCI/ollama, content-addressed cache,
+digest pinning) is the org model-fetch crate; tempura/model (~540
+LOC, HF-only, blocking reqwest) keeps ONLY the store layout and
+delegates fetch. **Home: the hub STAYS in noren** (the konro shrink
+KEEP-lists it; noren is PUBLIC so tempura's git dep needs no CI PAT;
+no owner repo-creation in the critical path — tp-ring's flip has
+been queued on that since 2026-12-26). The noren-side seam is ONE
+LINE (branch `org6-hub-public-transport` @ b3571ff4: `pub use
+transport::huggingface::HuggingFaceTransport` — additive visibility,
+43/0 + clippy at the tip). tempura-side: `model/src/hub.rs` rewritten
+(same public `pull` signature; a private `RepoFileFetcher` seam —
+prod impl wraps the hub transport behind a current-thread tokio
+runtime, tests inject a fixture fetcher), `store.rs`/`inspect.rs`
+UNTOUCHED, tempura-model drops its reqwest dep (the fetch stack is
+now the hub's reqwest 0.13+rustls; tools/bench|compare|integration
+keep their own 0.12 pins — reviewed lock coexistence, +354 lock
+lines incl. the rustls-platform-verifier chain, navra-model-hub
+pinned at b3571ff4).
+
+**THE GOLDEN SUITE (10 arms, all green, `cargo test -p tempura-model`
+13/0 + 1 pre-existing ignored):** manifest BYTES pinned (field
+order, pretty format, null quantization, no trailing newline);
+size_bytes semantics (dir bytes at manifest time, manifest excluded,
+foreign sidecars counted — the /data/qwen4 sha.txt convention is the
+fixture); the pull fingerprint (metadata best-effort + single-file
+fetch-as-probe + index/shards sorted-deduped + hard-fail-on-shard);
+skip-if-exists resume semantics; the real fishtank store shape
+(bare GGUFs + `*-GGUF/` dirs, zero manifest subdirs) as the
+read-geometry fixture; no staging residue. **Recorded deltas**
+(design §4, all pinned): degenerate repo ids now fail closed; a
+local model.safetensors beats a reshaped remote (no more mixed
+dirs); temp+rename staging means a failed fetch can never destroy a
+previous copy (the old code's partial-at-dest landmine is gone);
+HF_TOKEN support gained; the old fail-open quirk (total network
+failure → warn + unknown-format manifest) is KEPT for compat —
+hardening is a follow-up, not smuggled in.
+
+**Gates:** golden suite 13/0 (laptop, 25 s warm); `cargo check -p
+tempura -p tempura-server` clean (consumers compile; the two
+`cargo::unused_dependencies` warnings — server's core_affinity +
+tempura-model — are PRE-EXISTING dead deps, untouched); no Kani
+harness owed (store code is serde+fs; no harness exists on main —
+any debt goes to verification-debt.md). Flip plan: org #6.
 
 **STATUS 2026-12-26g (branch `mmla-redesign` @ `b29201ec`, worktree
 `tempura-wt-mmla2`, issue #47 — THE q4_K/q6_K NEON-MMLA REDESIGN: llama.cpp's

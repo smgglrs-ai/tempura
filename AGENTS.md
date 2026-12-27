@@ -791,6 +791,12 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   (`pull`, `list`, `inspect` format/arch detection; consumed by the CLI).
   Model store at `~/.cache/tempura/models` (XDG cache via `dirs::cache_dir()`,
   `XDG_CACHE_HOME` respected — same root the gpu-remote workflow uses).
+  ORG #6 (2026-12-27): fetch is DELEGATED to navra-model-hub (the org
+  model-fetch crate, git-dep'd from noren) behind `model/src/hub.rs`'s
+  adapter — do NOT re-add fetch/HTTP code here; the store layout
+  (paths, manifest.json bytes, pull file-set) is a pinned byte-contract
+  under the golden suite in `model/src/hub.rs` +
+  `docs/org6-model-fetch-consolidation.md`.
   On fishtank, large/new model downloads go to **`/data/models`** (3.7TB
   NVMe mount; it holds Bonsai-27B-gguf, BF16 conversions, mmproj files) —
   reference its paths directly; the home cache stays valid for reads.
