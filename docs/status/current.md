@@ -260,6 +260,120 @@ surface is now complete end-to-end incl. the last recorded follow-up;
 the remaining #47 items are hardware-gated (case-256/512), the
 q4_K/q6_K NEON-MMLA redesign (an owner design decision), and the
 q2k/q3k mb-vector oracle gap).
+---
+**STATUS 2026-12-27 (branch `prefix-block`, issue #25 — BLOCK-GRANULAR
+PREFIX-CACHE ENTRIES: IMPLEMENTED + MEASURED, all gates green; the
+assessed 65.1→88.5 coverage lever lands as a measured +5.2 points on
+the recorded corpus with p95 TTFT halved vs the full-prompt arm —
+merge recommended to the master).** Session: subagent of the org
+master (branch off main f3010e61; laptop authored, gx10-d33b built +
+gated, fishtank overnight window measured; the corpus, model, and
+branch md5/commit-verified identical across all three hosts).
+
+- **(0) THE ANCHOR REPRODUCED EXACTLY.** `scripts/prefix-block-assess.py`
+  over the recorded `sharegpt-multi.jsonl` (400 convs, 1730 requests;
+  the assessment's own corpus, md5 fe7d0bd7): TODAY 65.1% / BLOCK
+  88.5% static ceilings, x1.36, storage 731,478 vs 444,690 tokens —
+  all four recorded numbers.
+- **(1) WHAT LANDED** (4 commits, 173c260b..3801ce6b):
+  - `PrefixBlockTable` (engine/prefix_cache.rs): 16-token chain-hashed
+    block TRIE (`h_i = H(h_{i-1} || block tokens)`, seed `H(salt)` —
+    tenant isolation preserved); run-terminal AND prompt-end partials
+    (1..15 tokens) as first-class nodes — the partial-tail trial at
+    probe time is what matches turn N's ENTIRE run (prompt + reply)
+    mid-prompt; leaf-only LRU eviction (a node with descendants is
+    never evicted — probe walks can never hit a hole); per-block token
+    budget (TEMPURA_PREFIX_CACHE_MAX_TOKENS, unchanged semantics);
+    clone-sim admission forecast (exact, incl. leaf-chain eviction
+    cascades) that skips provably-dead copies before any D2D/D2H.
+  - **Store at REQUEST RETIREMENT** over the cacheable run
+    (prompt + generated[..len-1] — the final emitted token never ran
+    a forward, its KV row does not exist; storing the run verbatim
+    would reseed WRONG KV — caught at design time): `plan_store`
+    chain-walks and snapshots only the span beyond the deepest stored
+    block (O(final) storage, shared prefixes stored once); the
+    PROMPT-END partial restores repeat-prompt/shared-prefix parity
+    with the full-prompt scheme (the run-terminal partial glues
+    prompt-tail + reply tokens into one key — without the extra
+    partial a probe ending at the prompt boundary loses up to 15
+    tokens; unit-pinned).  `CutileKvCache::enqueue_prefix_snapshot_
+    range(start, n)` (the D2D covers [start..start+n); start=0 is the
+    original).  The snapshotter feeds `SnapshotTable::{Full,Block}` —
+    one slot-ring/worker machinery, arm-specific inserts.  Swapped-out
+    sessions skip the store (device run freed; store-from-mirror is
+    the recorded follow-up).
+  - Probes reassemble matched blocks into contiguous per-layer
+    snapshots (pure bit-memcpy of raw pool-dtype bits, OUTSIDE the
+    table lock) feeding the UNCHANGED `reseed_prefix` — numerics-
+    neutral by construction; matched capped at prompt_len-1, floor 32
+    (unchanged).  Bisects: TEMPURA_NO_PREFIX_BLOCK_CACHE=1 → today's
+    full-prompt scheme + prefill-completion store;
+    TEMPURA_NO_PREFIX_STORE=1 → probe-only; TEMPURA_NO_PREFIX_CACHE=1
+    → off.  Guards unchanged: plain-attention families only, EAGLE
+    off, salt isolation.
+- **(2) GATES.** Unit battery 31 block-table tests (roundtrip,
+  partial-tail, REPLY-SPAN recovery, shared-prefix-stored-once,
+  churn-skip, leaf-eviction-no-holes, exact budget accounting,
+  tight-budget admit-prefix, reassembly bits, prompt-end parity,
+  salt) — engine 414/0, server 90/0 (laptop + d33b).  GPU pins on
+  d33b sm_121: NEW `test_prefix_snapshot_range_raw_bits` (all three
+  pool dtypes, fail-closed ranges) + the standing
+  `...raw_bits_and_reseed_roundtrip` un-regressed (40/40).
+  `scripts/prefix-equivalence.sh` PASS on the 8B (GB10 GPU): warm
+  block-cache turn-2 BYTE-IDENTICAL to cold full prefill, observed
+  hit, rewind arm exercised.  **ppl gate PASS on the 8B, 32 chunks**
+  (fishtank overnight, this branch): tempura/cuda÷llama/cuda 1.0148,
+  tempura/cpu÷llama/cpu 1.0187, cuda÷cpu 0.9961, 0 NaN, bisect-env
+  clean (ppl-gate-runs/20261226-180052).  Kani harnesses for the
+  block table → docs/status/verification-debt.md (no Kani on the
+  round's compute hosts; holding gate = the unit battery + GPU pins +
+  equivalence).
+- **(3) THE MEASUREMENT** (fishtank 5090, recorded corpus + shape:
+  GuideLLM 0.8.1, sharegpt-multi 512-reply, c=1, greedy, MAXREQ=200,
+  600s arms, sequential, box sole tenant):
+  - **Coverage on hit requests: BLOCK 82.2% (16192/19698, 15 hits,
+    depth p50 1168/max 2240) vs FULL 77.0% (12897/16741, 13 hits,
+    p50 995/max 2197) — +5.2 points, the reply-span recovery visible
+    in the depth distribution.** The OFF arm: 0 hits.  The measured
+    number sits between the reduced-replies d33b measurement (77.3%
+    at 128-token replies, same mechanism) and the 88.5% static
+    ceiling — the assessment's own honest projection ("single-digit-%
+    TTFT on reply-heavy profiles; storage efficiency is the stronger
+    argument") is CONFIRMED: storage is O(final) vs O(N²) (445k vs
+    731k tokens on the corpus), coverage +5.2.
+  - **TTFT: block p50 9705/p95 10816 vs full p50 10086/p95 20719 vs
+    off p50 32198** — vs OFF -70% p50; vs FULL -3.8% p50, **-48%
+    p95** (the reply-heavy tail, as assessed).  ITL identical across
+    all arms (102ms — decode-neutral).  **Wikitext no-reuse control:
+    parity-or-better** (block p50 20074 vs off 22084 — the store tax
+    is gone; smaller stores + the admission forecast beat the
+    full-prompt store's overhead).
+  - **Slot ring: exhausted=0 at c=1/4/8, both arms, both hosts** —
+    the 2-slot ring holds everywhere measured (the recorded c>=4
+    concern closed); block stores are smaller (new-span only,
+    enq=12-20) and land spread at retirement.
+  - **c=8 honest gap: block 72.5% (11 hits) vs full 81.6% (16)** —
+    at high concurrency the next turn's admission can race the
+    retirement store's async D2H+insert (the full arm stores at
+    prefill completion, earlier).  c=4 is at parity (84.1 vs 84.4).
+    Recorded follow-up: store prompt-blocks at prefill completion
+    too, or accelerate the insert.
+  - **d33b platform note**: the GB10 cache arms showed client-side
+    errors (8/81, 9/73 vs OFF 0/54) with ZERO engine-side failure
+    signatures; fishtank cache arms ran 0-error — the class is
+    GB10-platform-specific (consistent with the documented d33b
+    pageable-H2D caveat), not a code defect on the recorded host.
+  - **ABSOLUTE-ITL observation (outside this round's diff, filed for
+    routing)**: decode forward measured 89ms/tick (m=1, 8B Q4_K_M,
+    solo, fishtank) on ALL arms including OFF — ~5x the recorded
+    2026-12-10 class (21ms ITL).  Identical across arms (the cache
+    change is decode-neutral by measurement) and ppl-clean; a box- or
+    main-branch-level serving-perf question.  Raw logs:
+    /data/guidellm-datasets/prefix-block-overnight/.
+- **(4) RECORDED FOLLOW-UPS**: the c=8 admission/store race (above);
+  store-from-mirror for swapped-out sessions; prompt-block stores at
+  prefill completion as the c>=8 fix; the Kani debt entry; the
+  89ms/tick decode question routed to the master.
 
 **STATUS 2026-12-26b (branch `neon-sve`, issue #47 item (c) — THE SVE/SVE2
 ROUND: all `__ARM_FEATURE_SVE` branches + the named q4_1 nrc==2
