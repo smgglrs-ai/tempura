@@ -357,6 +357,9 @@ fn gdp_sublayer(
     }
 
     if ladder() && layer == 0 {
+        dump_row("qkv_q-0", &qkv, m, qd);
+        dump_row("qkv_k-0", &qkv[m * qd..], m, kd);
+        dump_row("qkv_v-0", &qkv[m * (qd + kd)..], m, vd);
         dump_row("conv_silu-0", &conv_out, m, channels);
         let b0: Vec<f32> = beta[..(g * r).min(beta.len())].to_vec();
         eprintln!("NEMO-LADDER beta-0: {b0:?}");
