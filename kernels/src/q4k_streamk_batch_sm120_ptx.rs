@@ -67,7 +67,12 @@ pub const PTX: &str = r#"
 //   param_act_qs:     *const u32 -- Q8_1 INT8 activations [M * k_blocks * 64 u32]
 //   param_act_ds:     *const u32 -- Q8_1 block scales [M * k_blocks * 8 u32]
 //   param_out:        *mut f32   -- output [M * N]
-//   param_n:          u32        -- N (output neurons, multiple of 8)
+//   param_n:          u32        -- N (output neurons; partial tiles
+//                        n % 8 != 0 are MASKED -- the streamk-mask round,
+//                        the #23 residual close-out: pad columns' loads
+//                        are index-CLAMPED to n-1 and their stores
+//                        predicated off, so any n is safe -- full tiles
+//                        stay bit-identical)
 //   param_k_blocks:   u32        -- k_blocks (K = k_blocks * 256)
 //   param_m:          u32        -- M (batch size, <= 16)
 //   param_sm_count:   u32        -- SM count (CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
@@ -102,10 +107,13 @@ pub const PTX: &str = r#"
     // r138 = raw_off: 4480 = raw staging A, 4608 = raw staging B
     // r139 = temp (next_kb, swap scratch)
     // r140-r160 = fragment-mapping constants + per-sub-block temps
+    // r154 = n-1 (streamk-mask clamp bound, loop-invariant)
+    // r155 = clamped header neuron (per tile)
+    // r156/r157 = store-column addresses (per tile)
     .reg .u32  %r<170>;
     .reg .u64  %rd<40>;
     .reg .f32  %f<80>;
-    .reg .pred %p<20>;
+    .reg .pred %p<22>;
     .reg .b16  %h<6>;
 
     .shared .align 16 .b8 smem_buf[5120];
@@ -190,6 +198,28 @@ pub const PTX: &str = r#"
     // cur_tile = my_tile_start
     mov.u32 %r136, %r134;
 
+    // ---- streamk-mask (#23 residual close-out): partial-tile column
+    // masks, the mma16-mask round's CLAMP form. Same defect as the
+    // mma16/mma128 siblings: at n % 8 != 0 the last tile's pad columns
+    // (a) READ past the packed weight tensor (the header loads at
+    // neuron n_tile_base + tid and the B nibble loads at n_tile_base +
+    // gid -- up to (8 - n%8) * k_blocks * 144 bytes past the tensor) and
+    // (b) STORE their results at out[r*n + n_tile_base + col] with col
+    // >= n - n_tile_base -- aliasing row r+1's columns [0, 8-n%8) (a
+    // cross-CTA write race: tile 0's block owns those words) and
+    // writing past the m*n cell on the last row. The fix: the B and
+    // header neuron indices CLAMP to n-1 (every load reads VALID memory
+    // -- the last valid neuron's data), and the epilogue stores
+    // predicate on row AND column, so a pad column's garbage output is
+    // never stored. The inner MW_LOOP body is byte-identical to
+    // pre-fix (practice 18: the mma16 round's zero-fill +
+    // predicated-load form measured a uniform +1.9% with its movs in
+    // the hottest loop; the clamp form keeps the hot loop untouched --
+    // 2 min + 1 sub per tile, outside every loop). Production Q4K
+    // callers are all n % 8 == 0 today: the clamps are identity and
+    // the store predicates always true -- full tiles bit-identical.
+    sub.u32 %r154, %r0, 1;        // n - 1 (loop-invariant)
+
 // =========================================================================
 // OUTER TILE LOOP: process assigned column tiles sequentially
 // =========================================================================
@@ -202,6 +232,16 @@ TILE_LOOP:
 
     // B column (neuron) for this thread: col = gid
     add.u32 %r12, %r3, %r9;
+    min.u32 %r12, %r12, %r154;    // B neuron clamped (pad cols -> n-1)
+
+    // streamk-mask: clamped header neuron + the store-column
+    // predicates for this tile (the epilogue gates on row AND these).
+    add.u32 %r155, %r3, %r5;      // header neuron n_tile_base + tid.x
+    min.u32 %r155, %r155, %r154;  // header neuron clamped
+    add.u32 %r156, %r3, %r141;    // n_tile_base + col0
+    setp.lt.u32 %p16, %r156, %r0; // store col0 valid
+    add.u32 %r157, %r156, 1;      // n_tile_base + col0 + 1
+    setp.lt.u32 %p17, %r157, %r0; // store col0+1 valid
 
     // Reset double-buffer state for this tile
     mov.u32 %r137, 0;
@@ -235,11 +275,12 @@ KB_LOOP:
 
     // Q4K block byte offset for thread tid, k-block kb=0:
     //   (n_tile_base + tid) * k_blocks * 144 + 0 * 144
-    mul.lo.u32 %r22, %r5, %r1;      // tid * k_blocks
-    mul.lo.u32 %r22, %r22, 144;
-    mul.lo.u32 %r23, %r3, %r1;      // n_tile_base * k_blocks
-    mul.lo.u32 %r23, %r23, 144;
-    add.u32    %r22, %r22, %r23;
+    // (streamk-mask: %r155 is the CLAMPED header neuron -- a pad column
+    // reads the last valid neuron's header instead of memory past the
+    // tensor; its smem entries feed only pad-column scales, never a
+    // stored column.)
+    mul.lo.u32 %r22, %r155, %r1;    // clamped neuron * k_blocks
+    mul.lo.u32 %r22, %r22, 144;     // * 144 (kb = 0)
     cvt.u64.u32 %rd6, %r22;
     add.u64 %rd6, %rd0, %rd6;       // ptr to Q4K block header (kb=0)
 
@@ -336,12 +377,11 @@ SKIP_SYNC_HDR:
 
     // Compute header address for next k-block (r139 = kb+1)
     // offset = (n_tile_base + tid) * k_blocks * 144 + r139 * 144
-    mul.lo.u32 %r22, %r5, %r1;      // tid * k_blocks
+    // (streamk-mask: %r155 is the CLAMPED header neuron -- the cp.async
+    // prefetch reads valid memory at every n.)
+    mul.lo.u32 %r22, %r155, %r1;    // clamped neuron * k_blocks
     mul.lo.u32 %r22, %r22, 144;
     mad.lo.u32 %r22, %r139, 144, %r22; // + (kb+1)*144
-    mul.lo.u32 %r23, %r3, %r1;      // n_tile_base * k_blocks
-    mul.lo.u32 %r23, %r23, 144;
-    add.u32    %r22, %r22, %r23;
     cvt.u64.u32 %rd6, %r22;
     add.u64 %rd6, %rd0, %rd6;       // ptr to next Q4K block header
 
@@ -459,6 +499,9 @@ MW_LOOP:
 
     cvt.u64.u32 %rd9,  %r75; add.u64 %rd9,  %rd0, %rd9;
     cvt.u64.u32 %rd10, %r76; add.u64 %rd10, %rd0, %rd10;
+    // (streamk-mask: %r12 is the CLAMPED B neuron -- the loads read
+    // valid memory at every n; a pad column's fragments are the last
+    // valid neuron's, and its output is never stored.)
     ld.global.nc.b32 %r77, [%rd9];   // raw nibbles for b0
     ld.global.nc.b32 %r78, [%rd10];  // raw nibbles for b1
 
@@ -719,21 +762,29 @@ KB_DONE:
 
     // Write out[row * N + n_tile_base + col]:
     //   d0 -> (gid, col0); d1 -> (gid, col0+1); d2 -> (gid+8, col0); d3 -> (gid+8, col0+1)
+    // (streamk-mask: the stores predicate on ROW AND COLUMN -- the
+    // pre-fix form was %p2/%p4 = row only, so at n % 8 != 0 the last
+    // tile's pad stores aliased row r+1's lo columns and wrote past
+    // the cell on the last row.)
+    setp.lt.and.u32 %p18, %r9,   %r2, %p16;  // row gid   AND col0
+    setp.lt.and.u32 %p19, %r9,   %r2, %p17;  // row gid   AND col0+1
+    setp.lt.and.u32 %p20, %r151, %r2, %p16;  // row gid+8 AND col0
+    setp.lt.and.u32 %p21, %r151, %r2, %p17;  // row gid+8 AND col0+1
     mad.lo.u32 %r106, %r9, %r0, %r3;    // gid * N + n_tile_base
     add.u32    %r106, %r106, %r141;     // + col0
     shl.b32    %r106, %r106, 2;
     cvt.u64.u32 %rd11, %r106;
     add.u64    %rd11, %rd3, %rd11;
-    @%p2 st.global.f32 [%rd11 + 0], %f50;
-    @%p2 st.global.f32 [%rd11 + 4], %f58;
+    @%p18 st.global.f32 [%rd11 + 0], %f50;
+    @%p19 st.global.f32 [%rd11 + 4], %f58;
 
     mad.lo.u32 %r107, %r151, %r0, %r3;  // (gid+8) * N + n_tile_base
     add.u32    %r107, %r107, %r141;     // + col0
     shl.b32    %r107, %r107, 2;
     cvt.u64.u32 %rd16, %r107;
     add.u64    %rd16, %rd3, %rd16;
-    @%p4 st.global.f32 [%rd16 + 0], %f62;
-    @%p4 st.global.f32 [%rd16 + 4], %f66;
+    @%p20 st.global.f32 [%rd16 + 0], %f62;
+    @%p21 st.global.f32 [%rd16 + 4], %f66;
 
 SKIP_WRITE:
     bar.sync 1;
