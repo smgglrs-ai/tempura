@@ -85,6 +85,60 @@ impl NemoChonkState {
     }
 }
 
+/// ggml_vec_dot_f32 on the GB10's SVE (VL=4 f32; ggml_f32_epr=4,
+/// ggml_f32_step=32): 8 SVE accumulators FMA'd over 32-element blocks,
+/// then the pair-tree reduce (sum1+=sum2, sum3+=sum4, ... sum1+=sum5)
+/// and svaddv's lane tree ((l0+l1)+(l2+l3)). The C reduces ONCE after
+/// the loop when np==n (vec.cpp: one REDUCE at the end). Scalar
+/// emulation with f32::mul_add == svmad bit-exact.
+#[inline]
+fn sve_vec_dot_f32(x: &[f32], y: &[f32]) -> f32 {
+    let n = x.len();
+    debug_assert_eq!(n, y.len());
+    const EPR: usize = 4; // GB10 SVE VL=128 bits
+    const STEP: usize = 8 * EPR;
+    let np = n & !(STEP - 1);
+    let mut acc = [[0.0f32; EPR]; 8];
+    let mut i = 0usize;
+    while i < np {
+        for j in 0..8 {
+            let off = i + j * EPR;
+            for l in 0..EPR {
+                acc[j][l] = acc[j][l].mul_add(x[off + l], y[off + l]);
+            }
+        }
+        i += STEP;
+    }
+    // GGML_F32xt_REDUCE: the 8-vector pair tree
+    let mut s1 = [0.0f32; EPR];
+    let mut s3 = [0.0f32; EPR];
+    let mut s5 = [0.0f32; EPR];
+    let mut s7 = [0.0f32; EPR];
+    for l in 0..EPR {
+        s1[l] = acc[0][l] + acc[1][l];
+        s3[l] = acc[2][l] + acc[3][l];
+        s5[l] = acc[4][l] + acc[5][l];
+        s7[l] = acc[6][l] + acc[7][l];
+    }
+    let mut s13 = [0.0f32; EPR];
+    let mut s57 = [0.0f32; EPR];
+    for l in 0..EPR {
+        s13[l] = s1[l] + s3[l];
+        s57[l] = s5[l] + s7[l];
+    }
+    let mut s1357 = [0.0f32; EPR];
+    for l in 0..EPR {
+        s1357[l] = s13[l] + s57[l];
+    }
+    // svaddv lane tree (FADDP pair form), rounded f32
+    let mut sumf = (s1357[0] + s1357[1]) + (s1357[2] + s1357[3]);
+    // scalar tail: sumf += (ggml_float)(x*y) — the f64 add rounds to f32
+    for k in np..n {
+        sumf = (sumf as f64 + (x[k] * y[k]) as f64) as f32;
+    }
+    sumf
+}
+
 #[inline]
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
@@ -451,19 +505,19 @@ fn gdp_sublayer(
                     ..t * vd + j * (g * vpw) + (gi + 1) * vpw];
                 v_pad[..vpw].copy_from_slice(v_src);
                 let beta_val = beta[t * (g * r) + j * g + gi];
+                // delta[j] = beta * (v[j] - dot(state row j, k)) — the SVE
+                // vec_dot order (ggml_vec_dot_f32, VL=4, 8 accumulators)
                 for jj in 0..d {
                     let row = &state[s_off + jj * d..s_off + (jj + 1) * d];
-                    let mut sum = 0.0f32;
-                    for i in 0..d {
-                        sum += row[i] * k_d[i];
-                    }
+                    let sum = sve_vec_dot_f32(row, &k_d);
                     delta[jj] = beta_val * (v_pad[jj] - sum);
                 }
+                // state row j += k * delta[j] — ggml_vec_mad (fused FMA)
                 for jj in 0..d {
                     let row = &mut state[s_off + jj * d..s_off + (jj + 1) * d];
                     let dj = delta[jj];
                     for i in 0..d {
-                        row[i] += k_d[i] * dj;
+                        row[i] = row[i].mul_add(k_d[i], dj);
                     }
                 }
                 if read {
@@ -471,11 +525,7 @@ fn gdp_sublayer(
                     let out_off = t * (g * vpw) + gi * vpw;
                     for jj in 0..vpw {
                         let row = &state[s_off + jj * d..s_off + (jj + 1) * d];
-                        let mut sum = 0.0f32;
-                        for i in 0..d {
-                            sum += row[i] * q_src[i];
-                        }
-                        gdn_out[out_off + jj] = sum * scale;
+                        gdn_out[out_off + jj] = sve_vec_dot_f32(row, q_src) * scale;
                     }
                 }
             }
