@@ -264,7 +264,7 @@ impl Drop for OxideQ4kGemv {
 fn quantize_geometry_probe(
     quant_fn: cuda_core::sys::CUfunction,
     stream: &Arc<Stream>,
-) -> Result<String, String> {
+) -> std::result::Result<String, String> {
     use cutile::prelude::ToHostVec;
 
     const PROBE_K: usize = 2048; // 64 Q8 blocks -> 4 CTAs at the production grid
