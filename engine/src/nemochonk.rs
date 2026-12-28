@@ -908,11 +908,12 @@ pub fn forward_nemochonk(
     hc_read(&streams, &head_read, &output_norm, eps, m, h, hc, &mut cur);
     if ladder() {
         dump_row("result_norm", &cur, m, h);
+        dump_last("result_norm_last", &cur, m, h);
     }
     let mut logits = vec![0.0f32; m * cfg.vocab_size];
     qmm(qw, &cur, "lm_head.weight", &mut logits, m, cfg.vocab_size, h);
     if ladder() {
-        dump_row("logits", &logits, m, cfg.vocab_size);
+        dump_last("logits_last", &logits, m, cfg.vocab_size);
     }
     session.cache.advance(m);
     session.position += m;
@@ -936,6 +937,21 @@ fn dump_row(name: &str, x: &[f32], m: usize, h: usize) {
         .iter()
         .map(|v| f(*v))
         .collect();
+    eprintln!(
+        "NEMO-LADDER {name}: [{}, ..., {}]",
+        head.join(", "),
+        tail.join(", ")
+    );
+}
+
+fn dump_last(name: &str, x: &[f32], m: usize, h: usize) {
+    if m == 0 || x.len() < m * h {
+        return;
+    }
+    let row = &x[(m - 1) * h..m * h];
+    let f = |v: f32| format!("{v:9.4}");
+    let head: Vec<String> = row.iter().take(3).map(|v| f(*v)).collect();
+    let tail: Vec<String> = row[row.len().saturating_sub(3)..].iter().map(|v| f(*v)).collect();
     eprintln!(
         "NEMO-LADDER {name}: [{}, ..., {}]",
         head.join(", "),
