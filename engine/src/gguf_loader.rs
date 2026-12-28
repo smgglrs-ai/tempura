@@ -2817,8 +2817,13 @@ impl GgufLoader {
                     | GgmlType::BF16
                     // qwen4 (unsloth UD quants mix these with Q4K/Q6K):
                     // the ggml vec_dot registry covers them, so they can
-                    // stay mmap-typed instead of ballooning to f32 in RAM
+                    // stay mmap-typed instead of ballooning to f32 in RAM.
+                    // MXFP4 joins here (nemochonk's 45.5 GB of routed
+                    // experts — the registry's mxfp4 vec_dot + the #47
+                    // NEON arm; missing this OOM'd the GB10 at load: the
+                    // experts force-dequanted to ~113 GB of f32).
                     | GgmlType::Q8_0
+                    | GgmlType::Mxfp4
                     | GgmlType::Q5K
                     | GgmlType::Q2K
                     | GgmlType::Q3K
@@ -2901,6 +2906,7 @@ impl GgufLoader {
                         | GgmlType::Q6K
                         | GgmlType::Q2_0
                         | GgmlType::Q8_0
+                        | GgmlType::Mxfp4
                         | GgmlType::Q5K
                         | GgmlType::Q2K
                         | GgmlType::Q3K
