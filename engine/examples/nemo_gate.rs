@@ -221,6 +221,8 @@ fn greedy_arm<M: tempura_engine::model::InferenceModel>(
         prompt_tokens.len(),
         steps
     );
+    let ids: Vec<String> = prompt_tokens.iter().take(24).map(|t| t.to_string()).collect();
+    println!("NEMO-TOKIDS first24 [{}]", ids.join(","));
 
     let mut session = InferenceSession::new(config, Default::default(), 42);
     let t0 = std::time::Instant::now();
