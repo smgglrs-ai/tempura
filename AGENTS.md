@@ -27,7 +27,8 @@ Hardware-agnostic core, Rust-native acceleration:
 
   - CPU SIMD for Intel, AMD and ARM processors (x86 AVX2/AVX-512/F16C/VNNI
     optimized today; ARM NEON/SVE pending),
-  - NPU libraries (stubs today: `npu-intel`, `npu-qualcomm` features),
+  - NPU via zeolite (engine feature `npu-intel`, #26: the compiled-blob
+    ppl arm; kernels' `npu-intel`/`npu-qualcomm` remain stubs),
   - NVIDIA via cuda-oxide (https://github.com/NVlabs/cuda-oxide).
 
 **GB10 CLUSTER (TP phase substrate, 2026-12-08):** three DGX Spark-class
@@ -1278,7 +1279,10 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
     tp-ring crate repo — the vendored seam's one home, pinned to
     ai-dynamo/nixl v1.5.2 (e72c52c7) since 2026-12-07, round 17 — needs a
     local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04),
-    `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas)
+    `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas),
+    `npu-intel` (the zeolite git dep @ rev 2f9729e — `ZeoliteBlobModel`
+    implements InferenceModel over a compiled genai blob on the Lunar Lake
+    NPU; the ppl gate's --device npu arm, #26)
   - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD
     coordinator mode — enables tempura-engine/nixl), `nixl-vram`
     (--pd-vram-arena: the decode role's arrival arena in GPU memory)
@@ -2488,15 +2492,23 @@ servers when the GPU is free); single-instance + VRAM checks enforce
 the standing rule.
 PPL QUALITY GATE (2026-12-07 benchsplit): `scripts/ppl-gate.sh <model.gguf>
 [corpus]` — the engine x device matrix redesign. Arms =
-`bench-perplexity --engine tempura|llama --device cpu|cuda` (npu reserved);
-each arm runs ONLY its arm and writes a structured PplRecord JSON
+`bench-perplexity --engine tempura|llama --device cpu|cuda|npu` (npu =
+tempura-only, #26: a zeolite-compiled static-window stateless genai blob
+driven through zeolite's translated exec path on the Lunar Lake NPU;
+`TEMPURA_NPU_BLOB` names the .blob, the positional model arg stays the
+GGUF every arm shares, the record's artifact_* fields carry the executed
+blob sha; opt-in pairings via PPL_GATE_PAIRS — `tempura/npu:tempura/cpu`
+— never default, fail-closed on non-NPU hosts; runbook
+`scripts/ppl-gate-npu.md`; the laptop builds with
+`--no-default-features --features npu-intel`); each arm runs ONLY its
+arm and writes a structured PplRecord JSON
 (tools/bench-gpu/src/ppl_record.rs: git_sha, model/corpus sha256, eval
 shape, nll/ppl, nan_steps, the active bisect env — a PASS computed on a
-bisected arm is printed as such). The runner launches CPU arms + ONE GPU
+bisected arm is printed as such).  The runner launches CPU arms + ONE GPU
 arm in parallel and `ppl-gate-join` computes the ratios FAILING CLOSED: a
 missing member of any pairing = FAIL (the 2026-12-01 GLU vacuous-PASS
 lesson), records disagreeing on git_sha/model hash/corpus/shape are
-refused. Pairings via `PPL_GATE_PAIRS` (default tempura/cuda vs llama/cuda
+refused, and an npu record without artifact fields is refused. Pairings via `PPL_GATE_PAIRS` (default tempura/cuda vs llama/cuda
 and tempura/cpu vs llama/cpu and tempura/cuda vs tempura/cpu, all 1.10);
 `PPL_GATE_SCHED=auto|parallel|serial` (default auto: SERIAL when a
 tempura/cpu arm is in the set — the 2026-12-07 A/B on Llama-3.1-8B, 32
@@ -2765,12 +2777,13 @@ add it to the main workspace.
   dashi-attention/-batch/-blocks/-corpus are plain directories, NOT git
   repos (dashi + dashi-arms10 are worktrees of smgglrs-ai/dashi).
 - `docs/history/` — archived status entries for completed work.
-- `../zeolite` (SEPARATE repo, not a workspace crate; nothing in tempura
-  depends on it) — Rust-native Intel NPU stack: 1:1 translation of the Intel
+- `../zeolite` (SEPARATE repo, its own workspace; git-dep'd @ rev `2f9729e`
+  behind the engine's `npu-intel` feature since #26 — the compiled-blob
+  ppl-gate arm) — Rust-native Intel NPU stack: 1:1 translation of the Intel
   UMD, drop-in `libze_intel_npu.so.1` (Lunar Lake NPU 4000; only trusted
   binaries are firmware + kernel driver, validated by the l0diff
-  differential harness). Started as tempura's NPU investigation; prospective
-  future `npu-intel` backend for edge inference. Its TRANSLATION_PLAN.md
+  differential harness). Started as tempura's NPU investigation; the
+  `npu-intel` backend for eval-class work. Its TRANSLATION_PLAN.md
   hard rules (no stand-ins, line citations, pinned layouts, byte-diff gates)
   are load-bearing for any work there.
 - `kernels/AGENTS.md` — cuda-oxide build recipes, backend `.so` caching, PTX
