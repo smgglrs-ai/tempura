@@ -8,9 +8,13 @@
 //!     full-sequence decode of the generated tokens;
 //! (b) include_usage: the usage tail is the final JSON event before
 //!     [DONE] and appears only when requested;
-//! (c) stop sequences: the real stop path truncates mid-generation, and
-//!     a stop sequence spanning a chunk boundary is detected on the
-//!     reassembled stream (the truncation-invariance clients rely on);
+//! (c) stop sequences: the real stop path truncates mid-generation,
+//!     the STREAM truncates too (issue #43 wired: the relay and the PD
+//!     loop now consult `req.stop` through sse::StopSequenceFilter) --
+//!     a stop spanning a chunk boundary is detected on the reassembled
+//!     stream and the assembled content equals the non-streaming
+//!     content exactly (mid-chunk, chunk-edge and include_usage-tail
+//!     interactions each pinned);
 //! (d) prefix-delta: server/src/sse.rs's PrefixDeltaAssembler carries
 //!     the PD decode-role stream contract (unit + property tests live
 //!     there, wired into pd.rs's stream loop).
@@ -527,13 +531,12 @@ async fn stop_sequence_mid_stream_truncates_and_tail_stays_wellformed() {
     assert_eq!(content, &full[..stop_pos], "stop truncation diverged");
     assert_eq!(resp["choices"][0]["finish_reason"], "stop");
 
-    // (c) streaming with the same stop: the CURRENT monolithic stream
-    // relay does not apply `stop` mid-stream (recorded gap on issue
-    // #38), so the stream emits the full text -- but the stream itself
-    // must stay well-formed, and a client truncating the ASSEMBLED
-    // stream at the stop gets exactly the non-streaming content (the
-    // chunk-boundary invariance: splitting across chunk edges never
-    // hides a stop match)
+    // (c) streaming with the same stop: the stream truncates at the stop
+    // sequence (issue #43 wired) -- the assembled stream equals the
+    // non-streaming content EXACTLY even though the stop spans chunk
+    // boundaries (the holdback keeps the partial stop prefix client-invisible),
+    // the final JSON event carries finish_reason "stop", and the tail
+    // stays well-formed.
     let (status, _, events) =
         post_chat(&state, chat_request_body(msg, serde_json::json!({"stop": stop}))).await;
     assert_eq!(status, StatusCode::OK);
@@ -542,14 +545,172 @@ async fn stop_sequence_mid_stream_truncates_and_tail_stays_wellformed() {
         .iter()
         .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
         .collect();
-    assert_eq!(assembled, full, "stream assembly must be stop-independent");
-    let in_stream_stop = assembled
-        .find(&stop)
-        .expect("stop sequence survives chunk-boundary splitting");
     assert_eq!(
-        &assembled[..in_stream_stop],
-        content,
-        "truncating the assembled stream must equal the non-streaming content"
+        assembled, content,
+        "streaming stop truncation must equal the non-streaming content"
+    );
+    assert_eq!(&full[..stop_pos], content);
+    // the client learns the stream was stop-truncated from the finish
+    // chunk -- the last JSON event of a stopped stream
+    let (last_json, _) = chunks.split_last().unwrap();
+    assert_eq!(
+        last_json["choices"][0]["finish_reason"], "stop",
+        "a stop-truncated stream ends with a finish_reason=stop chunk"
+    );
+}
+
+// -- (c2) stop at a chunk edge ---------------------------------------------
+
+#[tokio::test]
+async fn stop_at_chunk_edge_swallows_the_completing_chunk() {
+    let state = test_state(false);
+    let msg = "The capital of France is";
+
+    // oracle: a 1-byte stop that first occurs as an ENTIRE single chunk
+    // (completes exactly at the chunk edge -- the completing chunk is
+    // swallowed whole, its delta emits nothing)
+    let generated = oracle_tokens(&state, msg, None);
+    let full = state
+        .tokenizer
+        .as_ref()
+        .unwrap()
+        .decode_keep_special(&generated)
+        .expect("oracle decode");
+    let per_token: Vec<String> = generated
+        .iter()
+        .map(|t| {
+            state
+                .tokenizer
+                .as_ref()
+                .unwrap()
+                .decode_keep_special(&[*t])
+                .expect("per-token decode")
+        })
+        .collect();
+    let mut boundaries = Vec::new();
+    let mut off = 0usize;
+    for t in &per_token {
+        off += t.len();
+        boundaries.push(off);
+    }
+    let k = (1..per_token.len())
+        .find(|&k| !full[..boundaries[k - 1]].contains(per_token[k].as_str()))
+        .expect("fixture must emit a token whose text first occurs at chunk k");
+    let stop = per_token[k].clone();
+    let stop_pos = full
+        .find(&stop)
+        .expect("stop occurs in the generated text");
+    assert_eq!(
+        stop_pos,
+        boundaries[k - 1],
+        "fixture drift: stop must first occur as the whole chunk k"
+    );
+
+    let (status, _, events) =
+        post_chat(&state, chat_request_body(msg, serde_json::json!({"stop": stop}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let chunks = assert_stream_wellformed(&events);
+    let contents: Vec<&str> = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    let assembled: String = contents.concat();
+    assert_eq!(assembled, &full[..stop_pos]);
+    // the chunks 0..k-1 emitted, the completing chunk k emitted nothing
+    assert_eq!(contents.len(), k);
+    let (last_json, _) = chunks.split_last().unwrap();
+    assert_eq!(last_json["choices"][0]["finish_reason"], "stop");
+}
+
+// -- (c3) stop x include_usage tail interaction -----------------------------
+
+#[tokio::test]
+async fn stop_truncation_keeps_the_usage_tail_contract() {
+    let state = test_state(false);
+    let msg = "The capital of France is";
+
+    // oracle: the boundary-spanning stop window from (c) plus
+    // include_usage -- the usage tail contract (b) must survive stop
+    // truncation: usage stays the FINAL JSON event, the finish chunk
+    // ("stop") sits right before it, and completion_tokens counts the
+    // tokens the relay processed up to and including the
+    // stop-completing one (the non-streaming shape counts every
+    // generated token -- the relay stops pulling at the match).
+    let generated = oracle_tokens(&state, msg, None);
+    let full = state
+        .tokenizer
+        .as_ref()
+        .unwrap()
+        .decode_keep_special(&generated)
+        .expect("oracle decode");
+    let per_token: Vec<String> = generated
+        .iter()
+        .map(|t| {
+            state
+                .tokenizer
+                .as_ref()
+                .unwrap()
+                .decode_keep_special(&[*t])
+                .expect("per-token decode")
+        })
+        .collect();
+    let mut boundaries = Vec::new();
+    let mut off = 0usize;
+    for t in &per_token {
+        off += t.len();
+        boundaries.push(off);
+    }
+    let b = boundaries[2];
+    let stop = full[b - 2..b + 2].to_string();
+    let stop_pos = full
+        .find(&stop)
+        .expect("stop window occurs in the generated text");
+    // the token whose arrival completes the first occurrence
+    let completing_tok = boundaries
+        .iter()
+        .position(|&e| full[..e].contains(stop.as_str()))
+        .expect("the stop completes within the generated text");
+
+    let (status, _, events) = post_chat(
+        &state,
+        chat_request_body(
+            msg,
+            serde_json::json!({"stop": stop, "stream_options": {"include_usage": true}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chunks = assert_stream_wellformed(&events);
+    let (last_json, rest) = chunks.split_last().unwrap();
+    let usage = last_json["usage"]
+        .as_object()
+        .expect("usage chunk stays the final JSON event under stop truncation");
+    assert!(
+        last_json["choices"]
+            .as_array()
+            .expect("usage chunk choices")
+            .is_empty()
+    );
+    let (finish_chunk, content_chunks) = rest.split_last().unwrap();
+    assert_eq!(
+        finish_chunk["choices"][0]["finish_reason"], "stop",
+        "the finish chunk sits right before the usage tail"
+    );
+    let assembled: String = content_chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(assembled, &full[..stop_pos]);
+    let prompt_tokens = encoded_prompt_len(&state, msg, None);
+    assert_eq!(usage["prompt_tokens"].as_u64().unwrap(), prompt_tokens);
+    assert_eq!(
+        usage["completion_tokens"].as_u64().unwrap(),
+        (completing_tok + 1) as u64,
+        "completion_tokens counts the tokens processed through the stop-completing one"
+    );
+    assert_eq!(
+        usage["total_tokens"].as_u64().unwrap(),
+        prompt_tokens + completing_tok as u64 + 1
     );
 }
 
