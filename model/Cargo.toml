@@ -10,7 +10,14 @@ tempura-engine = { path = "../engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-reqwest = { version = "0.12", features = ["blocking", "json"] }
+# org #6: model-hub is the org model-fetch crate. tempura keeps
+# the store layout byte-contract (model/src/store.rs) and delegates
+# fetch to the hub behind model/src/hub.rs's adapter. Consumers pin a
+# TAG, never a branch. The amended home ruling (2026-12-28) graduated
+# the crate from noren to its own repo; this pin points at the
+# extraction tag (Cargo.lock freezes the rev).
+model-hub = { git = "https://github.com/smgglrs-ai/model-hub", tag = "v0.1.0" }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 dirs = "6"
 tracing = "0.1"
 

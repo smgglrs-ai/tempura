@@ -1,3 +1,68 @@
+**STATUS 2026-12-28b (org #6 — THE FLIP: model-hub graduates to its
+own repo; tempura re-points the pin at tag v0.1.0).** Session:
+subagent of the org master (autonomy to 2026-12-29 20:00 CET),
+laptop-authored + gated (fishtank ran the read-only spot-checks only).
+The owner's amended home ruling (org #6, 2026-12-28) supersedes the
+staged "stays in noren" decision: the extraction is
+`smgglrs-ai/model-hub` @ 67f3be6, tag **v0.1.0** (the
+openai-wire/konro graduation pattern; the `navra-` prefix shed; first
+CI run on the new repo GREEN — fmt/clippy/test, 43/0). One extraction
+delta beyond the rename: the additive `impl Default for
+HuggingFaceTransport` — the root re-export (the staged seam line,
+folded into the extraction; the seam branch b3571ff4 is superseded,
+never merges) makes the type root-reachable, which surfaces
+clippy::new_without_default under a fresh --all-targets run; the seam
+branch's "clippy clean" did not reproduce — honest correction on
+org #6. Two `navra` names deliberately KEPT for compat (the cache
+root `$XDG_DATA_HOME/navra/models/` + the OCI model-card media type).
+The noren side landed its removal the same round (noren main @
+dcaf8f3b: workspace members −1, its consumers — navra-server,
+navra-model-server — pinned at the same tag, deny allow-git extended,
+54/0 + 533/1-the-pre-existing, cargo-deny green; noren CI green on
+the merge).
+
+**tempura-side (the flip commit):** `model/Cargo.toml` git dep
+re-pointed branch→tag (`model-hub =
+git+https://github.com/smgglrs-ai/model-hub?tag=v0.1.0`), imports
+renamed `navra_model_hub` → `model_hub` (hub.rs only), the design doc
+§1 carries the dated amendment, AGENTS.md's org #6 note updated. Lock
+reviewed vs main: the EXACT minimal swap on top of the staged shape —
++model-hub `git+…?tag=v0.1.0#67f3be6`, −navra-model-hub
+`git+…?branch=…#b3571ff4`, tempura-model's dep line; 19/19 on the
+repoint, +353/−14 total vs main (the staged reviewed shape: the hub's
+reqwest 0.13.5 + rustls-platform-verifier chain), ZERO version churn
+elsewhere. **Rebased onto main @ 8b48819f** (the GB10 window-bisect
+tip; docs/status resolved as the union; org #7's tp-ring flip is
+queued behind the collectives repo — whichever lands SECOND rebases,
+this round records the sequencing).
+
+**Gates (laptop, this tree):** the golden suite `cargo test -p
+tempura-model` **14/0** (+1 pre-existing ignored — manifest
+bytes/field order, size_bytes semantics, the pull fingerprint, resume
+semantics, the real-fishtank-store-shape read geometry, all 5
+recorded deltas + the runtime-safety arm) — UNCHANGED through the
+rebase + repoint; the store-layout byte-contract holds. `cargo check
+-p tempura -p tempura-server` clean (the 2 pre-existing dead-dep
+manifest warnings + pre-existing server unused-var warnings,
+untouched). **THE REAL E2E PULL (XDG_CACHE_HOME-isolated, through the
+new repo's tag):** `tempura pull hf-internal-testing/tiny-random-bert`
+→ layout BYTE-EXACT (size_bytes **534011** = the exact 4-file sum,
+manifest excluded; field order + null architecture/quantization; no
+trailing newline), `list` green, `inspect` green (safetensors: 5
+layers/4 heads/vocab 1124). **Fishtank spot-checks (read-only, the
+staged flip-day gates):** `tempura list` on the real store → "No
+models installed" (the pinned geometry: bare GGUFs + `*-GGUF/` dirs,
+zero manifest subdirs — foreign content is unlisted, exactly the
+golden fixture's shape); `tempura inspect` on the real
+Meta-Llama-3.1-8B Q4_K_M GGUF green (llama/32L/8-KV-head GQA/vocab
+128256/67 tensors). **The full laptop battery: `cargo test
+--workspace --exclude tempura-bench-gpu` GREEN (1377 test functions,
+0 failures** — main's count + this round's net-new 11 golden arms).
+No Kani owed (the store code is serde+fs; the staged record stands);
+the kani CI matrix runs on the main push and FETCHES the model-hub
+git dep in its cargo builds — public, anonymous, no PAT (the
+observation point the staged plan named).
+
 **STATUS 2026-12-28a (branch `streamk-mask` @ `0a540bda`, worktree
 `tempura-wt-streamkmask`, issue #23 — THE mma16 ROUND'S RECORDED
 RESIDUAL (b) CLOSE-OUT: the LAST ungated partial-tile skeleton of the
@@ -261,6 +326,75 @@ per build.rs's own note):**
 — the mma16-mask round (master-session subagent; gx10-d33b lease held
 16:11→close, released clean)
 
+**STATUS 2026-12-27 (branch `org6-model-hub-flip`, org #6 — THE
+MODEL-FETCH CONSOLIDATION: tempura/model delegates fetch to
+navra-model-hub behind a store-layout adapter; the layout is pinned
+byte-for-byte by a golden suite).** Session: subagent of the org
+master (autonomy to 2026-12-28 14:00 CET), laptop-authored + gated
+(fishtank ran the #49 round; no compute hosts needed — the layouts
+are fixture-testable). NOT merged — branches only, the owner flips.
+Design + contract: `docs/org6-model-fetch-consolidation.md`.
+
+**The move:** noren's navra-model-hub (2,100 LOC: ModelTransport,
+streaming pull_to_file, HF/OCI/ollama, content-addressed cache,
+digest pinning) is the org model-fetch crate; tempura/model (~540
+LOC, HF-only, blocking reqwest) keeps ONLY the store layout and
+delegates fetch. **Home: the hub STAYS in noren** (AMENDED 2026-12-28
+by the owner's ruling — its own repo; see the 2026-12-28b flip entry
+below; the staged reasons recorded here are the historical decision
+it supersedes) (the konro shrink
+KEEP-lists it; noren is PUBLIC so tempura's git dep needs no CI PAT;
+no owner repo-creation in the critical path — tp-ring's flip has
+been queued on that since 2026-12-26). The noren-side seam is ONE
+LINE (branch `org6-hub-public-transport` @ b3571ff4: `pub use
+transport::huggingface::HuggingFaceTransport` — additive visibility,
+43/0 + clippy at the tip). tempura-side: `model/src/hub.rs` rewritten
+(same public `pull` signature; a private `RepoFileFetcher` seam —
+prod impl wraps the hub transport behind a current-thread tokio
+runtime, tests inject a fixture fetcher), `store.rs`/`inspect.rs`
+UNTOUCHED, tempura-model drops its reqwest dep (the fetch stack is
+now the hub's reqwest 0.13+rustls; tools/bench|compare|integration
+keep their own 0.12 pins — reviewed lock coexistence, +354 lock
+lines incl. the rustls-platform-verifier chain, navra-model-hub
+pinned at b3571ff4).
+
+**THE GOLDEN SUITE (11 arms, all green, `cargo test -p tempura-model`
+14/0 + 1 pre-existing ignored):** manifest BYTES pinned (field
+order, pretty format, null quantization, no trailing newline);
+size_bytes semantics (dir bytes at manifest time, manifest excluded,
+foreign sidecars counted — the /data/qwen4 sha.txt convention is the
+fixture); the pull fingerprint (metadata best-effort + single-file
+fetch-as-probe + index/shards sorted-deduped + hard-fail-on-shard);
+skip-if-exists resume semantics; the real fishtank store shape
+(bare GGUFs + `*-GGUF/` dirs, zero manifest subdirs) as the
+read-geometry fixture; no staging residue. **Recorded deltas**
+(design §4, all pinned): degenerate repo ids now fail closed; a
+local model.safetensors beats a reshaped remote (no more mixed
+dirs); temp+rename staging means a failed fetch can never destroy a
+previous copy (the old code's partial-at-dest landmine is gone);
+HF_TOKEN support gained; the old fail-open quirk (total network
+failure → warn + unknown-format manifest) is KEPT for compat —
+hardening is a follow-up, not smuggled in.
+
+**Gates:** golden suite 14/0 (laptop, warm; + the runtime-safety
+arm) ; `cargo check -p tempura -p tempura-server` clean (consumers
+compile; the two `cargo::unused_dependencies` warnings — server's
+core_affinity + tempura-model — are PRE-EXISTING dead deps,
+untouched); no Kani harness owed (store code is serde+fs; no harness
+exists on main — any debt goes to verification-debt.md). **THE REAL
+E2E PULL (the plumbing gate) FOUND AND FIXED A BUG THE FIXTURES
+COULD NOT:** the CLI is `#[tokio::main]`, so `pull` runs on a runtime
+worker — the adapter's first shape created the tokio runtime on that
+worker and PANICKED ("cannot start a runtime from within a runtime").
+Fix: HubFetcher owns a DEDICATED thread + current-thread runtime
+(channel round-trip; safe from any calling context), pinned by
+`golden_fetcher_constructs_inside_ambient_runtime`. Post-fix e2e
+(`XDG_CACHE_HOME`-isolated): `tempura pull
+hf-internal-testing/tiny-random-bert` → the layout BYTE-EXACT
+(config/tokenizer/tokenizer_config/model.safetensors; manifest field
+order + `"architecture": null`; **size_bytes 534011 = the exact
+4-file sum, manifest excluded** — the pinned semantics on a real
+pull), `list` + `inspect` green. Flip plan: org #6.
 
 **STATUS 2026-12-26g (branch `mmla-redesign` @ `b29201ec`, worktree
 `tempura-wt-mmla2`, issue #47 — THE q4_K/q6_K NEON-MMLA REDESIGN: llama.cpp's
