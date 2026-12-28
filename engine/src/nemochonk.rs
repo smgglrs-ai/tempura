@@ -539,6 +539,16 @@ fn mqa_sublayer(
     qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
     let mut v_cur = vec![0.0f32; m * hd];
     qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
+    // llama.cpp caches K/V in the cache's type_k (F16 default); tempura's
+    // aarch64 KvCache stores F32 (no F16C), so the round trip is applied
+    // HERE — the stored values are then bit-identical to what llama's
+    // k_data returns (f16 -> f32 of the same bits).
+    for v in k_cur.iter_mut() {
+        *v = f16_to_f32(f32_to_f16(*v));
+    }
+    for v in v_cur.iter_mut() {
+        *v = f16_to_f32(f32_to_f16(*v));
+    }
 
     // indexer keys: k = LN(attn_k @ x, k_norm_w, k_norm_b) per token,
     // f16-round-tripped into the per-layer cache.
