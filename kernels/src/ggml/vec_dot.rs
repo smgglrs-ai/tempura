@@ -2643,6 +2643,34 @@ mod crossval {
         );
     }
 
+    // The q2k/q3k mb arms close #47's last recorded residual (the
+    // q2k/q3k mb-vector oracle gap): the same seeds/src/act pair every
+    // other mb arm rides, generated at the pinned checkout by the
+    // extended gen_test_vectors.c.
+    #[test]
+    fn ggml_crossval_dot_q2k_mb() {
+        check_dot(
+            "Q2_K x Q8_K mb dot",
+            GgmlType::Q2K,
+            1024,
+            "q2k_mb_weights.bin",
+            "q2k_mb_activations.bin",
+            "q2k_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q3k_mb() {
+        check_dot(
+            "Q3_K x Q8_K mb dot",
+            GgmlType::Q3K,
+            1024,
+            "q3k_mb_weights.bin",
+            "q3k_mb_activations.bin",
+            "q3k_mb_ggml_dot.bin",
+        );
+    }
+
     #[test]
     fn ggml_crossval_dot_q4_0_mb() {
         check_dot(

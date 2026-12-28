@@ -746,6 +746,36 @@ int main() {
             printf("  Q5_K mb ggml_dot = %.6f\n", dot);
             free(w); free(a);
         }
+        // Q2_K x Q8_K, 4 blocks (the #47 close-out's last recorded
+        // residual: the q2k/q3k mb-vector oracle gap, closed with the
+        // same seeds/src/act pair every other mb arm rides)
+        {
+            size_t w_bytes = 4 * 84, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_q2_K_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_q2_K_q8_K_generic(k, &dot, sizeof(float), w, 84, a, 292, 1);
+            write_file("q2k_mb_weights.bin", w, w_bytes);
+            write_file("q2k_mb_activations.bin", a, a_bytes);
+            write_file("q2k_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  Q2_K mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
+        // Q3_K x Q8_K, 4 blocks
+        {
+            size_t w_bytes = 4 * 110, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_q3_K_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_q3_K_q8_K_generic(k, &dot, sizeof(float), w, 110, a, 292, 1);
+            write_file("q3k_mb_weights.bin", w, w_bytes);
+            write_file("q3k_mb_activations.bin", a, a_bytes);
+            write_file("q3k_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  Q3_K mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
         // Q4_0 x Q8_0, 32 blocks
         {
             size_t w_bytes = 32 * 18, a_bytes = 32 * 34;

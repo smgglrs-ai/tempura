@@ -1,3 +1,73 @@
+**STATUS 2026-12-28c (branch `q2k-q3k-vectors`, issue #47 — THE
+q2k/q3k mb-vector ORACLE GAP CLOSED: the #47 close-out's last recorded
+residual, gone; the q2_K/q3_K kernels now gate against the EXTERNAL
+ggml-generic oracle on every arm the harness prescribes — x86 registry,
+NEON, SVE — single AND mb, instead of the round-2
+scalar-generic-only precedent for uncovered formats).** Session:
+subagent of the org master (worktree `tempura-wt-q2k3kvec` off main @
+5d4d2a2c; laptop-class throughout, no GB10 needed — the aarch64 arms
+wire + cross-check-compile on the laptop, the on-node run is the
+master's integration gate per the SVE round's convention).
+
+- **(0) PROVENANCE (the vectors trace to the upstream oracle, never
+  hand-written).** Scratch worktree `llama-pin-279ba5e94` of the local
+  llama.cpp checkout AT THE PIN (279ba5e94 = tests-ggml/LLAMA_SHA, the
+  fail-closed pin; the shared checkout had moved to master so
+  run_crossval.sh's guard would have refused — the 28baceb3 f32dot
+  precedent). Build replicates `build-laptop`'s cmake config exactly
+  (GGML_NATIVE=ON, all AVX*/FMA/F16C/BMI2/SSE42 OFF, GGML_CPU_REPACK=ON,
+  GGML_LLAMAFILE=ON, Release, shared libs; only the ggml/ggml-base/
+  ggml-cpu targets). `gen_test_vectors.c` extended with the q2_K/q3_K mb
+  arms (k=1024, 4 blocks, the SAME seeds-101/202 src/act pair every
+  other mb format rides; `quantize_row_{q2_K,q3_K}_ref` +
+  `quantize_row_q8_K_ref` + `ggml_vec_dot_{q2_K,q3_K}_q8_K_generic` at
+  the pin) and the FULL set regenerated through run_crossval.sh's exact
+  gcc/link line. **ZERO drift on every tracked vector** — git status
+  shows ONLY the 6 new files, which is both the generation and its
+  proof: the pinned worktree build reproduces the committed oracle
+  byte-for-byte, so the new vectors share the covered set's provenance
+  chain. New: `q2k_mb_{weights,activations,ggml_dot}.bin`
+  (336/1168/4 B = 4×84, 4×292, f32; dot **−90.73758698**) and
+  `q3k_mb_*` (440/1168/4 B = 4×110, 4×292; dot **−91.22129822**).
+- **(1) THE ARMS (8 new tests).** x86 registry (`vec_dot.rs` crossval
+  mod, the bit-exact class — the oracle shares the registry's op
+  order): `ggml_crossval_dot_{q2k,q3k}_mb` at k=1024 — **RAN on the
+  laptop, ulps=0 both** (the single arms were already green at k=256;
+  the mb arms add the block-stride regression class). NEON
+  (`quants_llama_neon.rs`, NEW `crossval` mod — the vec_dot_neon_tq/iq
+  convention, this module's runtime-detecting dispatchers; this ENDS
+  the round-2 precedent): `ggml_crossval_dot_{q2k,q3k}{,_mb}_neon`,
+  tol = each kernel's own in-file vs-generic reassociation class (q2_K
+  1e-4, q3_K 1e-5; integer-exact in the quantized domain, a real decode
+  bug is percent-level). SVE (`quants_llama_sve.rs` crossval mod): the
+  mb twins `ggml_crossval_dot_{q2k,q3k}_mb_sve` (raw
+  `*_sve_vl128` kernels, 1e-4 band, the q4k_mb_sve pattern) + the
+  single arms' oracle-gap doc notes retired. All arms
+  TEMPURA_CROSSVAL_STRICT fail-closed on missing vectors.
+- **(2) GATES (laptop, this tree).** x86 crossval STRICT **78/0**
+  (76 + the 2 new mb arms); kernels lib battery **708/708 debug +
+  708/708 release** (main's 706 + 2; 3 ignored = the bench probes);
+  aarch64 cross-check compile CLEAN on the pinned nightly-2026-04-03
+  (`cargo check --target aarch64-unknown-linux-gnu -p tempura-kernels
+  --tests` — the new NEON/SVE arms type-check; zero new warnings, the
+  NeonVecDot naming + SVE asm-sub-register warnings are pre-existing
+  on main).
+- **(3) THE AARCH64-RUN NOTE (recorded per the mandate).** The 6
+  NEON/SVE arms are x86-invisible on the laptop (cfg-gated modules) —
+  the arm wiring is verified by compile + the pattern-identical
+  siblings; the on-node run is the master's integration gate, turnkey:
+  claim a GB10, `TEMPURA_CROSSVAL_STRICT=1 cargo test -p tempura-kernels
+  -- ggml_crossval -- --nocapture` (the ulps prints land in the #47
+  milestone from whichever round runs it; the SVE singles measured
+  ulps=0 at the SVE round, the mb draws are fresh).
+- **(4) COORDINATION.** `repo-tempura` is held by the org6 model-hub
+  flip sibling (to 09:22); this round isolated in the worktree
+  `tempura-wt-q2k3kvec`, branch `q2k-q3k-vectors`, the shared checkout
+  untouched (the NEON3 shard collision convention); a namespaced lease
+  `repo-tempura-q2k3kvec` is claimed for the record. NOT merged — the
+  master integrates after gates.
+
+---
 **STATUS 2026-12-28b (org #6 — THE FLIP: model-hub graduates to its
 own repo; tempura re-points the pin at tag v0.1.0).** Session:
 subagent of the org master (autonomy to 2026-12-29 20:00 CET),
