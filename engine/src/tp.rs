@@ -2160,6 +2160,7 @@ mod tests {
             rope_scaling: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         }
     }
 

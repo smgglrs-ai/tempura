@@ -14,7 +14,14 @@ pub fn quantize_row_q8_0(src: &[f32], dst: &mut [BlockQ8_0]) {
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
         blk.d = f32_to_f16(d);
         for j in 0..QK {
-            blk.qs[j] = (x[j] * id).round() as i8;
+            // ggml's aarch64 quantize_row_q8_0 rounds with vcvtnq_s32_f32
+            // (round-ties-to-EVEN); the scalar reference's roundf() is
+            // round-half-away — the two disagree on every exact .5 product
+            // and the disagreement injects a ~5e-4/GEMM divergence class
+            // vs llama.cpp on every quantized activation (the nemochonk
+            // ladder find, 2026-12-29). Rust's round_ties_even matches
+            // vcvtnq bit-for-bit.
+            blk.qs[j] = (x[j] * id).round_ties_even() as i8;
         }
     }
 }
@@ -591,12 +598,14 @@ mod tests {
             return;
         }
         // Constructed round-half tie: amax = 127.0 -> d = 1.0, id = 1.0, so
-        // x*id = 0.5 exactly. The scalar path rounds half away from zero
-        // (roundf, ggml's ref semantics) -> qs = 1; the AVX2 path rounds via
-        // _mm256_cvtps_epi32 (RNE) -> qs = 0. Both are valid quantizations
-        // (|err| = 0.5 = d/2) -- this PINS the class, it does not find a bug:
-        // the two arms of quantize_activations are provably not byte-equal,
-        // so only the SCALAR arm carries the registry's byte-exact claim.
+        // x*id = 0.5 exactly. BOTH arms round ties to EVEN (the 2026-12-29
+        // nemochonk ladder find: ggml's aarch64 quantize_row_q8_0 — the one
+        // llama.cpp uses on the GB10s — rounds with vcvtnq_s32_f32, RNE;
+        // the scalar arm's old roundf() rounded half AWAY, injecting a
+        // ~5e-4/GEMM divergence class vs llama.cpp on every quantized
+        // activation). The AVX2 path's _mm256_cvtps_epi32 was already RNE;
+        // the scalar arm now matches BOTH ggml-aarch64 and the AVX2 arm,
+        // so the two arms of quantize_activations are tie-CONSISTENT.
         let mut src = [0.0f32; 32];
         src[0] = 0.5;
         src[1] = 127.0;
@@ -604,7 +613,7 @@ mod tests {
         let mut avx2 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }];
         quantize_row_q8_0(&src, &mut scalar);
         unsafe { quantize_row_q8_0_avx2(&src, &mut avx2) };
-        assert_eq!(scalar[0].qs[0], 1, "scalar roundf(0.5) must round away from zero");
+        assert_eq!(scalar[0].qs[0], 0, "scalar must round ties to even (vcvtnq parity)");
         assert_eq!(avx2[0].qs[0], 0, "AVX2 cvtps(0.5) must round to even");
     }
 
