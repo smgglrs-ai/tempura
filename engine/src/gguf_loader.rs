@@ -1731,11 +1731,18 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
     let num_kv_heads = get_usize("attention.head_count_kv")
         .or_else(|| {
             // Gemma-4 can ship head_count_kv as a per-layer array (SWA vs
-            // full layers) -- take the first value.
-            metadata
-                .get(&format!("{arch}.attention.head_count_kv"))
-                .and_then(|v| v.as_u32_array())
-                .and_then(|arr| arr.first().map(|v| *v as usize))
+            // full layers) -- take the first value. (Arch-gated: nemochonk's
+            // per-block array starts at a GDP block whose kv count is 0 —
+            // ungated, this arm zeroed num_kv_heads and the KV cache sized
+            // to nothing.)
+            if arch == "gemma4" {
+                metadata
+                    .get(&format!("{arch}.attention.head_count_kv"))
+                    .and_then(|v| v.as_u32_array())
+                    .and_then(|arr| arr.first().map(|v| *v as usize))
+            } else {
+                None
+            }
         })
         // nemochonk: the per-block array is 0 for GDP blocks (no KV) and 1
         // for the sparse-MQA blocks — the MQA head count is the MAX.
