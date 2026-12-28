@@ -926,6 +926,7 @@ pub fn forward_nemochonk(
         }
         if ladder() && layer == 0 {
             dump_row("mixer_out-0", &mixer_out, m, h);
+            dump_last("mixer_out-0-last", &mixer_out, m, h);
         }
         if ladder() && layer == 3 {
             dump_row("mixer_out-3", &mixer_out, m, h);
