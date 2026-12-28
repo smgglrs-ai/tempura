@@ -67,6 +67,7 @@ pub mod kv_scatter_write;
 pub mod moe_route_ptx;
 #[cfg(feature = "cutile")]
 pub mod oxide_decode_attn_host;
+pub mod oxide_ptx_fingerprint;
 #[cfg(feature = "cutile")]
 pub mod oxide_q2_gemv_host;
 #[cfg(feature = "cutile")]

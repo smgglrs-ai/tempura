@@ -5,6 +5,10 @@ tools/*/target/
 .playwright-mcp/
 docs/public/
 *.ptx
+# the negative-control fixture for the oxide-PTX embed fingerprint
+# (kernels/src/oxide_ptx_fingerprint.rs): the stale artifact the 2026-12-28
+# bisect preserved, committed so the stale-embed rejection is unit-gated.
+!kernels/tests/fixtures/*.ptx
 
 # Debug/benchmark logs
 tempura-*.log

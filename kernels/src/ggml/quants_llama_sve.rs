@@ -5021,10 +5021,9 @@ mod crossval {
         assert_band("Q5_1 x Q8_1 mb dot (SVE)", got, expected, 1e-4);
     }
 
-    /// The q2_K C-vector through the raw SVE kernel. NOTE: no mb variant —
-    /// the tests-ggml oracle carries single-block-row vectors only for
-    /// q2k/q3k (the scalar registry's own arms match; the iq1_s/iq1_m gap
-    /// class from round 3).
+    /// The q2_K C-vector through the raw SVE kernel (single k=256 + the
+    /// mb k=1024 pair -- the #47 close-out's recorded mb-vector oracle
+    /// gap, closed 2026-12-28).
     #[test]
     fn ggml_crossval_dot_q2k_sve() {
         if !sve_arm_active() {
@@ -5057,8 +5056,42 @@ mod crossval {
         assert_band("Q2_K x Q8_K dot (SVE)", got, expected, 1e-4);
     }
 
-    /// The q3_K C-vector through the raw SVE kernel (no mb variant — the
-    /// q2k/q3k oracle gap, see the q2_K arm).
+    /// The q2_K C-vector mb arm (k=1024, 4 blocks -- the block-stride
+    /// regression class).
+    #[test]
+    fn ggml_crossval_dot_q2k_mb_sve() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q2k_mb_weights.bin"),
+            load_bin("q2k_mb_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q2k mb vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q2k mb vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q2k_mb_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q2k_mb_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q2k mb dot vector not generated");
+            return;
+        };
+        let n = 1024;
+        let x: &[BlockQ2K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ2K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q2_k_q8_k_sve_vl128(n, x, y) };
+        assert_band("Q2_K x Q8_K mb dot (SVE)", got, expected, 1e-4);
+    }
+
+    /// The q3_K C-vector through the raw SVE kernel (single + the mb pair,
+    /// q2k's sibling arm).
     #[test]
     fn ggml_crossval_dot_q3k_sve() {
         if !sve_arm_active() {
@@ -5089,6 +5122,40 @@ mod crossval {
             unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
         let got = unsafe { ggml_vec_dot_q3_k_q8_k_sve_vl128(n, x, y) };
         assert_band("Q3_K x Q8_K dot (SVE)", got, expected, 1e-4);
+    }
+
+    /// The q3_K C-vector mb arm (k=1024, 4 blocks -- the block-stride
+    /// regression class).
+    #[test]
+    fn ggml_crossval_dot_q3k_mb_sve() {
+        if !sve_arm_active() {
+            eprintln!("SKIP: SVE arm inactive");
+            return;
+        }
+        let (Some(w), Some(a)) = (
+            load_bin("q3k_mb_weights.bin"),
+            load_bin("q3k_mb_activations.bin"),
+        ) else {
+            if strict() {
+                panic!("STRICT: missing q3k mb vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: q3k mb vectors not generated");
+            return;
+        };
+        let Some(expected) = load_f32("q3k_mb_ggml_dot.bin") else {
+            if strict() {
+                panic!("STRICT: missing q3k_mb_ggml_dot.bin");
+            }
+            eprintln!("SKIP: q3k mb dot vector not generated");
+            return;
+        };
+        let n = 1024;
+        let x: &[BlockQ3K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ3K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q3_k_q8_k_sve_vl128(n, x, y) };
+        assert_band("Q3_K x Q8_K mb dot (SVE)", got, expected, 1e-4);
     }
 
     /// The q4_K C-vector pair through the raw SVE kernel (both variants
