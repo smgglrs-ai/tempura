@@ -300,7 +300,7 @@ fn gdp_sublayer(
     let mut alpha = vec![0.0f32; m * g];
     qmm(qw, x, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, g, h);
     let dt_b = weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias"));
-    let ssm_a = weight_f32(qw, &format!("{prefix}.ssm.A_log"));
+    let ssm_a = weight_f32(qw, &format!("{prefix}.ssm.A_log.weight"));
     let mut decay = vec![0.0f32; m * g];
     for t in 0..m {
         for gi in 0..g {
