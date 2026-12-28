@@ -110,10 +110,13 @@ engine at the tip):**
   flips routing; the flip cascade is the ppl gap's mechanism). Fully
   closing it = replicating ggml's complete aarch64 SVE kernel
   inventory — a rung-2-scale effort, recorded as the follow-up.
-- **The indexer arm (ctx 2560 > top_k 2048)**: llama.cpp PPL 5.7660;
-  the tempura arm ran at deadline — the number lands in the issue
-  milestone update (the sparse path is implemented + unit-pinned; the
-  >2048 end-to-end cross-check recorded when complete).
+- **The indexer arm (ctx 2560 > top_k 2048 — the DSA lightning-indexer
+  + sparse top-2048 path exercised end to end): PASS at 1.0026x** —
+  tempura ppl 5.7808 (nll 2244.0636, count 1279) vs llama.cpp 5.7660
+  (nll ≈2240.8) = 1.0015x nll. TIGHTER than the short-ctx arm (the
+  2560-token chunk's scored positions are long-range, dominated by
+  well-separated predictions — fewer near-tie routing flips than the
+  early-text 512-token window).
 
 **Five real bugs the ladder found on the way** (each in the commit
 history with its signature): (1) the GDP conv input built segment-major
