@@ -986,6 +986,17 @@ pub fn forward_nemochonk(
         let attn_norm = weight_f32(qw, &format!("{prefix}.input_layernorm.weight"));
         let attn_read = weight_f32(qw, &format!("{prefix}.hc_attn_read.weight"));
         hc_read(&streams, &attn_read, &attn_norm, eps, m, h, hc, &mut cur);
+        // The SHORTCUT read (hc_moe_read + ffn_pre_exp_norm) reads the
+        // PRE-WRITE streams — llama.cpp build_trunk computes BOTH the
+        // mixer read and the shortcut read BEFORE the sublayer runs (the
+        // "shortcut" bypasses the attn write; the scouting record's
+        // "router input from residual stream pos-1").
+        let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
+        let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
+        let need_shortcut = nx.ffn_exp_len.get(layer).copied().unwrap_or(0) > 0;
+        if need_shortcut {
+            hc_read(&streams, &moe_read, &pre_exp_norm, eps, m, h, hc, &mut shortcut);
+        }
         if ladder() && matches!(layer, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 10 | 16 | 30 | 39) {
             dump_row(&format!("attn_norm-{layer}"), &cur, m, h);
         }
@@ -1025,9 +1036,6 @@ pub fn forward_nemochonk(
         if ffn > 0 {
             dense_ffn(qw, nx, h, layer, &ffn_in, m, &mut sub_out);
         } else {
-            let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
-            let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
-            hc_read(&streams, &moe_read, &pre_exp_norm, eps, m, h, hc, &mut shortcut);
             if ladder() && layer == 3 {
                 dump_row("shortcut_read-3", &shortcut, m, h);
             }
