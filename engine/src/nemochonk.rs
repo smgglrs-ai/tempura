@@ -254,12 +254,12 @@ fn hc_write(
                 }
                 *out_v = acc as f32;
             }
-            // node_88: mm(write, update) — update rounded to bf16
+            // node_88: mm(write, update) — the WRITE tensor is F32 in
+            // this checkpoint, so ggml keeps the update in F32 (no
+            // vec_dot quantization); F32 product, stored f32
             let wv = write[s];
             for (o, out_v) in dst.iter_mut().enumerate() {
-                let v = bf16_round_trip(update[t * h + o]);
-                let mut acc: f64 = (wv * v) as f64;
-                *out_v += acc as f32;
+                *out_v += wv * update[t * h + o];
             }
         }
     }
