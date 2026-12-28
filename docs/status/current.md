@@ -62,6 +62,115 @@ No Kani owed (the store code is serde+fs; the staged record stands);
 the kani CI matrix runs on the main push and FETCHES the model-hub
 git dep in its cargo builds — public, anonymous, no PAT (the
 observation point the staged plan named).
+---
+**STATUS 2026-12-28b (branch `correctness-fixes` @ `e227ab70`, worktree
+`tempura-cfix`, issues #41/#43/#44/#48 — THE CORRECTNESS-FIXES ROUND:
+three well-diagnosed bugs from the verification-debt audit plus one doc
+touch, one commit each, all gated).** Session: subagent of the master;
+laptop-authored, batteries on **fishtank** (lab-claimed `fishtank-gpu`;
+box idle, the konro `fishtank-cpu` claim's batteries not running).
+NOT merged — the master integrates.
+
+**#43 (streaming ignores `stop`) @ `c80cd5c3`:** both diagnosed paths
+now consult `req.stop` through a new shared `sse::StopSequenceFilter` —
+the mono chat relay feeds it the post-thinking content deltas, the PD
+stream loop feeds it the assembler delta (text) / thinking-filter
+content (chat). A match truncates AT the match position with a
+partial-prefix HOLDBACK (a stop spanning chunk edges never leaks past
+the truncation point), ends the stream early (mono gains the
+finish_reason=stop chunk, the PD loop's standing shape), and the
+engine retires the session via the closed-channel path. Single-stop
+streams are EXACTLY the non-streaming truncation at every chunk split
+(proptest vs `check_stop_sequences` itself); multi-stop = earliest-
+completing match (documented + pinned; the non-streaming full-text
+list-order resolution is unknowable to a relay). No-stop streams are
+byte-identical. Tests: the #38 stop test now asserts REAL truncation;
+NEW stop-at-chunk-edge + include_usage-tail-interaction E2E tests; 7
+filter units + 2 proptests. **Gates:** laptop server 98/0 (+nixl
+111/0), streaming_boundaries 6/6; branch-tip workspace battery 1,487/0
+(58 suites, +28 ignored = the full 1,515 listed);
+`pd-server-equivalence.sh` ALL ARMS PASS (the changed stream loop
+text-identical on mono/concurrent/streaming/chat/chat-stream).
+**Same-class gap recorded for the serving owner:** `tp.rs`
+`stream_tp_sse` (both shapes) also ignores `stop` — out of the #43
+diagnosis, needs its own tp-gate run.
+
+**#44 (SPM special-boundary round-trip) @ `524840b1`: THE LLAMA.CPP
+ARBITER RULED AND INVERTED THE ISSUE'S PRESUMED FIX DIRECTION.** Run
+from source at both the pinned crossval commit (279ba5e9) and the
+current checkout (786da859) AND empirically (llama-tokenize + a
+libllama C harness, Mistral-7B-v0.3, SPM): the SPM fragment loop
+re-arms `prepend_space` after every TOKEN fragment (plain SPM carries
+no `metaspace_prepend_scheme` key → scheme NEVER → `prepend_first`
+false), so `'left</s>right'` → `[' left', '</s>', ' right']` and the
+round-trip yields `left right` — **the 'l r' artifact IS the reference
+behavior; `tokenize_raw`'s per-fragment `prepend_dummy=true` is
+faithful and stays.** The real divergence the arbiter surfaced in the
+same boundary class: llama.cpp strips the dummy space from the FIRST
+TOKEN's piece only (detokenize lstrip dies at index 0 unconditionally),
+so a LEADING suppressed special forfeits the strip — empirically
+`[</s>, ' right']` → `" right"` vs tempura's total-text strip →
+`"right"`. `SpmModel::decode` now strips per-first-token (also matching
+the arbiter's BOS case). Tests: `prop_spm_special_partition`'s
+(special, right) arm expects `" {right}"`; NEW
+`prop_spm_leading_special_keeps_the_dummy_space`. **Adjacent
+pre-existing findings recorded for the tokenizer owner (NOT fixed):**
+`decode_keep_special` on the SPM path routes to the same special-
+SKIPPING decode (think tags never render for SPM models); byte-fallback
+tokens ≥ 0x80 render as Latin-1 mojibake instead of raw-byte UTF-8
+reassembly. Upgrade path: a C-vector tokenizer crossval in tests-ggml/.
+
+**#41 (paged FP8 e4m3 top-range collapse) @ `9162233a`:** the encoder
+no longer treats biased exp 15 as reserved — per OCP E4M3FN exp 15 is a
+valid finite binade ([256, 448]; only 0x7F is NaN). [256, 448) encodes
+granularly, the [248, 256) carry lands on 256.0, and the NaN slot is
+never produced (the ≥448 clamp keeps saturation). x=248 round-trips to
+256 (rel 0.032) instead of 448 (the recorded 0.806); the persisted
+`-248.0` seed replays clean. Scope note: `Fp8PagedKvCache` has NO
+production constructor today — the production e4m3 pool (CutileKvCache)
+already used the shared `tempura_kernels::e4m3` helper, so this is
+pinned-numerics repair ahead of the pool's first wiring. Tests: the
+bounds proptest updated to the fixed classes + NEW
+`prop_fp8_e4m3_encoder_never_emits_nan_slot` +
+`prop_fp8_e4m3_top_binade_is_granular`. **Gates:** engine 417/0; the
+branch-tip e4m3-KV ppl A/B (8B Q4_K_M, pooled WikiText-2 8 chunks,
+cuda, oxide PTX present both arms): **e4m3 ppl 8.0441 / nll 4253.2733
+vs f16 8.0144 / nll 4245.7290 — ratio 1.0037 (gate ≤ 1.02), 0 NaN
+steps both arms, dtype arms verified distinct (m1_graph dtype=2 vs
+dtype=1)**. The Nov-15 standing ratio class (0.995) was a different
+tree; the current-tree A/B is the gate that applies.
+
+**#48 (tla/README stale model text) @ `e227ab70`:** rewritten for the
+standing 5-request/10-page/two-run-class model — queue table gains the
+swapped+failed tiers, the property lists match the cfg, and the
+model-size section carries the org #5 measured bounds (8,030,622
+generated / 274,614 distinct / depth 17 / 7min39s, Compact 4104 +
+FailSwapped 360 firings) with the CI-runner factor and the retired
+"149 states" text marked as such.
+
+**The round's battery (fishtank, `tempura-cfix-batt` worktree):**
+workspace `cargo test --workspace` 1,487 passed / 0 failed across 58
+suites (+28 ignored); `pd-server-equivalence.sh` all arms PASS; the
+e4m3/f16 ppl A/B PASS (above); the Kani bill (`verify-delta.sh
+8b48819f`: 10 same-file-fallback harnesses pulled by the kv_cache.rs
+touch) **10/10 VERIFICATION:- SUCCESSFUL** on fishtank under the
+standing 32 GB cap + 240 s timeout — NOTE the recipe printer's package
+line says `--package tempura-kernels` but every pulled harness lives
+in `tempura-engine` (engine/src/kv_cache.rs + cutile_kv_cache.rs); the
+bill was run with the engine package after the first launch matched
+zero harnesses. **A VACUOUS-PASS CATCH worth keeping:** the fresh
+fishtank worktree lacked 4 of the 5 oxide PTX (untracked build
+artifacts; only oxide-decode-attn is tracked) — the first ppl launch
+silently ran the cuTile fallback class until caught; killed by PID,
+PTX restored from the main checkout, clean rerun recorded. The
+workspace battery is unaffected (zero workspace test references oxide
+— the self-tests live in the standalone tool crates outside the
+workspace), but the catch belongs in the gpu-remote hygiene notes:
+bench-gate.sh's PTX refusal protects its own runs, not ad-hoc
+bench-perplexity invocations on a fresh worktree.
+
+Issues updated from this entry: #43 (comment 8164844224), #48 (comment
+8164847222), #41 (comment 8165140063), #44 (comment 8165143937).
 
 **STATUS 2026-12-28a (branch `streamk-mask` @ `0a540bda`, worktree
 `tempura-wt-streamkmask`, issue #23 — THE mma16 ROUND'S RECORDED
