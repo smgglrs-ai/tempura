@@ -1187,6 +1187,11 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "ssm_dt.weight" => "ssm.dt_proj.weight",
             "ssm_dt.bias" => "ssm.dt_proj.bias",
             "ssm_a" => "ssm.A_log",
+            // nemochonk names its tensors with the full suffix (llama.cpp
+            // tn(LLM_TENSOR_SSM_A_NOSCAN, "weight", i)); qwen4exp files use
+            // the bare name above
+            "ssm_a.weight" => "ssm.A_log.weight",
+            "exp_probs_b.bias" => "mlp.exp_probs_bias.weight",
             "ssm_norm.weight" => "ssm.norm.weight",
             "ssm_beta_alpha.weight" => "ssm.beta_alpha.weight",
             "ssm_ba.weight" => "ssm.beta_alpha.weight",
