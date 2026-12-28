@@ -203,18 +203,11 @@ fn greedy_arm<M: tempura_engine::model::InferenceModel>(
     )
     .unwrap_or_else(|_| DEFAULT_PROMPT.to_string());
     let steps = env_usize("NEMO_GREEDY_STEPS", 64);
-    let mut prompt_tokens = tokenizer.encode(&prompt).expect("prompt tokenization failed");
-    // llama-cli prepends BOS when tokenizer.ggml.add_bos_token is set —
-    // match it or every downstream token diverges
-    if metadata
-    .get("tokenizer.ggml.add_bos_token")
-    .and_then(|v| v.as_bool())
-    .unwrap_or(false)
-    {
-        if let Some(bos) = tokenizer.bos_token_id() {
-            prompt_tokens.insert(0, bos);
-        }
-    }
+    // tempura's Tokenizer::encode already prepends BOS when the GGUF sets
+    // tokenizer.ggml.add_bos_token (llama-cli's common_tokenize parity) —
+    // no extra insert here (the double-BOS bug shifted every comparison)
+    let prompt_tokens = tokenizer.encode(&prompt).expect("prompt tokenization failed");
+    let _ = metadata;
     println!(
         "NEMO-GREEDY prompt {} chars -> {} tokens; decoding {} steps",
         prompt.len(),
