@@ -1399,6 +1399,57 @@ mod tests {
                 prop_assert!(ids.contains(&special_id));
                 prop_assert_eq!(&spm.decode(&ids), &format!(" {text}"));
             }
+
+            /// Byte-fallback UTF-8 reassembly as a property (the #44
+            /// routed finding): every char the fixture vocab does NOT
+            /// cover falls back to its raw bytes, and decode reassembles
+            /// them as UTF-8 exactly -- llama.cpp appends raw bytes
+            /// (`_try_copy((char*)&byte, 1)`, llama-vocab.cpp
+            /// token_to_piece), so `<0xC3><0xA9>` decodes to "é", never
+            /// Latin-1 "Ã©". Arbiter-pinned on Mistral-7B-v0.3 @ 786da859
+            /// (byte ids 966/940 -> hex c3 a9) and on real fallback
+            /// tokenization ("ᚠ" -> ids [29473, 996, 925, 931] -> e1 9a a0).
+            ///
+            /// Leading spaces are excluded: the first piece's dummy-space
+            /// strip is the arbiter-ruled encode/decode contract (#44),
+            /// not a byte-fallback concern.
+            #[test]
+            fn prop_spm_byte_fallback_reassembles_utf8(
+                text in prop::collection::vec(
+                    prop::sample::select(vec![
+                        'a', 'm', 'z', ' ', 'é', '€', '中', '😀', '\u{16a0}',
+                    ]),
+                    0..24,
+                )
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+                .prop_filter("no leading space", |s| !s.starts_with(' ')),
+            ) {
+                let spm = spm_fixture();
+                let ids = spm.tokenize_text(&text);
+                prop_assert_eq!(&spm.decode(&ids), &text);
+            }
+        }
+
+        /// The arbiter's explicit byte-token rows, at the byte level
+        /// (no tokenizer round trip): byte ids in this fixture are
+        /// their own byte values (tokens 0..255 are `<0x00>`..`<0xFF>`).
+        #[test]
+        fn spm_byte_fallback_explicit_sequences_match_the_arbiter() {
+            let spm = spm_fixture();
+            // <0xC3><0xA9> -> "é" (llama.cpp hex c3 a9), not "Ã©"
+            assert_eq!(spm.decode(&[0xC3, 0xA9]), "é");
+            // <0xE2><0x82><0xAC> -> "€"
+            assert_eq!(spm.decode(&[0xE2, 0x82, 0xAC]), "€");
+            // pieces and bytes interleave in order: x<C3><A9>!A
+            assert_eq!(spm.decode(&[0x78, 0xC3, 0xA9, 0x21, 0x41]), "xé!A");
+            // an invalid sequence: llama.cpp keeps raw bytes c3 41 in
+            // its std::string; a Rust String cannot -- the documented
+            // lossy degradation is U+FFFD + the valid tail
+            assert_eq!(spm.decode(&[0xC3, 0x41]), "\u{FFFD}A");
+            // a leading <0x20> byte token dies to the index-0 lstrip
+            // (llama.cpp strips one leading space of the first piece;
+            // arbiter row: ids [803, 836] -> "A")
+            assert_eq!(spm.decode(&[0x20, 0x41]), "A");
         }
     }
 }

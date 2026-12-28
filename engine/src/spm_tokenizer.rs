@@ -315,8 +315,18 @@ impl SpmModel {
     /// with its space (llama.cpp 279ba5e9 detokenize: remove_space dies
     /// after index 0 unconditionally; empirically [</s>, ' right'] decodes
     /// to " right", not "right").
+    ///
+    /// Byte-fallback tokens append their RAW BYTE (llama.cpp
+    /// token_to_piece: `_try_copy((char*)&byte, 1)`), so a multi-byte
+    /// UTF-8 char that fell back to `<0xC3><0xA9>` reassembles as "é"
+    /// (arbiter-pinned on Mistral-7B-v0.3 @ 786da859: hex c3 a9, both
+    /// detokenize flag arms) instead of Latin-1 mojibake. The output is
+    /// assembled as bytes and converted once at the end; an invalid
+    /// byte sequence (llama.cpp keeps raw bytes in the std::string)
+    /// degrades to U+FFFD replacement -- the String-typed API's honest
+    /// lossy mapping.
     pub(crate) fn decode(&self, ids: &[u32]) -> String {
-        let mut out = String::with_capacity(ids.len() * 4);
+        let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         let mut first = true;
         for &id in ids {
             let Some(tok) = self.all_tokens.get(id as usize) else {
@@ -331,7 +341,7 @@ impl SpmModel {
                             continue;
                         }
                     }
-                    out.push(b as char);
+                    out.push(b);
                     continue;
                 }
             }
@@ -345,13 +355,18 @@ impl SpmModel {
             if first {
                 first = false;
                 if self.add_dummy_prefix && piece.starts_with(' ') {
-                    out.push_str(&piece[1..]);
+                    out.extend_from_slice(piece[1..].as_bytes());
                     continue;
                 }
             }
-            out.push_str(&piece);
+            out.extend_from_slice(piece.as_bytes());
         }
-        out
+        // raw-byte assembly: valid UTF-8 (pieces always are; byte tokens
+        // usually form it) passes through unchanged, invalid sequences
+        // degrade to U+FFFD (llama.cpp keeps the raw bytes; a Rust String
+        // cannot).
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 
