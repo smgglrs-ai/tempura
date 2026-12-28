@@ -206,9 +206,30 @@ fn hc_read(
     }
 }
 
+/// ggml_compute_fp32_to_bf16 (RNE, NaN-quieting) — the exact conversion
+/// llama.cpp applies to F32 activations before a BF16-weight mul_mat.
+#[inline]
+fn f32_to_bf16_bits(x: f32) -> u16 {
+    let i = x.to_bits();
+    if (i & 0x7fffffff) > 0x7f800000 {
+        return ((i >> 16) | 64) as u16;
+    }
+    ((i.wrapping_add(0x7fff + ((i >> 16) & 1))) >> 16) as u16
+}
+
+#[inline]
+fn bf16_round_trip(x: f32) -> f32 {
+    f32::from_bits((f32_to_bf16_bits(x) as u32) << 16)
+}
+
 /// The wide-residual WRITE (llama.cpp build_trunk `write`):
-/// `streams' = mix @ streams + write ⊗ update` — the mix sum first, then
-/// the write product added (ggml computes two muls and an add).
+/// `streams' = mix @ streams + write ⊗ update` — two separate MUL_MATS
+/// then an ADD. The mix/write tensors are BF16 in this checkpoint (the
+/// convert recipe pins hc_attn_mix/hc_ffn_mix to bf16), so ggml rounds
+/// the F32 ACTIVATIONS to BF16 before each dot
+/// (type_traits[BG16].vec_dot_type = BF16, from_float =
+/// fp32_to_bf16), then dots with f32 products under an f64 accumulator
+/// (the aarch64 scalar vec_dot_bf16 path). Replicated exactly.
 fn hc_write(
     streams: &mut [f32],
     mix: &[f32],
@@ -222,17 +243,23 @@ fn hc_write(
     for t in 0..m {
         for s in 0..hc {
             let dst = &mut new_streams[(s * m + t) * h..(s * m + t + 1) * h];
-            dst.fill(0.0);
-            for u in 0..hc {
-                let w = mix[s * hc + u];
-                let src = &streams[(u * m + t) * h..(u * m + t + 1) * h];
-                for (o, v) in dst.iter_mut().zip(src) {
-                    *o += w * v;
+            // node_74: mm(mix, streams) — streams rounded to bf16, dot
+            // in f32 products / f64 accumulator, stored f32
+            for (o, out_v) in dst.iter_mut().enumerate() {
+                let mut acc: f64 = 0.0;
+                for u in 0..hc {
+                    let w = mix[s * hc + u];
+                    let v = bf16_round_trip(streams[(u * m + t) * h + o]);
+                    acc += (w * v) as f64;
                 }
+                *out_v = acc as f32;
             }
+            // node_88: mm(write, update) — update rounded to bf16
             let wv = write[s];
-            for (o, v) in dst.iter_mut().zip(&update[t * h..(t + 1) * h]) {
-                *o += wv * v;
+            for (o, out_v) in dst.iter_mut().enumerate() {
+                let v = bf16_round_trip(update[t * h + o]);
+                let mut acc: f64 = (wv * v) as f64;
+                *out_v += acc as f32;
             }
         }
     }
