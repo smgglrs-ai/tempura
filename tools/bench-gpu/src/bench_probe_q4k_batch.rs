@@ -337,17 +337,18 @@ fn main() {
         (1024, 16, "k/v_proj [n=1024, k=4096]"),
         (14336, 16, "gate/up [n=14336, k=4096]"),
         (4096, 56, "down [n=4096, k=14336]"),
-        // mma16-mask (#23 residual close-out): the partial-tile geometry.
-        // n%8=4 was NEVER gated (uniform n%8==0 shapes structurally cannot
-        // catch partial-tile defects -- the mxf4-lesson class, the same gap
-        // ign7 closed for q6k at this exact shape): the last CTA's pad
-        // columns alias row r+1's lo columns in the mma16 arm pre-fix and
-        // in the mma128 arm's chunked-mma16 comparison. The mma128 kernel
-        // itself is ign7-masked (safe at any n); the kpar8 arms are
-        // per-neuron-gridded (safe at any n); mmq/mma128w self-skip
-        // (n%128, n%64). StreamK carries the SAME ungated partial-tile
-        // skeleton and is NOT fixed in this round -- it self-skips at
-        // n%8!=0 with a loud note (the recorded #23 follow-up).
+        // mma16-mask + streamk-mask (#23 residual close-out): the
+        // partial-tile geometry. n%8=4 was NEVER gated (uniform n%8==0
+        // shapes structurally cannot catch partial-tile defects -- the
+        // mxf4-lesson class, the same gap ign7 closed for q6k at this
+        // exact shape): the last CTA's pad columns alias row r+1's lo
+        // columns in the mma16 arm pre-fix and in the mma128 arm's
+        // chunked-mma16 comparison. The mma128 kernel itself is
+        // ign7-masked (safe at any n); the kpar8 arms are per-neuron-
+        // gridded (safe at any n); mmq/mma128w self-skip (n%128, n%64).
+        // StreamK was the LAST ungated skeleton of the class -- masked
+        // in the streamk-mask round (same clamp form as mma16), so its
+        // arm now runs the full gate here too.
         (260, 32, "hc down_inject [n=260, k=8192] (partial-tile)"),
     ];
     let device = Arc::new(cuda_core::Device::new(0).expect("device"));
@@ -519,20 +520,11 @@ fn main() {
             //    the per-row reference (K-parallel warp partials vs the kpar
             //    butterfly) -> <= 1e-5 rel on random data. Anything more is
             //    a layout bug (the 2026-11-16 retraction was 12-31%).
+            //    Both kernels are partial-tile MASKED (the mma16-mask +
+            //    streamk-mask rounds, the #23 residual close-out): the
+            //    n%8!=0 shape below gates them BOTH (pre-streamk-mask the
+            //    streamk arm self-skipped here with a loud note).
             for (kernel, is_mma) in [("mma", true), ("streamk", false)] {
-                if !is_mma && n % 8 != 0 {
-                    // StreamK carries the same ungated partial-tile skeleton
-                    // as mma16 (row-only store predication, unmasked header/B
-                    // loads) and is NOT fixed in the mma16-mask round -- the
-                    // recorded #23 follow-up. Loud self-skip rather than a
-                    // red arm: the probe must stay green for what it gates,
-                    // and the skip is shape-scoped (all n%8==0 shapes still
-                    // run the full streamk gate).
-                    println!(
-                        "  {label} m={m} streamk: SKIP (n%8!=0 -- streamk partial-tile defect is the recorded #23 follow-up; the mma16 sibling is masked)"
-                    );
-                    continue;
-                }
                 let out = Arc::new(
                     api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
                 );
