@@ -40,7 +40,7 @@ libc = "0.2"
 # repo is their ONE home now (org #7): `links = "nixl"` forbids two sources
 # in one graph, and tp-ring's `nixl` feature pulls the same git package,
 # so engine and tp-ring share exactly one nixl-sys.
-nixl-sys = { git = "https://github.com/smgglrs-ai/tp-ring", tag = "v0.1.0", optional = true }
+nixl-sys = { git = "https://github.com/smgglrs-ai/collectives", tag = "v0.2.0", optional = true }
 tp-ring.workspace = true
 
 [package.metadata.verus]

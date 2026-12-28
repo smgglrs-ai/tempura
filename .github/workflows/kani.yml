@@ -549,7 +549,7 @@ jobs:
 
   # ==== tp-ring: MOVED WITH THE CRATE (org #7, 2026-12-26) ====
   # The plan-tp-ring/kani-tp-ring jobs, their SKIP table, and the 9
-  # kani_manifest rows live in smgglrs-ai/tp-ring's kani.yml now — a
+  # kani_manifest rows live in smgglrs-ai/collectives's kani.yml now — a
   # caller of the org reusable kani-matrix.yml@v1 (smgglrs-ai/.github).
   # tempura's tp-ring path-filter entry is retired with them: the crate
   # verifies in its own CI, on its own tree, with no sibling checkout
