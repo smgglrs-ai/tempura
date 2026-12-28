@@ -1815,3 +1815,158 @@ pub(crate) mod tests_support {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// C-vector cross-validation for the q2_K/q3_K NEON kernels (tests-ggml/:
+// the #47 close-out's last recorded residual closed, 2026-12-28 -- these
+// two formats were the round-2 "uncovered formats" whose NEON kernels
+// gated vs the scalar-generic oracle only; the mb C vectors now exist and
+// the kernels gate against the EXTERNAL ggml-generic oracle like every
+// other format). Routed through THIS module's runtime-detecting
+// dispatchers (the vec_dot_neon_tq/iq convention); the tolerance is each
+// kernel's own vs-generic reassociation class (the in-file measured
+// bands: q2_K <=3.5e-6 over 16 seed draws, gated 1e-4 for the
+// dmin-cancellation class; q3_K gated 1e-5) -- integer-exact in the
+// quantized domain, so a real decode bug is percent-level and blows
+// through the band. TEMPURA_CROSSVAL_STRICT fail-closes on missing
+// vectors; ulps print for the on-node record.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod crossval {
+    use super::*;
+
+    fn strict() -> bool {
+        std::env::var("TEMPURA_CROSSVAL_STRICT")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    }
+
+    fn load_bin(name: &str) -> Option<Vec<u8>> {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let workspace = std::path::Path::new(&manifest)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::read(workspace.join("tests-ggml").join(name)).ok()
+    }
+
+    fn load_f32(name: &str) -> Option<f32> {
+        let b = load_bin(name)?;
+        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn load_case(
+        case: &str,
+        weights_file: &str,
+        acts_file: &str,
+        dot_file: &str,
+    ) -> Option<(Vec<u8>, Vec<u8>, f32)> {
+        let (Some(w), Some(a)) = (load_bin(weights_file), load_bin(acts_file)) else {
+            if strict() {
+                panic!("STRICT: missing {case} vectors (run tests-ggml/run_crossval.sh)");
+            }
+            eprintln!("SKIP: {case} vectors not generated (run tests-ggml/run_crossval.sh)");
+            return None;
+        };
+        let Some(expected) = load_f32(dot_file) else {
+            if strict() {
+                panic!("STRICT: missing {dot_file}");
+            }
+            eprintln!("SKIP: {case} dot vector not generated");
+            return None;
+        };
+        Some((w, a, expected))
+    }
+
+    fn assert_band(case: &str, got: f32, expected: f32, tol: f32) {
+        let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
+        let diff = (got - expected).abs();
+        eprintln!("{case}: got={got:.8} expected={expected:.8} ulps={ulps} abs={diff:.3e}");
+        assert!(
+            diff <= tol * expected.abs().max(1.0),
+            "{case}: NEON {got:.8} ({:#x}) vs ggml {expected:.8} ({:#x}), ulps={ulps} \
+             -- reassociation band violated (ggml scalar-generic oracle, tol {tol})",
+            got.to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q2k_neon() {
+        let case = "Q2_K x Q8_K NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "q2k_quantized.bin",
+            "q2k_q8k_activations.bin",
+            "q2k_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let n = 256;
+        let x: &[BlockQ2K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ2K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q2_k_q8_k(n, x, y) };
+        assert_band(case, got, expected, 1e-4);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q2k_mb_neon() {
+        let case = "Q2_K x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "q2k_mb_weights.bin",
+            "q2k_mb_activations.bin",
+            "q2k_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let n = 1024;
+        let x: &[BlockQ2K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ2K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q2_k_q8_k(n, x, y) };
+        assert_band(case, got, expected, 1e-4);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q3k_neon() {
+        let case = "Q3_K x Q8_K NEON dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "q3k_quantized.bin",
+            "q3k_q8k_activations.bin",
+            "q3k_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let n = 256;
+        let x: &[BlockQ3K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ3K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q3_k_q8_k(n, x, y) };
+        assert_band(case, got, expected, 1e-5);
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q3k_mb_neon() {
+        let case = "Q3_K x Q8_K NEON mb dot";
+        let Some((w, a, expected)) = load_case(
+            case,
+            "q3k_mb_weights.bin",
+            "q3k_mb_activations.bin",
+            "q3k_mb_ggml_dot.bin",
+        ) else {
+            return;
+        };
+        let n = 1024;
+        let x: &[BlockQ3K] =
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ3K, n / 256) };
+        let y: &[BlockQ8K] =
+            unsafe { std::slice::from_raw_parts(a.as_ptr() as *const BlockQ8K, n / 256) };
+        let got = unsafe { ggml_vec_dot_q3_k_q8_k(n, x, y) };
+        assert_band(case, got, expected, 1e-5);
+    }
+}
