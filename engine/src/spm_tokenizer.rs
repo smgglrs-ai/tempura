@@ -326,6 +326,24 @@ impl SpmModel {
     /// degrades to U+FFFD replacement -- the String-typed API's honest
     /// lossy mapping.
     pub(crate) fn decode(&self, ids: &[u32]) -> String {
+        self.decode_impl(ids, false)
+    }
+
+    /// Decode keeping special tokens as text (llama.cpp's
+    /// `unparse_special = true`): UNKNOWN/CONTROL pieces render their
+    /// token text VERBATIM -- no ▁ unescaping (llama-vocab.cpp
+    /// token_to_piece: `attr & (attr_special | USER_DEFINED)` precedes
+    /// the NORMAL branch). The chat path needs this to see think-block
+    /// boundary tags, which are special tokens that [`decode`] erases.
+    /// The index-0 lstrip semantics are shared with [`decode`]: the
+    /// first token consumes the strip whether its piece renders a space
+    /// or not -- arbiter-pinned ([BOS, ' right'] keep-decodes to
+    /// "<s> right", [</s>, ' right'] to "</s> right").
+    pub(crate) fn decode_keep_special(&self, ids: &[u32]) -> String {
+        self.decode_impl(ids, true)
+    }
+
+    fn decode_impl(&self, ids: &[u32], keep_special: bool) -> String {
         let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         let mut first = true;
         for &id in ids {
@@ -347,8 +365,35 @@ impl SpmModel {
             }
             if self.special_tokens.iter().any(|(s, _)| s == tok) {
                 // the strip opportunity dies at index 0 even when the
-                // special renders nothing
-                first = false;
+                // special renders nothing (skip path)
+                if keep_special {
+                    if first {
+                        first = false;
+                        if self.add_dummy_prefix && tok.starts_with(' ') {
+                            out.extend_from_slice(&tok.as_bytes()[1..]);
+                            continue;
+                        }
+                    }
+                    out.extend_from_slice(tok.as_bytes());
+                } else {
+                    first = false;
+                }
+                continue;
+            }
+            if self.user_defined.iter().any(|(s, _)| s == tok) {
+                // USER_DEFINED pieces render VERBATIM in both detokenize
+                // arms of llama.cpp (token_to_piece: the attr_special |
+                // USER_DEFINED branch precedes NORMAL regardless of the
+                // `special` flag) -- a ▁ in a user-defined piece's text
+                // stays literal, unlike normal pieces.
+                if first {
+                    first = false;
+                    if self.add_dummy_prefix && tok.starts_with(' ') {
+                        out.extend_from_slice(&tok.as_bytes()[1..]);
+                        continue;
+                    }
+                }
+                out.extend_from_slice(tok.as_bytes());
                 continue;
             }
             let piece = tok.replace('\u{2581}', " ");
