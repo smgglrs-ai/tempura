@@ -14,10 +14,9 @@ export NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins
 echo "=== stage 1: workspace (excluding bench-gpu)"
 cargo test --workspace --exclude tempura-bench-gpu 2>&1 | grep -E "^test result|error\[|FAILED" | tee -a $LOG
 
-echo "=== stage 2: tp-ring unit + loopback NIXL"
-cargo test -p tp-ring 2>&1 | grep -E "^test result" | tee -a $LOG
-cargo build -q -p tp-ring --features nixl
-for n in 2 3 4; do bash scripts/tp-ring/run-local.sh $n 2>&1 | grep -E "PASS|FAIL"; done | tee -a $LOG
+echo "=== stage 2: tp-ring unit + loopback NIXL (org #7 flip: the crate lives in its own repo — the unit + loopback stages run THERE: cargo test + scripts/run-local.sh; here we gate the DEP EDGE: the git dep's feature surface compiles through tempura's own consumers; set -e aborts the battery on failure)"
+cargo check -q -p tempura-engine --features "nixl uverbs"
+echo "tp-ring dep edge (engine nixl+uverbs): OK"
 
 echo "=== stage 3: engine-nixl + server-nixl"
 cargo test -p tempura-engine --features nixl 2>&1 | grep -E "^test result" | tee -a $LOG

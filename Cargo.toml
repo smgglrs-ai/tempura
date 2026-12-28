@@ -1,16 +1,20 @@
 [workspace]
-members = ["crates/staticpar", "crates/tp-ring", "kernel-api", "kernels", "kernel-verify", "engine", "model", "server", "cli", "tools/trace-cli", "tools/bench-gpu", "tools/bench", "tools/compare", "tools/integration", "tools/fp8-sim"]
-exclude = ["vendor/nixl-sys"]
+members = ["crates/staticpar", "kernel-api", "kernels", "kernel-verify", "engine", "model", "server", "cli", "tools/trace-cli", "tools/bench-gpu", "tools/bench", "tools/compare", "tools/integration", "tools/fp8-sim"]
 resolver = "2"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/smgglrs-ai/tempura"
+# `repository` dropped (org #7): tp-ring — its only `.workspace = true`
+# inheritor — left for its own repo; no member misses the field.
 
 [workspace.dependencies]
 vstd = { version = "0.0.0-2026-06-14-0213", default-features = false }
+# The org's collectives crate (org #7): extracted to its own repo and
+# consumed via git dep pinned to a tag — the cross-repo PATH dep is dead.
+# The pin is ONE line here; member manifests use `tp-ring.workspace = true`.
+tp-ring = { git = "https://github.com/smgglrs-ai/collectives", tag = "v0.2.0" }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }

@@ -4,7 +4,7 @@
 # fabric, the 35B EP=3 gate) run on 9b99 — scripts/tp-ep/.
 #   1. cargo build --workspace (default features)
 #   2. cargo test --workspace --exclude tempura-bench-gpu
-#   3. tp-ring default + nixl + uverbs unit tests + combined build
+#   3. tp-ring dep edge (engine nixl+uverbs compile — the crate runs its own batteries in its own repo, org #7)
 #   4. engine nixl + server nixl test batteries
 #   5. pd-quality BOTH anchors (gemma 14536.398604 bits 40cc64330577bdf9,
 #      qwen3 16-chunk nll 13160.893604 bits 40c9b47261a060f3)
@@ -36,11 +36,8 @@ cargo build -q --workspace; check $? "workspace build"
 step "2: workspace tests (excl bench-gpu)"
 cargo test -q --workspace --exclude tempura-bench-gpu 2>&1 | tail -5; check ${PIPESTATUS[0]} "workspace tests"
 
-step "3: tp-ring default + nixl + uverbs unit"
-cargo test -q -p tp-ring; check $? "tp-ring default"
-cargo test -q -p tp-ring --features nixl; check $? "tp-ring nixl"
-cargo test -q -p tp-ring --features uverbs; check $? "tp-ring uverbs (unit; RDMA runs gated on GB10)"
-cargo build -q -p tp-ring --features "nixl uverbs"; check $? "tp-ring combined-feature build"
+step "3: tp-ring dep edge (org #7 flip: the crate's unit batteries run in the tp-ring repo; here the git dep's feature surface must compile through tempura's consumers)"
+cargo check -q -p tempura-engine --features "nixl uverbs"; check $? "tp-ring dep edge (engine nixl+uverbs)"
 
 step "4: engine nixl + server nixl"
 cargo test -q -p tempura-engine --features nixl 2>&1 | tail -3; check ${PIPESTATUS[0]} "engine nixl"

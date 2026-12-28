@@ -7,7 +7,7 @@ description = "OpenAI-compatible HTTP server library for tempura"
 
 [dependencies]
 tempura-engine = { path = "../engine" }
-tp-ring = { path = "../crates/tp-ring" }
+tp-ring.workspace = true
 rand = "0.9"
 tempura-kernels = { path = "../kernels" }
 tempura-model = { path = "../model" }
