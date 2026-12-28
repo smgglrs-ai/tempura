@@ -96,6 +96,16 @@ impl SpmModel {
     /// Full encode pipeline, mirroring llama.cpp: partition on special
     /// tokens, escape whitespace (llama_escape_whitespace: ' ' -> U+2581,
     /// plus the dummy prefix), then the bigram merge over each raw segment.
+    ///
+    /// The dummy prefix is RE-APPLIED to every post-special fragment:
+    /// llama.cpp (279ba5e9 tokenize: `prepend_space` re-arms after every
+    /// TOKEN fragment; plain SPM's metaspace_prepend_scheme defaults to
+    /// NEVER, so `prepend_first` is false) -- empirically 'left</s>right'
+    /// encodes to [' left', '</s>', ' right'] on Mistral-7B-v0.3. The
+    /// round-trip across special boundaries therefore yields
+    /// `left + " " + right` in the reference too (issue #44's arbiter
+    /// answer: the re-prefix is correct; the decode side follows in
+    /// `decode`).
     pub(crate) fn tokenize_text(&self, text: &str) -> Vec<u32> {
         let mut output = Vec::new();
         // Special-token partition (tokenizer_st_partition): raw text between
@@ -299,27 +309,47 @@ impl SpmModel {
 
     /// Decode: pieces joined with U+2581 -> ' ', byte tokens to raw bytes,
     /// special ids skipped (skip_special_tokens semantics). The dummy
-    /// prefix is dropped (SentencePiece roundtrip semantics:
-    /// decode(encode(x)) == x).
+    /// prefix is dropped like llama.cpp drops it: the lstrip applies to
+    /// the FIRST TOKEN's piece only -- a leading suppressed special
+    /// (BOS, EOS, control) forfeits the strip and the next piece renders
+    /// with its space (llama.cpp 279ba5e9 detokenize: remove_space dies
+    /// after index 0 unconditionally; empirically [</s>, ' right'] decodes
+    /// to " right", not "right").
     pub(crate) fn decode(&self, ids: &[u32]) -> String {
         let mut out = String::with_capacity(ids.len() * 4);
+        let mut first = true;
         for &id in ids {
             let Some(tok) = self.all_tokens.get(id as usize) else {
+                first = false;
                 continue;
             };
             if let Some(hex) = tok.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')) {
                 if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    if first {
+                        first = false;
+                        if self.add_dummy_prefix && b == b' ' {
+                            continue;
+                        }
+                    }
                     out.push(b as char);
                     continue;
                 }
             }
             if self.special_tokens.iter().any(|(s, _)| s == tok) {
+                // the strip opportunity dies at index 0 even when the
+                // special renders nothing
+                first = false;
                 continue;
             }
-            out.push_str(&tok.replace('\u{2581}', " "));
-        }
-        if self.add_dummy_prefix && out.starts_with(' ') {
-            out.remove(0);
+            let piece = tok.replace('\u{2581}', " ");
+            if first {
+                first = false;
+                if self.add_dummy_prefix && piece.starts_with(' ') {
+                    out.push_str(&piece[1..]);
+                    continue;
+                }
+            }
+            out.push_str(&piece);
         }
         out
     }

@@ -1335,15 +1335,22 @@ mod tests {
             /// SPM special-token boundaries: specials partition as single
             /// ids and the decode drops exactly them (never a neighbor).
             ///
-            /// RECORDED GAP (pinned as current behavior, NOT a promise):
-            /// each post-special fragment re-receives the escaped-space
-            /// dummy prefix (`tokenize_raw` hardcodes prepend_dummy=true,
-            /// while the user-defined path prepends only the first chunk),
-            /// and decode strips one leading space in total -- so
-            /// `decode(encode(left + special + right))` yields
-            /// `left + " " + right` instead of `left + right`. Whether
-            /// llama.cpp re-prefixes post-special fragments the same way
-            /// needs the llama.cpp arbiter; filed on issue #38.
+            /// ARBITER RESOLVED (issue #44): llama.cpp -- the designated
+            /// ground truth for this module -- RE-PREFIXES every
+            /// post-special fragment with the escaped-space dummy prefix
+            /// (llama.cpp 279ba5e9 `tokenize`: `prepend_space` is re-armed
+            /// after every TOKEN fragment because plain SPM's
+            /// metaspace_prepend_scheme defaults to NEVER; empirically
+            /// 'left</s>right' -> [' left', '</s>', ' right'] on
+            /// Mistral-7B-v0.3 at both the pinned and current checkouts)
+            /// -- so `decode(encode(left + special + right))` yields
+            /// `left + " " + right`, and the round-trip property across
+            /// special boundaries does NOT hold in the reference either.
+            /// The decode side now matches the arbiter's lstrip too: the
+            /// dummy space strips from the FIRST token's piece only, so a
+            /// LEADING special forfeits the strip and `decode(encode(
+            /// special + right))` keeps one leading space (empirical
+            /// arbiter: [</s>, ' right'] -> " right").
             #[test]
             fn prop_spm_special_partition(
                 left in vocab_text(12),
@@ -1363,11 +1370,34 @@ mod tests {
                 let decoded = spm.decode(&ids);
                 let expected = match (left.is_empty(), right.is_empty()) {
                     (true, true) => String::new(),
-                    (true, false) => right.clone(),
+                    // the leading special forfeits the dummy-space strip
+                    (true, false) => format!(" {right}"),
                     (false, true) => left.clone(),
+                    // the post-special fragment re-receives the dummy prefix
                     (false, false) => format!("{left} {right}"),
                 };
                 prop_assert_eq!(&decoded, &expected);
+            }
+
+            /// The leading-special round-trip shape as its own property
+            /// (the arm prop_spm_special_partition only samples randomly):
+            /// decode(encode(special + x)) == " " + x for every non-empty
+            /// x -- the arbiter's forfeiture case, at every vocab text.
+            #[test]
+            fn prop_spm_leading_special_keeps_the_dummy_space(
+                text in vocab_text(16).prop_filter("non-empty", |s| !s.is_empty()),
+                special in prop::sample::select(vec!["<|im_start|>", "<|im_end|>"]),
+            ) {
+                let spm = spm_fixture();
+                let ids = spm.tokenize_text(&format!("{special}{text}"));
+                let n = spm.vocab_len() as u32;
+                let special_id = if special == "<|im_start|>" {
+                    n - 2
+                } else {
+                    n - 1
+                };
+                prop_assert!(ids.contains(&special_id));
+                prop_assert_eq!(&spm.decode(&ids), &format!(" {text}"));
             }
         }
     }
