@@ -356,6 +356,13 @@ fn gdp_sublayer(
         }
     }
 
+    if ladder() && layer == 0 {
+        dump_row("conv_silu-0", &conv_out, m, channels);
+        let b0: Vec<f32> = beta[..(g * r).min(beta.len())].to_vec();
+        eprintln!("NEMO-LADDER beta-0: {b0:?}");
+        let d0: Vec<f32> = decay[..g.min(decay.len())].to_vec();
+        eprintln!("NEMO-LADDER decay-0: {d0:?}");
+    }
     // split + L2 norms: q [d, g, 1, m]; k [d, g, r, m]; v [vpw, g, r, m]
     // (step-major: k_j group gi at channel qd + j*qd + gi*d).
     let mut q = vec![0.0f32; m * qd];
@@ -454,6 +461,10 @@ fn gdp_sublayer(
     // vpw=64, ssm_norm multiply, out_proj.
     let mut z = vec![0.0f32; m * nx.gdp_inner];
     qmm(qw, x, &format!("{prefix}.ssm.gate_proj.weight"), &mut z, m, nx.gdp_inner, h);
+    if ladder() && layer == 0 {
+        dump_row("silu_z-0", &z, m, nx.gdp_inner);
+        dump_row("gdn_out-0", &gdn_out, m, nx.gdp_inner);
+    }
     for (o, zv) in gdn_out.iter_mut().zip(z.iter()) {
         *o *= silu(*zv);
     }
