@@ -718,8 +718,6 @@ fn latent_moe(
                 head.join(", "),
                 tail.join(", ")
             );
-            let top: Vec<String> = top.iter().take(10).map(|v| format!("{v}")).collect();
-            eprintln!("NEMO-LADDER ffn_moe_topk-3: [{}]", top.join(", "));
         }
         let mut idx: Vec<u32> = (0..e as u32).collect();
         idx.sort_unstable_by(|a, b| {
@@ -729,6 +727,12 @@ fn latent_moe(
                 .then(a.cmp(b))
         });
         let top: Vec<u32> = idx[..k].to_vec();
+        if ladder() && layer == 3 && t == 0 {
+            eprintln!(
+                "NEMO-LADDER ffn_moe_topk-3: [{}]",
+                top.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+            );
+        }
         let mut w: Vec<f32> = top.iter().map(|&i| scores[i as usize]).collect();
         let mut sum: f32 = w.iter().sum();
         if sum < 6.103515625e-5 {
