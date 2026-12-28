@@ -866,6 +866,15 @@ where
                     token_ids,
                 );
             }
+            if self.config.nemochonk.is_some() {
+                return crate::nemochonk::forward_nemochonk(
+                    qw,
+                    &self.config,
+                    self.config.nemochonk.as_ref().unwrap(),
+                    session,
+                    token_ids,
+                );
+            }
             if self.config.gemma4.is_some() {
                 return self.forward_gemma4_quantized(session, token_ids, qw);
             }
@@ -19259,6 +19268,7 @@ mod tests {
             rope_scaling: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         };
 
         let q_dim = heads * head_dim;
@@ -19416,6 +19426,7 @@ mod tests {
             rope_scaling: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         };
 
         let q_dim = heads * head_dim;

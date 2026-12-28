@@ -919,6 +919,20 @@ impl QuantizedWeights {
 
     pub fn embed_token(&self, token_id: u32, hidden_size: usize, output: &mut [f32]) {
         let off = token_id as usize * hidden_size;
+        // typed registry (Q8_0/MXFP4/F32/F16/BF16/...): dequantize the one
+        // row — the nemochonk token_embd is Q8_0-typed.
+        if let Some((dtype, bytes)) = self.get_typed("model.embed_tokens.weight") {
+            let bs = dtype.block_size();
+            let ts = dtype.type_size();
+            let blocks_per_row = hidden_size.div_ceil(bs);
+            let row_off = off / bs * ts;
+            let row = &bytes[row_off..row_off + blocks_per_row * ts];
+            tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, row, hidden_size)
+                .into_iter()
+                .zip(output.iter_mut())
+                .for_each(|(v, o)| *o = v);
+            return;
+        }
         if let Some(f32_data) = self.get_f32("model.embed_tokens.weight") {
             output.copy_from_slice(&f32_data[off..off + hidden_size]);
         } else if let Some(f16_data) = self.get_f16("model.embed_tokens.weight") {

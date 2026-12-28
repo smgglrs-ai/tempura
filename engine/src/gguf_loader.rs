@@ -55,6 +55,13 @@ pub enum GgmlType {
     TQ1_0 = 34,
     TQ2_0 = 35,
     TL1 = 38, // bitnet.cpp: ARM TL1 LUT format
+    /// Upstream ggml MXFP4 (file id 39): 1 block of 32 E2M1 elems + a UE8M0
+    /// scale = 17 B/block. File id 39 is ALSO what bitnet.cpp uses for its
+    /// x86 I2_S/TL2 LUT format — the two are disambiguated BY ARCH at parse
+    /// time (`from_u32`): bitnet-class files map 39 -> I2S, everything else
+    /// (upstream GGUF, e.g. nemochonk's MXFP4 experts) -> Mxfp4. Do not
+    /// "fix" these ids without checking loader + producers (AGENTS.md).
+    Mxfp4 = 43,
     I2S = 39, // bitnet.cpp: x86 TL2/I2_S LUT format; NOTE: upstream GGUF uses 39 for MXFP4
     NVFP4 = 40,
     Q1_0 = 41,
@@ -62,7 +69,12 @@ pub enum GgmlType {
 }
 
 impl GgmlType {
-    fn from_u32(v: u32) -> Result<Self, LoadError> {
+    fn from_u32(v: u32, arch: &str) -> Result<Self, LoadError> {
+        // The type-39 collision (upstream MXFP4 vs bitnet.cpp I2S) resolves
+        // per-arch: bitnet.cpp files declare arch "bitnet"; upstream GGUFs
+        // (nemochonk's MXFP4_MOE experts among them) use the ggml-canonical
+        // id 39 for MXFP4. Gated both ways by
+        // test_type39_bitnet_vs_upstream below.
         match v {
             0 => Ok(GgmlType::F32),
             1 => Ok(GgmlType::F16),
@@ -93,7 +105,13 @@ impl GgmlType {
             // bitnet.cpp GGUF uses 36 for TL2/I2S (x86 LUT format); some model files encode it here
             36 => Ok(GgmlType::I2S),
             38 => Ok(GgmlType::TL1),
-            39 => Ok(GgmlType::I2S),
+            39 => {
+                if arch.contains("bitnet") {
+                    Ok(GgmlType::I2S)
+                } else {
+                    Ok(GgmlType::Mxfp4)
+                }
+            }
             40 => Ok(GgmlType::NVFP4),
             41 => Ok(GgmlType::Q1_0),
             42 => Ok(GgmlType::Q2_0),
@@ -837,6 +855,8 @@ fn tensor_data_size(dtype: GgmlType, num_elements: u64, _dims: &[u64]) -> u64 { 
         GgmlType::Q5_0 => (num_elements / 32) * 22,
         GgmlType::Q5_1 => (num_elements / 32) * 24,
         GgmlType::Q8_0 => (num_elements / 32) * 34,
+        // upstream ggml MXFP4: 32 E2M1 elems + 1 UE8M0 scale byte = 17 B
+        GgmlType::Mxfp4 => (num_elements / 32) * 17,
         GgmlType::Q2K => (num_elements / 256) * 84,
         GgmlType::Q3K => (num_elements / 256) * 110,
         GgmlType::Q4K => (num_elements / 256) * 144,
@@ -1094,6 +1114,8 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
         "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
         "output_norm.weight" => return Some("model.norm.weight".into()),
         "output.weight" => return Some("lm_head.weight".into()),
+        // NemoChonk (llama.cpp nemochonk.cpp): the final wide-residual read.
+        "hc_head_read.weight" => return Some("model.hc_head_read.weight".into()),
         // Gemma-4 PLE (per-layer embeddings) + proportional-rope factors.
         "per_layer_token_embd.weight" => return Some("model.per_layer_token_embd.weight".into()),
         "per_layer_token_embd.scale" => return Some("model.per_layer_token_embd.scale".into()),
@@ -1170,6 +1192,30 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "ssm_ba.weight" => "ssm.beta_alpha.weight",
             "ssm_alpha.weight" => "ssm.alpha.weight",
             "ssm_beta.weight" => "ssm.beta.weight",
+            // NemoChonk (llama.cpp nemochonk.cpp): the 3-stream wide-residual
+            // tensors (hc_*), the latent-shortcut-MoE projections, and the
+            // DSA lightning-indexer projection set. NOTE: nemochonk's
+            // `ssm_a` rides the existing ssm.A_log mapping above but is a RAW
+            // decay multiplier (g = softplus(alpha(x)+dt_b) * ssm_a), NOT an
+            // A_log that takes softplus — nemochonk.rs applies the raw form.
+            "hc_attn_read.weight" => "hc_attn_read.weight",
+            "hc_attn_write.weight" => "hc_attn_write.weight",
+            "hc_attn_mix.weight" => "hc_attn_mix.weight",
+            "hc_ffn_read.weight" => "hc_ffn_read.weight",
+            "hc_ffn_write.weight" => "hc_ffn_write.weight",
+            "hc_ffn_mix.weight" => "hc_ffn_mix.weight",
+            "hc_moe_read.weight" => "hc_moe_read.weight",
+            "ffn_pre_exp_norm.weight" => "mlp.pre_exp_norm.weight",
+            "ffn_latent_down.weight" => "mlp.latent_down.weight",
+            "ffn_latent_up.weight" => "mlp.latent_up.weight",
+            "ffn_routed_norm.weight" => "mlp.routed_norm.weight",
+            "indexer.attn_q_b.weight" => "self_attn.indexer_attn_q_b.weight",
+            "indexer.attn_k.weight" => "self_attn.indexer_attn_k.weight",
+            "indexer.q_norm.weight" => "self_attn.indexer_q_norm.weight",
+            "indexer.q_norm.bias" => "self_attn.indexer_q_norm.bias",
+            "indexer.k_norm.weight" => "self_attn.indexer_k_norm.weight",
+            "indexer.k_norm.bias" => "self_attn.indexer_k_norm.bias",
+            "indexer.proj.weight" => "self_attn.indexer_proj.weight",
             // Qwen4 (qwen4exp): hyper-connection mixers, the merged
             // [qkv | z] GDN projection, the QSA indexer, the shared-expert
             // router and the PLE n-gram module.
@@ -1655,6 +1701,19 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
                 .as_ref()
                 .and_then(|a| a.first().copied())
         })
+        // nemochonk ships feed_forward_length as a per-block ARRAY (dense
+        // blocks 12288, others 0) — take the first nonzero (informational
+        // only; the forward reads the per-block sizes from NemoChonkExtras)
+        .or_else(|| {
+            if arch == "nemochonk" {
+                metadata
+                    .get(&format!("{arch}.feed_forward_length"))
+                    .and_then(|v| v.as_u32_array())
+                    .and_then(|a| a.iter().find(|v| **v > 0).map(|v| *v as usize))
+            } else {
+                None
+            }
+        })
         // all-MoE models (qwen4: every layer routed) carry only the
         // expert sizes -- llama.cpp n_ff falls back the same way
         .or_else(|| get_usize("expert_feed_forward_length"))
@@ -1672,6 +1731,18 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
                 .get(&format!("{arch}.attention.head_count_kv"))
                 .and_then(|v| v.as_u32_array())
                 .and_then(|arr| arr.first().map(|v| *v as usize))
+        })
+        // nemochonk: the per-block array is 0 for GDP blocks (no KV) and 1
+        // for the sparse-MQA blocks — the MQA head count is the MAX.
+        .or_else(|| {
+            if arch == "nemochonk" {
+                metadata
+                    .get(&format!("{arch}.attention.head_count_kv"))
+                    .and_then(|v| v.as_u32_array())
+                    .and_then(|a| a.iter().max().map(|v| *v as usize))
+            } else {
+                None
+            }
         })
         .unwrap_or(num_attention_heads);
 
@@ -2076,6 +2147,139 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         None
     };
 
+    // NemoChonk extras (llama.cpp src/models/nemochonk.cpp load_arch_hparams
+    // — the keys as emitted by the official ggml-org convert; verified
+    // against the MXFP4_MOE GGUF's 54-KV header). householder=3 and
+    // relu_clamp=16 are HARDCODED in llama.cpp's nemochonk (not GGUF keys).
+    let nemochonk: Option<crate::config::NemoChonkExtras> = if arch == "nemochonk" {
+        let get_f32 = |suffix: &str| -> Option<f32> {
+            metadata
+                .get(&format!("{arch}.{suffix}"))
+                .and_then(|v| v.as_f32())
+        };
+        let ffn_len: Vec<usize> = metadata
+            .get(&format!("{arch}.feed_forward_length"))
+            .and_then(|v| v.as_u32_array())
+            .map(|a| a.iter().map(|v| *v as usize).collect())
+            .ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.feed_forward_length array".into())
+            })?;
+        let ffn_exp_len: Vec<usize> = metadata
+            .get(&format!("{arch}.expert_feed_forward_length"))
+            .and_then(|v| v.as_u32_array())
+            .map(|a| a.iter().map(|v| *v as usize).collect())
+            .ok_or_else(|| {
+                LoadError::GgufParse(
+                    "missing nemochonk.expert_feed_forward_length array".into(),
+                )
+            })?;
+        let kv_heads: Vec<u32> = metadata
+            .get(&format!("{arch}.attention.head_count_kv"))
+            .and_then(|v| v.as_u32_array())
+            .ok_or_else(|| {
+                LoadError::GgufParse(
+                    "missing nemochonk.attention.head_count_kv per-layer array".into(),
+                )
+            })?;
+        let bias_space = metadata
+            .get(&format!("{arch}.router_bias_space"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.router_bias_space".into())
+            })?;
+        if bias_space != "score" && bias_space != "logit" {
+            return Err(LoadError::GgufParse(format!(
+                "unsupported nemochonk.router_bias_space: {bias_space}"
+            )));
+        }
+        Some(crate::config::NemoChonkExtras {
+            hc: get_usize("hyper_connection.count").unwrap_or(3),
+            gdp_groups: get_usize("ssm.group_count").ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.ssm.group_count".into())
+            })?,
+            gdp_state: get_usize("ssm.state_size").ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.ssm.state_size".into())
+            })?,
+            gdp_inner: get_usize("ssm.inner_size").ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.ssm.inner_size".into())
+            })?,
+            gdp_conv: get_usize("ssm.conv_kernel").ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.ssm.conv_kernel".into())
+            })?,
+            gdp_householder: 3,
+            gdp_dt_rank: get_usize("ssm.time_step_rank").unwrap_or(0),
+            mqa_heads: get_usize("attention.head_count").ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.attention.head_count".into())
+            })?,
+            mqa_head_dim: get_usize("attention.key_length").ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.attention.key_length".into())
+            })?,
+            idx_heads: get_usize("attention.indexer.head_count").unwrap_or(0),
+            idx_head_dim: get_usize("attention.indexer.key_length").unwrap_or(0),
+            idx_top_k: get_usize("attention.indexer.top_k").unwrap_or(0),
+            norm_eps: get_f32("attention.layer_norm_epsilon").unwrap_or(1e-5),
+            rms_eps: get_f32("attention.layer_norm_rms_epsilon")
+                .ok_or_else(|| {
+                    LoadError::GgufParse(
+                        "missing nemochonk.attention.layer_norm_rms_epsilon".into(),
+                    )
+                })?,
+            n_experts: get_usize("expert_count").unwrap_or(0),
+            n_experts_used: get_usize("expert_used_count").unwrap_or(0),
+            n_experts_shared: get_usize("expert_shared_count").unwrap_or(0),
+            moe_latent: get_usize("moe_latent_size").unwrap_or(0),
+            routed_scale: get_f32("expert_weights_scale").unwrap_or(1.0),
+            weights_norm: metadata
+                .get(&format!("{arch}.expert_weights_norm"))
+                .and_then(|v| match v {
+                    GgufValue::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(false),
+            router_bias_on_logits: bias_space == "logit",
+            relu_clamp: 16.0,
+            ffn_len,
+            ffn_exp_len,
+        })
+        .map(|nx| {
+            // llama.cpp validation invariants (load_arch_hparams), fail-closed
+            let _ = &kv_heads;
+            assert_eq!(nx.gdp_dt_rank, nx.gdp_groups, "nemochonk: ssm.time_step_rank must equal group_count");
+            assert_eq!(nx.gdp_inner, 64 * nx.gdp_groups, "nemochonk: ssm.inner_size must be 64*group_count");
+            assert_eq!(nx.gdp_conv, 4, "nemochonk: ssm.conv_kernel must be 4");
+            assert_eq!(nx.hc, 3, "nemochonk: hyper_connection.count must be 3");
+            assert_eq!(nx.n_experts_shared, 1, "nemochonk: expert_shared_count must be 1");
+            assert!(nx.idx_top_k > 0, "nemochonk: indexer.top_k must be nonzero");
+            assert!(nx.moe_latent > 0, "nemochonk: moe_latent_size must be nonzero");
+            nx
+        })
+    } else {
+        None
+    };
+
+    // NemoChonk layer kinds from the per-layer KV-head array: kv=0 -> GDP
+    // (recurrent), kv=1 -> sparse MQA. Also sized for DeltaNetState.
+    let nemochonk_layer_kinds: Option<Vec<crate::config::LayerKind>> = if nemochonk.is_some() {
+        let kv_heads: Vec<bool> = metadata
+            .get(&format!("{arch}.attention.head_count_kv"))
+            .and_then(|v| v.as_u32_array())
+            .map(|a| a.iter().map(|v| *v != 0).collect())
+            .unwrap_or_default();
+        Some(
+            (0..num_layers)
+                .map(|l| {
+                    if kv_heads.get(l).copied().unwrap_or(false) {
+                        crate::config::LayerKind::Attention
+                    } else {
+                        crate::config::LayerKind::DeltaNet
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+
     Ok(ModelConfig {
         hidden_size,
         intermediate_size,
@@ -2168,17 +2372,27 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             .get(&format!("{arch}.final_logit_softcapping"))
             .and_then(|v| v.as_f32()),
         embedding_scale: matches!(architecture, crate::config::Architecture::Gemma),
-        layer_kinds: qwen4_layer_kinds,
+        layer_kinds: qwen4_layer_kinds.or(nemochonk_layer_kinds),
         // qwen4 GDN geometry: V heads = ssm.time_step_rank, head dim =
         // ssm.state_size (llama.cpp: n_v_heads = dt_rank, head_k/v_dim =
         // d_state). Set here so DeltaNetState::new sizes without relying
         // on detect_and_apply_hybrid_layers.
-        deltanet_num_heads: qwen4.as_ref().map(|_| {
-            get_usize("ssm.time_step_rank").unwrap_or(num_kv_heads)
-        }),
+        deltanet_num_heads: qwen4
+            .as_ref()
+            .map(|_| get_usize("ssm.time_step_rank").unwrap_or(num_kv_heads))
+            .or_else(|| {
+                nemochonk
+                    .as_ref()
+                    .map(|nx| nx.gdp_groups)
+            }),
         deltanet_head_dim: qwen4
             .as_ref()
-            .map(|_| get_usize("ssm.state_size").unwrap_or(head_dim)),
+            .map(|_| get_usize("ssm.state_size").unwrap_or(head_dim))
+            .or_else(|| {
+                nemochonk
+                    .as_ref()
+                    .map(|nx| nx.gdp_state)
+            }),
         ssm_a: None,
         dt_bias: None,
         rope_attn_factor: metadata
@@ -2187,6 +2401,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             .unwrap_or(1.0),
         gemma4,
         qwen4,
+        nemochonk,
         rope_dim: if std::env::var("TEMPURA_FULL_ROPE").is_ok() {
             None
         } else {
@@ -2259,6 +2474,7 @@ fn convert_ggml_type(dtype: GgmlType) -> tempura_kernels::ggml::GgmlType {
         GgmlType::Q5_0 => GT::Q5_0,
         GgmlType::Q5_1 => GT::Q5_1,
         GgmlType::Q8_0 => GT::Q8_0,
+        GgmlType::Mxfp4 => GT::MXFP4,
         GgmlType::Q8_1 => GT::Q8_1,
         GgmlType::Q2K => GT::Q2K,
         GgmlType::Q3K => GT::Q3K,
@@ -2480,7 +2696,7 @@ impl GgufLoader {
             for _ in 0..n_dims {
                 dims.push(read_u64(data, &mut offset)?);
             }
-            let dtype = GgmlType::from_u32(read_u32(data, &mut offset)?)?;
+            let dtype = GgmlType::from_u32(read_u32(data, &mut offset)?, arch)?;
             let tensor_offset = read_u64(data, &mut offset)?;
             tensor_infos.push(TensorInfo {
                 name,
@@ -2739,6 +2955,7 @@ impl GgufLoader {
                     // ppl 8.19 on the same file; found 2026-12-21).
                     GgmlType::Q8_1
                     | GgmlType::Q8K
+                    | GgmlType::Mxfp4
                     | GgmlType::IQ2XXS
                     | GgmlType::IQ2XS
                     | GgmlType::IQ3XXS
@@ -2928,7 +3145,7 @@ impl GgufLoader {
             for _ in 0..n_dims {
                 dims.push(read_u64(data, &mut offset)?);
             }
-            let dtype = GgmlType::from_u32(read_u32(data, &mut offset)?)?;
+            let dtype = GgmlType::from_u32(read_u32(data, &mut offset)?, arch)?;
             let tensor_offset = read_u64(data, &mut offset)?;
             tensor_infos.push(TensorInfo {
                 name,
@@ -3013,6 +3230,7 @@ impl GgufLoader {
                 // e2e-garbage finding, 2026-12-21).
                 GgmlType::Q8_1
                 | GgmlType::Q8K
+                | GgmlType::Mxfp4
                 | GgmlType::IQ2XXS
                 | GgmlType::IQ2XS
                 | GgmlType::IQ3XXS
@@ -3234,8 +3452,11 @@ impl GgufLoader {
                         qw.register_mmap_typed(key, off, len, convert_ggml_type(GgmlType::F32));
                     }
                     // The registry-covered quant types (qwen4's mixed
-                    // Q8_0/Q5K/IQ* GGUFs)
+                    // Q8_0/Q5K/IQ* GGUFs; nemochonk's MXFP4_MOE experts —
+                    // the #47 NEON vec_dot + the Q8_0 activation-quantized
+                    // mul_mat_q path)
                     GgmlType::Q8_0
+                    | GgmlType::Mxfp4
                     | GgmlType::Q5K
                     | GgmlType::Q2K
                     | GgmlType::Q3K
@@ -3514,6 +3735,41 @@ mod tests {
     use super::*;
 
     const GGUF_ALIGNMENT: usize = 32;
+
+    /// The type-39 collision (the nemochonk landmine): upstream GGUF maps
+    /// file id 39 to MXFP4; bitnet.cpp maps it to its x86 I2S/TL2 LUT
+    /// format. The loader resolves it PER-ARCH — gated both ways:
+    /// a bitnet-arch file still loads 39 as I2S; any other arch (e.g.
+    /// nemochonk's MXFP4_MOE experts) maps 39 to Mxfp4.
+    #[test]
+    fn test_type39_bitnet_vs_upstream() {
+        // bitnet.cpp producers declare arch "bitnet"
+        assert_eq!(
+            GgmlType::from_u32(39, "bitnet").unwrap(),
+            GgmlType::I2S
+        );
+        // the 36 alias stays I2S for bitnet files
+        assert_eq!(
+            GgmlType::from_u32(36, "bitnet").unwrap(),
+            GgmlType::I2S
+        );
+        // upstream archs: 39 = MXFP4 (nemochonk's experts)
+        assert_eq!(
+            GgmlType::from_u32(39, "nemochonk").unwrap(),
+            GgmlType::Mxfp4
+        );
+        assert_eq!(
+            GgmlType::from_u32(39, "llama").unwrap(),
+            GgmlType::Mxfp4
+        );
+        // MXFP4 size math: 32 elems per 17-byte block
+        assert_eq!(tensor_data_size(GgmlType::Mxfp4, 32 * 96, &[]), 17 * 96);
+        // the kernels-side mapping round-trips
+        assert_eq!(
+            convert_ggml_type(GgmlType::Mxfp4),
+            tempura_kernels::ggml::GgmlType::MXFP4
+        );
+    }
 
     #[test]
     fn test_q2_0_gen1_layout_rejected_cleanly() {

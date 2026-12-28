@@ -87,6 +87,93 @@ pub struct ModelConfig {
     /// Qwen4 architecture extras (GGUF arch `qwen4exp`: Qwen3.8-Flash-Next,
     /// Qwen4-35B-A3B). Present iff the model is a qwen4; see Qwen4Extras.
     pub qwen4: Option<Qwen4Extras>,
+    /// NemoChonk architecture extras (GGUF arch `nemochonk`: Mistral 5
+    /// Nano/Flash). Present iff the model is a nemochonk; see NemoChonkExtras.
+    pub nemochonk: Option<NemoChonkExtras>,
+}
+
+/// NemoChonk per-block architecture (llama.cpp src/models/nemochonk.cpp @
+/// e87e6459b — the bit-exactness oracle; the vLLM fork cross-checked for
+/// the U1/U2 semantics, readable-not-runnable):
+/// - the 72 REFERENCE sublayers (32 GDP mixers + 8 sparse-MQA mixers +
+///   28 latent-MoE + 4 dense FFN) are FLATTENED by the converter into 40
+///   blocks, each pairing one mixer with at most one FFN-family sublayer
+///   (8 GDP blocks carry none — `ffn_len[i] == ffn_exp_len[i] == 0`);
+/// - 3-stream WIDE RESIDUAL (hyper_connection.count=3): static per-stream
+///   read weights + 3x3 mix matrices + write vectors replace every norm
+///   (llama.cpp form). The vLLM reference parameterizes the same slots as
+///   sigmoid read gates / 2*sigmoid write gates / per-token retention
+///   (1 - max_forget*sigmoid(-logit)) — U1: whether the converter baked
+///   those transforms into the static tensors is verified at load (the
+///   hc tensors' value ranges), and rung 1 matches llama.cpp (the
+///   runnable oracle) either way;
+/// - GDP mixers: Gated DeltaProduct with P=3 Householder steps — the
+///   1-step gated-delta-rule kernel runs t*3 steps per token with the
+///   decay on the FIRST step, the q read on the LAST (both references
+///   agree; ggml pad_ext front-pads q, end-pads g);
+/// - sparse-MQA mixers: NoPE (no rope anywhere), 16 q heads x 256, ONE
+///   kv head x 256 (k == v), a DSA lightning indexer (4 heads x 128,
+///   top-2048 cells, no pooling) that unmasks only the top-k cells once
+///   the cache exceeds top_k (dense causal below);
+/// - latent shortcut MoE: router + latent_down read the SHORTCUT stream
+///   (hc_moe_read + ffn_pre_exp_norm), experts act in the 768-dim latent
+///   (non-gated clamped ReLU^2, clamp 16 = relu(tanh(x/16)*16)), routed
+///   norm at 768, latent_up back to 3072, shared expert computed OUTSIDE
+///   the latent from the ffn_norm read; sigmoid gating, score-space
+///   router bias, weight normalization, routed_scale.
+/// Per-layer arrays come from the GGUF (head_count_kv: 0 = GDP block).
+#[derive(Debug, Clone)]
+pub struct NemoChonkExtras {
+    /// hyper_connection.count (3): the wide-residual stream count.
+    pub hc: usize,
+    /// ssm.group_count (24): GDP groups; state is [128,128] per group.
+    pub gdp_groups: usize,
+    /// ssm.state_size (128): the GDP key/state dim (square state).
+    pub gdp_state: usize,
+    /// ssm.inner_size (1536): the GDP value width (64 per group).
+    pub gdp_inner: usize,
+    /// ssm.conv_kernel (4).
+    pub gdp_conv: usize,
+    /// ssm_householder_count — hardcoded 3 in llama.cpp nemochonk.
+    pub gdp_householder: usize,
+    /// ssm.time_step_rank (== gdp_groups for this checkpoint).
+    pub gdp_dt_rank: usize,
+    /// attention.head_count (16): the sparse-MQA query heads.
+    pub mqa_heads: usize,
+    /// attention.key_length (256): MQA head dim (k == v).
+    pub mqa_head_dim: usize,
+    /// attention.indexer.head_count (4).
+    pub idx_heads: usize,
+    /// attention.indexer.key_length (128).
+    pub idx_head_dim: usize,
+    /// attention.indexer.top_k (2048) in CELLS.
+    pub idx_top_k: usize,
+    /// attention.layer_norm_epsilon (1e-7): the indexer LN-with-bias eps.
+    pub norm_eps: f32,
+    /// attention.layer_norm_rms_epsilon (1e-6): every RMSNorm.
+    pub rms_eps: f32,
+    /// expert_count (512).
+    pub n_experts: usize,
+    /// expert_used_count (10).
+    pub n_experts_used: usize,
+    /// expert_shared_count (1).
+    pub n_experts_shared: usize,
+    /// moe_latent_size (768).
+    pub moe_latent: usize,
+    /// expert_weights_scale (3.16).
+    pub routed_scale: f32,
+    /// expert_weights_norm (true).
+    pub weights_norm: bool,
+    /// router_bias_space == "logit" (false here: bias added to the
+    /// post-sigmoid scores).
+    pub router_bias_on_logits: bool,
+    /// relu_clamp — hardcoded 16.0 in llama.cpp nemochonk.
+    pub relu_clamp: f32,
+    /// Per-block n_ff (dense blocks, 0 elsewhere) — feed_forward_length.
+    pub ffn_len: Vec<usize>,
+    /// Per-block n_ff_exp (MoE blocks, 0 elsewhere) —
+    /// expert_feed_forward_length.
+    pub ffn_exp_len: Vec<usize>,
 }
 
 /// Qwen4 per-layer architecture (llama.cpp src/models/qwen4exp.cpp):
@@ -405,6 +492,7 @@ impl ModelConfig {
             deepseek_moe: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         }
     }
 
@@ -454,6 +542,7 @@ impl ModelConfig {
             deepseek_moe: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         }
     }
 
@@ -503,6 +592,7 @@ impl ModelConfig {
             deepseek_moe: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         }
     }
 
@@ -552,6 +642,7 @@ impl ModelConfig {
             deepseek_moe: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         }
     }
 
@@ -601,6 +692,7 @@ impl ModelConfig {
             deepseek_moe: None,
             gemma4: None,
             qwen4: None,
+            nemochonk: None,
         }
     }
 
@@ -975,6 +1067,7 @@ impl ModelConfig {
             rope_scaling,
             gemma4,
             qwen4: None,
+            nemochonk: None,
         })
     }
 
