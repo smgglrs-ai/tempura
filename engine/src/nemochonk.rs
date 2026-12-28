@@ -264,30 +264,25 @@ fn gdp_sublayer(
     let eps = 1e-6f32; // build_gdn_l2_norm's hardcoded eps
     let prefix = format!("model.layers.{layer}");
 
-    // projections: wq [h, g*d] | wk [h, g*d*r] | wv [h, g*vpw*r]
+    // projections: wq [h, g*d] | wk [h, g*d*r] | wv [h, g*vpw*r]. The conv
+    // input is PER-TOKEN rows of [q | k | v] (channels = qd + kd + vd) —
+    // build it interleaved, not segment-major.
     let qd = g * d; // 3072
     let kd = g * d * r; // 9216
     let vd = g * vpw * r; // 4608
+    let mut q_seg = vec![0.0f32; m * qd];
+    let mut k_seg = vec![0.0f32; m * kd];
+    let mut v_seg = vec![0.0f32; m * vd];
+    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q_seg, m, qd, h);
+    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_seg, m, kd, h);
+    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_seg, m, vd, h);
     let mut qkv = vec![0.0f32; m * channels];
-    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut qkv[..m * qd], m, qd, h);
-    qmm(
-        qw,
-        x,
-        &format!("{prefix}.self_attn.k_proj.weight"),
-        &mut qkv[m * qd..m * (qd + kd)],
-        m,
-        kd,
-        h,
-    );
-    qmm(
-        qw,
-        x,
-        &format!("{prefix}.self_attn.v_proj.weight"),
-        &mut qkv[m * (qd + kd)..m * channels],
-        m,
-        vd,
-        h,
-    );
+    for t in 0..m {
+        let row = &mut qkv[t * channels..(t + 1) * channels];
+        row[..qd].copy_from_slice(&q_seg[t * qd..(t + 1) * qd]);
+        row[qd..qd + kd].copy_from_slice(&k_seg[t * kd..(t + 1) * kd]);
+        row[qd + kd..].copy_from_slice(&v_seg[t * vd..(t + 1) * vd]);
+    }
 
     // beta (per (group, householder step): GGUF row j*g + hi) and the
     // decay g = softplus(alpha(x) + dt_b) * ssm_a  (ssm_a is a RAW
@@ -358,8 +353,8 @@ fn gdp_sublayer(
 
     if ladder() && layer == 0 {
         dump_row("qkv_q-0", &qkv, m, qd);
-        dump_row("qkv_k-0", &qkv[m * qd..], m, kd);
-        dump_row("qkv_v-0", &qkv[m * (qd + kd)..], m, vd);
+        dump_row("qkv_k-0", &qkv[qd..], m, kd);
+        dump_row("qkv_v-0", &qkv[qd + kd..], m, vd);
         dump_row("conv_silu-0", &conv_out, m, channels);
         let b0: Vec<f32> = beta[..(g * r).min(beta.len())].to_vec();
         eprintln!("NEMO-LADDER beta-0: {b0:?}");
