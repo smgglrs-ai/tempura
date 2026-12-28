@@ -1,3 +1,81 @@
+**STATUS 2026-12-28a (branch `streamk-mask` @ `0a540bda`, worktree
+`tempura-wt-streamkmask`, issue #23 — THE mma16 ROUND'S RECORDED
+RESIDUAL (b) CLOSE-OUT: the LAST ungated partial-tile skeleton of the
+proven-catastrophic class, `q4k_streamk_batch_sm120`, masked + probe-
+gated + repro-gated; the ignition-fix family is now FULLY closed across
+q6k/q4k/mma128/mma16/streamk).** Session: subagent of the master;
+laptop-authored, all gates on **gx10-d33b** (GB10 sm_121, sm_count=48,
+lab-claimed, perf cores pinned; 9b99 was held by the master's own
+m>16-window bisect — the residual (c) — so this round took d33b, the
+mma16 round's box). Spawned past the mandate's nominal 16:00 window —
+the timeline is recorded honestly: edit 20:30-20:40, gates 20:41-20:50.
+NOT merged — the master integrates.
+
+**The audit (the residual, verified):** StreamK carries the exact mma128/
+mma16 skeleton defect — the 4 epilogue stores at :727-736 predicated
+`%p2`/`%p4` (ROW only, the column `n_tile_base+col0+{0,1}` unmasked),
+the header loads at neuron `n_tile_base+tid` unmasked in BOTH paths (the
+kb=0 sync loads AND the cp.async prefetch), the B nibble loads at neuron
+`n_tile_base+gid` unmasked. At n % 8 != 0 the last tile (n_tile_base =
+8*floor(n/8)) READS up to (8-n%8)*k_blocks*144 bytes past the packed
+weight tensor and STORES its pad columns at out[r*n + n_tile_base + col]
+— aliasing row r+1's columns [0, 8-n%8) (a cross-CTA write race: tile
+0's persistent block owns those words) and writing past the m*n cell on
+the last row. Production is safe only because every Q4K n is %8==0
+today; the streamk `_into` site IS a production route
+(TEMPURA_Q4K_BATCH_KERNEL opt-in at both `_into` call sites).
+
+**The fix (`0a540bda`, the mma16 CLAMP form translated to the
+persistent-block tile loop):** the B neuron (`%r12`) and the header
+neuron (`%r155`) CLAMP to n-1 PER TILE (2 min + 1 sub + 1 add per tile,
+outside every inner loop — StreamK recomputes its tile indices per
+TILE_LOOP iteration, not once per CTA like mma16), so every load reads
+VALID memory (the last valid neuron's data) at any n; the 4 epilogue
+stores predicate on ROW AND COLUMN (`setp.lt.and` `%p18-%p21` over the
+per-tile column predicates `%p16`/`%p17`), so a pad column's garbage
+output is never stored. The decomposed header addressing
+(tid*k_blocks*144 + n_tile_base*k_blocks*144) collapses to ONE product
+on the clamped neuron in both load paths. The MW_LOOP inner body is
+byte-identical to pre-fix. On full tiles (every production shape) the
+clamps are identity and the predicates always true — bit-identical
+numerics by construction.
+
+**The gate extensions:** (1) the probe's streamk arm n%8!=0 SELF-SKIP
+REMOVED — the (260,32) partial-tile shape now runs the full streamk
+gate (the probe had never gated streamk at a partial tile); (2) the
+repro's TAIL/ALIAS/FLIP/INTO arms now run against BOTH masked siblings
+(Kind::Mma16 | Kind::Streamk) — identical geometry, defect, and fix;
+the streamk `_into` arm gates the launcher wiring with the same
+launch-order-first discipline (fresh-process launch before any `_rows`
+rep can seed smem by accident; both streamk launchers were verified
+(256,1,1) — no mma16-class launcher bug found).
+
+**The gate table (gx10-d33b; every gate log shows the full PTX load
+line — the empty-PTX trap checked per the q4ppl protocol):**
+
+| gate | verdict |
+|---|---|
+| repro PRE-fix (extended gate on unmasked main @ 51349bc6) | **FAIL, 2 violations**: streamk TAIL 4/16 nonzero at n=260 (m=16 AND m=17 — the unconditional OOB store past the cell, the mma16 pre-fix signature exactly); FLIP bit-stable on this box (a weaker signature than mma16's 180/96 flips — the persistent-block race resolves deterministically per shape here; the probe supplied the alias-race evidence instead); mma16 arms all green (the standing gate undisturbed) |
+| repro POST-fix (`0a540bda`) | **PASS** — TAIL 0/16 every shape; ALIAS clean at n=260 (streamk err/gate 2.640e-3, mma16 1.757e-3 = the mma16 round's recorded value reproduced EXACTLY); FLIP 0; INTO ref-clean (3.619e-3) + bit-identical to `_rows` at m<=16, both kernels |
+| probe PRE | **83 MISMATCH** = 82 pre-existing (m=64/128 mma128/mma128w/mmq, the box-specific class identical to unmodified main) + 1 NEW: streamk m=2 at n=260 (max rel 1.930e-1, bad rows 1/2 — the alias race LIVE and geometry-dependent) |
+| probe POST | **82 MISMATCH** — the pre-existing inventory BYTE-IDENTICAL (the single delta vs PRE is the streamk m=2 fix); streamk at n=260 all-OK at every m (2.98e-8..5.96e-8, the sum-order band); 0 SKIPs remain; overall exit rc=1 on the pre-existing arms only (the master's 9b99 bisect owns that class) |
+| kernels battery debug + release (aarch64) | **692/0 both profiles** |
+| perf A/B (practice 18; bench-probe-prefill-tc, 3 interleaved pre/post pairs, perf cores pinned) | **NO mask cost**: streamk_batch mean **-0.28%** (12/20 cells negative, per-cell pair-averages within [-3.44, +3.52]%, within-arm noise floor 2.26% mean run-to-run spread); the UNTOUCHED controls center the same way (mma_batch -0.27%, kpar8_batch +0.70%, mmq_j128 -0.39%) — the clamp form's per-tile-only overhead is invisible at full-tile production shapes, as designed (the mma16 round's +1.91% zero-fill lesson did not recur: nothing sits in the hot loop) |
+
+**The class is closed.** Every sm_120a Q4K/Q6K tensor-core batch kernel
+that stores through the m16n8k32 epilogue (q6k_mma128, q4k_mma128,
+q4k_mma16, q4k_streamk) now carries the clamp+predicate mask and is
+gated at n%8!=0 by probe+repro. The remaining #23 residuals are NOT
+kernel-skeleton items: the GB10 m>16 whole-window failure (the master's
+9b99 bisect in flight) and the empty-PTX fresh-worktree trap (the
+recorded wish).
+
+Artifacts: gx10-d33b `/tmp/opencode/streamk/{logs,pre,post}` (repro/
+probe pre+post, kernels battery, 6 A/B runs); branch `streamk-mask`
+(1 commit, signed); this entry is the round's record — the master
+integrates. — the streamk-mask round (master-session subagent;
+gx10-d33b lease released clean)
+
 **STATUS 2026-12-27a (branch `mma16-mask` @ `03ea6549`, worktree
 `tempura-wt-mma16mask`, issue #23 — THE ign7 RESIDUAL (a) CLOSE-OUT: the
 mma16 sibling `q4k_mma_batch_sm120` masked, the q4k probe gap closed, the
