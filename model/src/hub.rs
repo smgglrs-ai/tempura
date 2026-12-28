@@ -7,7 +7,7 @@ use crate::ModelError;
 /// Metadata files every pull attempts, in the historical order.
 const METADATA_FILES: [&str; 3] = ["config.json", "tokenizer.json", "tokenizer_config.json"];
 
-/// The fetch seam over navra-model-hub's HuggingFace transport (org #6).
+/// The fetch seam over model-hub's HuggingFace transport (org #6).
 ///
 /// The hub is the org model-fetch crate; this adapter keeps tempura's
 /// store layout byte-for-byte — the hub supplies fetch, tempura owns
@@ -23,25 +23,25 @@ trait RepoFileFetcher {
     fn fetch_to(&self, repo_id: &str, file: &str, dest: &Path) -> Result<(), ModelError>;
 }
 
-/// Production fetcher: navra-model-hub's HF transport on a dedicated
+/// Production fetcher: model-hub's HF transport on a dedicated
 /// runtime thread. The CLI's `#[tokio::main]` worker cannot host a
 /// nested runtime ("cannot start a runtime from within a runtime" —
 /// found by the real end-to-end pull), so the adapter owns a thread
 /// whose sole job is driving the async transport; `fetch_to` is a
 /// blocking send + recv from any calling context.
 struct HubFetcher {
-    jobs: std::sync::mpsc::Sender<(navra_model_hub::ModelUri, PathBuf)>,
+    jobs: std::sync::mpsc::Sender<(model_hub::ModelUri, PathBuf)>,
     results: std::sync::mpsc::Receiver<Result<(), ModelError>>,
 }
 
 impl HubFetcher {
     fn new() -> Result<Self, ModelError> {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<(navra_model_hub::ModelUri, PathBuf)>();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<(model_hub::ModelUri, PathBuf)>();
         let (res_tx, res_rx) = std::sync::mpsc::channel::<Result<(), ModelError>>();
         std::thread::Builder::new()
             .name("tempura-model-fetch".to_string())
             .spawn(move || {
-                let transport = navra_model_hub::HuggingFaceTransport::new();
+                let transport = model_hub::HuggingFaceTransport::new();
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -50,7 +50,7 @@ impl HubFetcher {
                 };
                 while let Ok((uri, dest)) = job_rx.recv() {
                     let res = rt
-                        .block_on(navra_model_hub::ModelTransport::pull_to_file(
+                        .block_on(model_hub::ModelTransport::pull_to_file(
                             &transport, &uri, &dest, None,
                         ))
                         .map_err(|e| ModelError::Download(e.to_string()));
@@ -69,7 +69,7 @@ impl HubFetcher {
 
 impl RepoFileFetcher for HubFetcher {
     fn fetch_to(&self, repo_id: &str, file: &str, dest: &Path) -> Result<(), ModelError> {
-        let uri = navra_model_hub::ModelUri::parse(&format!("hf://{repo_id}/{file}"))
+        let uri = model_hub::ModelUri::parse(&format!("hf://{repo_id}/{file}"))
             .map_err(|e| ModelError::Download(e.to_string()))?;
         self.jobs
             .send((uri, dest.to_path_buf()))
@@ -82,7 +82,7 @@ impl RepoFileFetcher for HubFetcher {
 
 /// Pull a model into the store, preserving the store layout exactly.
 ///
-/// Fetches through navra-model-hub; the on-disk contract (paths, file
+/// Fetches through model-hub; the on-disk contract (paths, file
 /// set, manifest bytes) is pinned by the golden suite in this file.
 pub fn pull(store: &ModelStore, repo_id: &str) -> Result<ModelEntry, ModelError> {
     let fetcher = HubFetcher::new()?;

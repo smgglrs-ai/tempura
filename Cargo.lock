@@ -2312,6 +2312,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-hub"
+version = "0.1.0"
+source = "git+https://github.com/smgglrs-ai/model-hub?tag=v0.1.0#67f3be657af6b03fe18c1dc6c3bdae2e9a8949f8"
+dependencies = [
+ "dirs",
+ "futures-util",
+ "hex",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "monostate"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2375,24 +2393,6 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
-]
-
-[[package]]
-name = "navra-model-hub"
-version = "0.5.0"
-source = "git+https://github.com/smgglrs-ai/noren?branch=org6-hub-public-transport#b3571ff451365f7c70aa681576de460f095bedcc"
-dependencies = [
- "dirs",
- "futures-util",
- "hex",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4208,7 +4208,7 @@ name = "tempura-model"
 version = "0.1.0"
 dependencies = [
  "dirs",
- "navra-model-hub",
+ "model-hub",
  "serde",
  "serde_json",
  "tempfile",

@@ -791,8 +791,11 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   (`pull`, `list`, `inspect` format/arch detection; consumed by the CLI).
   Model store at `~/.cache/tempura/models` (XDG cache via `dirs::cache_dir()`,
   `XDG_CACHE_HOME` respected — same root the gpu-remote workflow uses).
-  ORG #6 (2026-12-27): fetch is DELEGATED to navra-model-hub (the org
-  model-fetch crate, git-dep'd from noren) behind `model/src/hub.rs`'s
+  ORG #6 (2026-12-27, home AMENDED 2026-12-28): fetch is DELEGATED to
+  model-hub (the org model-fetch crate, git-dep'd from
+  smgglrs-ai/model-hub @ tag v0.1.0 — the amended home ruling
+  graduated it out of noren, shedding the navra- prefix) behind
+  `model/src/hub.rs`'s
   adapter — do NOT re-add fetch/HTTP code here; the store layout
   (paths, manifest.json bytes, pull file-set) is a pinned byte-contract
   under the golden suite in `model/src/hub.rs` +

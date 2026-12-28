@@ -13,6 +13,18 @@ the GB10 bundles all reference.
 
 ## 1. The home decision: navra-model-hub STAYS in noren
 
+> **AMENDED (owner ruling, 2026-12-28, org #6 issuecomment-8162482490):
+> the hub gets ITS OWN REPO.** navra-model-hub graduates to
+> `smgglrs-ai/model-hub` (the openai-wire/tp-ring org-crate pattern),
+> the `navra-` prefix shed per the graduation convention. The reasoning
+> below is the historical record of the staged decision it supersedes —
+> the adapter contract (§2-§5) stands UNCHANGED; only the pin target
+> moves (the git dep points at the new repo's tag `v0.1.0` instead of a
+> noren branch) and an extraction step is added (the crate leaves the
+> noren workspace; noren's remaining consumers pin the same tag). The
+> noren-side seam branch (`org6-hub-public-transport` @ b3571ff4) is
+> superseded — its one line is folded into the extracted crate.
+
 Weighed: its own repo (the openai-wire/tp-ring org-crate pattern) vs
 staying in noren. **Stays.** The reasons, in decision order:
 
