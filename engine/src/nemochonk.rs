@@ -1028,6 +1028,9 @@ pub fn forward_nemochonk(
             let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
             let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
             hc_read(&streams, &moe_read, &pre_exp_norm, eps, m, h, hc, &mut shortcut);
+            if ladder() && layer == 3 {
+                dump_row("shortcut_read-3", &shortcut, m, h);
+            }
             latent_moe(qw, nx, h, layer, &ffn_in, &shortcut, m, &mut sub_out);
         }
         let ffn_mix = weight_f32(qw, &format!("{prefix}.hc_ffn_mix.weight"));
