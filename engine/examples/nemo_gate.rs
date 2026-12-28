@@ -320,6 +320,11 @@ fn u1_probe(qw: &tempura_engine::weights::QuantizedWeights) {
         "model.layers.0.hc_attn_read.weight",
         "model.layers.0.hc_attn_write.weight",
         "model.layers.0.hc_ffn_write.weight",
+        "model.layers.3.hc_attn_mix.weight",
+        "model.layers.3.hc_attn_read.weight",
+        "model.layers.3.hc_attn_write.weight",
+        "model.layers.3.hc_moe_read.weight",
+        "model.layers.3.hc_ffn_read.weight",
     ] {
         if let Some(w) = fetch(name) {
             let vs: Vec<String> = w.iter().map(|v| format!("{v:.4}")).collect();
