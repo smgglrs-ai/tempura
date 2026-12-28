@@ -751,6 +751,17 @@ fn mqa_sublayer(
     .unwrap();
     if ladder() && layer == 3 {
         dump_row("kqv_out-3", &attn_out, m, n_heads * hd);
+        // the raw kq dots (pre-scale) for head 0, token 0, cells 0..3 —
+        // llama's kq-3 prints [160.4959, 120.0323, 108.0356, ...]
+        let q0 = &q[..hd];
+        for cell in 0..3 {
+            let krow = &k_cache[cell * hd..(cell + 1) * hd];
+            let mut dot = 0.0f32;
+            for i in 0..hd {
+                dot += q0[i] * krow[i];
+            }
+            eprintln!("NEMO-LADDER kq-3 cell{cell}: {dot:.4}");
+        }
     }
     qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, n_heads * hd);
 }
