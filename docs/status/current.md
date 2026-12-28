@@ -1,3 +1,146 @@
+**STATUS 2026-12-29a (branch `nemochonk-r1`, worktree
+`/tmp/opencode/tempura-nemo`, issue #50 rung 1 — THE NEMOCHONK CPU-REFERENCE
+FORWARD: the loader + the op-for-op trunk forward + the llama.cpp A/B gate
+on gx10-d33b, ppl 1.052x PASS / greedy diverges at step 0 — the residual
+numerics class recorded with its localization ladder).** Session: subagent
+of the master; laptop-authored, all gates on **gx10-d33b** (lab-claimed
+24h, perf cores pinned, GGUF in /dev/shm). NOT merged — the master
+integrates behind the full battery. The shared `tempura` checkout was
+mid-flight flipped to `main` by the sibling model-hub round mid-session —
+this round moved to an isolated worktree (the origin branch was never
+touched; all 27 commits on `nemochonk-r1`).
+
+**The artifact:** the official ggml-org convert
+`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (single file,
+53,382,640,032 B, arch `nemochonk` — NOT the mrfakename `mistral5`
+shards; upstream arch name = the pristine llama.cpp @ e87e6459b oracle,
+zero patching). Staged: fishtank `/data/models/nemochonk/` → d33b
+`/dev/shm/` (the 62G tmpfs holds the 53.4 GB — RAM-resident, which the
+model must be on this host class anyway; the /tmp-tmpfs rule names
+fishtank+laptop where RAM is user-contended — deviation recorded on
+#50). fishtank→GB10 ssh blocked by the GB10 firewall; d33b PULLS from
+fishtank (the reverse direction works).
+
+**Landed (27 commits on the branch, batteries 706/706 kernels + 419/419
+engine at the tip):**
+- **The type-39 collision resolved per-arch** (upstream MXFP4 vs
+  bitnet.cpp I2S; `test_type39_bitnet_vs_upstream` gates both ways) +
+  Mxfp4 through `tensor_data_size` (17 B/32 el), `convert_ggml_type`,
+  the mmap-typed registry whitelist, both dequant arms, and
+  `has_typed_path`/`use_mmap` — MISSING those, the 45.5 GB of experts
+  force-dequanted to ~113 GB of f32 in anonymous RAM and OOM-killed
+  the GB10 at load.
+- **The loader surface**: the nemochonk keys (ssm.* / indexer.* /
+  router_bias_space score|logit, validated / expert_* /
+  hyper_connection.count / per-layer arrays — `feed_forward_length`,
+  `expert_feed_forward_length`, `head_count_kv` (0 = GDP block, 1 =
+  sparse MQA)); llama.cpp's `load_arch_hparams` validation invariants
+  mirrored fail-closed; the tensor-name maps (nemochonk names tensors
+  with full suffixes — `ssm_a.weight`/`exp_probs_b.bias` — where
+  qwen4exp files use bare names); the expert-split arity check
+  tolerates the trailing-1 4th dim (the official convert writes
+  [k, n, E, 1]; ungated, `split_fused_deepseek_exps` never fired and
+  the fused MXFP4 parents registered whole); the gemma4
+  head_count_kv-array fallback arch-gated (nemochonk's array starts at
+  a GDP block: ungated, num_kv_heads=0 zero-sized the KV cache).
+- **The trunk forward** (`engine/src/nemochonk.rs`, ~1.1k lines):
+  Householder GDP (t·3 gated-delta-rule steps per token, decay on the
+  first, read on the last — confirmed against BOTH references; ggml's
+  transposed state + f32 product accumulation + the SVE
+  `ggml_vec_dot_f32` lane order emulated (8 FMA accumulators, the
+  pair-tree reduce, VL=4) + `vec_mad` fused), the latent shortcut MoE
+  (score-space bias, sigmoid scores, unbiased weights, F16-min clamp,
+  routed_scale, llama.cpp's ascending-slot fold, shared expert outside
+  the latent), NoPE sparse MQA (f16 K/V round trips matching
+  type_k=F16, the DSA indexer with LN-with-bias + f16-cached keys,
+  top-2048 with ggml_top_k's top-2 swap replicated, dense below the
+  threshold, the upstream ubatch-boundary future-leak subtlety
+  documented + the 512-alignment discipline), the 3-stream wide
+  residual with ggml's BF16 GEMM class replicated (activations
+  RNE-rounded to bf16 in the mix dot, f64-accumulated — the write
+  tensor is F32 and does NOT round). Port traps unit-pinned: the
+  relu_clamp ([PREFIX]-collapse class), the GDP sizing forms, the
+  decay placement, the SVE-dot-vs-scalar band.
+- **The Q8_0 quantizer RNE fix (CODEBASE-WIDE)**: ggml's aarch64
+  `quantize_row_q8_0` rounds with `vcvtnq_s32_f32` (ties-to-EVEN);
+  tempura's scalar arm rounded half-AWAY. The disagreement injected a
+  ~5e-4/GEMM divergence class vs llama.cpp on EVERY quantized
+  activation — found via the block-drift ladder (exact-match inputs →
+  5e-4-divergent first GEMM). The scalar arm now ties-consistent with
+  the AVX2 arm (both RNE) and matches ggml on both arches. **NOTE FOR
+  THE MERGE BATTERY: this shifts every quantized-model fingerprint
+  computed with the old scalar arm — the standing bench-gate baselines
+  need re-seeding** (the tie class is a correctness fix; the
+  `q8_0_avx2_scalar_tie_break_class` test pins the new class).
+- **The gate harness** (`engine/examples/nemo_gate.rs`): greedy chain +
+  per-step logprobs, ppl (eval.rs's llama.cpp-compatible methodology),
+  the per-position logprob ladder + bits digest, the u1probe.
+
+**U1/U2 (the two pre-implementation reads, RESOLVED):**
+- **U1**: the hc mix matrices are DIAGONAL (diag ≈ [0.902, 0.898,
+  0.930], off-diagonal exactly 0) — the converter BAKED vLLM's
+  per-stream retention `1−max_forget·sigmoid(−logit)` into llama.cpp's
+  static mix. The two references are EQUIVALENT for this checkpoint
+  (verified from the tensors, `nemo_gate u1probe`).
+- **U2**: per-layer caches in both references (the vLLM
+  MistralIndexerCache is prefix-keyed per layer; llama.cpp reads no
+  sharing key) — no cross-layer sharing; recorded.
+
+**The gate (both engines CPU-only on d33b, same GGUF, llama.cpp
+`-fa off`, default f16 KV, taskset 5-9,15-19):**
+- **ppl gate PASS**: wikitext-2 chunk 0, ctx 512, 255 scored positions
+  — tempura nll 379.133 (ppl 4.4229) vs llama.cpp nll ≈366.35 (ppl
+  4.2061) = **1.0349x nll / 1.0516x ppl** — inside the standing 1.10
+  bar (the qwen4 precedent was 1.0116x on a 35B).
+- **greedy chain: NOT bit-exact** — both engines produce coherent,
+  fluent continuations, but the first generated token after a raw
+  prompt diverges (tempura top-1 at p≈0.97 vs llama.cpp's pick of the
+  response-preamble mode). The last-prompt-token logits differ
+  ~0.07-0.25 absolute (2% relative on the top logit) — the residual
+  class below.
+- **The residual class, localized by the block-drift ladder**
+  (eval-callback on the llama side, NEMO_LADDER dumps on the tempura
+  side, token 0, blocks 0/1/2/3/4/7/10/16/20/30/39): blocks 0-2 match
+  to the 4-decimal print floor; the drift enters at the first MoE
+  block (~3e-3 at block 4) and compounds to ~20-30% by block 30. The
+  seeds are sub-1e-4 multi-source SIMD/exp-order differences (ggml's
+  SVE vec_dot lane trees, svexp vs libm exp, the simd-gemm tile order
+  for the F32 router GEMM) which the SIGMOID-ROUTING NEAR-TIE GEOMETRY
+  amplifies (the top-10 expert score gaps are ~1e-3 — ANY 1e-3 noise
+  flips routing; the flip cascade is the ppl gap's mechanism). Fully
+  closing it = replicating ggml's complete aarch64 SVE kernel
+  inventory — a rung-2-scale effort, recorded as the follow-up.
+- **The indexer arm (ctx 2560 > top_k 2048)**: llama.cpp PPL 5.7660;
+  the tempura arm ran at deadline — the number lands in the issue
+  milestone update (the sparse path is implemented + unit-pinned; the
+  >2048 end-to-end cross-check recorded when complete).
+
+**Five real bugs the ladder found on the way** (each in the commit
+history with its signature): (1) the GDP conv input built segment-major
+instead of per-token [q|k|k|v] rows — everything past channel 3072
+scrambled (ppl 168.65 → the hunt's start); (2) the shortcut read taken
+post-write instead of pre-write (build_trunk reads BOTH mixer + shortcut
+before the sublayer — "residual stream pos-1"; ppl 5.665 → 4.42); (3)
+the double-BOS (tempura's Tokenizer::encode already prepends BOS when
+the GGUF sets add_bos_token — an explicit insert doubled it); (4)
+forward returned m×V logits against InferenceModel's last-row contract
+(the ppl's first scored position folded 257 rows — the -24-nat
+corruption); (5) `f32::mul_add(self, a, b)` is self·a+b — the SVE
+emulation computed acc·x+y (unit-pinned now).
+
+**Rung-2 plan (the composed GPU engine, per the qwen4 stage ladder):**
+(1) the stage-1 host bridge (`qwen4_gpu_qmm` pattern) for the GEMM-heavy
+stages (the MXFP4 experts through the existing cutile mxfp4 dispatch —
+the kernels are landed, the upload path needs the GGUF-direct bytes);
+(2) the grouped-MoE decode blob (the mla-fast3 pattern: per-layer
+contiguous expert blobs + one grouped GEMV — the 202 ms/step decode is
+expert-GEMV-latency-bound); (3) the GDP on the deltanet cutile chain
+(row-parallel recurrence, the Householder replay batching); (4) the SVE
+kernel-order emulation IF the master wants bit-exactness vs llama.cpp
+CPU (the ppl gate already passes at 1.05x without it); (5) the indexer
+arm's GB10 confirmation + MTP sidecar + TP=2/3 (the MQA's single KV
+head replicates; the GDP state shards 24 groups → 8/rank at TP=3).
+
 **STATUS 2026-12-28a (branch `streamk-mask` @ `0a540bda`, worktree
 `tempura-wt-streamkmask`, issue #23 — THE mma16 ROUND'S RECORDED
 RESIDUAL (b) CLOSE-OUT: the LAST ungated partial-tile skeleton of the
