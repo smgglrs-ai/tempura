@@ -1,3 +1,108 @@
+**STATUS 2026-12-28b (branch `embed-verify` @ `c78a74e6`, worktree
+`tempura-embedverify`, issue #23 — THE GB10-WINDOW BISECT'S
+KERNELS-OWNER FOLLOW-UPS (a)-(d) LANDED: the stale-embed class closed
+at its root; the embed carries a fingerprint that fails LOUD at build
+and load, a <1 s geometry probe at every module load, and the quantize
+grid is ONE formula at every site).** Session: subagent of the master;
+laptop-authored, all gates on **gx10-9b99** (the bisect's own node, free
+at gate time — a772/d33b were held; lab-claimed, perf cores pinned). NOT
+merged — the master integrates.
+
+**The class, once more:** the bisect proved the m>16 whole-window false
+alarm was a stale `oxide_gemv_q4k.ptx` (md5 `f4ad2283...`, the
+pre-2026-11-28 32-lane `quantize_q8_1`, no `quantize_q8_1_verified`
+twin) whose geometry under-launches the `blocks/16` window grid 4x —
+3/4 of the activation rows stay zero — while EXACTLY matching the 17
+`blocks/4` relic grids, so every gate except the whole-window arms
+passed. The mma16 round's crate-root "remediation" produced it; nothing
+between the artifact and the silicon could see it.
+
+**(a)+(d) — the fingerprint (`9e30d147`):**
+`kernels/src/oxide_ptx_fingerprint.rs` (std-only, ONE source compiled
+into both build.rs via `#[path]` and the crate): RFC-1321 `md5_hex`, the
+recorded-artifact registry (PRODUCTION `09d5c3f5` round-32 GB10 /
+`61215ec7` fishtank Dec-5; STALE `f4ad2283` with provenance), and
+`verify_q4k_embed` — a stale md5 OR a missing `quantize_q8_1_verified`
+entry is `Err`; empty stays the documented non-fatal fallback (try_load
+None, cuTile takes over). build.rs verifies EVERY non-empty
+OUT_DIR/oxide_q4k_gemv.ptx at the end of the build script — all three
+sources (extraction, the crate-root fallback copy, a pre-existing file)
+— and the embed file is declared `rerun-if-changed`, so an out-of-band
+swap re-runs the check before new bytes can bake in (the d33b baked-
+OUT_DIR path; this also un-sticks the 2026-12-10f empty-embed
+remediation). `try_load` re-verifies the baked-in bytes and PANICS on
+stale (never warn-and-continue); the load line prints the md5
+provenance (recorded / UNREGISTERED — a fresh legitimate rebuild is
+fine, structural + probe passed). The stale artifact is committed as
+`kernels/tests/fixtures/oxide_gemv_q4k_stale_f4ad2283.ptx` (gitignore
+negation) — the negative-control fixture. NOTE: this cargo hides
+build-script stderr on SUCCESS — the build-side verification line needs
+`cargo build -vv` (the runtime load line is always visible).
+
+**(c) — the geometry probe (`75c645b6` + `783534e9`):**
+`quantize_geometry_probe` runs at EVERY `OxideQ4kGemv::try_load` — the
+bisect's `quantize_window_repro` in-process: the module's own
+`quantize_q8_1` launched on x=1.0 through the production window grid
+over fresh zeroed scratch (k=2048, 4 CTAs); every written qs word is
+provably nonzero, so ANY zero word is under-coverage — the stale
+signature (25% coverage), at every (m,k), geometry-AGNOSTIC (any future
+drift that passes the structural check still fails here, on the bytes
+that are about to run). FAIL-CLOSED: a failed probe panics with the
+signature + embed provenance. `TEMPURA_NO_Q8_EMBED_PROBE=1` is the loud
+bisect arm. Measured cost at the healthy path: **0.37 ms** per module
+load (the load line prints `embed_probe=ok: full coverage (512/512
+qs words, 64/64 ds words, 4 CTAs, 0.37 ms)`).
+GPU negative controls in `embed_probe_tests`: the production embed
+PASSES; the stale fixture loaded through the same cuModuleLoadData path
+RESOLVES its `quantize_q8_1`, runs it, under-covers, and is REJECTED
+(the 25% signature caught in <1 s instead of as 48/64 mismatching
+probe rows).
+
+**(b) — the grid unification (`c78a74e6`):** analysis first, per the
+mandate. All 19 quantize launch sites (17 batch/per-row/moe/streamk +
+the window site + the probe; the q6k host quantizes through the q4k
+window fn; bench-gpu goes through the host wrappers; no other entry
+launchers exist — grep-verified) launch the SAME oxide entry with the
+same 7-param ABI and block (128,1,1) — the two grids were two ERAS of
+one kernel, not two geometries of two kernels: `blocks/16` written for
+the 8-lane lean-swap8 form, `blocks/4` relics of the retired 32-lane
+body. Semantics ALLOW unification: with the production embed the
+relic sites over-launch 4x — benign (threads past ceil(k/4) exit at the
+`gid/8 < ceil(k/32)` guard, writing nothing) but 4x wasted CTA
+launches. Unified to ONE named constant, `Q8_BLOCKS_PER_CTA = 16`, at
+every site — numerics bit-identical by construction (removed CTAs wrote
+nothing; covered CTAs unchanged), launch count at the 17 relic sites
+drops 4x, under-launch is impossible at any site with any post-epoch
+embed. The n-grid GEMV site (`n.div_ceil(WARPS_PER_BLOCK)`, line ~4835)
+is a DIFFERENT kernel's grid — untouched.
+
+**The gate table (gx10-9b99, perf cores pinned, production embed
+`09d5c3f5` staged at the crate root per the bisect's remediation):**
+
+| gate | verdict |
+|---|---|
+| build-path NEGATIVE: stale fixture as the crate-root fallback, fresh OUT_DIR | **BUILD REFUSED** — build.rs panics with the md5 + the full remediation (the mma16 round's exact "remediation" now fails loudly instead of shipping) |
+| build-path NEGATIVE: out-of-band OUT_DIR swap on a HEALTHY build (no touch, no fingerprint rm — the d33b class) | **BUILD REFUSED** — rerun-if-changed re-runs build.rs; same panic |
+| build-path POSITIVE: production crate-root | builds clean; `-vv` shows `embed verified -- md5 09d5c3f5 (recorded production: round-32 GB10 native build 2026-12-21 (all bisect cells PASS))` |
+| kernels battery debug (`--features cutile,oxide-gemv`) | **755/0 + 4/0 + 5/0** (lib + 2 integration binaries), RC=0 |
+| kernels battery release | **755/0 + 4/0 + 5/0**, RC=0 |
+| new unit tests (5 fingerprint: RFC-1321 + md5sum vectors, fixture-registry pin, stale rejection, epoch-entry both ways) | **5/5** in both batteries |
+| GPU probe tests (production PASSES / stale fixture REJECTED through the real cuModuleLoadData path) | **2/2** (both batteries) |
+| bench-probe-q4k-batch (release) | **PASS — 653 OK / 0 MISMATCH** (the bisect's production-cell verdict; the kpar8-batch arms that ran the relic grids now run blocks/16 and pass bit-identical — the over-launch-benign analysis empirically confirmed) |
+| bench-probe-q6k-batch (release; the mma arms share the q4k window quantize) | **393 OK / 0 MISMATCH-FAIL-SKIP through every kernel arm at every shape through m=64** (incl. lm_head's full mmq/j64/j128/split-vs-CPU-mirror battery at m=16 and dispatch/db_batch at m=64). RECORDED PARTIAL: the lm_head m=128 arms are single-threaded CPU-f64 mirror marathons (~6.7e10 MACs per arm) — cut by decision, not failure; the probe's own split-cap comment records the m-independence principle ("the m<=16 arms gate them against the same CPU mirrors") |
+| quantize_window_repro (the standing instrument, production embed, unified grid) | **PASS** — full coverage at every (m,k), no zero rows |
+| new-test negative controls at the BATTERY level | a stale-embed build cannot even reach the battery — try_load panics at the first oxide test (fail-closed by construction; verified at the build layer instead) |
+| perf A/B (practice 18): bench-probe-prefill-tc, pre `783534e9` vs post `c78a74e6`, 3 interleaved pairs, perf cores pinned | **WASH inside the arms' own noise** — kpar8_batch (the biggest relic-grid user) -0.51%, mma128 -0.87%, mean across the 11 arms ≈ -0.2%; the one outlier (mmq_j64_split +4.4%) traces to the PRE arm's own 8.3% run spread (post spread 1.6%); typical per-arm spreads 1.3-2.1%. No measurable cost — consistent with the by-construction argument (removed CTAs wrote nothing) |
+
+**Collateral, recorded honestly:** while staging the gate worktree, a
+short-circuited `cp` overwrote TWO UNTRACKED crate-root artifacts in
+9b99's main `tempura` checkout (`oxide_decode_attn.ptx`,
+`oxide_moe_route.ptx`) with `tempura-tp-gpu`'s round-32-class copies —
+production-class content, but the prior bytes were not recorded before
+the overwrite; flagged to the master. The q4k crate-root PTX on that
+checkout (`3e94d31c...`, 282,418 B — post-epoch, structurally valid,
+UNREGISTERED) was NOT touched.
+
 **STATUS 2026-12-28a (branch `streamk-mask` @ `0a540bda`, worktree
 `tempura-wt-streamkmask`, issue #23 — THE mma16 ROUND'S RECORDED
 RESIDUAL (b) CLOSE-OUT: the LAST ungated partial-tile skeleton of the
