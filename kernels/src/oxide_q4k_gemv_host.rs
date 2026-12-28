@@ -67,6 +67,19 @@ const KERNEL_Q8_GEMV_V3R: &str = "q4k_gemv_dp4a_q8_raw"; // raw GGUF 36-u32 form
 const KERNEL_Q8_GEMV_V3_KPAR: &str = "q4k_gemv_dp4a_kpar8"; // 8 warps/block for Q/O proj
 const KERNEL_FUSED_SILU: &str = "q4k_fused_silu_dp4a"; // fused gate+up+SiLU
 const WARPS_PER_BLOCK: u32 = 4;
+/// Q8_1 blocks covered by ONE 128-thread CTA of the oxide `quantize_q8_1`
+/// (the PRODUCTION 8-lane form, lean-swap8): each thread owns one
+/// 4-element quartet (the global index maps exactly: gid = blk*8 + s), so
+/// a warp covers 4 blocks and a 4-warp CTA covers 16. EVERY
+/// `quantize_q8_1` launch site MUST use this as its grid divisor — the
+/// 2026-12-28 GB10 window bisect (#23) traced the m>16 whole-window false
+/// alarm to two grid geometries silently coexisting: this blocks/16
+/// formula at `quantize_q8_1_window`, and blocks/4 relics of the retired
+/// 32-lane kernel at the batch sites. Over-launch is benign (guarded
+/// threads exit at `gid/8 < ceil(k/32)`) but under-launch corrupts
+/// silently — one formula everywhere, plus the try_load geometry probe,
+/// is what closes the class.
+const Q8_BLOCKS_PER_CTA: usize = WARPS_PER_BLOCK as usize * 4;
 const BLOCK_DIM: u32 = WARPS_PER_BLOCK * 32; // 128
 const WARPS_PER_BLOCK_KPAR: u32 = 8;
 const BLOCK_DIM_KPAR: u32 = WARPS_PER_BLOCK_KPAR * 32; // 256
@@ -307,7 +320,7 @@ fn quantize_geometry_probe(
     // (each thread owns one 4-element quartet, 16 blocks per CTA — the
     // comment at quantize_q8_1_window). This is the grid the stale
     // artifact under-launches.
-    let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize * 4) as u32;
+    let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
     unsafe {
         launch_kernel(
             quant_fn,
@@ -1649,7 +1662,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             launch_kernel(
                 q8_quant_fn,
                 (grid_x, 1, 1),
@@ -1892,7 +1905,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             launch_kernel(
                 q8_quant_fn,
                 (grid_x, 1, 1),
@@ -2002,7 +2015,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             launch_kernel(
                 q8_quant_fn,
                 (grid_x, 1, 1),
@@ -2311,7 +2324,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -2433,7 +2446,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -2542,7 +2555,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -2688,7 +2701,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -2801,8 +2814,13 @@ impl OxideQ4kGemv {
             &k_u32 as *const _ as *mut c_void,
         ];
         // 2026-11-28: each warp owns 4 Q8_1 blocks (8 lanes per block, 4
-        // elements per lane) -- see the quantize_q8_1 kernel doc comment.
-        let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize * 4) as u32;
+        // elements per lane) -- see Q8_BLOCKS_PER_CTA and the
+        // quantize_q8_1 kernel doc comment. Unified 2026-12-28: this was
+        // the ONLY blocks/16 site while the batch sites ran blocks/4
+        // relics of the 32-lane kernel -- the two geometries silently
+        // coexisting is what turned a stale embed into the m>16
+        // whole-window false alarm (#23).
+        let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
         unsafe {
             launch_kernel(
                 q8_quant_fn,
@@ -3694,7 +3712,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -3835,7 +3853,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -3982,7 +4000,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -4118,7 +4136,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -4269,7 +4287,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks_total.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -4422,7 +4440,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -4571,7 +4589,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -4768,7 +4786,7 @@ impl OxideQ4kGemv {
                 &k_u32 as *const _ as *mut c_void,
             ];
 
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -4947,7 +4965,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
@@ -5108,7 +5126,7 @@ impl OxideQ4kGemv {
                 &x_len as *const _ as *mut c_void,
                 &k_u32 as *const _ as *mut c_void,
             ];
-            let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+            let grid_x = k_q8_blocks.div_ceil(Q8_BLOCKS_PER_CTA) as u32;
             unsafe {
                 launch_kernel(
                     q8_quant_fn,
