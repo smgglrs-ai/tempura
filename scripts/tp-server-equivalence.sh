@@ -198,6 +198,48 @@ if [ "$TP_STREAM" != "$MONO_TEXT" ]; then
 fi
 echo "PASS: TP streaming completion is text-identical to the monolithic server"
 
+# ---- stop sequences (issue #43's TP arm) ---------------------------------
+# The stop parameter must truncate the TP STREAM at the same position the
+# non-streaming paths truncate. The stop is DRAWN FROM the model's own
+# greedy continuation (a mid-text window of the no-stop mono text), so it
+# provably fires — the vacuity guard asserts the truncation happened on
+# BOTH sides and the stop never leaks into any stream event.
+echo "== stop sequences (TP stream vs mono non-stream, same stop) =="
+STOP=$(printf '%s' "$MONO_TEXT" | tr -d '"\\' | cut -c5-9)
+if [ ${#STOP} -lt 3 ]; then
+    echo "FAIL: no usable stop window in mono text '$MONO_TEXT'"; exit 1
+fi
+echo "stop: '$STOP'"
+MONO_STOP=$(curl -sf "http://127.0.0.1:$MONO_PORT/v1/completions" \
+    -H 'Content-Type: application/json' \
+    -d "{\"model\":\"tp\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"temperature\":0.0,\"seed\":42,\"stop\":\"$STOP\"}" \
+    | extract_text)
+if [ -z "$MONO_STOP" ]; then
+    echo "FAIL: no mono text with stop"; exit 1
+fi
+if [ "$MONO_STOP" = "$MONO_TEXT" ]; then
+    echo "FAIL: mono stop did not truncate (vacuous arm)"; exit 1
+fi
+if printf '%s' "$MONO_STOP" | grep -qF "$STOP"; then
+    echo "FAIL: mono stop text still contains the stop"; exit 1
+fi
+TP_STOP_STREAM=$(curl -sfN "http://127.0.0.1:$TP_PORT/v1/completions" \
+    -H 'Content-Type: application/json' \
+    -d "{\"model\":\"tp\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"temperature\":0.0,\"seed\":42,\"stream\":true,\"stop\":\"$STOP\"}" \
+    | grep '^data: ' | grep -v '\[DONE\]' \
+    | grep -o '"text":"[^"]*"' | sed 's/"text":"//; s/"$//' | tr -d '\n')
+if [ -z "$TP_STOP_STREAM" ]; then
+    echo "FAIL: empty TP stop stream"; exit 1
+fi
+if [ "$TP_STOP_STREAM" != "$MONO_STOP" ]; then
+    echo "FAIL: TP stop stream differs from the mono stop truncation"
+    echo "  mono: $MONO_STOP"; echo "  tp:   $TP_STOP_STREAM"; exit 1
+fi
+if printf '%s' "$TP_STOP_STREAM" | grep -qF "$STOP"; then
+    echo "FAIL: the stop leaked into the TP stream"; exit 1
+fi
+echo "PASS: TP stop-sequence stream truncates identically to the monolithic non-stream path"
+
 # ---- chat completions (non-stream + stream-vs-stream) -------------------
 echo "== chat completions parity =="
 CHAT_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42}'
@@ -233,6 +275,39 @@ if [ "$TP_CHAT_STREAM" != "$MONO_CHAT_STREAM" ]; then
     echo "  monolithic: $MONO_CHAT_STREAM"; echo "  tp:         $TP_CHAT_STREAM"; exit 1
 fi
 echo "PASS: TP streaming chat is text-identical to the monolithic streaming chat"
+
+# ---- chat stop (stream-vs-stream, both arms through the shared filter) --
+# The stop is drawn from the chat stream's OWN no-stop text so it
+# provably fires on both engines.
+echo "== chat completions stop parity (stream vs stream) =="
+CHAT_STOP=$(printf '%s' "$MONO_CHAT_STREAM" | tr -d '"\\' | cut -c5-9)
+if [ ${#CHAT_STOP} -lt 3 ]; then
+    echo "FAIL: no usable stop window in mono chat text '$MONO_CHAT_STREAM'"; exit 1
+fi
+echo "chat stop: '$CHAT_STOP'"
+CHAT_STOP_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42,"stream":true,"stop":"'"$CHAT_STOP"'"}'
+chat_stop_stream() {
+    curl -sfN "http://127.0.0.1:$1/v1/chat/completions" \
+        -H 'Content-Type: application/json' -d "$CHAT_STOP_BODY" \
+        | grep '^data: ' | grep -v '\[DONE\]' \
+        | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n'
+}
+TP_CHAT_STOP=$(chat_stop_stream "$TP_PORT")
+MONO_CHAT_STOP=$(chat_stop_stream "$MONO_PORT")
+if [ -z "$TP_CHAT_STOP" ] || [ -z "$MONO_CHAT_STOP" ]; then
+    echo "FAIL: empty chat stop stream (tp '$TP_CHAT_STOP', mono '$MONO_CHAT_STOP')"; exit 1
+fi
+if [ "$MONO_CHAT_STOP" = "$MONO_CHAT_STREAM" ]; then
+    echo "FAIL: mono chat stop did not truncate (vacuous arm)"; exit 1
+fi
+if [ "$TP_CHAT_STOP" != "$MONO_CHAT_STOP" ]; then
+    echo "FAIL: TP chat stop stream differs from monolithic chat stop stream"
+    echo "  mono: $MONO_CHAT_STOP"; echo "  tp:   $TP_CHAT_STOP"; exit 1
+fi
+if printf '%s' "$TP_CHAT_STOP" | grep -qF "$CHAT_STOP"; then
+    echo "FAIL: the stop leaked into the TP chat stream"; exit 1
+fi
+echo "PASS: TP chat stop-sequence stream is text-identical to the monolithic chat stream"
 
 # ---- sampled arm: smoke only ---------------------------------------------
 # temperature 0.8 + fixed seed on BOTH servers; the sampled draw sits on
