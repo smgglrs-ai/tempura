@@ -749,6 +749,9 @@ fn mqa_sublayer(
         None,
     )
     .unwrap();
+    if ladder() && layer == 3 {
+        dump_row("kqv_out-3", &attn_out, m, n_heads * hd);
+    }
     qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, n_heads * hd);
 }
 
