@@ -920,7 +920,7 @@ pub fn forward_nemochonk(
         let attn_norm = weight_f32(qw, &format!("{prefix}.input_layernorm.weight"));
         let attn_read = weight_f32(qw, &format!("{prefix}.hc_attn_read.weight"));
         hc_read(&streams, &attn_read, &attn_norm, eps, m, h, hc, &mut cur);
-        if ladder() && matches!(layer, 0 | 7 | 10 | 16 | 20 | 30 | 39) {
+        if ladder() && matches!(layer, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 10 | 16 | 30 | 39) {
             dump_row(&format!("attn_norm-{layer}"), &cur, m, h);
         }
         if is_recr {
