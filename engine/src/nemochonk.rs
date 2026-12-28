@@ -848,6 +848,9 @@ pub fn forward_nemochonk(
         let attn_norm = weight_f32(qw, &format!("{prefix}.input_layernorm.weight"));
         let attn_read = weight_f32(qw, &format!("{prefix}.hc_attn_read.weight"));
         hc_read(&streams, &attn_read, &attn_norm, eps, m, h, hc, &mut cur);
+        if ladder() && layer == 0 {
+            dump_row("attn_norm-0", &cur, m, h);
+        }
         if is_recr {
             let deltanet = session
                 .deltanet_state
@@ -859,9 +862,15 @@ pub fn forward_nemochonk(
             mqa_sublayer(qw, nx, cfg, layer, attn_idx, &cur, m, session, &mut mixer_out);
             attn_idx += 1;
         }
+        if ladder() && layer == 0 {
+            dump_row("mixer_out-0", &mixer_out, m, h);
+        }
         let attn_mix = weight_f32(qw, &format!("{prefix}.hc_attn_mix.weight"));
         let attn_write = weight_f32(qw, &format!("{prefix}.hc_attn_write.weight"));
         hc_write(&mut streams, &attn_mix, &attn_write, &mixer_out, m, h, hc);
+        if ladder() && layer == 0 {
+            dump_row("l_out-0", &streams, m, h);
+        }
 
         let ffn = *nx.ffn_len.get(layer).unwrap_or(&0);
         let ffn_exp = *nx.ffn_exp_len.get(layer).unwrap_or(&0);
@@ -888,11 +897,41 @@ pub fn forward_nemochonk(
     let output_norm = weight_f32(qw, "model.norm.weight");
     let head_read = weight_f32(qw, "model.hc_head_read.weight");
     hc_read(&streams, &head_read, &output_norm, eps, m, h, hc, &mut cur);
+    if ladder() {
+        dump_row("result_norm", &cur, m, h);
+    }
     let mut logits = vec![0.0f32; m * cfg.vocab_size];
     qmm(qw, &cur, "lm_head.weight", &mut logits, m, cfg.vocab_size, h);
+    if ladder() {
+        dump_row("logits", &logits, m, cfg.vocab_size);
+    }
     session.cache.advance(m);
     session.position += m;
     logits
+}
+
+fn ladder() -> bool {
+    std::env::var("NEMO_LADDER").is_ok()
+}
+
+/// Token-0 row dump in llama.cpp's common_debug_print_tensor format
+/// (first-3 + last-3 elements) for the eval-callback ladder comparison.
+fn dump_row(name: &str, x: &[f32], m: usize, h: usize) {
+    if m == 0 || h == 0 || x.len() < m * h {
+        return;
+    }
+    let row = &x[..h.min(x.len())];
+    let f = |v: f32| format!("{v:9.4}");
+    let head: Vec<String> = row.iter().take(3).map(|v| f(*v)).collect();
+    let tail: Vec<String> = row[row.len().saturating_sub(3)..]
+        .iter()
+        .map(|v| f(*v))
+        .collect();
+    eprintln!(
+        "NEMO-LADDER {name}: [{}, ..., {}]",
+        head.join(", "),
+        tail.join(", ")
+    );
 }
 
 #[cfg(test)]
