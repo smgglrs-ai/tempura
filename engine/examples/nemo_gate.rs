@@ -267,20 +267,32 @@ fn u1_probe(qw: &tempura_engine::weights::QuantizedWeights) {
     // gates (values in (0,1)), 2*sigmoid write gates (in (0,2)), and a
     // DIAGONAL mix (= the per-stream retention)? Or llama.cpp's own
     // linear read/mix semantics with full-rank mixes? Print the ranges.
+    let fetch = |name: &str| -> Option<Vec<f32>> {
+        if let Some(v) = qw.get_f32(name) {
+            return Some(v.to_vec());
+        }
+        if let Some((dtype, bytes)) = qw.get_typed(name) {
+            let n = bytes.len() / dtype.type_size() * dtype.block_size();
+            return Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                dtype, bytes, n,
+            ));
+        }
+        None
+    };
     let probe = |name: &str| {
-        if let Some(w) = qw.get_f32(name) {
+        if let Some(w) = fetch(name) {
             let (mn, mx) = w.iter().fold((f32::MAX, f32::NEG_INFINITY), |(a, b), v| {
                 (a.min(*v), b.max(*v))
             });
             println!("NEMO-U1 {name} len {} min {mn:.6} max {mx:.6}", w.len());
             if name.ends_with("hc_attn_mix.weight") && w.len() == 9 {
                 println!(
-                    "NEMO-U1 mix diag [{:.6} {:.6} {:.6}] offdiag max {mn:.6}",
-                    w[0], w[4], w[8]
+                    "NEMO-U1 mix diag [{:.6} {:.6} {:.6}] offdiag [{:.6} {:.6} {:.6} {:.6} {:.6} {:.6}]",
+                    w[0], w[4], w[8], w[1], w[2], w[3], w[5], w[6], w[7]
                 );
             }
         } else {
-            println!("NEMO-U1 {name} NOT IN f32 MAP");
+            println!("NEMO-U1 {name} NOT FOUND");
         }
     };
     probe("model.layers.0.hc_attn_read.weight");
