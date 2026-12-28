@@ -977,7 +977,15 @@ fn split_fused_gate_up_exps(
     dims: &[u64],
     byte_size: usize,
 ) -> Option<Vec<(String, Vec<u64>, usize, usize)>> {
-    if dims.len() != 3 {
+    // ggml GGUF tensors carry up to 4 dims with trailing 1s (the official
+    // nemochonk convert writes its 3-D expert tensors as [k, n, E, 1]);
+    // normalize before the arity check.
+    let dims: &[u64] = if dims.len() == 4 && dims[3] == 1 {
+        &dims[..3]
+    } else {
+        dims
+    };
+if dims.len() != 3 {
         return None;
     }
     let name = gguf_name.strip_suffix(".weight")?;
@@ -1020,7 +1028,15 @@ fn split_fused_deepseek_exps(
     dims: &[u64],
     byte_size: usize,
 ) -> Option<Vec<(String, Vec<u64>, usize, usize)>> {
-    if dims.len() != 3 {
+    // ggml GGUF tensors carry up to 4 dims with trailing 1s (the official
+    // nemochonk convert writes its 3-D expert tensors as [k, n, E, 1]);
+    // normalize before the arity check.
+    let dims: &[u64] = if dims.len() == 4 && dims[3] == 1 {
+        &dims[..3]
+    } else {
+        dims
+    };
+if dims.len() != 3 {
         return None;
     }
     let (blk_n, proj, n_expert) = {
