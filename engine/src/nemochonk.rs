@@ -831,6 +831,10 @@ fn dense_ffn(
     if ladder() && layer == 1 {
         dump_row("ffn_relu-1", &up, m, f);
     }
+    if ladder() && layer == 0 {
+        dump_row("ffn_in-0", x, m, h);
+        dump_row("ffn_relu-0", &up, m, f);
+    }
     qmm(qw, &up, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, f);
 }
 
