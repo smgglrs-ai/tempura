@@ -318,4 +318,20 @@ fn u1_probe(qw: &tempura_engine::weights::QuantizedWeights) {
     probe("model.layers.0.hc_ffn_mix.weight");
     probe("model.layers.3.hc_moe_read.weight");
     probe("model.hc_head_read.weight");
+    // the GDP gate tensors: ssm_a must be NEGATIVE (decay multipliers — a
+    // positive value explodes the recurrent state); print full values
+    for name in [
+        "model.layers.0.ssm.A_log.weight",
+        "model.layers.0.ssm.dt_proj.bias",
+        "model.layers.0.hc_attn_read.weight",
+        "model.layers.0.hc_attn_write.weight",
+        "model.layers.0.hc_ffn_write.weight",
+    ] {
+        if let Some(w) = fetch(name) {
+            let vs: Vec<String> = w.iter().map(|v| format!("{v:.4}")).collect();
+            println!("NEMO-U1 {name} = [{}]", vs.join(", "));
+        } else {
+            println!("NEMO-U1 {name} NOT FOUND");
+        }
+    }
 }
