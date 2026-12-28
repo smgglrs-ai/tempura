@@ -1182,7 +1182,13 @@ pub async fn chat_completions_pd(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?;
 
     let full_text = tokenizer
-        .decode(&generated)
+        // keep-specials like the monolithic chat path (api.rs) and this
+        // route's own stream loop (issue #43's class): chat renders
+        // think-boundary/turn-end tags -- the skipping decode dropped
+        // them and the SPM keep-special fix (2026-12-28c) exposed the
+        // divergence in the pd-server-equivalence chat arm (gemma
+        // mono "Paris\n<end_of_turn>" vs pd "Paris").
+        .decode_keep_special(&generated)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
