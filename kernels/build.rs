@@ -1,3 +1,13 @@
+// The stale-embed verification shared with the runtime loader
+// (OxideQ4kGemv::try_load): std-only and self-contained, the same
+// source compiles in both crates (issue #23, the 2026-12-28 GB10
+// window bisect — a full-size STALE oxide_q4k_gemv.ptx passes the
+// stub guard below and every numerics gate that quantizes through
+// the blocks/4 sites; this check is what makes it fail the build).
+#[path = "src/oxide_ptx_fingerprint.rs"]
+mod oxide_ptx_fingerprint;
+use oxide_ptx_fingerprint::{q4k_embed_provenance, verify_q4k_embed};
+
 fn main() {
     #[cfg(feature = "openmp")]
     {
@@ -158,6 +168,45 @@ fn main() {
             }
         }
     }
+
+    // -- stale-embed guard (2026-12-28, the #23 GB10 window bisect) -----------
+    // A FULL-SIZE stale oxide_q4k_gemv.ptx sails past the stub guard above
+    // whichever way it reached OUT_DIR (extracted from a stale binary, the
+    // crate-root fallback copy, or a leftover from an earlier build) — and
+    // once include_bytes! bakes it in, it silently corrupts every
+    // quantize_q8_1_window caller. Verify EVERY non-empty q4k embed here, so
+    // the crate-root fallback verifies what it copies and a stale OUT_DIR
+    // file fails the build instead of the eval. FAIL-CLOSED: a verified
+    // embed prints its md5 for the operator; a stale one panics with the
+    // remediation. Empty stays the documented non-fatal fallback.
+    if std::env::var("CARGO_FEATURE_OXIDE_GEMV").is_ok() {
+        let p = std::path::Path::new(&out_dir).join("oxide_q4k_gemv.ptx");
+        // The embed file is a COMPILE input (include_bytes!) that cargo does
+        // not otherwise track: without this, an out-of-band swap of the
+        // OUT_DIR PTX after a successful build would silently re-embed at
+        // the next crate recompile with build.rs never re-running (the
+        // d33b "baked OUT_DIR" contamination path). Declaring it
+        // rerun-if-changed makes ANY change re-run this script -- and the
+        // verification above -- before the new bytes can bake in. This also
+        // un-sticks the 2026-12-10f trap's remediation: copying a good
+        // crate-root PTX over an empty embed now triggers a rebuild.
+        println!("cargo:rerun-if-changed={}", p.display());
+        if let Ok(bytes) = std::fs::read(&p) {
+            if let Err(reason) = verify_q4k_embed(&bytes) {
+                panic!(
+                    "tempura-kernels build.rs: refusing to embed a stale oxide PTX -- \
+                     OUT_DIR/oxide_q4k_gemv.ptx ({} bytes) failed verification.\n  {reason}",
+                    bytes.len()
+                );
+            }
+            if !bytes.is_empty() {
+                eprintln!(
+                    "build.rs: oxide_q4k_gemv.ptx embed verified -- {}",
+                    q4k_embed_provenance(&bytes)
+                );
+            }
+        }
+    }
 }
 
 /// Ensure `ptx_path` exists so `include_bytes!` in the host wrappers
@@ -166,6 +215,12 @@ fn main() {
 /// `cargo oxide build`), and finally write an EMPTY file -- the runtime
 /// `try_load` constructors return `None` for empty PTX and the cuTile
 /// fallback is used (non-fatal, same semantics as the feature being off).
+/// The crate-root copy is a TRUSTED-INPUT SEAM: whatever it hands over gets
+/// verified after this function returns (the stale-embed guard in main(),
+/// shared with the runtime via src/oxide_ptx_fingerprint.rs) — a stale
+/// crate-root PTX fails the build LOUD instead of baking in (the mma16
+/// round shipped a stale copy this way and produced the #23 m>16 false
+/// alarm; empty stays the documented fallback).
 ///
 /// WHY this matters (2026-11-15): a fresh fingerprinted OUT_DIR on a host
 /// without the oxide binaries produced a MISSING ptx -> include_bytes!

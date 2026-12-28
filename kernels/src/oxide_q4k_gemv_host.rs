@@ -250,6 +250,18 @@ impl OxideQ4kGemv {
             if OXIDE_Q4K_PTX.is_empty() {
                 return None;
             }
+            // The stale-embed fingerprint (issue #23, the 2026-12-28 GB10
+            // window bisect): build.rs verified this embed at compile time,
+            // but the binary's baked-in bytes are what actually run — and a
+            // stale full-size artifact corrupts silently (the blocks/4 grid
+            // sites match the stale geometry, so every probe except the
+            // whole-window arms passes). FAIL-CLOSED here too: a stale or
+            // stale-class embed must never run, never fall back quietly.
+            if let Err(reason) = crate::oxide_ptx_fingerprint::verify_q4k_embed(OXIDE_Q4K_PTX) {
+                panic!(
+                    "oxide-gemv-q4k: refusing to load a stale PTX embed -- {reason}"
+                );
+            }
             let ptx_str = std::str::from_utf8(OXIDE_Q4K_PTX).ok()?;
             let c_ptx = CString::new(ptx_str).ok()?;
             let entry = CString::new(KERNEL_ENTRY).ok()?;
@@ -1056,8 +1068,9 @@ impl OxideQ4kGemv {
                 .unwrap_or(false);
 
             eprintln!(
-                "oxide-gemv-q4k: loaded (oxide PTX {} bytes, entry={}, q8={}, q8_dp4a_kpar4={}, q8_dp4a={}, q8_dp4a_raw={}, q8_dp4a_kpar8={}, sm120_dp4a_kpar8={}, kpar_dispatch={}, fused_silu={}, sm120_fused_silu={}, batch={}, sm120_batch={}, mma_batch={}, mma128_batch={}, mma128w_batch={}, mmq_batch={}, streamk={}, kpar8_batch={}, sm_count={})",
+                "oxide-gemv-q4k: loaded (oxide PTX {} bytes, {}, entry={}, q8={}, q8_dp4a_kpar4={}, q8_dp4a={}, q8_dp4a_raw={}, q8_dp4a_kpar8={}, sm120_dp4a_kpar8={}, kpar_dispatch={}, fused_silu={}, sm120_fused_silu={}, batch={}, sm120_batch={}, mma_batch={}, mma128_batch={}, mma128w_batch={}, mmq_batch={}, streamk={}, kpar8_batch={}, sm_count={})",
                 OXIDE_Q4K_PTX.len(),
+                crate::oxide_ptx_fingerprint::q4k_embed_provenance(OXIDE_Q4K_PTX),
                 KERNEL_ENTRY,
                 cu_q8_gemv.is_some(),
                 cu_q8_dp4a_kpar4.is_some(),
