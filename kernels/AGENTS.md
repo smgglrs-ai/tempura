@@ -669,3 +669,50 @@ does not). Any arm-gate script should assert that line before
 accepting a record (see scripts/q4ppl/ladder.sh). The structural fix —
 attempting the hand-written sm120 modules even when the oxide core
 embed is empty — is the recorded q4ppl follow-up.
+
+STALE-EMBED FINGERPRINT + GEOMETRY PROBE (2026-12-28, the #23 GB10
+window bisect — read together with the FRESH-WORKTREE PTX TRAP above):
+a FULL-SIZE stale `oxide_gemv_q4k.ptx` (the pre-2026-11-28 32-lane
+quantize_q8_1, md5 f4ad2283..., shipped as the mma16 round's crate-root
+fallback) is invisible to the stub guard AND to every numerics gate that
+quantizes through the blocks/4 sites — those match the stale geometry;
+only the blocks/16 window site corrupts, silently (4x under-launch ->
+zero activation rows -> the m>16 whole-window false alarm that cost a
+bisect round). Since the embed-verify round the artifact class carries a
+FINGERPRINT and fails LOUD at build AND load:
+
+- `kernels/src/oxide_ptx_fingerprint.rs` (one source, compiled into both
+  build.rs and the crate): the md5 registry + the
+  `quantize_q8_1_verified`-entry discriminator (the post-2026-11-28
+  module marker). A stale md5 or a missing entry PANICS the build —
+  every non-empty OUT_DIR embed is verified at the end of build.rs
+  (extraction, the crate-root fallback copy, AND out-of-band swaps: the
+  embed file is rerun-if-changed, so a swap can never silently re-bake)
+  — and try_load panics on the same check. EMPTY stays the documented
+  non-fatal fallback (try_load None, cuTile takes over). The runtime
+  load line prints the md5 provenance; an UNREGISTERED md5 on a fresh
+  legitimate rebuild is fine (structural + probe passed) — the
+  build-side line needs `cargo build -vv` (this cargo hides build-script
+  stderr on success).
+- try_load ALSO runs the <1 s GEOMETRY PROBE (`quantize_geometry_probe`):
+  the module's own quantize_q8_1 must fully cover the production window
+  grid on x=1.0 over fresh zeroed scratch — any zero qs/ds word is
+  under-coverage (the stale signature), so ANY geometry drift fails
+  closed even if it passes the structural check.
+  `TEMPURA_NO_Q8_EMBED_PROBE=1` skips it with a loud marker (the A/B
+  bisect arm).
+- The stale artifact is committed as
+  `kernels/tests/fixtures/oxide_gemv_q4k_stale_f4ad2283.ptx` — the
+  negative control for the fingerprint unit tests and the GPU probe
+  test (which loads it through the same cuModuleLoadData path and
+  asserts the rejection).
+- EVERY `quantize_q8_1` launch site uses `Q8_BLOCKS_PER_CTA` (= 16) as
+  its grid divisor (oxide_q4k_gemv_host.rs) — never add a quantize
+  launch with a different divisor; the two-era coexistence (blocks/4
+  relics + the blocks/16 window site) is what turned the stale embed
+  into a silent false alarm. The q6k host quantizes through the q4k
+  host's window fn (no sites of its own).
+- After a `cargo oxide build` kernel-source change, appending the new
+  (md5, provenance) to PRODUCTION_Q4K_PTX_MD5 is optional for the gates
+  (structural + probe decide) but is the bisect-grade identity: arm
+  scripts grep the load line, and a recorded md5 annotates it.
