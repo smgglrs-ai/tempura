@@ -927,6 +927,9 @@ pub fn forward_nemochonk(
         if ladder() && layer == 0 {
             dump_row("mixer_out-0", &mixer_out, m, h);
         }
+        if ladder() && layer == 3 {
+            dump_row("mixer_out-3", &mixer_out, m, h);
+        }
         let attn_mix = weight_f32(qw, &format!("{prefix}.hc_attn_mix.weight"));
         let attn_write = weight_f32(qw, &format!("{prefix}.hc_attn_write.weight"));
         hc_write(&mut streams, &attn_mix, &attn_write, &mixer_out, m, h, hc);
