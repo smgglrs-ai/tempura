@@ -127,7 +127,7 @@ fn main() {
 
     let run = mode == "all" || mode == "greedy";
     if run {
-        greedy_arm(&model, &config, &tokenizer);
+        greedy_arm(&model, &config, &tokenizer, &metadata);
     }
     let run = mode == "all" || mode == "ppl" || mode == "digest";
     if run && corpus_path.is_some() {
@@ -196,13 +196,25 @@ fn greedy_arm<M: tempura_engine::model::InferenceModel>(
     model: &M,
     config: &ModelConfig,
     tokenizer: &Tokenizer,
+    metadata: &std::collections::HashMap<String, tempura_engine::gguf_loader::GgufValue>,
 ) {
     let prompt = std::fs::read_to_string(
         std::env::var("NEMO_PROMPT_FILE").unwrap_or_else(|_| "prompt.txt".into()),
     )
     .unwrap_or_else(|_| DEFAULT_PROMPT.to_string());
     let steps = env_usize("NEMO_GREEDY_STEPS", 64);
-    let prompt_tokens = tokenizer.encode(&prompt).expect("prompt tokenization failed");
+    let mut prompt_tokens = tokenizer.encode(&prompt).expect("prompt tokenization failed");
+    // llama-cli prepends BOS when tokenizer.ggml.add_bos_token is set —
+    // match it or every downstream token diverges
+    if metadata
+    .get("tokenizer.ggml.add_bos_token")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false)
+    {
+        if let Some(bos) = tokenizer.bos_token_id() {
+            prompt_tokens.insert(0, bos);
+        }
+    }
     println!(
         "NEMO-GREEDY prompt {} chars -> {} tokens; decoding {} steps",
         prompt.len(),
