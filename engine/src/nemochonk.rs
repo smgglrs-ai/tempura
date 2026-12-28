@@ -709,6 +709,18 @@ fn latent_moe(
                 scores[i] + probs_b[i]
             };
         }
+        if ladder() && layer == 3 && t == 0 {
+            let f = |v: f32| format!("{v:9.4}");
+            let head: Vec<String> = sel.iter().take(3).map(|v| f(*v)).collect();
+            let tail: Vec<String> = sel[sel.len() - 3..].iter().map(|v| f(*v)).collect();
+            eprintln!(
+                "NEMO-LADDER ffn_moe_probs_biased-3: [{}, ..., {}]",
+                head.join(", "),
+                tail.join(", ")
+            );
+            let top: Vec<String> = top.iter().take(10).map(|v| format!("{v}")).collect();
+            eprintln!("NEMO-LADDER ffn_moe_topk-3: [{}]", top.join(", "));
+        }
         let mut idx: Vec<u32> = (0..e as u32).collect();
         idx.sort_unstable_by(|a, b| {
             sel[*b as usize]
@@ -763,6 +775,9 @@ fn latent_moe(
         }
     }
 
+    if ladder() && layer == 3 {
+        dump_row("ffn_moe_out-3", &moe, m, latent);
+    }
     // routed norm at the latent width, then latent_up
     let routed_norm = weight_f32(qw, &format!("{prefix}.mlp.routed_norm.weight"));
     for t in 0..m {
@@ -808,6 +823,9 @@ fn dense_ffn(
     qmm(qw, x, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, f, h);
     for a in up.iter_mut() {
         *a = relu_clamp_sq(*a, nx.relu_clamp);
+    }
+    if ladder() && layer == 1 {
+        dump_row("ffn_relu-1", &up, m, f);
     }
     qmm(qw, &up, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, f);
 }
