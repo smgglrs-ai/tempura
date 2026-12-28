@@ -237,6 +237,129 @@ impl Drop for OxideQ4kGemv {
     }
 }
 
+/// The stale-embed GEOMETRY PROBE (issue #23 follow-up (c), 2026-12-28):
+/// `quantize_window_repro` in-process, reduced to its coverage invariant and
+/// run at EVERY module load — a <1 s startup gate on the actual bytes that
+/// will run, closing every path a build-time check cannot see (an embed
+/// baked before the fingerprint existed, an OUT_DIR hole, a hypothetical
+/// future geometry drift that passes the structural check).
+///
+/// Mechanism (the bisect's, verbatim): launch the module's `quantize_q8_1`
+/// on x = 1.0f32 through the production window grid (16 Q8 blocks per
+/// 128-thread CTA), on a FRESH zeroed scratch. Every written qs word is
+/// provably nonzero (8 packed q8 bytes of ±1/d), so ANY zero qs word is a
+/// block the launch never covered — the stale pre-2026-11-28 32-lane
+/// artifact under-launches this grid 4x (25% coverage, zero rows from
+/// word `m*k/16` on). The probe is geometry-AGNOSTIC: it catches ANY
+/// under-coverage, at every (m,k), which is why the bisect named it the
+/// sufficient discriminator for the class.
+///
+/// Returns `Ok(coverage_note)` on full coverage, `Err(reason)` when the
+/// module's quantize geometry mismatches the host grid — the caller FAILS
+/// CLOSED (panics; never warn-and-continue: a stale embed silently
+/// corrupts, it must never run).
+///
+/// `TEMPURA_NO_Q8_EMBED_PROBE=1` skips it (loudly marked) — the A/B
+/// bisect arm, per the org's standing fix discipline.
+fn quantize_geometry_probe(
+    quant_fn: cuda_core::sys::CUfunction,
+    stream: &Arc<Stream>,
+) -> Result<String, String> {
+    use cutile::prelude::ToHostVec;
+
+    const PROBE_K: usize = 2048; // 64 Q8 blocks -> 4 CTAs at the production grid
+    let k_q8_blocks = PROBE_K.div_ceil(32);
+    let x_host = vec![1.0f32; PROBE_K];
+    // The repro's exact upload pattern (quantize_window_repro.rs).
+    let x: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(x_host))
+        .sync_on(stream)
+        .map_err(|e| format!("embed probe: x upload failed: {e}"))?
+        .into();
+    let x_qs = Arc::new(
+        api::zeros::<u32>(&[PROBE_K / 4])
+            .sync_on(stream)
+            .map_err(|e| format!("embed probe: qs alloc failed: {e}"))?,
+    );
+    let x_ds = Arc::new(
+        api::zeros::<u32>(&[k_q8_blocks])
+            .sync_on(stream)
+            .map_err(|e| format!("embed probe: ds alloc failed: {e}"))?,
+    );
+
+    let started = std::time::Instant::now();
+    let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+    let qs_len: u64 = (PROBE_K / 4) as u64;
+    let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+    let ds_len: u64 = k_q8_blocks as u64;
+    let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+    let x_len: u64 = x.size() as u64;
+    let k_u32: u32 = PROBE_K as u32;
+    let mut params: [*mut std::ffi::c_void; 7] = [
+        &qs_ptr as *const _ as *mut std::ffi::c_void,
+        &qs_len as *const _ as *mut std::ffi::c_void,
+        &ds_ptr as *const _ as *mut std::ffi::c_void,
+        &ds_len as *const _ as *mut std::ffi::c_void,
+        &x_ptr as *const _ as *mut std::ffi::c_void,
+        &x_len as *const _ as *mut std::ffi::c_void,
+        &k_u32 as *const _ as *mut std::ffi::c_void,
+    ];
+    // The PRODUCTION window grid: ceil(blocks / 16) CTAs of 128 threads
+    // (each thread owns one 4-element quartet, 16 blocks per CTA — the
+    // comment at quantize_q8_1_window). This is the grid the stale
+    // artifact under-launches.
+    let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize * 4) as u32;
+    unsafe {
+        launch_kernel(
+            quant_fn,
+            (grid_x, 1, 1),
+            (BLOCK_DIM, 1, 1),
+            0,
+            stream.cu_stream(),
+            &mut params,
+        )
+    }
+    .map_err(|e| format!("embed probe: quantize_q8_1 launch failed: {e}"))?;
+
+    let qs = x_qs
+        .to_host_vec()
+        .sync_on(stream)
+        .map_err(|e| format!("embed probe: qs download failed: {e}"))?;
+    let ds = x_ds
+        .to_host_vec()
+        .sync_on(stream)
+        .map_err(|e| format!("embed probe: ds download failed: {e}"))?;
+    let elapsed = started.elapsed();
+
+    let qs_zero = qs.iter().filter(|w| **w == 0).count();
+    let ds_zero = ds.iter().filter(|w| **w == 0).count();
+    if qs_zero != 0 || ds_zero != 0 {
+        let first_zero = qs.iter().position(|w| *w == 0);
+        let covered_pct = 100.0 * (qs.len() - qs_zero) as f64 / qs.len() as f64;
+        return Err(format!(
+            "the oxide q4k module's quantize_q8_1 geometry UNDER-COVERS the \
+             production grid: at k={PROBE_K} (x=1.0, fresh zeroed scratch) \
+             {qs_zero}/{} qs words and {ds_zero}/{} ds words were never \
+             written (first zero qs word: {}, {covered_pct:.0}% coverage). \
+             This is the stale-embed signature (the 2026-12-28 #23 GB10 \
+             window bisect: a pre-2026-11-28 32-lane module under-launches \
+             the blocks/16 grid 4x -> zero activation rows -> the m>16 \
+             whole-window false alarm). The embed must be rebuilt from a \
+             production-class artifact.",
+            qs.len(),
+            ds.len(),
+            first_zero.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+        ));
+    }
+    Ok(format!(
+        "full coverage ({}/{} qs words, {}/{} ds words, {grid_x} CTAs, {:.2} ms)",
+        qs.len() - qs_zero,
+        qs.len(),
+        ds.len() - ds_zero,
+        ds.len(),
+        elapsed.as_secs_f64() * 1e3
+    ))
+}
+
 impl OxideQ4kGemv {
     /// Load the oxide Q4_K GEMV kernel from the embedded PTX.
     ///
@@ -322,6 +445,39 @@ impl OxideQ4kGemv {
                 }
             };
             let cu_q8_quantize = load_fn(KERNEL_Q8_QUANTIZE);
+            // The runtime half of the stale-embed fence (issue #23
+            // follow-up (c)): the structural fingerprint above dates the
+            // module; this probe verifies the actual COVERAGE invariant at
+            // the production grid, on the bytes that are about to run —
+            // the final backstop for every build-path hole. FAIL-CLOSED:
+            // a failed probe panics, never warn-and-continue.
+            let embed_probe = match &cu_q8_quantize {
+                Some(f) => {
+                    let probe_disabled = std::env::var("TEMPURA_NO_Q8_EMBED_PROBE")
+                        .map(|v| v == "1")
+                        .unwrap_or(false);
+                    if probe_disabled {
+                        eprintln!(
+                            "oxide-gemv-q4k: embed geometry probe SKIPPED \
+                             (TEMPURA_NO_Q8_EMBED_PROBE=1) -- bisect arm only"
+                        );
+                        "SKIPPED (bisect arm)".to_string()
+                    } else {
+                        match quantize_geometry_probe(*f, &stream) {
+                            Ok(note) => format!("ok: {note}"),
+                            Err(reason) => panic!(
+                                "oxide-gemv-q4k: refusing to run -- the embedded module \
+                                 FAILED the quantize geometry probe.\n  {reason}\n  Embed: {}",
+                                crate::oxide_ptx_fingerprint::q4k_embed_provenance(OXIDE_Q4K_PTX),
+                            ),
+                        }
+                    }
+                }
+                // No quantize entry in this module: the batch/window callers
+                // already error loudly at use ("q8 quantize kernel not
+                // loaded"); there is no geometry to probe.
+                None => "n/a (no quantize_q8_1 entry)".to_string(),
+            };
             let cu_q8_gemv = load_fn(KERNEL_Q8_GEMV);
             let cu_q8_dp4a_kpar4 = load_fn(KERNEL_Q8_GEMV_V2);
             let cu_q8_dp4a = load_fn(KERNEL_Q8_GEMV_V3);
@@ -1068,7 +1224,7 @@ impl OxideQ4kGemv {
                 .unwrap_or(false);
 
             eprintln!(
-                "oxide-gemv-q4k: loaded (oxide PTX {} bytes, {}, entry={}, q8={}, q8_dp4a_kpar4={}, q8_dp4a={}, q8_dp4a_raw={}, q8_dp4a_kpar8={}, sm120_dp4a_kpar8={}, kpar_dispatch={}, fused_silu={}, sm120_fused_silu={}, batch={}, sm120_batch={}, mma_batch={}, mma128_batch={}, mma128w_batch={}, mmq_batch={}, streamk={}, kpar8_batch={}, sm_count={})",
+                "oxide-gemv-q4k: loaded (oxide PTX {} bytes, {}, embed_probe={embed_probe}, entry={}, q8={}, q8_dp4a_kpar4={}, q8_dp4a={}, q8_dp4a_raw={}, q8_dp4a_kpar8={}, sm120_dp4a_kpar8={}, kpar_dispatch={}, fused_silu={}, sm120_fused_silu={}, batch={}, sm120_batch={}, mma_batch={}, mma128_batch={}, mma128w_batch={}, mmq_batch={}, streamk={}, kpar8_batch={}, sm_count={})",
                 OXIDE_Q4K_PTX.len(),
                 crate::oxide_ptx_fingerprint::q4k_embed_provenance(OXIDE_Q4K_PTX),
                 KERNEL_ENTRY,
@@ -5004,5 +5160,93 @@ impl OxideQ4kGemv {
         }
 
         Ok(out_arc)
+    }
+}
+
+#[cfg(all(test, feature = "oxide-gemv"))]
+mod embed_probe_tests {
+    //! The stale-embed fence's negative controls (issue #23, 2026-12-28):
+    //! the probe must PASS on the production embed and REJECT the stale
+    //! artifact the bisect preserved. GPU tests — run on a GPU host like
+    //! every other test in this crate's battery.
+
+    use super::*;
+
+    /// The stale artifact, byte-identical to the copy the mma16 round
+    /// shipped to gx10-d33b as its crate-root fallback (md5 f4ad2283...).
+    const STALE_FIXTURE: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/oxide_gemv_q4k_stale_f4ad2283.ptx"
+    ));
+
+    #[test]
+    fn probe_passes_on_the_production_embed() {
+        let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
+        let stream: Arc<Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        let oxide = OxideQ4kGemv::try_load(stream.clone()).expect(
+            "oxide q4k load (the embed must be present + verified + probe-clean in test builds)",
+        );
+        let quant_fn = oxide
+            .cu_q8_quantize
+            .expect("production embed carries quantize_q8_1");
+        let note = quantize_geometry_probe(quant_fn, &stream)
+            .expect("the production embed fully covers the window grid");
+        assert!(note.contains("full coverage"), "{note}");
+    }
+
+    #[test]
+    fn probe_rejects_the_stale_artifact() {
+        let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
+        let stream: Arc<Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        let _ = stream.context().bind_to_thread().ok();
+
+        // Load the STALE module directly (the same driver path try_load
+        // uses) and resolve its quantize_q8_1 — present in the stale
+        // artifact, but 32-lane geometry.
+        let ptx = std::str::from_utf8(STALE_FIXTURE).expect("stale fixture is PTX text");
+        let c_ptx = CString::new(ptx).expect("stale fixture has no NUL bytes");
+        let cu_module = unsafe {
+            let mut module = std::mem::MaybeUninit::uninit();
+            let ret = cuda_core::sys::cuModuleLoadData(
+                module.as_mut_ptr(),
+                c_ptx.as_ptr() as *const _,
+            );
+            assert_eq!(ret, 0, "stale fixture module load (JIT on this device)");
+            module.assume_init()
+        };
+        let quant_fn = {
+            let entry = CString::new(KERNEL_Q8_QUANTIZE).unwrap();
+            let mut func = std::mem::MaybeUninit::uninit();
+            let ret = unsafe {
+                cuda_core::sys::cuModuleGetFunction(func.as_mut_ptr(), cu_module, entry.as_ptr())
+            };
+            assert_eq!(ret, 0, "stale artifact carries quantize_q8_1");
+            unsafe { func.assume_init() }
+        };
+
+        // THE NEGATIVE CONTROL: the stale geometry under-covers the
+        // production window grid — the bisect's 25%-coverage signature,
+        // caught here in <1 s instead of as 48/64 mismatching probe rows.
+        let err = quantize_geometry_probe(quant_fn, &stream)
+            .expect_err("the stale 32-lane module must fail the coverage probe");
+        assert!(err.contains("UNDER-COVERS"), "{err}");
+        assert!(err.contains("stale-embed signature"), "{err}");
+
+        // And the structural fingerprint rejects the same bytes without a
+        // GPU (pinned in oxide_ptx_fingerprint's own unit tests; asserted
+        // here to hold at the module level too).
+        assert!(crate::oxide_ptx_fingerprint::verify_q4k_embed(STALE_FIXTURE).is_err());
+
+        unsafe {
+            let _ = cuda_core::sys::cuModuleUnload(cu_module);
+        }
     }
 }
