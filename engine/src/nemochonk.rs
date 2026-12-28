@@ -967,10 +967,14 @@ pub fn forward_nemochonk(
         dump_row("result_norm", &cur, m, h);
         dump_last("result_norm_last", &cur, m, h);
     }
-    let mut logits = vec![0.0f32; m * cfg.vocab_size];
-    qmm(qw, &cur, "lm_head.weight", &mut logits, m, cfg.vocab_size, h);
+    // InferenceModel::forward contract: ONLY the last token's logits
+    // (eval.rs's ppl scores the prefill's final row directly; the f32
+    // forward's "project last token to vocab" is the template).
+    let last = &cur[(m - 1) * h..m * h];
+    let mut logits = vec![0.0f32; cfg.vocab_size];
+    qmm(qw, last, "lm_head.weight", &mut logits, 1, cfg.vocab_size, h);
     if ladder() {
-        dump_last("logits_last", &logits, m, cfg.vocab_size);
+        dump_row("logits_last", &logits, 1, cfg.vocab_size);
     }
     session.cache.advance(m);
     session.position += m;
