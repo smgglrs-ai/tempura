@@ -801,6 +801,7 @@ pub async fn completions_pd(
     let paged = hydrate_session(pd, token_ids.clone(), seed).await?;
 
     if req.stream {
+        let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
         let response = stream_decode_sse(
             Arc::clone(&pd.model),
             pd.config.clone(),
@@ -808,6 +809,7 @@ pub async fn completions_pd(
             max_tokens,
             params,
             eos_token,
+            stop_sequences,
             tokenizer.clone(),
             req.model.clone(),
             format!("cmpl-{}", uuid::Uuid::new_v4()),
@@ -870,6 +872,7 @@ async fn stream_decode_sse(
     max_tokens: usize,
     params: SamplingParams,
     eos_token: Option<u32>,
+    stop_sequences: Vec<String>,
     tokenizer: std::sync::Arc<tempura_engine::tokenizer::Tokenizer>,
     model_name: String,
     request_id: String,
@@ -904,6 +907,10 @@ async fn stream_decode_sse(
         // full-sequence decode, so the concatenated stream equals the
         // non-streaming completion text exactly.
         let mut delta_state = crate::sse::PrefixDeltaAssembler::new();
+        // `stop` applies to the stream here too (issue #43: this loop
+        // never consulted req.stop) -- same filter, same semantics as
+        // the monolithic relay and the non-streaming paths.
+        let mut stop_filter = crate::sse::StopSequenceFilter::new(stop_sequences);
         let mut thinking_filter =
             crate::thinking::ThinkingStreamFilter::new(expect_thinking);
         while let Some(t) = tok_rx.recv().await {
@@ -925,8 +932,19 @@ async fn stream_decode_sse(
                     crate::thinking::Delta::Reasoning(r) => (Some(r), None),
                     crate::thinking::Delta::Content(c) => (None, Some(c)),
                 };
+                let content_delta = match content_delta {
+                    Some(c) => {
+                        // `stop` applies to the content stream (where the
+                        // non-streaming paths run check_stop_sequences)
+                        let (out, fired) = stop_filter.feed(&c);
+                        if fired && out.is_empty() {
+                            break;
+                        }
+                        Some(out).filter(|s| !s.is_empty())
+                    }
+                    None => None,
+                };
                 let reasoning_delta = reasoning_delta.filter(|r| !r.is_empty());
-                let content_delta = content_delta.filter(|c| !c.is_empty());
                 if reasoning_delta.is_none() && content_delta.is_none() {
                     continue;
                 }
@@ -954,6 +972,16 @@ async fn stream_decode_sse(
                 {
                     break;
                 }
+                if stop_filter.matched() {
+                    break;
+                }
+                continue;
+            }
+            let (out, fired) = stop_filter.feed(&delta);
+            if out.is_empty() {
+                if fired {
+                    break;
+                }
                 continue;
             }
             let data = match shape {
@@ -962,7 +990,7 @@ async fn stream_decode_sse(
                     "object": "text_completion.chunk",
                     "created": 0,
                     "model": model_name,
-                    "choices": [{ "index": 0, "text": delta, "finish_reason": null }],
+                    "choices": [{ "index": 0, "text": out, "finish_reason": null }],
                 })
                 .to_string(),
                 // Chat is handled per-token above (keep-specials decode for
@@ -972,29 +1000,85 @@ async fn stream_decode_sse(
             if ev_tx.send(Ok(Event::default().data(data))).await.is_err() {
                 break;
             }
+            if stop_filter.matched() {
+                break;
+            }
         }
-        if let crate::thinking::Delta::Content(c) = thinking_filter.finish() {
-            if !c.is_empty() && matches!(shape, StreamChunkShape::Chat) {
-                let chunk = crate::sse::ChatCompletionChunk {
-                    id: request_id.clone(),
-                    object: "chat.completion.chunk".to_string(),
-                    created: 0,
-                    model: model_name.clone(),
-                    choices: vec![crate::sse::ChunkChoice {
-                        index: 0,
-                        delta: crate::sse::ChunkDelta {
-                            role: None,
-                            content: Some(c),
-                            reasoning_content: None,
-                            tool_calls: None,
-                        },
-                        finish_reason: None,
-                    }],
-                    usage: None,
-                };
-                let _ = ev_tx
-                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
-                    .await;
+        // End of stream without a stop match: the held-back tails are
+        // real content. A stop match truncates BEFORE this -- everything
+        // still held is past the truncation point.
+        if !stop_filter.matched() {
+            if let crate::thinking::Delta::Content(c) = thinking_filter.finish() {
+                if !c.is_empty() && matches!(shape, StreamChunkShape::Chat) {
+                    // the flushed tail can still complete a stop sequence
+                    let (out, _fired) = stop_filter.feed(&c);
+                    if !out.is_empty() {
+                        let chunk = crate::sse::ChatCompletionChunk {
+                            id: request_id.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created: 0,
+                            model: model_name.clone(),
+                            choices: vec![crate::sse::ChunkChoice {
+                                index: 0,
+                                delta: crate::sse::ChunkDelta {
+                                    role: None,
+                                    content: Some(out),
+                                    reasoning_content: None,
+                                    tool_calls: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        };
+                        let _ = ev_tx
+                            .send(Ok(Event::default().data(
+                                serde_json::to_string(&chunk).unwrap(),
+                            )))
+                            .await;
+                    }
+                }
+            }
+            if !stop_filter.matched() {
+                let held = stop_filter.finish();
+                if !held.is_empty() {
+                    match shape {
+                        StreamChunkShape::Chat => {
+                            let chunk = crate::sse::ChatCompletionChunk {
+                                id: request_id.clone(),
+                                object: "chat.completion.chunk".to_string(),
+                                created: 0,
+                                model: model_name.clone(),
+                                choices: vec![crate::sse::ChunkChoice {
+                                    index: 0,
+                                    delta: crate::sse::ChunkDelta {
+                                        role: None,
+                                        content: Some(held),
+                                        reasoning_content: None,
+                                        tool_calls: None,
+                                    },
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            let _ = ev_tx
+                                .send(Ok(Event::default().data(
+                                    serde_json::to_string(&chunk).unwrap(),
+                                )))
+                                .await;
+                        }
+                        StreamChunkShape::TextCompletion => {
+                            let data = serde_json::json!({
+                                "id": request_id,
+                                "object": "text_completion.chunk",
+                                "created": 0,
+                                "model": model_name,
+                                "choices": [{ "index": 0, "text": held, "finish_reason": null }],
+                            })
+                            .to_string();
+                            let _ = ev_tx.send(Ok(Event::default().data(data))).await;
+                        }
+                    }
+                }
             }
         }
         let finish = match shape {
@@ -1071,6 +1155,7 @@ pub async fn chat_completions_pd(
     let paged = hydrate_session(pd, token_ids.clone(), seed).await?;
 
     if req.stream {
+        let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
         return Ok(stream_decode_sse(
             Arc::clone(&pd.model),
             pd.config.clone(),
@@ -1078,6 +1163,7 @@ pub async fn chat_completions_pd(
             max_tokens,
             params,
             eos_token,
+            stop_sequences,
             tokenizer.clone(),
             req.model.clone(),
             format!("chatcmpl-{}", uuid::Uuid::new_v4()),

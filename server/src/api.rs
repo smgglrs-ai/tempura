@@ -560,6 +560,7 @@ async fn chat_completions(
         let scheduler = state.scheduler.clone();
         let rid = request_id.clone();
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+        let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
         let prompt_tokens = token_ids.len() as u32;
         let base_seed = req.seed.unwrap_or(42);
         let eos_token = tokenizer.eos_token_id();
@@ -570,6 +571,7 @@ async fn chat_completions(
         let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<EngineEvent>(64);
 
         let mut thinking_filter = crate::thinking::ThinkingStreamFilter::new(expect_thinking);
+        let mut stop_filter = crate::sse::StopSequenceFilter::new(stop_sequences);
 
         metrics::counter!("tempura_request_count", "endpoint" => "chat_completions").increment(1);
 
@@ -641,12 +643,27 @@ async fn chat_completions(
                                 reasoning_content: Some(r),
                                 tool_calls: None,
                             },
-                            crate::thinking::Delta::Content(c) => ChunkDelta {
-                                role: None,
-                                content: Some(c),
-                                reasoning_content: None,
-                                tool_calls: None,
-                            },
+                            crate::thinking::Delta::Content(c) => {
+                                // `stop` applies to the content stream --
+                                // where the non-streaming paths run
+                                // check_stop_sequences. The filter emits
+                                // only what survives the stop match and
+                                // holds back a tail that may still
+                                // complete a stop across chunk edges.
+                                let (out, fired) = stop_filter.feed(&c);
+                                if out.is_empty() {
+                                    if fired {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                ChunkDelta {
+                                    role: None,
+                                    content: Some(out),
+                                    reasoning_content: None,
+                                    tool_calls: None,
+                                }
+                            }
                         };
                         let chunk = ChatCompletionChunk {
                             id: id_clone.clone(),
@@ -662,6 +679,9 @@ async fn chat_completions(
                         };
                         let data = serde_json::to_string(&chunk).unwrap();
                         if tx.send(Ok(Event::default().data(data))).await.is_err() {
+                            break;
+                        }
+                        if stop_filter.matched() {
                             break;
                         }
                     }
@@ -689,25 +709,95 @@ async fn chat_completions(
             }
 
             // Flush whatever the thinking filter still holds (boundary
-            // holdback tail or an unclosed think block).
-            let flush = thinking_filter.finish();
-            let flush_delta = match &flush {
-                crate::thinking::Delta::Reasoning(r) if r.is_empty() => None,
-                crate::thinking::Delta::Content(c) if c.is_empty() => None,
-                crate::thinking::Delta::Reasoning(r) => Some(ChunkDelta {
-                    role: None,
-                    content: None,
-                    reasoning_content: Some(r.clone()),
-                    tool_calls: None,
-                }),
-                crate::thinking::Delta::Content(c) => Some(ChunkDelta {
-                    role: None,
-                    content: Some(c.clone()),
-                    reasoning_content: None,
-                    tool_calls: None,
-                }),
-            };
-            if let Some(delta) = flush_delta {
+            // holdback tail or an unclosed think block). A stop match
+            // ends the stream BEFORE this: the held tail is content past
+            // the truncation point.
+            if !stop_filter.matched() {
+                let flush = thinking_filter.finish();
+                match &flush {
+                    crate::thinking::Delta::Reasoning(r) if r.is_empty() => {}
+                    crate::thinking::Delta::Reasoning(r) => {
+                        let chunk = ChatCompletionChunk {
+                            id: id_clone.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created: 0,
+                            model: model_name.clone(),
+                            choices: vec![ChunkChoice {
+                                index: 0,
+                                delta: ChunkDelta {
+                                    role: None,
+                                    content: None,
+                                    reasoning_content: Some(r.clone()),
+                                    tool_calls: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        };
+                        let data = serde_json::to_string(&chunk).unwrap();
+                        let _ = tx.send(Ok(Event::default().data(data))).await;
+                    }
+                    crate::thinking::Delta::Content(c) if c.is_empty() => {}
+                    crate::thinking::Delta::Content(c) => {
+                        // the flushed tail can still complete a stop
+                        // sequence -- same filter, same semantics
+                        let (out, _fired) = stop_filter.feed(c);
+                        if !out.is_empty() {
+                            let chunk = ChatCompletionChunk {
+                                id: id_clone.clone(),
+                                object: "chat.completion.chunk".to_string(),
+                                created: 0,
+                                model: model_name.clone(),
+                                choices: vec![ChunkChoice {
+                                    index: 0,
+                                    delta: ChunkDelta {
+                                        role: None,
+                                        content: Some(out),
+                                        reasoning_content: None,
+                                        tool_calls: None,
+                                    },
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            let data = serde_json::to_string(&chunk).unwrap();
+                            let _ = tx.send(Ok(Event::default().data(data))).await;
+                        }
+                    }
+                }
+                if !stop_filter.matched() {
+                    // no stop fired: the held-back partial-stop tail is
+                    // real content, flush it
+                    let tail = stop_filter.finish();
+                    if !tail.is_empty() {
+                        let chunk = ChatCompletionChunk {
+                            id: id_clone.clone(),
+                            object: "chat.completion.chunk".to_string(),
+                            created: 0,
+                            model: model_name.clone(),
+                            choices: vec![ChunkChoice {
+                                index: 0,
+                                delta: ChunkDelta {
+                                    role: None,
+                                    content: Some(tail),
+                                    reasoning_content: None,
+                                    tool_calls: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        };
+                        let data = serde_json::to_string(&chunk).unwrap();
+                        let _ = tx.send(Ok(Event::default().data(data))).await;
+                    }
+                }
+            }
+
+            // A stop sequence truncated the stream: the client learns it
+            // via the finish_reason chunk (the shape the PD stream loop
+            // always emits; streams that run to max_tokens keep the
+            // pre-existing no-finish-chunk shape).
+            if stop_filter.matched() {
                 let chunk = ChatCompletionChunk {
                     id: id_clone.clone(),
                     object: "chat.completion.chunk".to_string(),
@@ -715,8 +805,13 @@ async fn chat_completions(
                     model: model_name.clone(),
                     choices: vec![ChunkChoice {
                         index: 0,
-                        delta,
-                        finish_reason: None,
+                        delta: ChunkDelta {
+                            role: None,
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
+                        finish_reason: Some("stop".to_string()),
                     }],
                     usage: None,
                 };

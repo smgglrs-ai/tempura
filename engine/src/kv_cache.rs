@@ -1586,8 +1586,11 @@ fn f32_to_fp8_e4m3(x: f32) -> u8 {
     if abs.is_nan() || abs.is_infinite() {
         return sign | 0x7E; // max finite E4M3 = 448
     }
-    // E4M3: bias=7, max_exp=14 (exp=15 reserved for NaN), max val = 2^8 * 1.75 = 448
-    // min normal = 2^(-6) = 0.015625, min subnormal = 2^(-6) * 2^(-3) = 2^(-9) = 0.001953125
+    // E4M3 (OCP E4M3FN): bias=7; exp=15 is a VALID finite binade
+    // ([256, 448], only exp=15+frac=7 = 0x7F is NaN); max finite =
+    // 2^8 * 1.75 = 448 = 0x7E. min normal = 2^(-6) = 0.015625, min
+    // subnormal = 2^(-9) = 0.001953125. The >= 448 clamp below means
+    // every value reaching the exponent logic sits inside exp 15.
     if abs >= 448.0 {
         return sign | 0x7E; // clamp to max
     }
@@ -1604,16 +1607,21 @@ fn f32_to_fp8_e4m3(x: f32) -> u8 {
     if e4m3_exp <= 0 {
         return sign;
     }
-    if e4m3_exp > 14 {
+    // e4m3_exp <= 15 here (abs < 448); exp 15 encodes the top binade
+    // exactly like the shared tempura_kernels::e4m3 helper (issue #41:
+    // this used to reject exp > 14, collapsing the whole [248, 448]
+    // range to +-448 -- worst rel err 0.806 at x=248).
+    if e4m3_exp > 15 {
         return sign | 0x7E;
     }
 
     // Round mantissa: f32 has 23 bits, E4M3 has 3 bits, drop 20 with rounding
     let mantissa = ((f32_frac + (1 << 19)) >> 20) as u8;
     if mantissa >= 8 {
-        // Mantissa overflow -> increment exponent
+        // Mantissa overflow -> increment exponent (the [248, 256) carry
+        // strip lands on 256.0 = exp15/frac0, NOT saturation)
         let new_exp = e4m3_exp + 1;
-        if new_exp > 14 {
+        if new_exp > 15 {
             return sign | 0x7E;
         }
         return sign | ((new_exp as u8) << 3);
@@ -2989,19 +2997,20 @@ mod tests {
 
             /// The paged FP8 pool's e4m3 encode/decode round-trip
             /// (`Fp8PagedKvCache`): bounds within e4m3's dynamic range as
-            /// the production code assumes. NOTE the top-range collapse,
-            /// found by this property on its first seeded run: the encoder
-            /// treats biased exponent 15 as reserved ("max_exp=14 (exp=15
-            /// reserved for NaN)"), so the ENTIRE [248, 448] range
-            /// quantizes to +-448 -- not just [256, 448), but also the
-            /// [248, 256) mantissa-carry strip of the exp-14 binade
-            /// (round-half-up past kept=7 carries into exp 15, which
-            /// clamps; worst observed rel err 0.806 at x=248). Documented
-            /// divergence from the shared `tempura_kernels::e4m3` helper,
-            /// which encodes the top binade exactly per OCP E4M3FN (see
-            /// prop_shared_e4m3_kv_roundtrip_bounds below). K/V magnitudes
-            /// sit far below 248 and the ppl gate arbitrates quality --
-            /// pinned here so a future fix must consciously update it.
+            /// the production code assumes. The top-range collapse (issue
+            /// #41, found by this property on its first seeded run) is
+            /// FIXED: the encoder no longer treats biased exp 15 as
+            /// reserved -- per OCP E4M3FN exp 15 is a valid finite binade
+            /// ([256, 448], only 0x7F is NaN), so [256, 448) encodes
+            /// granularly and the [248, 256) round-half-up carry strip
+            /// lands on 256.0 (the worst observed rel err 0.806 at x=248
+            /// is now 0.032). The granular classes now match the shared
+            /// `tempura_kernels::e4m3` helper (prop_shared_
+            /// e4m3_kv_roundtrip_bounds below) class-for-class; the
+            /// remaining intentional convention differences are the
+            /// saturation/NaN arms (pool: NaN/Inf -> sign-kept 448;
+            /// shared: NaN -> 480 via 0x7F) and the tie rule
+            /// (pool: round-half-up; shared: RNE).
             #[test]
             fn prop_fp8_e4m3_kv_roundtrip_bounds(x in any_f32_bits()) {
                 let back = fp8_e4m3_to_f32(f32_to_fp8_e4m3(x));
@@ -3014,15 +3023,16 @@ mod tests {
                     return Ok(());
                 }
                 let ax = x.abs();
-                if ax >= 248.0 {
-                    // Saturation at 448, the top-binade clamp, and the
-                    // [248, 256) carry strip -- one class, one value.
+                if ax >= 448.0 {
+                    // Saturation at 448, the max finite (the >= 448 early
+                    // clamp; [448, 464) would RNE-round to 448 anyway).
                     let sat = if x.is_sign_negative() { -448.0 } else { 448.0 };
                     prop_assert_eq!(back, sat, "clamp class for {:e}", x);
                 } else if x == 0.0 {
                     prop_assert_eq!(back.to_bits(), x.to_bits());
                 } else if ax >= 2.0f32.powi(-6) {
-                    // Granular normal range [2^-6, 248): round-half-up
+                    // Granular normal range [2^-6, 448) -- the FULL range
+                    // including the top binade [256, 448): round-half-up
                     // drop of 20 mantissa bits -- half-ulp of a
                     // 3-mantissa format.
                     let rel = ((back as f64) - (x as f64)).abs() / (ax as f64);
@@ -3047,6 +3057,45 @@ mod tests {
                         back.to_bits()
                     );
                 }
+            }
+
+            /// The #41 gap-closed property: the pool encoder never emits
+            /// the e4m3 NaN slot (0x7F) for finite input -- the decode
+            /// path maps it to NaN, which the pool contract forbids on
+            /// read. The fixed exp-15 binade stops one mantissa short of
+            /// the slot (x < 448 rounds to <= 0x7E; the [248, 256) carry
+            /// lands on 0x78 = 256).
+            #[test]
+            fn prop_fp8_e4m3_encoder_never_emits_nan_slot(x in any_f32_bits()) {
+                if !x.is_finite() {
+                    return Ok(());
+                }
+                prop_assert_ne!(f32_to_fp8_e4m3(x) & 0x7F, 0x7F, "NaN slot for {:e}", x);
+            }
+
+            /// The top-binade value range the #38 round named and #41
+            /// fixed: values in the previously-collapsed band [248, 448)
+            /// round-trip within half-ulp -- never clamped to 448 short of
+            /// saturation -- at every sampled point of the band, both
+            /// signs, including the [248, 256) carry strip.
+            #[test]
+            fn prop_fp8_e4m3_top_binade_is_granular(negative in any::<bool>()) {
+                // sweep [248, 448) at 2^-4 granularity plus the exact grid
+                // points around the strip edges
+                let mut xs: Vec<f32> = (0..4096)
+                    .map(|i| 248.0f32 + (i as f32) * 0.048828125)
+                    .collect();
+                xs.extend([248.0, 252.0, 255.9, 256.0, 264.0, 300.0, 341.333313, 447.9]);
+                for &x in &xs {
+                    let x = if negative { -x } else { x };
+                    let back = fp8_e4m3_to_f32(f32_to_fp8_e4m3(x));
+                    let rel = ((back as f64) - (x as f64)).abs() / (x as f64).abs();
+                    prop_assert!(rel <= 0.0625 + 1e-9, "rel {:.6} for {:e}", rel, x);
+                }
+                // the worst-case value from the issue: 248 carried to 256
+                // (0.032 rel), not clamped to 448 (the 0.806 collapse)
+                prop_assert_eq!(fp8_e4m3_to_f32(f32_to_fp8_e4m3(248.0)), 256.0);
+                prop_assert_eq!(fp8_e4m3_to_f32(f32_to_fp8_e4m3(-248.0)), -256.0);
             }
 
             /// The shared-helper e4m3 arm the raw-bit snapshot path uses
