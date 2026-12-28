@@ -104,7 +104,9 @@ fn sve_vec_dot_f32(x: &[f32], y: &[f32]) -> f32 {
         for j in 0..8 {
             let off = i + j * EPR;
             for l in 0..EPR {
-                acc[j][l] = acc[j][l].mul_add(x[off + l], y[off + l]);
+                // f32::mul_add(self, a, b) = self*a + b — the fused
+                // acc + x*y is y.mul_add(x, acc)
+                acc[j][l] = y[off + l].mul_add(x[off + l], acc[j][l]);
             }
         }
         i += STEP;
@@ -517,7 +519,7 @@ fn gdp_sublayer(
                     let row = &mut state[s_off + jj * d..s_off + (jj + 1) * d];
                     let dj = delta[jj];
                     for i in 0..d {
-                        row[i] = row[i].mul_add(k_d[i], dj);
+                        row[i] = dj.mul_add(k_d[i], row[i]);
                     }
                 }
                 if read {
@@ -1107,6 +1109,28 @@ mod tests {
     /// The GDP sizing forms (llama.cpp n_embd_r/n_embd_s — the recorded
     /// trap (a)): conv state = (d_conv-1)*(q + r*(q+d_inner)) with
     /// q = group*state; ssm state = state^2 * group.
+    /// The SVE-order dot vs the naive scalar dot: must agree to ~1e-6
+    /// (the reassociation band), never catastrophically.
+    #[test]
+    fn test_sve_dot_matches_scalar_class() {
+        let mut x = [0.0f32; 128];
+        let mut y = [0.0f32; 128];
+        let mut seed = 12345u64;
+        for i in 0..128 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            x[i] = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            y[i] = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
+        }
+        let sve = sve_vec_dot_f32(&x, &y);
+        let mut scalar = 0.0f32;
+        for i in 0..128 {
+            scalar += x[i] * y[i];
+        }
+        let rel = ((sve - scalar) / scalar.abs().max(1e-6)).abs();
+        assert!(rel < 1e-4, "sve {sve} scalar {scalar} rel {rel}");
+    }
+
     #[test]
     fn test_gdp_sizing() {
         let g = 24usize;
