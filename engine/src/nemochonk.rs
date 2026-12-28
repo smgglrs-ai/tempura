@@ -991,10 +991,10 @@ pub fn forward_nemochonk(
         // mixer read and the shortcut read BEFORE the sublayer runs (the
         // "shortcut" bypasses the attn write; the scouting record's
         // "router input from residual stream pos-1").
-        let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
-        let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
         let need_shortcut = nx.ffn_exp_len.get(layer).copied().unwrap_or(0) > 0;
         if need_shortcut {
+            let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
+            let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
             hc_read(&streams, &moe_read, &pre_exp_norm, eps, m, h, hc, &mut shortcut);
         }
         if ladder() && matches!(layer, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 10 | 16 | 30 | 39) {
