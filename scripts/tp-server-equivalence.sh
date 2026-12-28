@@ -205,7 +205,10 @@ echo "PASS: TP streaming completion is text-identical to the monolithic server"
 # provably fires — the vacuity guard asserts the truncation happened on
 # BOTH sides and the stop never leaks into any stream event.
 echo "== stop sequences (TP stream vs mono non-stream, same stop) =="
-STOP=$(printf '%s' "$MONO_TEXT" | tr -d '"\\' | cut -c5-9)
+# The stop is drawn from the model's own greedy continuation: the first
+# run of >=5 printable ASCII chars of the no-stop mono text (byte-safe:
+# a raw byte window could split a multi-byte char into invalid JSON).
+STOP=$(printf '%s' "$MONO_TEXT" | tr -d '"\\' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
 if [ ${#STOP} -lt 3 ]; then
     echo "FAIL: no usable stop window in mono text '$MONO_TEXT'"; exit 1
 fi
@@ -280,7 +283,7 @@ echo "PASS: TP streaming chat is text-identical to the monolithic streaming chat
 # The stop is drawn from the chat stream's OWN no-stop text so it
 # provably fires on both engines.
 echo "== chat completions stop parity (stream vs stream) =="
-CHAT_STOP=$(printf '%s' "$MONO_CHAT_STREAM" | tr -d '"\\' | cut -c5-9)
+CHAT_STOP=$(printf '%s' "$MONO_CHAT_STREAM" | tr -d '"\\' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
 if [ ${#CHAT_STOP} -lt 3 ]; then
     echo "FAIL: no usable stop window in mono chat text '$MONO_CHAT_STREAM'"; exit 1
 fi
