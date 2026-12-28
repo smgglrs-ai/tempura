@@ -739,7 +739,7 @@ pub fn alibi_slopes(n_heads: usize, max_bias: f32) -> Vec<f32> {
 
 #[cfg(feature = "cpu")]
 #[allow(clippy::too_many_arguments)]
-fn naive_attention_masked(
+pub fn naive_attention_masked(
     q: &[f32],
     k: &[f32],
     v: &[f32],

@@ -27,6 +27,8 @@ pub struct InferenceSession {
     pub deltanet_state: Option<DeltaNetState>,
     /// Qwen4 (qwen4exp): QSA indexer caches + PLE n-gram history.
     pub qwen4_state: Option<crate::qwen4::Qwen4State>,
+    /// NemoChonk: the DSA indexer key caches (per sparse-MQA block).
+    pub nemochonk_state: Option<crate::nemochonk::NemoChonkState>,
     /// Qwen4 device-resident GDN state (stage 3): per-session GPU
     /// recurrence states + conv histories so multi-client decode stays
     /// correct. Synced from `deltanet_state` whenever a host-bridged
@@ -81,6 +83,11 @@ impl InferenceSession {
             } else {
                 None
             },
+            nemochonk_state: if config.nemochonk.is_some() {
+                Some(crate::nemochonk::NemoChonkState::new(config))
+            } else {
+                None
+            },
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
@@ -122,6 +129,11 @@ impl InferenceSession {
             } else {
                 None
             },
+            nemochonk_state: if config.nemochonk.is_some() {
+                Some(crate::nemochonk::NemoChonkState::new(config))
+            } else {
+                None
+            },
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
@@ -148,6 +160,7 @@ impl InferenceSession {
             paged_cache: None,
             deltanet_state: None,
             qwen4_state: None,
+            nemochonk_state: None,
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
@@ -292,6 +305,16 @@ impl InferenceSession {
             paged_cache: None,
             deltanet_state,
             qwen4_state,
+            nemochonk_state: if config.nemochonk.is_some() {
+                assert!(
+                    transfer.position == 0,
+                    "nemochonk idx-cache state missing on the wire at position {} — the PD                      state transfer is a recorded rung-1 follow-up; re-prefill from a fresh                      session",
+                    transfer.position
+                );
+                Some(crate::nemochonk::NemoChonkState::new(config))
+            } else {
+                None
+            },
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
@@ -361,6 +384,18 @@ impl InferenceSession {
                 paged_cache: None,
                 deltanet_state,
                 qwen4_state,
+                nemochonk_state: if config.nemochonk.is_some() {
+                    assert!(
+                        paged.position == 0,
+                        "nemochonk idx-cache state missing on the wire at position {} — the \
+                         PD state transfer is a recorded rung-1 follow-up; re-prefill from a \
+                         fresh session",
+                        paged.position
+                    );
+                    Some(crate::nemochonk::NemoChonkState::new(config))
+                } else {
+                    None
+                },
                 #[cfg(feature = "cutile")]
                 q4_gdn_dev: None,
                 q4_gdn_dev_stale: false,
@@ -385,6 +420,18 @@ impl InferenceSession {
             paged_cache: Some(paged.cache),
             deltanet_state,
             qwen4_state,
+            nemochonk_state: if config.nemochonk.is_some() {
+                assert!(
+                    paged.position == 0,
+                    "nemochonk idx-cache state missing on the wire at position {} — the PD \
+                     state transfer is a recorded rung-1 follow-up; re-prefill from a fresh \
+                     session",
+                    paged.position
+                );
+                Some(crate::nemochonk::NemoChonkState::new(config))
+            } else {
+                None
+            },
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
