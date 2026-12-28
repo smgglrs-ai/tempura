@@ -220,7 +220,10 @@ fn greedy_arm<M: tempura_engine::model::InferenceModel>(
     );
     let mut chain: Vec<u32> = Vec::with_capacity(steps);
     let mut logprobs: Vec<f64> = Vec::with_capacity(steps);
-    let mut cur = logits;
+    let vocab = config.vocab_size;
+    // the prefill returned one logits row per prompt token; greedy decodes
+    // from the LAST row
+    let mut cur = logits[(prompt_tokens.len() - 1) * vocab..].to_vec();
     for step in 0..steps {
         // greedy argmax + the top-1 logprob (ln softmax at the argmax)
         let (argmax, _) = cur
