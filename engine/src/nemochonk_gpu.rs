@@ -774,7 +774,7 @@ impl NemoGpuModel {
         self.mxfp4
             .quantize_rows(&x_f32, &x_packed, &x_scales, g16, latent)
             .expect("nemo-gpu: x quantize");
-        if lad && layer_ordinal_for_dump == 0 {
+        if lad {
             // the quantizer A/B: download slot 0's first 32 elements'
             // packed bytes + scale vs a host-side twin of the GGML-split
             // quantize
@@ -939,7 +939,7 @@ impl NemoGpuModel {
         relu_clamp: f32,
     ) -> Option<Vec<f32>> {
         let stream = &self.stream;
-        self.ensure_mma_scratch(r.max(1) * 16, r, latent, f).ok()?;
+        self.ensure_mma_scratch(r.max(1) * 16, r, latent, f)?;
         let x_f32 = self.mma_x_f32.borrow().clone();
         let act_pad = self.mma_act_pad.borrow().clone();
         let routed = self.mma_routed.borrow().clone();
