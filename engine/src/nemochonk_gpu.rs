@@ -110,7 +110,7 @@ impl RegisteredRange {
     /// Device pointer for a host pointer inside the range.
     fn dev_ptr(&self, host_ptr: *const u8) -> u64 {
         debug_assert!(host_ptr as usize >= self.host_start);
-        debug_assert!(host_ptr as usize < self.host_start + self.len);
+        debug_assert!((host_ptr as usize) < self.host_start + self.len);
         self.dev_base + (host_ptr as usize - self.host_start) as u64
     }
 }
@@ -268,12 +268,12 @@ impl NemoGpuModel {
         // over the span; the blobs live inside the GGUF data section).
         let min_ptr = blob_ranges
             .iter()
-            .map(|&(p, _, _, _)| p as usize)
+            .map(|&(p, _)| p as usize)
             .min()
             .ok_or("nemo_gpu: no MoE layers")?;
         let max_end = blob_ranges
             .iter()
-            .map(|&(p, l, _, _)| p as usize + l)
+            .map(|&(p, l)| p as usize + l)
             .max()
             .unwrap();
         let page = 4096;
