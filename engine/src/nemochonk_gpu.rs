@@ -627,17 +627,24 @@ impl NemoGpuModel {
                 }
             }
             let mut pi = self.pinned_ids.borrow_mut();
-            if pi.as_ref().map(|b| b.len() < g.max(r)).unwrap_or(true) {
+            if pi.as_ref().map(|b| b.len() < g + r).unwrap_or(true) {
                 *pi = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, g.max(r))
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, g + r)
                         .expect("nemo-gpu: pinned tables staging"),
                 );
             }
             let tbl = pi.as_mut().expect("pinned tables");
             {
+                // BOTH tables staged: [0..g] = group_expert, [g..g+r] =
+                // row_src (the second upload reads from the offset -- the
+                // two-uploads-one-buffer bug sent group_expert bytes as
+                // row_src and the gather read garbage)
                 let slice = tbl.as_mut_slice();
                 for (i, &e) in group_expert.iter().enumerate() {
                     slice[i] = e;
+                }
+                for (i, &v) in row_src.iter().enumerate() {
+                    slice[g + i] = v;
                 }
             }
             let mut pr = self.pinned_routed.borrow_mut();
@@ -666,7 +673,7 @@ impl NemoGpuModel {
                 .expect("nemo-gpu: group_expert H2D");
                 cuda_core::memcpy_htod_async::<i32>(
                     row_src_dev.device_pointer().cu_deviceptr(),
-                    tbl.as_ptr(),
+                    tbl.as_ptr().add(g),
                     r,
                     stream,
                 )
