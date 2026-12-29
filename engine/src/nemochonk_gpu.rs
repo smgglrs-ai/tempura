@@ -682,7 +682,7 @@ impl NemoGpuModel {
         // bytes are identical; the element type is the mma operand's)
         let typed = |t: &Arc<Tensor<u8>>,
                      cols: usize|
-         -> Arc<Tensor<cuda_core::f4e2m1fnx2> {
+         -> Arc<Tensor<cuda_core::f4e2m1fnx2>> {
             Arc::new(unsafe {
                 Tensor::<cuda_core::f4e2m1fnx2>::borrow_raw_parts(
                     t.device_pointer().cu_deviceptr(),
@@ -694,7 +694,7 @@ impl NemoGpuModel {
         };
         let typed_s = |t: &Arc<Tensor<u8>>,
                        cols: usize|
-         -> Arc<Tensor<cuda_core::f8e8m0fnu> {
+         -> Arc<Tensor<cuda_core::f8e8m0fnu>> {
             Arc::new(unsafe {
                 Tensor::<cuda_core::f8e8m0fnu>::borrow_raw_parts(
                     t.device_pointer().cu_deviceptr(),
