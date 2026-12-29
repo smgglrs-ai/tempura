@@ -261,7 +261,11 @@ fn main() {
         // (this arm ran before the staging copy existed; re-point the
         // weights view at a REGISTERED anon copy of the same blob bytes
         // to time the kernel as the bridge runs it)
-        let reg_bytes = blob_bytes + (64 * 1024);
+        // TWO experts staged (the e-stride test -- every prior probe read
+        // expert 0 only)
+        const E2: usize = 2;
+        let e2_bytes = E2 * 4096 * 24 * 17;
+        let reg_bytes = e2_bytes + (64 * 1024);
         let reg_buf = unsafe {
             let p = libc::mmap(
                 std::ptr::null_mut(),
@@ -275,9 +279,15 @@ fn main() {
                 println!("timing arm: anon mmap failed");
                 return;
             }
-            std::ptr::copy_nonoverlapping(blob_base, p as *mut u8, blob_bytes);
+            // expert 0 + expert 1 slices copied back-to-back (the fused
+            // tensor's expert-major layout)
+            let e0 = blob_base;
+            let e1 = blob_base.add(4096 * 24 * 17);
+            std::ptr::copy_nonoverlapping(e0, p as *mut u8, 4096 * 24 * 17);
+            std::ptr::copy_nonoverlapping(e1, (p as *mut u8).add(4096 * 24 * 17), 4096 * 24 * 17);
             p as *mut u8
         };
+        let blob_bytes = e2_bytes;
         let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
             sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
                   ["cuMemHostRegister_v2", "cuMemHostRegister"]);
@@ -294,16 +304,15 @@ fn main() {
                 let w_view: Arc<Tensor<u32>> = Arc::new(unsafe {
                     Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
                 });
-                let mut xt = vec![0.0f32; 2 * 4096];
+                let mut xt = vec![0.0f32; 2 * 768];
                 for k in 0..768 {
                     xt[k] = (k as f32 * 0.21).sin() * 0.5;
-                    xt[4096 + k] = (k as f32 * 0.13).cos();
+                    xt[768 + k] = (k as f32 * 0.13).cos();
                 }
-                // E=1 blob: both rows read expert 0
-                let ids_t: Vec<i32> = vec![0, 0];
+                let ids_t: Vec<i32> = vec![0, 1];
                 let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
                 let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
-                    Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
+                    Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 768) as i32], vec![1])
                 });
                 let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
                 let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
@@ -325,7 +334,7 @@ fn main() {
                         tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
                         let mut acc = 0.0f64;
                         for k in 0..768 {
-                            acc += (deq[k] * xt[r * 4096 + k]) as f64;
+                            acc += (deq[k] * xt[r * 768 + k]) as f64;
                         }
                         expect[r * 4096 + nn] = acc as f32;
                     }
