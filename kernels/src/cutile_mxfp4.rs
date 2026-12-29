@@ -290,40 +290,70 @@ pub mod kernels {
         let qb: Tile<f32, { [16] }> = b / scale_pow2.broadcast(shape![16]);
         let abs_qa: Tile<f32, { [16] }> = select(gt_tile(qa, zero_f), qa, zero_f - qa);
         let abs_qb: Tile<f32, { [16] }> = select(gt_tile(qb, zero_f), qb, zero_f - qb);
-        let ladder = |v: Tile<f32, { [16] }>| -> Tile<f32, { [16] }> {
-            let f = |x: f32| broadcast_scalar(x, shape![16]);
+        // the E2M1 midpoint ladder, INLINED (the DSL rejects closures as
+        // standalone values) -- midpoint boundaries, ties up (the CPU
+        // reference's exact-tie even-index rule differs on measure-zero
+        // inputs; the noted class)
+        let ladder_a: Tile<f32, { [16] }> = select(
+            lt_tile(abs_qa, broadcast_scalar(0.25_f32, shape![16])),
+            broadcast_scalar(0.0_f32, shape![16]),
             select(
-                lt_tile(v, broadcast_scalar(0.25_f32, shape![16])),
-                f(0.0),
+                lt_tile(abs_qa, broadcast_scalar(0.75_f32, shape![16])),
+                broadcast_scalar(1.0_f32, shape![16]),
                 select(
-                    lt_tile(v, broadcast_scalar(0.75_f32, shape![16])),
-                    f(1.0),
+                    lt_tile(abs_qa, broadcast_scalar(1.25_f32, shape![16])),
+                    broadcast_scalar(2.0_f32, shape![16]),
                     select(
-                        lt_tile(v, broadcast_scalar(1.25_f32, shape![16])),
-                        f(2.0),
+                        lt_tile(abs_qa, broadcast_scalar(1.75_f32, shape![16])),
+                        broadcast_scalar(3.0_f32, shape![16]),
                         select(
-                            lt_tile(v, broadcast_scalar(1.75_f32, shape![16])),
-                            f(3.0),
+                            lt_tile(abs_qa, broadcast_scalar(2.5_f32, shape![16])),
+                            broadcast_scalar(4.0_f32, shape![16]),
                             select(
-                                lt_tile(v, broadcast_scalar(2.5_f32, shape![16])),
-                                f(4.0),
+                                lt_tile(abs_qa, broadcast_scalar(3.5_f32, shape![16])),
+                                broadcast_scalar(5.0_f32, shape![16]),
                                 select(
-                                    lt_tile(v, broadcast_scalar(3.5_f32, shape![16])),
-                                    f(5.0),
-                                    select(
-                                        lt_tile(v, broadcast_scalar(5.0_f32, shape![16])),
-                                        f(6.0),
-                                        f(7.0),
-                                    ),
+                                    lt_tile(abs_qa, broadcast_scalar(5.0_f32, shape![16])),
+                                    broadcast_scalar(6.0_f32, shape![16]),
+                                    broadcast_scalar(7.0_f32, shape![16]),
                                 ),
                             ),
                         ),
                     ),
                 ),
-            )
-        };
-        let idx_a: Tile<f32, { [16] }> = ladder(abs_qa);
-        let idx_b: Tile<f32, { [16] }> = ladder(abs_qb);
+            ),
+        );
+        let ladder_b: Tile<f32, { [16] }> = select(
+            lt_tile(abs_qb, broadcast_scalar(0.25_f32, shape![16])),
+            broadcast_scalar(0.0_f32, shape![16]),
+            select(
+                lt_tile(abs_qb, broadcast_scalar(0.75_f32, shape![16])),
+                broadcast_scalar(1.0_f32, shape![16]),
+                select(
+                    lt_tile(abs_qb, broadcast_scalar(1.25_f32, shape![16])),
+                    broadcast_scalar(2.0_f32, shape![16]),
+                    select(
+                        lt_tile(abs_qb, broadcast_scalar(1.75_f32, shape![16])),
+                        broadcast_scalar(3.0_f32, shape![16]),
+                        select(
+                            lt_tile(abs_qb, broadcast_scalar(2.5_f32, shape![16])),
+                            broadcast_scalar(4.0_f32, shape![16]),
+                            select(
+                                lt_tile(abs_qb, broadcast_scalar(3.5_f32, shape![16])),
+                                broadcast_scalar(5.0_f32, shape![16]),
+                                select(
+                                    lt_tile(abs_qb, broadcast_scalar(5.0_f32, shape![16])),
+                                    broadcast_scalar(6.0_f32, shape![16]),
+                                    broadcast_scalar(7.0_f32, shape![16]),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        );
+        let idx_a: Tile<f32, { [16] }> = ladder_a;
+        let idx_b: Tile<f32, { [16] }> = ladder_b;
         let mb: Tile<f32, { [16] }> = broadcast_scalar(8388608.0_f32, shape![16]);
         let nib_a: Tile<u32, { [16] }> =
             andi(bitcast(idx_a + mb), broadcast_scalar(0x7_u32, shape![16]));
