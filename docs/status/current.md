@@ -16,6 +16,7 @@ record-joined with the cpu/cuda arms per the pairing contract.
 | tempura/cuda | 9.0117 | 17939.9255 | 0 | 34 s |
 | llama/cpu | 9.1111 | — | 0 | 18 s |
 | llama/cuda | 9.1111 | — | 0 | 18 s |
+| OV-CPU oracle (int4-ov weights, f32) | 10.0617 | 18839.3220 | 0 | 3884 s |
 
 Join verdict: **PASS** (npu:cpu 1.2952, npu:llama 1.2943 — both inside
 the calibrated 1.45 band; the standing pairings 0.9891-0.9993 inside
@@ -23,7 +24,12 @@ the calibrated 1.45 band; the standing pairings 0.9891-0.9993 inside
 two builds (nll `20134.63438709678`).
 
 **THE FINDING (the npu-vs-cpu gap, root-caused with the two-oracle
-method):** the 1.295x gap is NOT the bridge. Evidence chain: (1) a
+method):** the 1.295x gap is NOT the bridge. **The exact decomposition
+at the standing shape (the OV-CPU oracle on the SAME int4-ov weights,
+32 chunks, 8160 scored): OV-CPU ppl 10.0617 / nll 18839.32 — the
+weight-class delta (int4-ov vs Q4_K_M) is 1.1051x (+0.100 avg-nll),
+the NPU f16-activation compounding is 1.1720x (+0.158 avg-nll); the
+product is exactly the measured 1.2952.** Evidence chain: (1) a
 one-shot of identical inputs (the OV-CPU oracle's carried state) through
 `zeolite exec-graph` matches OV-CPU logits at the f16 class (max-abs
 0.49, same top-5) — the blob's forward is faithful; (2) the NPU's
