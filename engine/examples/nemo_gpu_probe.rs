@@ -218,33 +218,33 @@ fn main() {
         );
         const E: usize = 8; // probe a few experts
         const N: usize = 512; // probe a few neurons
-        let K = nx.moe_latent; // 768
-        const KB: usize = 768 / 32;
+        let k_lat = nx.moe_latent; // 768
+        let kb_lat = k_lat / 32;
         // blob byte range for E experts
         let blob_base = e0.as_ptr();
-        let blob_bytes = E * N * KB * 17;
+        let blob_bytes = E * N * kb_lat * 17;
         // x: one-hot row 0 (element 0) + random row 1
-        let mut x_host = vec![0.0f32; 2 * K];
+        let mut x_host = vec![0.0f32; 2 * k_lat];
         x_host[0] = 1.0;
-        for k in 0..K {
-            x_host[K + k] = (k as f32 * 0.37).sin();
+        for k in 0..k_lat {
+            x_host[k_lat + k] = (k as f32 * 0.37).sin();
         }
         let ids_host: Vec<i32> = vec![0, 5];
         // CPU reference: dequant rows 0..N of experts 0 and 5
         use tempura_kernels::ggml::blocks::BlockMxfp4;
         let blocks: &[BlockMxfp4] = unsafe {
-            std::slice::from_raw_parts(blob_base as *const BlockMxfp4, E * N * KB)
+            std::slice::from_raw_parts(blob_base as *const BlockMxfp4, E * N * kb_lat)
         };
         let mut expect = vec![0.0f32; 2 * N];
-        let mut deq = vec![0.0f32; K];
+        let mut deq = vec![0.0f32; k_lat];
         for (r, &e) in ids_host.iter().enumerate() {
             let e = e as usize;
             for nn in 0..N {
-                let rb = &blocks[(e * N + nn) * KB..(e * N + nn + 1) * KB];
+                let rb = &blocks[(e * N + nn) * kb_lat..(e * N + nn + 1) * kb_lat];
                 tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
                 let mut acc = 0.0f64;
-                for k in 0..K {
-                    acc += (deq[k] * x_host[r * K + k]) as f64;
+                for k in 0..k_lat {
+                    acc += (deq[k] * x_host[r * k_lat + k]) as f64;
                 }
                 expect[r * N + nn] = acc as f32;
             }
@@ -260,19 +260,19 @@ fn main() {
         });
         let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).unwrap();
         let x: Arc<Tensor<f32>> = Arc::new(unsafe {
-            Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * K) as i32], vec![1])
+            Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * k_lat) as i32], vec![1])
         });
         let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_host).unwrap();
         let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
             Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
         });
         let t0 = std::time::Instant::now();
-        let out = gemm.rows_gemm(&x, &weights, &ids, 2, N, K).expect("rows_gemm");
+        let out = gemm.rows_gemm(&x, &weights, &ids, 2, N, k_lat).expect("rows_gemm");
         let got = out.clone().to_host_vec().sync_on(&stream).expect("D2H");
         println!("kernel over raw VA: {:.2?} (incl. device-side faults)", t0.elapsed());
         // second run: steady-state (faults amortized)
         let t1 = std::time::Instant::now();
-        let out2 = gemm.rows_gemm(&x, &weights, &ids, 2, N, K).expect("rows_gemm 2");
+        let out2 = gemm.rows_gemm(&x, &weights, &ids, 2, N, k_lat).expect("rows_gemm 2");
         let got2 = out2.clone().to_host_vec().sync_on(&stream).expect("D2H 2");
         println!("kernel over raw VA (warm): {:.3?}", t1.elapsed());
         let mut max_rel = 0.0f32;
