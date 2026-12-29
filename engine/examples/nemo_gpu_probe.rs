@@ -296,7 +296,8 @@ fn main() {
                     xt[k] = (k as f32 * 0.21).sin() * 0.5;
                     xt[4096 + k] = (k as f32 * 0.13).cos();
                 }
-                let ids_t: Vec<i32> = vec![0, 1];
+                // E=1 blob: both rows read expert 0
+                let ids_t: Vec<i32> = vec![0, 0];
                 let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
                 let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
                     Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
