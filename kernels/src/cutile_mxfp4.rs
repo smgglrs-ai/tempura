@@ -359,12 +359,18 @@ pub mod kernels {
             andi(bitcast(idx_a + mb), broadcast_scalar(0x7_u32, shape![16]));
         let nib_b: Tile<u32, { [16] }> =
             andi(bitcast(idx_b + mb), broadcast_scalar(0x7_u32, shape![16]));
+        // the sign mask as 1<<31 (the JIT literal parser overflows at 2^31)
+        let sign_mask: Tile<u32, { [16] }> = shli(
+            broadcast_scalar(1_u32, shape![16]),
+            broadcast_scalar(31_u32, shape![16]),
+            overflow::NoUnsignedWrap,
+        );
         let sign_a: Tile<u32, { [16] }> = shri(
-            andi(bitcast(a), broadcast_scalar(0x80000000_u32, shape![16])),
+            andi(bitcast(a), sign_mask),
             broadcast_scalar(28_u32, shape![16]),
         );
         let sign_b: Tile<u32, { [16] }> = shri(
-            andi(bitcast(b), broadcast_scalar(0x80000000_u32, shape![16])),
+            andi(bitcast(b), sign_mask),
             broadcast_scalar(28_u32, shape![16]),
         );
         let sa: Tile<u32, { [16] }> = ori(nib_a, sign_a);
