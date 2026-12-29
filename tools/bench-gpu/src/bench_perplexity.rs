@@ -438,7 +438,16 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
     });
     println!("  sha256 in {:.1}s", t0.elapsed().as_secs_f64());
 
-    let (ppl, nll, count, chunks, nan_steps, elapsed_s, engine_version, artifact) = if engine
+    let (ppl, nll, count, chunks, nan_steps, elapsed_s, engine_version, artifact): (
+        f64,
+        f64,
+        usize,
+        usize,
+        usize,
+        f64,
+        Option<String>,
+        Option<(String, String)>,
+    ) = if engine
         == "llama"
     {
         let bin = llama_bin();
