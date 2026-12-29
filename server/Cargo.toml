@@ -44,6 +44,7 @@ cutile = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "dep:cutile", "d
 otlp = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
 openmp = ["tempura-engine/openmp"]
 nixl = ["tempura-engine/nixl", "tp-ring/nixl"]
+npu-intel = ["tempura-engine/npu-intel"]
 # round 13: the VRAM arrival arena in the server hydrator (--pd-vram-arena)
 nixl-vram = ["nixl", "tempura-engine/nixl-vram"]
 uverbs = ["tempura-engine/uverbs", "tp-ring/uverbs"]

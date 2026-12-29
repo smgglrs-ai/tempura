@@ -47,6 +47,10 @@ pub struct AppState {
     pub request_timeout: std::time::Duration,
     pub api_key: Option<String>,
     pub engine_tx: Arc<tokio::sync::mpsc::Sender<engine_task::EngineRequest>>,
+    /// #52: the npu blob's hard context bound (prompt + generation must
+    /// fit the blob's static KV window). None = no device bound (the
+    /// CPU/GPU paths keep their existing admission semantics).
+    pub context_limit: Option<usize>,
     #[cfg(feature = "nixl")]
     pub pd: Option<Arc<pd::PdCoordinator>>,
     /// TP round 26: multi-rank serving over the sharded forward. Present
@@ -258,6 +262,43 @@ fn pd_requires_cpu_model() -> ! {
 /// The GGUF model construction shared by the plain/PD serving paths (the
 /// TP rank-0 path builds an unloaded stub instead — its shard lives in
 /// the tp cluster).
+/// #52: build the NPU serving model (the zeolite-compiled blob). Returns
+/// None when the npu device was not requested (the caller falls through
+/// to the GGUF-weight path) or built without the `npu-intel` feature
+/// (unreachable: startup validation exits for `--device npu` there).
+fn build_npu_model(
+    use_npu: bool,
+    config: &ModelConfig,
+) -> Option<(Arc<dyn tempura_engine::InferenceModel>, usize)> {
+    if !use_npu {
+        return None;
+    }
+    #[cfg(feature = "npu-intel")]
+    {
+        let blob_path = std::env::var("TEMPURA_NPU_BLOB").unwrap_or_else(|_| {
+            eprintln!("Error: --device npu requires TEMPURA_NPU_BLOB=<path> (the compiled .blob)");
+            std::process::exit(1);
+        });
+        let model = tempura_engine::npu::ZeoliteBlobModel::load(&blob_path, config.clone())
+            .unwrap_or_else(|e| {
+                eprintln!("Error: npu blob load failed: {e}");
+                std::process::exit(1);
+            });
+        let window = model.window();
+        tracing::info!(
+            "NPU blob serving ready: {} (sha256 {}, static window {window})",
+            model.blob_path(),
+            model.blob_sha256()
+        );
+        Some((Arc::new(model), window))
+    }
+    #[cfg(not(feature = "npu-intel"))]
+    {
+        let _ = config;
+        None
+    }
+}
+
 fn build_gguf_model(
     use_gpu: bool,
     config: ModelConfig,
@@ -320,10 +361,29 @@ pub async fn run_server(args: ServeArgs) {
         );
         std::process::exit(1);
     }
+    // #52: the NPU serving path. The blob is named by TEMPURA_NPU_BLOB
+    // (the #26 ppl-arm convention); the GGUF stays the tokenizer +
+    // config + identity source (its weights are never loaded).
+    let use_npu = args.device == "npu";
+    if use_npu && !cfg!(feature = "npu-intel") {
+        eprintln!("Error: --device npu requires building with --features npu-intel");
+        std::process::exit(1);
+    }
+    if use_npu {
+        if std::env::var("TEMPURA_NPU_BLOB").is_err() {
+            eprintln!(
+                "Error: --device npu requires TEMPURA_NPU_BLOB=<path> (the compiled .blob)"
+            );
+            std::process::exit(1);
+        }
+        tracing::info!("Using NPU kernels (zeolite blob forward)");
+    }
     tracing::info!(
         "Using {} kernels",
         if use_gpu {
             "CUDA GPU (cuTile)"
+        } else if use_npu {
+            "Intel NPU (zeolite blob forward)"
         } else {
             "CPU reference"
         }
@@ -414,6 +474,10 @@ pub async fn run_server(args: ServeArgs) {
         }
         false
     });
+    if use_npu && !is_gguf {
+        eprintln!("Error: --device npu requires a GGUF model (the tokenizer + config source)");
+        std::process::exit(1);
+    }
 
     // -- TP round 26: multi-rank serving over the sharded forward ------
     // rank 0 binds BOTH sidecars (ring bootstrap + request fanout) and
@@ -541,6 +605,8 @@ pub async fn run_server(args: ServeArgs) {
         Arc::new(model)
     };
 
+    let mut npu_context_limit: Option<usize> = None;
+
     let (config, model_id) = if is_gguf {
         let model_p = model_path.unwrap();
         let gguf = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(model_p).unwrap();
@@ -565,7 +631,13 @@ pub async fn run_server(args: ServeArgs) {
             }
         };
 
-        let qweights = gguf.to_quantized_weights();
+        let qweights = if use_npu {
+            // The npu device never loads GGUF weights -- the blob IS the
+            // weights; the GGUF stays the tokenizer + config source.
+            None
+        } else {
+            Some(gguf.to_quantized_weights())
+        };
         config.max_seq_len = config.max_seq_len.min(args.max_seq_len);
         tracing::info!("Using max_seq_len={}", config.max_seq_len);
 
@@ -579,13 +651,33 @@ pub async fn run_server(args: ServeArgs) {
                 let pipeline = KernelPipeline::cpu_native();
                 tracing::info!("TP rank 0: serving through the sharded forward");
                 Arc::new(TransformerModel::new(config.clone(), pipeline))
+            } else if let Some((m, window)) = build_npu_model(use_npu, &config) {
+                npu_context_limit = Some(window);
+                m
             } else {
-                build_gguf_model(use_gpu, config.clone(), qweights, pd_wanted, &mut pd_typed)
+                build_gguf_model(
+                    use_gpu,
+                    config.clone(),
+                    qweights.expect("npu skips GGUF weights"),
+                    pd_wanted,
+                    &mut pd_typed,
+                )
             }
             #[cfg(not(feature = "nixl"))]
             {
                 let mut pd_typed: Option<Arc<CpuModel>> = None;
-                build_gguf_model(use_gpu, config.clone(), qweights, pd_wanted, &mut pd_typed)
+                if let Some((m, window)) = build_npu_model(use_npu, &config) {
+                    npu_context_limit = Some(window);
+                    m
+                } else {
+                    build_gguf_model(
+                        use_gpu,
+                        config.clone(),
+                        qweights.expect("npu skips GGUF weights"),
+                        pd_wanted,
+                        &mut pd_typed,
+                    )
+                }
             }
         };
 
@@ -655,8 +747,28 @@ pub async fn run_server(args: ServeArgs) {
             }
         }
 
-        let scheduler =
-            batch::BatchScheduler::new(args.max_batch_size, args.max_seq_len, args.max_batch_size);
+        // #52 npu: the blob's static KV window bounds the serving
+        // context (beyond it the window ROLLS into sliding semantics a
+        // client does not expect). Clamp both the config and the
+        // scheduler's admission bound; api.rs rejects oversized requests.
+        let effective_max_seq_len = npu_context_limit.map_or(args.max_seq_len, |w| {
+            if args.max_seq_len > w {
+                eprintln!(
+                    "npu: clamping max_seq_len {} to the blob's static window {w}",
+                    args.max_seq_len
+                );
+            }
+            args.max_seq_len.min(w)
+        });
+        if let Some(w) = npu_context_limit {
+            config.max_seq_len = config.max_seq_len.min(w);
+        }
+
+        let scheduler = batch::BatchScheduler::new(
+            args.max_batch_size,
+            effective_max_seq_len,
+            args.max_batch_size,
+        );
         let scheduler = Arc::new(std::sync::Mutex::new(scheduler));
         let traces = trace_store::TraceStore::new(args.max_traces);
 
@@ -684,6 +796,7 @@ pub async fn run_server(args: ServeArgs) {
             request_timeout: std::time::Duration::from_secs(args.request_timeout_secs),
             api_key: api_key.clone(),
             engine_tx: Arc::new(engine_tx),
+            context_limit: npu_context_limit,
             #[cfg(feature = "nixl")]
             pd: pd_cfg.map(|(role, peer, sidecar, hydration_timeout, vram_arena)| {
                 Arc::new(pd::PdCoordinator::new(
@@ -840,6 +953,7 @@ pub async fn run_server(args: ServeArgs) {
         request_timeout: std::time::Duration::from_secs(args.request_timeout_secs),
         api_key,
         engine_tx: Arc::new(engine_tx),
+        context_limit: npu_context_limit,
         #[cfg(feature = "nixl")]
         pd: pd_cfg.map(|(role, peer, sidecar, hydration_timeout, vram_arena)| {
             Arc::new(pd::PdCoordinator::new(

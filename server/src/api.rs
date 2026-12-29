@@ -357,6 +357,23 @@ async fn acquire_slot(
     top_p: f32,
     priority: u8,
 ) -> Result<(), (StatusCode, String)> {
+    // #52 npu: the blob-backed device has a HARD context bound (the
+    // blob's static KV window). Reject requests that cannot fit before
+    // they reach the engine -- the blob cannot represent a longer
+    // context (its window would roll into sliding semantics).
+    if let Some(limit) = state.context_limit {
+        let need = token_ids.len() + max_new_tokens as usize;
+        if need > limit {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "request exceeds the npu blob's static context window: \
+                     {need} tokens (prompt {} + max_tokens {max_new_tokens}) > {limit}",
+                    token_ids.len()
+                ),
+            ));
+        }
+    }
     let mut scheduler = state.scheduler.lock().unwrap();
     scheduler.submit(InferenceRequest {
         id: request_id.to_string(),
@@ -2164,6 +2181,7 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(300),
             api_key: None,
             engine_tx: std::sync::Arc::new(engine_tx),
+            context_limit: None,
             #[cfg(feature = "nixl")]
             pd: None,
             #[cfg(feature = "nixl")]
@@ -2267,6 +2285,7 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(300),
             api_key: None,
             engine_tx: std::sync::Arc::new(engine_tx2),
+            context_limit: None,
             #[cfg(feature = "nixl")]
             pd: None,
             #[cfg(feature = "nixl")]
