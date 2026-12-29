@@ -34,7 +34,7 @@
 //! qwen4 stage-1 precedent).
 
 use crate::{KernelError, Result};
-use cuda_core::Stream;
+use cuda_core::{f4e2m1fnx2, f8e8m0fnu, Stream};
 use cutile::api;
 use cutile::prelude::{DeviceOp, IntoPartition, TileKernel};
 use cutile::tensor::{Reshape, Tensor};
@@ -252,7 +252,7 @@ pub mod kernels {
         let abs_b: Tile<f32, { [16] }> = select(gt_tile(b, zero_f), b, zero_f - b);
         let max_a: Tile<f32, { [] }> = reduce_max(abs_a, 0i32);
         let max_b: Tile<f32, { [] }> = reduce_max(abs_b, 0i32);
-        let max_ab: Tile<f32, { [] }> = maxf(max_a, max_b, nan::PropagateNaN, ftz::Disabled);
+        let max_ab: Tile<f32, { [] }> = maxf(max_a, max_b, nan::Disabled, ftz::Disabled);
         let max_t: Tile<f32, { [1] }> = max_ab.reshape(shape![1]);
         // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
         let six: Tile<f32, { [1] }> = broadcast_scalar(6.0_f32, shape![1]);
@@ -268,11 +268,11 @@ pub mod kernels {
             maxf(
                 e127,
                 broadcast_scalar(1.0_f32, shape![1]),
-                nan::PropagateNaN,
+                nan::Disabled,
                 ftz::Disabled,
             ),
             broadcast_scalar(254.0_f32, shape![1]),
-            nan::PropagateNaN,
+            nan::Disabled,
             ftz::Disabled,
         );
         let magic_bias1: Tile<f32, { [1] }> = broadcast_scalar(8388608.0_f32, shape![1]);
