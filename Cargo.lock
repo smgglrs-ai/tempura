@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "nixl-sys"
 version = "0.1.0"
-source = "git+https://github.com/smgglrs-ai/collectives?tag=v0.2.0#0dcbad33e6a8463606ab4367bf9d585d477f47bc"
+source = "git+https://github.com/smgglrs-ai/collectives?tag=v0.2.1#abb687053fe15d94d2f668c426254186138ad731"
 dependencies = [
  "anyhow",
  "bincode",
@@ -4498,7 +4498,7 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 [[package]]
 name = "tp-ring"
 version = "0.2.0"
-source = "git+https://github.com/smgglrs-ai/collectives?tag=v0.2.0#0dcbad33e6a8463606ab4367bf9d585d477f47bc"
+source = "git+https://github.com/smgglrs-ai/collectives?tag=v0.2.1#abb687053fe15d94d2f668c426254186138ad731"
 dependencies = [
  "nixl-sys",
 ]
