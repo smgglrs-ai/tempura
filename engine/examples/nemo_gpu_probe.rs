@@ -310,7 +310,13 @@ fn main() {
                     xt[k] = (k as f32 * 0.21).sin() * 0.5;
                     xt[768 + k] = (k as f32 * 0.13).cos();
                 }
-                let ids_t: Vec<i32> = vec![0, 1];
+                // NEMO_PROBE_E1=1 -> ids [0,1]; default [0,0] (the
+                // e-value vs buffer-size discriminator)
+                let ids_t: Vec<i32> = if std::env::var("NEMO_PROBE_E1").is_ok() {
+                    vec![0, 1]
+                } else {
+                    vec![0, 0]
+                };
                 let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
                 let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
                     Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 768) as i32], vec![1])
