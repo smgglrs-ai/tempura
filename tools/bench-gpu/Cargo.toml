@@ -118,6 +118,10 @@ cutile = [
   "dep:cutile",
   "dep:cuda-core",
 ]
+# The ppl gate's npu device arm (#26): bench-perplexity --device npu.
+# CPU-only+NPU hosts (the laptop) build with
+# --no-default-features --features npu-intel.
+npu-intel = ["tempura-engine/npu-intel"]
 
 [dependencies]
 tempura-kernels = { path = "../../kernels" }

@@ -4134,6 +4134,7 @@ dependencies = [
  "tokenizers",
  "tp-ring",
  "vstd",
+ "zeolite",
 ]
 
 [[package]]
@@ -5202,6 +5203,14 @@ dependencies = [
  "quote",
  "syn 3.0.6",
  "synstructure 0.14.0",
+]
+
+[[package]]
+name = "zeolite"
+version = "0.1.0"
+source = "git+https://github.com/smgglrs-ai/zeolite.git?rev=2f9729e#2f9729e6e534465dea73866d2791d10dfc8fb16d"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

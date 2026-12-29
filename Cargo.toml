@@ -15,6 +15,13 @@ vstd = { version = "0.0.0-2026-06-14-0213", default-features = false }
 # consumed via git dep pinned to a tag — the cross-repo PATH dep is dead.
 # The pin is ONE line here; member manifests use `tp-ring.workspace = true`.
 tp-ring = { git = "https://github.com/smgglrs-ai/collectives", tag = "v0.2.0" }
+# The org's Intel-NPU stack (#26): the compiled-blob executor (zeolite
+# exec-graph's own library surface — the translated UMD + L0 graph
+# loader). Pinned to the forward-path landing; the git-dep pattern is
+# the tp-ring precedent (never a cross-repo path dep). Members opt in
+# with `zeolite = { workspace = true, optional = true }` behind their
+# npu-intel feature.
+zeolite = { git = "https://github.com/smgglrs-ai/zeolite.git", rev = "2f9729e" }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }

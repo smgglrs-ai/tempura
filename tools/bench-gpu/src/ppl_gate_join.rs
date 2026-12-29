@@ -78,6 +78,15 @@ fn main() {
             r.elapsed_s,
             if r.bisected() { "SET" } else { "clean" },
         );
+        if r.device == "npu" {
+            // the executed artifact, visible at the join (model_* is the
+            // shared GGUF identity; the artifact IS what the npu arm ran)
+            println!(
+                "      blob: {} (sha256 {})",
+                r.artifact_path.as_deref().unwrap_or("<MISSING>"),
+                r.artifact_sha256.as_deref().unwrap_or("<MISSING>"),
+            );
+        }
     }
     if let Some(e) = &outcome.join_error {
         println!("\nJOIN REFUSED: {e}");
@@ -96,14 +105,21 @@ fn main() {
             1.0 / p.max_ratio,
             p.max_ratio,
             if p.pass { "PASS" } else { "FAIL" },
-            if p.bisected { "  [BISECTED ARM -- PASS computed with TEMPURA_* knobs set]" } else { "" },
+            if p.bisected {
+                "  [BISECTED ARM -- PASS computed with TEMPURA_* knobs set]"
+            } else {
+                ""
+            },
         );
         for r in &p.reasons {
             println!("      {r}");
         }
     }
     if !outcome.missing_arms.is_empty() {
-        println!("\nMISSING ARMS (fail-closed): {}", outcome.missing_arms.join(", "));
+        println!(
+            "\nMISSING ARMS (fail-closed): {}",
+            outcome.missing_arms.join(", ")
+        );
     }
     // Bisect visibility: every bisected member's env is printed in full so a
     // bisected PASS can never be mistaken for a clean one.
@@ -118,7 +134,10 @@ fn main() {
 
     let json = serde_json::to_string_pretty(&outcome).expect("serialize outcome");
     std::fs::write("ppl-gate.json", &json).expect("failed to write ppl-gate.json");
-    println!("\n--- Verdict ---\n  {}", if outcome.passed { "PASS" } else { "FAIL" });
+    println!(
+        "\n--- Verdict ---\n  {}",
+        if outcome.passed { "PASS" } else { "FAIL" }
+    );
     println!("  Report written to ppl-gate.json");
 
     if outcome.join_error.is_some() {

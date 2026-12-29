@@ -15,6 +15,10 @@ uverbs = ["tp-ring/uverbs"]
 nixl-vram = ["nixl", "dep:cuda-core"]
 edge-metrics = []
 openmp = ["tempura-kernels/openmp"]
+# The zeolite-compiled-blob forward (the ppl gate's npu device arm, #26):
+# ZeoliteBlobModel implements InferenceModel by driving a static-window
+# stateless genai blob through zeolite's translated exec path.
+npu-intel = ["dep:zeolite"]
 
 [dependencies]
 tempura-kernel-api = { path = "../kernel-api" }
@@ -42,6 +46,9 @@ libc = "0.2"
 # so engine and tp-ring share exactly one nixl-sys.
 nixl-sys = { git = "https://github.com/smgglrs-ai/collectives", tag = "v0.2.0", optional = true }
 tp-ring.workspace = true
+# The org's Intel-NPU stack (#26): optional behind npu-intel; the pin lives
+# in the root workspace deps.
+zeolite = { workspace = true, optional = true }
 
 [package.metadata.verus]
 verify = true
