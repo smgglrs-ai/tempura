@@ -219,6 +219,7 @@ fn test_state(with_think_special: bool) -> AppState {
         request_timeout: std::time::Duration::from_secs(120),
         api_key: None,
         engine_tx: Arc::new(engine_tx),
+        context_limit: None,
         #[cfg(feature = "nixl")]
         pd: None,
         #[cfg(feature = "nixl")]
