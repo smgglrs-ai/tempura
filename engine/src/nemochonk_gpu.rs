@@ -846,7 +846,7 @@ impl NemoGpuModel {
         }
         // -- quantize + up mma + clamp --------------------------------------
         self.mxfp4
-            .quantize_rows(&x_f32, &x_packed, &x_scales, g16, latent)
+            .quantize_rows_async(&x_f32, &x_packed, &x_scales, g16, latent)
             .expect("nemo-gpu: x quantize");
         if lad {
             // the quantizer A/B: download slot 0's first 32 elements'
@@ -900,7 +900,7 @@ impl NemoGpuModel {
             let _ = &mut packed_ref;
         }
         self.mxfp4
-            .mma_grouped(
+            .mma_grouped_async(
                 &act_pad,
                 &x_packed_v,
                 &x_scales_v,
@@ -913,13 +913,13 @@ impl NemoGpuModel {
             )
             .expect("nemo-gpu: up mma");
         self.mxfp4
-            .relu_clamp_sq(&act_pad, relu_clamp, g16 * f)
+            .relu_clamp_sq_async(&act_pad, relu_clamp, g16 * f)
             .expect("nemo-gpu: act clamp");
         self.mxfp4
-            .quantize_rows(&act_pad, &act_packed, &act_scales, g16, f)
+            .quantize_rows_async(&act_pad, &act_packed, &act_scales, g16, f)
             .expect("nemo-gpu: act quantize");
         self.mxfp4
-            .mma_grouped(
+            .mma_grouped_async(
                 &routed_pad,
                 &act_packed_v,
                 &act_scales_v,
@@ -932,7 +932,7 @@ impl NemoGpuModel {
             )
             .expect("nemo-gpu: down mma");
         self.mxfp4
-            .gather_rows(&routed, &routed_pad, &row_src_dev, r, latent, g16 * latent)
+            .gather_rows_async(&routed, &routed_pad, &row_src_dev, r, latent, g16 * latent)
             .expect("nemo-gpu: gather");
         if lad {
             // dump the padded up-output (act) row of slot 0 + the gathered
