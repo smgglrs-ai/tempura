@@ -723,6 +723,7 @@ impl NemoGpuModel {
         let act_scales_v = typed_s(&act_scales, f / 32);
 
         let lad = std::env::var("NEMO_LADDER").is_ok();
+        let layer_ordinal_for_dump = ord;
         if lad {
             let lat0: Vec<String> = lat[..8.min(lat.len())]
                 .iter()
@@ -738,6 +739,57 @@ impl NemoGpuModel {
         self.mxfp4
             .quantize_rows(&x_f32, &x_packed, &x_scales, g16, latent)
             .expect("nemo-gpu: x quantize");
+        if lad && layer_ordinal_for_dump == 0 {
+            // the quantizer A/B: download slot 0's first 32 elements'
+            // packed bytes + scale vs a host-side twin of the GGML-split
+            // quantize
+            let mut host_q = vec![0f32; 32];
+            {
+                let lat0 = &lat[..latent.min(lat.len())];
+                for i in 0..32.min(lat0.len()) {
+                    host_q[i] = lat0[i];
+                }
+            }
+            let (mut packed_ref, scales_ref) = host_quantize_mxfp4_block(&host_q);
+            let dev_bytes = {
+                let mut pr = self.pinned_routed.borrow_mut();
+                let buf = pr.as_mut().expect("pinned routed");
+                unsafe {
+                    cuda_core::memcpy_dtoh_async::<u8>(
+                        buf.as_mut_ptr() as *mut u8,
+                        x_packed.device_pointer().cu_deviceptr(),
+                        16,
+                        stream,
+                    )
+                }
+                .expect("qp D2H");
+                let dev_scale: u8 = {
+                    let mut sc = vec![0u8; 1];
+                    unsafe {
+                        cuda_core::memcpy_dtoh_async::<u8>(
+                            sc.as_mut_ptr(),
+                            x_scales.device_pointer().cu_deviceptr(),
+                            1,
+                            stream,
+                        )
+                    }
+                    .expect("qs D2H");
+                    stream.synchronize().expect("sync");
+                    sc[0]
+                };
+                let mut db = vec![0u8; 16];
+                db.copy_from_slice(unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr() as *const u8, 16)
+                });
+                (db, dev_scale)
+            };
+            let (db, dev_scale) = dev_bytes;
+            eprintln!(
+                "NEMO-QNT dev packed {:02x?} scale {} | ref packed {:02x?} scale {}",
+                db, dev_scale, packed_ref, scales_ref[0]
+            );
+            let _ = &mut packed_ref;
+        }
         self.mxfp4
             .mma_grouped(
                 &act_pad,
@@ -902,6 +954,39 @@ impl NemoGpuModel {
         *cap = g16;
         Some(())
     }
+}
+
+/// Host twin of the device quantizer (one 32-element block, GGML split
+/// nibbles + UE8M0) -- the ladder's A/B reference.
+fn host_quantize_mxfp4_block(block: &[f32]) -> (Vec<u8>, Vec<u8>) {
+    use tempura_kernels::mxfp4::{compute_ue8m0_scale, ue8m0_to_f32};
+    let e = compute_ue8m0_scale(block);
+    let s = ue8m0_to_f32(e);
+    let mut q = vec![0f32; 32];
+    for i in 0..32 {
+        let v = if s > 0.0 { block[i] / s } else { 0.0 };
+        // nearest E2M1 magnitude (the CPU reference ladder)
+        let a = v.abs().min(6.0);
+        let mags = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let mut best = 0usize;
+        let mut bd = a;
+        for (i2, &m) in mags.iter().enumerate().skip(1) {
+            let d = (a - m).abs();
+            if d < bd {
+                bd = d;
+                best = i2;
+            }
+        }
+        let nib = if v < 0.0 { best | 8 } else { best };
+        q[i] = nib as f32;
+    }
+    let mut packed = vec![0u8; 16];
+    for j in 0..16 {
+        let lo = q[j] as u8;
+        let hi = q[j + 16] as u8;
+        packed[j] = lo | (hi << 4);
+    }
+    (packed, vec![e])
 }
 
 /// Bisect: env TEMPURA_NO_NEMO_GPU=1 disables the bridge (the pure-CPU
