@@ -564,4 +564,127 @@ impl CutileMxfp4Gemm {
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         Ok(Arc::new(out))
     }
+
+    /// Quantize activations for the mma path: `x` [rows*K] f32 ->
+    /// `packed` [rows*K/2] u8 (GGML split nibbles) + `scales`
+    /// [rows*K/32] u8 (UE8M0). All three must be pooled buffers of at
+    /// least the exact sizes (exact views are built here).
+    pub fn quantize_rows(
+        &self,
+        x: &Tensor<f32>,
+        packed: &Tensor<u8>,
+        scales: &Tensor<u8>,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        if k % 32 != 0 {
+            return Err(KernelError::InvalidConfig("quantize_rows: k%32".into()));
+        }
+        let blocks = rows * k / 32;
+        if x.size() < rows * k || packed.size() < rows * k / 2 || scales.size() < blocks {
+            return Err(KernelError::InvalidConfig("quantize_rows: buffer sizes".into()));
+        }
+        let stream = &self.stream;
+        let ctx = x.context().clone();
+        let x_v: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(x.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k) as i32], vec![1])
+        };
+        let p_v: Tensor<u8> = unsafe {
+            Tensor::borrow_raw_parts(packed.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k / 2) as i32], vec![1])
+        };
+        let s_v: Tensor<u8> = unsafe {
+            Tensor::borrow_raw_parts(scales.device_pointer().cu_deviceptr(), ctx, vec![blocks as i32], vec![1])
+        };
+        let (_p, _s, _x) = unsafe {
+            kernels::mxfp4_quantize_block(p_v.partition([16]), &s_v, &x_v)
+        }
+        .sync_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(())
+    }
+
+    /// The grouped tensor-core GEMM (stage 2b):
+    /// `out[g*16 + r, n] = sum_k W[e_g][n][k] * act[g*16 + r, k]`.
+    ///
+    /// - `out`: [G16, N] f32 (G16 = G*16, m-padded rows).
+    /// - `lhs_packed`/`lhs_scales`: the quantized activations
+    ///   ([G16, K/2] u8 + [G16, K/32] u8, quantize_rows' output).
+    /// - `rhs_data`/`rhs_scales`: STRIDED VIEWS over the repacked staging
+    ///   blob -- shape [E*N, KB*16] / [E*N, KB] with row stride KB*17
+    ///   (the dispatcher of the ENGINE builds them; the byte layout is
+    ///   the repacked [data][scales] row).
+    /// - `group_expert`: [G] i32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_grouped(
+        &self,
+        out: &Tensor<f32>,
+        lhs_packed: &Arc<Tensor<f4e2m1fnx2>>,
+        lhs_scales: &Arc<Tensor<f8e8m0fnu>>,
+        rhs_data: &Arc<Tensor<f4e2m1fnx2>>,
+        rhs_scales: &Arc<Tensor<f8e8m0fnu>>,
+        group_expert: &Arc<Tensor<i32>>,
+        g16: usize,
+        n: usize,
+        k_blocks: usize,
+    ) -> Result<()> {
+        if n % 8 != 0 || g16 % 16 != 0 {
+            return Err(KernelError::InvalidConfig("mma_grouped: n%8 / g16%16".into()));
+        }
+        if out.size() < g16 * n {
+            return Err(KernelError::InvalidConfig("mma_grouped: out size".into()));
+        }
+        let stream = &self.stream;
+        let ctx = out.context().clone();
+        let out_v: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(
+                out.device_pointer().cu_deviceptr(),
+                ctx,
+                vec![g16 as i32, n as i32],
+                vec![n as i32, 1],
+            )
+        };
+        let (_o, _l, _ls, _r, _rs, _ge, _n) = unsafe {
+            kernels::mxfp4_mma_grouped(
+                out_v.partition([16, 8]),
+                Arc::clone(lhs_packed),
+                Arc::clone(lhs_scales),
+                Arc::clone(rhs_data),
+                Arc::clone(rhs_scales),
+                Arc::clone(group_expert),
+                n as i32,
+            )
+        }
+        .generics(vec![k_blocks.to_string()])
+        .sync_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(())
+    }
+
+    /// The padded-to-compact gather: `out[r*N + nn] = padded[src[r]*N + nn]`.
+    pub fn gather_rows(
+        &self,
+        out: &Tensor<f32>,
+        padded: &Tensor<f32>,
+        row_src: &Arc<Tensor<i32>>,
+        r: usize,
+        n: usize,
+    ) -> Result<()> {
+        let stream = &self.stream;
+        let ctx = out.context().clone();
+        let out_v: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(out.device_pointer().cu_deviceptr(), ctx.clone(), vec![(r * n) as i32], vec![1])
+        };
+        let padded_v: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(padded.device_pointer().cu_deviceptr(), ctx, vec![-1], vec![1])
+        };
+        let (_o, _p, _s, _n) = kernels::gather_rows(
+            out_v.partition([1]),
+            Arc::new(padded_v),
+            Arc::clone(row_src),
+            n as i32,
+        )
+        .sync_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(())
+    }
 }
