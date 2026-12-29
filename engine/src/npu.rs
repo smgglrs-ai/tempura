@@ -138,6 +138,10 @@ struct BlobRuntime {
     /// current logical position (0-based, context-relative)
     position: u64,
     steps: u64,
+    /// one-shot latch for TEMPURA_NPU_DUMP_STATE (dump once per process)
+    dump_tag: u32,
+    /// input arg indices in blob order (the exec-graph in-DIR naming)
+    input_indices: Vec<usize>,
 }
 
 // The BO raw pointers and the driver queue are confined to the Mutex'd
@@ -146,6 +150,12 @@ struct BlobRuntime {
 unsafe impl Send for BlobRuntime {}
 
 impl BlobRuntime {
+    /// Input arg indices in the blob's declaration order (== exec-graph's
+    /// in-DIR input{k}.bin ordinal).
+    fn input_order(&self) -> Vec<usize> {
+        self.input_indices.clone()
+    }
+
     /// Write `v` into an integer-scalar input at the arg's declared device
     /// precision (the int4-ov export declares i64; the blob is the truth).
     fn write_int(&self, i: usize, v: i64) {
@@ -242,6 +252,33 @@ impl BlobRuntime {
         self.write_int(self.ids, token as i64);
         self.write_int(self.pos, position as i64);
         self.write_mask(position);
+
+        // TEMPURA_NPU_DUMP_STATE=<dir> + TEMPURA_NPU_DUMP_AT=<pos>: at
+        // chunk-relative position <pos>, write every input buffer to
+        // <dir>/input{k}.bin (the exec-graph in-DIR format) -- the
+        // loop-carried state, one-shot-able through `zeolite exec-graph`
+        // for bridge-vs-device attribution.
+        if let (Ok(dir), Ok(at)) = (
+            std::env::var("TEMPURA_NPU_DUMP_STATE"),
+            std::env::var("TEMPURA_NPU_DUMP_AT"),
+        ) {
+            if position == at.parse::<u64>().unwrap_or(u64::MAX) && self.dump_tag == 0 {
+                self.dump_tag = 1;
+                let _ = std::fs::create_dir_all(&dir);
+                let mut k = 0usize;
+                for i in self.input_order() {
+                    let a = &self.bufs[i];
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(a.ptr as *const u8, a.size)
+                    };
+                    let _ = std::fs::write(format!("{dir}/input{k}.bin"), bytes);
+                    k += 1;
+                }
+                eprintln!(
+                    "  [npu] dumped {k} input buffers at position {position} to {dir}"
+                );
+            }
+        }
 
         // The OV runtime's own per-step patching: each exec re-allocates the
         // execute command against the same bound user buffers.
@@ -353,6 +390,12 @@ impl ZeoliteBlobModel {
             .map_err(|e| format!("npu: graph initialize failed: {e:?} (log: {log})"))?;
 
         let props: Vec<GraphArgumentProperties> = graph.argument_properties().to_vec();
+        let input_indices: Vec<usize> = props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.type_ == ZeGraphArgumentType::Input)
+            .map(|(i, _)| i)
+            .collect();
         if std::env::var("TEMPURA_NPU_DUMP_ARGS").is_ok() {
             for (i, prop) in props.iter().enumerate() {
                 let kind = if prop.type_ == ZeGraphArgumentType::Input {
@@ -423,6 +466,8 @@ impl ZeoliteBlobModel {
             logits_len: roles.logits_len,
             position: 0,
             steps: 0,
+            dump_tag: 0,
+            input_indices,
         };
         Ok(ZeoliteBlobModel {
             config,
