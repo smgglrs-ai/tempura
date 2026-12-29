@@ -571,7 +571,7 @@ impl Tokenizer {
     /// skipping decoder erases.
     pub fn decode_keep_special(&self, ids: &[u32]) -> Result<String, TokenizerError> {
         if let Some(spm) = &self.spm {
-            return Ok(spm.decode(ids));
+            return Ok(spm.decode_keep_special(ids));
         }
         self.inner
             .as_ref()
@@ -1399,6 +1399,175 @@ mod tests {
                 prop_assert!(ids.contains(&special_id));
                 prop_assert_eq!(&spm.decode(&ids), &format!(" {text}"));
             }
+
+            /// Byte-fallback UTF-8 reassembly as a property (the #44
+            /// routed finding): every char the fixture vocab does NOT
+            /// cover falls back to its raw bytes, and decode reassembles
+            /// them as UTF-8 exactly -- llama.cpp appends raw bytes
+            /// (`_try_copy((char*)&byte, 1)`, llama-vocab.cpp
+            /// token_to_piece), so `<0xC3><0xA9>` decodes to "é", never
+            /// Latin-1 "Ã©". Arbiter-pinned on Mistral-7B-v0.3 @ 786da859
+            /// (byte ids 966/940 -> hex c3 a9) and on real fallback
+            /// tokenization ("ᚠ" -> ids [29473, 996, 925, 931] -> e1 9a a0).
+            ///
+            /// Leading spaces are excluded: the first piece's dummy-space
+            /// strip is the arbiter-ruled encode/decode contract (#44),
+            /// not a byte-fallback concern.
+            #[test]
+            fn prop_spm_byte_fallback_reassembles_utf8(
+                text in prop::collection::vec(
+                    prop::sample::select(vec![
+                        'a', 'm', 'z', ' ', 'é', '€', '中', '😀', '\u{16a0}',
+                    ]),
+                    0..24,
+                )
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+                .prop_filter("no leading space", |s| !s.starts_with(' ')),
+            ) {
+                let spm = spm_fixture();
+                let ids = spm.tokenize_text(&text);
+                prop_assert_eq!(&spm.decode(&ids), &text);
+            }
+
+            /// The keep-special boundary classes (the #44 routed finding:
+            /// the SPM arm of `Tokenizer::decode_keep_special` routed to
+            /// the SKIPPING decode, so think-boundary tags -- single
+            /// special tokens -- never rendered for SPM-vocab models).
+            /// Arbiter semantics (llama.cpp detokenize unparse_special=true
+            /// @ 786da859, Mistral-7B-v0.3): specials render their token
+            /// text verbatim, no ▁ unescaping; the index-0 lstrip is
+            /// consumed by the FIRST token whatever it is
+            /// ("left</s>right" -> "left</s> right"; "</s>right" ->
+            /// "</s> right"; [BOS,' right'] -> "<s> right").
+            #[test]
+            fn prop_spm_keep_special_renders_specials_verbatim(
+                left in vocab_text(12),
+                right in vocab_text(12),
+                special in prop::sample::select(vec!["<|im_start|>", "<|im_end|>"]),
+            ) {
+                let spm = spm_fixture();
+                let ids = spm.tokenize_text(&format!("{left}{special}{right}"));
+                let n = spm.vocab_len() as u32;
+                let special_id = if special == "<|im_start|>" {
+                    n - 2
+                } else {
+                    n - 1
+                };
+                prop_assert!(ids.contains(&special_id));
+                let decoded = spm.decode_keep_special(&ids);
+                let expected = match (left.is_empty(), right.is_empty()) {
+                    (true, true) => special.to_string(),
+                    // the leading special renders AND consumes the
+                    // index-0 strip: the next piece keeps its dummy space
+                    (true, false) => format!("{special} {right}"),
+                    (false, true) => format!("{left}{special}"),
+                    // the post-special fragment re-receives the dummy
+                    // prefix (the #44 encode arbiter), which now renders
+                    (false, false) => format!("{left}{special} {right}"),
+                };
+                prop_assert_eq!(&decoded, &expected);
+            }
+        }
+
+        /// Outside special boundaries the two decoders are identical:
+        /// byte fallback, piece unescaping and the index-0 strip are
+        /// shared (arbiter: "café"/"ᚠ" render identically under both
+        /// detokenize flags).
+        #[test]
+        fn spm_keep_special_matches_skipping_decode_outside_specials() {
+            let spm = spm_fixture();
+            for text in ["abc mz", "é x", "\u{16a0} a"] {
+                let ids = spm.tokenize_text(text);
+                assert_eq!(spm.decode(&ids), spm.decode_keep_special(&ids), "in {text:?}");
+            }
+        }
+
+        /// llama.cpp token_to_piece: the attr_special | USER_DEFINED
+        /// branch precedes NORMAL regardless of the `special` flag -- a ▁
+        /// inside a user-defined piece's text stays literal in BOTH
+        /// decode arms (normal pieces unescape it to a space).
+        #[test]
+        fn spm_user_defined_pieces_render_verbatim_like_llama_cpp() {
+            let mut owned: Vec<String> = (0..256).map(|i| format!("<0x{i:02X}>")).collect();
+            owned.push("\u{2581}".to_string());
+            owned.push("\u{2581}U\u{2581}".to_string()); // USER_DEFINED, ▁ inside
+            owned.push("a".to_string());
+            let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            let mut types = vec![6u32; 256];
+            types.extend([1, 4, 1]);
+            let scores = vec![0.0f32; owned.len()];
+            let spm = crate::spm_tokenizer::SpmModel::new(&refs, Some(&scores), Some(&types));
+            let ud_id = 257; // 256 byte tokens + ▁, then the user-defined piece
+            assert_eq!(spm.decode(&[ud_id]), "\u{2581}U\u{2581}");
+            assert_eq!(spm.decode_keep_special(&[ud_id]), "\u{2581}U\u{2581}");
+            // contrast: a NORMAL piece's ▁ unescapes to a space (at a
+            // non-first position; the lone leading ▁ dies to the index-0
+            // strip)
+            assert_eq!(spm.decode(&[258, 256]), "a ");
+        }
+
+        /// THE ROUTED FINDING end to end: `Tokenizer::decode_keep_special`
+        /// on the SPM path must render think-boundary-class specials (it
+        /// previously routed to the skipping decode and dropped them).
+        #[test]
+        fn tokenizer_decode_keep_special_renders_specials_on_the_spm_path() {
+            let mut tokens: Vec<GgufValue> = (0..256)
+                .map(|i| GgufValue::String(format!("<0x{i:02X}>")))
+                .collect();
+            tokens.push(GgufValue::String("\u{2581}".to_string()));
+            for c in 'a'..='c' {
+                tokens.push(GgufValue::String(c.to_string()));
+            }
+            tokens.push(GgufValue::String("<|im_start|>".to_string()));
+            let mut types: Vec<GgufValue> = (0..256).map(|_| GgufValue::U32(6)).collect();
+            types.push(GgufValue::U32(1));
+            for _ in 'a'..='c' {
+                types.push(GgufValue::U32(1));
+            }
+            types.push(GgufValue::U32(3));
+            let scores: Vec<GgufValue> = vec![GgufValue::F32(0.0); tokens.len()];
+            let mut md = HashMap::new();
+            md.insert(
+                "tokenizer.ggml.tokens".to_string(),
+                GgufValue::Array(tokens),
+            );
+            md.insert(
+                "tokenizer.ggml.token_type".to_string(),
+                GgufValue::Array(types),
+            );
+            md.insert("tokenizer.ggml.scores".to_string(), GgufValue::Array(scores));
+            md.insert(
+                "tokenizer.ggml.model".to_string(),
+                GgufValue::String("llama".to_string()),
+            );
+            let tok = Tokenizer::from_gguf_metadata(&md).expect("spm tokenizer");
+
+            let ids = tok.encode("<|im_start|>ab").expect("encode");
+            assert!(ids.contains(&(tok.vocab_size() as u32 - 1)));
+            assert_eq!(tok.decode_keep_special(&ids).unwrap(), "<|im_start|> ab");
+            assert_eq!(tok.decode(&ids).unwrap(), " ab");
+        }
+
+        /// The arbiter's explicit byte-token rows, at the byte level
+        /// (no tokenizer round trip): byte ids in this fixture are
+        /// their own byte values (tokens 0..255 are `<0x00>`..`<0xFF>`).
+        #[test]
+        fn spm_byte_fallback_explicit_sequences_match_the_arbiter() {
+            let spm = spm_fixture();
+            // <0xC3><0xA9> -> "é" (llama.cpp hex c3 a9), not "Ã©"
+            assert_eq!(spm.decode(&[0xC3, 0xA9]), "é");
+            // <0xE2><0x82><0xAC> -> "€"
+            assert_eq!(spm.decode(&[0xE2, 0x82, 0xAC]), "€");
+            // pieces and bytes interleave in order: x<C3><A9>!A
+            assert_eq!(spm.decode(&[0x78, 0xC3, 0xA9, 0x21, 0x41]), "xé!A");
+            // an invalid sequence: llama.cpp keeps raw bytes c3 41 in
+            // its std::string; a Rust String cannot -- the documented
+            // lossy degradation is U+FFFD + the valid tail
+            assert_eq!(spm.decode(&[0xC3, 0x41]), "\u{FFFD}A");
+            // a leading <0x20> byte token dies to the index-0 lstrip
+            // (llama.cpp strips one leading space of the first piece;
+            // arbiter row: ids [803, 836] -> "A")
+            assert_eq!(spm.decode(&[0x20, 0x41]), "A");
         }
     }
 }
