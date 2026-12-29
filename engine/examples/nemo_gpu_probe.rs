@@ -16,7 +16,6 @@ use cuda_core::CudaContext;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
 use std::sync::Arc;
-use tempura_engine::weights::QuantizedWeights;
 use tempura_kernels::cutile_mxfp4::CutileMxfp4Gemm;
 
 fn main() {
@@ -85,7 +84,7 @@ fn main() {
         .expect("blob alloc+H2D");
     let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
         Tensor::borrow_raw_parts(
-            blob_dev.device_pointer().cu_deviceptr(),
+            blob_dev.cu_deviceptr(),
             ctx.clone(),
             vec![blob_words as i32],
             vec![1],
@@ -94,7 +93,7 @@ fn main() {
     let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).expect("x alloc+H2D");
     let x: Arc<Tensor<f32>> = Arc::new(unsafe {
         Tensor::borrow_raw_parts(
-            x_dev.device_pointer().cu_deviceptr(),
+            x_dev.cu_deviceptr(),
             ctx.clone(),
             vec![(R * K) as i32],
             vec![1],
@@ -104,7 +103,7 @@ fn main() {
         cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_host).expect("ids alloc+H2D");
     let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
         Tensor::borrow_raw_parts(
-            ids_dev.device_pointer().cu_deviceptr(),
+            ids_dev.cu_deviceptr(),
             ctx.clone(),
             vec![R as i32],
             vec![1],
@@ -140,5 +139,4 @@ fn main() {
         std::process::exit(1);
     }
     println!("PASS: mxfp4_rows_gemm matches the reference class");
-    let _ = QuantizedWeights::default();
 }
