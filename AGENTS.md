@@ -1284,12 +1284,16 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
     `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas),
     `npu-intel` (the zeolite git dep @ rev 2f9729e — `ZeoliteBlobModel`
     implements InferenceModel over a compiled genai blob on the Lunar Lake
-    NPU; the ppl gate's --device npu arm, #26)
+    NPU; the ppl gate's --device npu arm, #26; `tempura serve --device
+    npu` through the same seam since #52 — the blob's weights ride
+    `TEMPURA_NPU_BLOB`, the GGUF stays the tokenizer/config source)
   - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD
     coordinator mode — enables tempura-engine/nixl), `nixl-vram`
-    (--pd-vram-arena: the decode role's arrival arena in GPU memory)
-  - cli: same six, forwarded to tempura-server (the `tempura` binary lives
-    here — `cargo build -p tempura --features otlp` etc.)
+    (--pd-vram-arena: the decode role's arrival arena in GPU memory),
+    `npu-intel` (--device npu serving, #52 — enables
+    tempura-engine/npu-intel)
+  - cli: same seven, forwarded to tempura-server (the `tempura` binary
+    lives here — `cargo build -p tempura --features otlp` etc.)
 - NEVER RUN MULTIPLE INSTANCES AT THE SAME TIME. CHECK AVAILABLE MEMORY.
 - Update this file when adding crates/modules/capabilities — CLAUDE.md is a
   symlink to it, so one edit covers both.

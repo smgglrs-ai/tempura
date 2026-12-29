@@ -34,6 +34,39 @@ same commit), the same model/corpus bytes, and the same eval shape
   breakage (a mask/state regression moves ppl by 30%+). Bit-exactness
   is NOT expected across devices; the band is the gate.
 
+## The two blob classes (the int4-ov original + the f16-ov export)
+
+Two compiled blobs cover the npu arm's two precision classes:
+
+- **int4-ov** (`~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob`, sha256
+  `9ad746749e66ed410da4843c671dc298e101f3dfa7b6a8884aec7208fcc7fd13`): the
+  `OpenVINO/Qwen2.5-1.5B-Instruct-int4-ov` export (i4 weights + f16 scales).
+  The DPU's weight-only-quant execution mode quantizes ACTIVATIONS per-group
+  — the **1.1720x f16-activation compounding** (#26's decomposition: per-step
+  present-KV deltas random-walking through the carried state). Its pairing
+  band stays the calibrated **1.45**.
+- **f16-ov** (`~/.cache/zeolite/qwen25-1.5b-fp16/genai/qwen-f16-genai.blob`,
+  sha256 `cd3c6d757415447c5f44eada8024ed3ca1423ff9c376b784a0efb5ded45ada3d`):
+  the `OpenVINO/Qwen2.5-1.5B-Instruct-fp16-ov` export (f16 weights + f16
+  activations — no i4 weight mode, no activation quantization). Compiled
+  through the SAME reference-compiler oracle path (byte-stable across two
+  runs). This is the **f32-activation-class export of #52 rung 1**: the
+  compounding term collapses (measured: the 2-chunk smoke ppl 12.3092 ->
+  9.1512; the 32-chunk record and the OV-CPU decomposition on the f16-ov
+  weights land in the #52 record) and the npu:cpu ratio enters the STANDING
+  1.10 band — the pairing band for f16-blob records is **1.10**.
+
+The export recipe (the fp16-ov variant): `huggingface_hub` download
+`OpenVINO/Qwen2.5-1.5B-Instruct-fp16-ov` into
+`~/.cache/zeolite/qwen25-1.5b-fp16/src`, then the SAME stateless+static
+transform (`zeolite` repo `scripts/qwen-export.py --src <src> --dst <genai>`,
+venv `~/.cache/zeolite/venvs/dsgolden`, openvino 2026.5.0), then the SAME
+golden-compile protocol (`scripts/qg-oracle.sh golden`'s mem-gated
+`zeolite vpux-golden <xml> <bin> -o <blob> --options ''` with the wheel
+libs, compiled twice, sha-compared, frozen read-only). The blob contract is
+IDENTICAL between the classes (116 args, window 1152, f32 KV IO, f32
+logits) — the bridge binds both unchanged.
+
 ## Steps
 
 1. **One commit, every host.** Push the branch; on each gate host check it
@@ -73,9 +106,9 @@ same commit), the same model/corpus bytes, and the same eval shape
    ```
    FAIL-CLOSED: a missing member of any pairing = FAIL; records that
    disagree on git_sha/model/corpus/shape are refused; an npu record
-   without artifact fields is refused. The npu bands are the CALIBRATED
-   class (see "The pairing model" above) — not the standing 1.10, which
-   assumes same-precision arms.
+   without artifact fields is refused. The npu bands are PER BLOB CLASS
+   (see "The two blob classes" above): int4-ov records pair at the
+   calibrated 1.45; f16-ov records pair at the standing 1.10.
 
 ## Single-host alternative
 

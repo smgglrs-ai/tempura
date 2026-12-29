@@ -14,12 +14,13 @@ import time
 import numpy as np
 import openvino as ov
 
-XML = "/home/fdupont/.cache/zeolite/qwen25-1.5b/genai/openvino_model.xml"
-BIN = "/home/fdupont/.cache/zeolite/qwen25-1.5b/genai/openvino_model.bin"
+XML = os.environ.get("TEMPURA_OV_XML", "/home/fdupont/.cache/zeolite/qwen25-1.5b/genai/openvino_model.xml")
+BIN = os.environ.get("TEMPURA_OV_BIN", "/home/fdupont/.cache/zeolite/qwen25-1.5b/genai/openvino_model.bin")
 TOKENS = os.environ.get("TEMPURA_OV_TOKENS", "/tmp/opencode/npu-arm/corpus-tokens.txt")
 
-N_CTX = 64
+N_CTX = int(os.environ.get("TEMPURA_OV_NCTX", "64"))
 N_CHUNKS = int(sys.argv[1]) if len(sys.argv) > 1 else 2
+ONESHOT = os.environ.get("TEMPURA_OV_ONESHOT", "")  # <pos>: dump the full input set there, then exit
 
 tokens = [int(x) for x in open(TOKENS).read().split()]
 core = ov.Core()
@@ -66,13 +67,12 @@ nll = 0.0
 count = 0
 first = N_CTX // 2
 t0 = time.time()
-ONESHOT_DIR = "/tmp/opencode/npu-arm/oneshot"
-ONESHOT_AT = 256  # dump the full input set for this position, then exit
+ONESHOT_DIR = os.environ.get("TEMPURA_OV_ONESHOT_DIR", "/tmp/opencode/npu-arm/oneshot")
 for c in range(N_CHUNKS):
     chunk = tokens[c * N_CTX : (c + 1) * N_CTX]
     past = {n: np.zeros(inputs[n].shape, dtype=np.float32) for n in past_names}
     for p in range(N_CTX - 1):
-        if c == 0 and p == ONESHOT_AT:
+        if c == 0 and ONESHOT != "" and p == int(ONESHOT):
             os.makedirs(ONESHOT_DIR, exist_ok=True)
             mask = np.zeros((1, window), dtype=np.int64)
             mask[0, window - 1 - p :] = 1
