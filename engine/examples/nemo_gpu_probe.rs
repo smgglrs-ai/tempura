@@ -53,10 +53,15 @@ fn main() {
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(127);
+        let nib: u8 = std::env::var("NEMO_PROBE_NIBBLE")
+            .ok()
+            .and_then(|v| u8::from_str_radix(&v, 16).ok())
+            .unwrap_or(2);
+        let data_byte: u8 = nib | (nib << 4);
         for i in 0..blob.len() / 17 {
             blob[i * 17] = scale_byte;
             for j in 1..17 {
-                blob[i * 17 + j] = 0x22;
+                blob[i * 17 + j] = data_byte;
             }
         }
     }
