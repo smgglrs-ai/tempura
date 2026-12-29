@@ -279,13 +279,6 @@ fn main() {
                 println!("timing arm: anon mmap failed");
                 return;
             }
-            // expert 0 + expert 1 slices copied back-to-back (the fused
-            // tensor's expert-major layout)
-            let part = 4096 * 24 * 17;
-            for e in 0..E2 {
-                let src = blob_base.add(e * part);
-                std::ptr::copy_nonoverlapping(src, (p as *mut u8).add(e * part), part);
-            }
             p as *mut u8
         };
         let blob_bytes = e2_bytes;
@@ -295,8 +288,17 @@ fn main() {
         let sym_gdp: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
             sym2!(unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
                   ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]);
+        // REGISTER FIRST (zero pages), WRITE SECOND -- the composite
+        // protocol; registering pre-written pages races the device PTEs
         let rc = unsafe { sym_reg(reg_buf as *mut _, blob_bytes, 0x2) };
         println!("timing arm: register rc={rc}");
+        if rc == 0 {
+            let part = 4096 * 24 * 17;
+            for e in 0..E2 {
+                let src = blob_base.add(e * part);
+                unsafe { std::ptr::copy_nonoverlapping(src, reg_buf.add(e * part), part) };
+            }
+        }
         if rc == 0 {
             // VERIFY the kernel over the REGISTERED buffer (the ship path --
             // the synthetic-blob arms used cudaMalloc'd device memory and

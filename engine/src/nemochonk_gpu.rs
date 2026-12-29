@@ -330,7 +330,7 @@ impl NemoGpuModel {
                 std::ptr::null_mut(),
                 total,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
                 -1,
                 0,
             );
@@ -339,6 +339,40 @@ impl NemoGpuModel {
             }
             p as *mut u8
         };
+        // REGISTER FIRST, WRITE SECOND (the round-32/33 composite
+        // protocol): the registration of pre-written pages races the
+        // device-side PTE setup on this driver -- reads then fault or
+        // return stale/zero pages (the probe's unsanitized crash + the
+        // bridge's wrong-but-stable outputs were both this). Writes
+        // through the RESIDENT mapping are coherent both directions.
+        let t_reg = std::time::Instant::now();
+        unsafe {
+            let rc = (api.host_register)(
+                staging_base as *mut std::ffi::c_void,
+                total,
+                HOST_REGISTER_FLAGS,
+            );
+            if rc != 0 {
+                return Err(format!(
+                    "nemo_gpu: cuMemHostRegister({total} bytes) rc={rc}"
+                ));
+            }
+        }
+        let mut dev_base = 0u64;
+        unsafe {
+            let rc = (api.host_get_device_ptr)(
+                &mut dev_base,
+                staging_base as *mut std::ffi::c_void,
+                0,
+            );
+            if rc != 0 {
+                return Err(format!("nemo_gpu: cuMemHostGetDevicePointer rc={rc}"));
+            }
+        }
+        eprintln!(
+            "[nemo-gpu] registered {total} bytes (dev base {dev_base:#x}) in {:.1}s",
+            t_reg.elapsed().as_secs_f32()
+        );
         let t_copy = std::time::Instant::now();
         {
             // REPACK while copying: each expert row's 17-byte ggml blocks
@@ -369,34 +403,6 @@ impl NemoGpuModel {
         eprintln!(
             "[nemo-gpu] blob repack+copy done in {:.1}s",
             t_copy.elapsed().as_secs_f32()
-        );
-        let t_reg = std::time::Instant::now();
-        unsafe {
-            let rc = (api.host_register)(
-                staging_base as *mut std::ffi::c_void,
-                total,
-                HOST_REGISTER_FLAGS,
-            );
-            if rc != 0 {
-                return Err(format!(
-                    "nemo_gpu: cuMemHostRegister({total} bytes) rc={rc}"
-                ));
-            }
-        }
-        let mut dev_base = 0u64;
-        unsafe {
-            let rc = (api.host_get_device_ptr)(
-                &mut dev_base,
-                staging_base as *mut std::ffi::c_void,
-                0,
-            );
-            if rc != 0 {
-                return Err(format!("nemo_gpu: cuMemHostGetDevicePointer rc={rc}"));
-            }
-        }
-        eprintln!(
-            "[nemo-gpu] registered {total} bytes (dev base {dev_base:#x}) in {:.1}s",
-            t_reg.elapsed().as_secs_f32()
         );
         let range = RegisteredRange {
             host_start: staging_base as usize,
