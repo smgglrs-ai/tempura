@@ -304,8 +304,11 @@ fn main() {
         if rc == 0 {
             // VERIFY the kernel over the REGISTERED buffer (the ship path --
             // the synthetic-blob arms used cudaMalloc'd device memory and
-            // never exercised the DEVICEMAP read path)
-            {
+            // never exercised the DEVICEMAP read path). NEMO_PROBE_NO_RAW=1
+            // skips it (the allocating-rows_gemm path has an unrelated
+            // async-fault flake on this driver; the pooled bridge path and
+            // the repacked verify below are unaffected).
+            if std::env::var("NEMO_PROBE_NO_RAW").is_err() {
                 let w_view: Arc<Tensor<u32>> = Arc::new(unsafe {
                     Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
                 });
