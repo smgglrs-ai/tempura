@@ -348,7 +348,7 @@ pub mod kernels {
         packed.store(bytes8);
         // the scale byte at computed index (a second mut arg would need a
         // matching tile count -- the [1]-tile grid differs from [16])
-        let part_s = scales.partition_full_mut(shape![1]);
+        let mut part_s = scales.partition_full_mut(shape![1]);
         let scale8: Tile<u8, { [1] }> = trunci(e_bits, overflow::NoUnsignedWrap);
         part_s.store(scale8, [pid]);
     }
