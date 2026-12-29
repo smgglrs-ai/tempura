@@ -66,26 +66,40 @@ impl CuRegisterApi {
             }
             // resolve the _v2 spelling FIRST (the round-33 context lesson),
             // falling back to the unversioned name
-            fn dlsym_fn<T>(lib: *mut std::ffi::c_void, names: &[&str]) -> Option<T> {
-                for n in names {
-                    let c = CString::new(*n).ok()?;
-                    let p = libc::dlsym(lib, c.as_ptr());
-                    if !p.is_null() {
-                        return Some(std::mem::transmute(p));
+            macro_rules! tfn2 {
+                ($t:ty, [$($n:literal),+]) => {{
+                    let mut found: Option<$t> = None;
+                    $(
+                        if found.is_none() {
+                            if let Ok(c) = CString::new($n) {
+                                let p = libc::dlsym(lib, c.as_ptr());
+                                if !p.is_null() {
+                                    found = Some(std::mem::transmute(p));
+                                }
+                            }
+                        }
+                    )+
+                    match found {
+                        Some(f) => f,
+                        None => return None,
                     }
-                }
-                None
+                }};
             }
             let primary_ctx_retain: unsafe extern "C" fn(*mut u64, i32) -> i32 =
-                dlsym_fn(lib, &["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"])?;
+                tfn2!(unsafe extern "C" fn(*mut u64, i32) -> i32,
+                      ["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"]);
             let ctx_set_current: unsafe extern "C" fn(u64) -> i32 =
-                dlsym_fn(lib, &["cuCtxSetCurrent_v2", "cuCtxSetCurrent"])?;
+                tfn2!(unsafe extern "C" fn(u64) -> i32,
+                      ["cuCtxSetCurrent_v2", "cuCtxSetCurrent"]);
             let host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
-                dlsym_fn(lib, &["cuMemHostRegister_v2", "cuMemHostRegister"])?;
+                tfn2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+                      ["cuMemHostRegister_v2", "cuMemHostRegister"]);
             let host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 =
-                dlsym_fn(lib, &["cuMemHostUnregister_v2", "cuMemHostUnregister"])?;
+                tfn2!(unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+                      ["cuMemHostUnregister_v2", "cuMemHostUnregister"]);
             let host_get_device_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
-                dlsym_fn(lib, &["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"])?;
+                tfn2!(unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+                      ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]);
             Some(CuRegisterApi {
                 lib,
                 primary_ctx_retain,
@@ -315,7 +329,7 @@ impl NemoGpuModel {
         // one (up, down) pair per MoE layer.
         let mut blobs = Vec::with_capacity(moe_layers.len());
         for chunk in blob_ranges.chunks_exact(2) {
-            let mut view = |(ptr, len): &(*const u8, usize)| -> Result<Arc<Tensor<u32>>, String> {
+            let view = |(ptr, len): &(*const u8, usize)| -> Result<Arc<Tensor<u32>>, String> {
                 if len % 4 != 0 || ((*ptr) as usize) % 4 != 0 {
                     return Err("nemo_gpu: blob range not 4-aligned".into());
                 }
@@ -336,6 +350,8 @@ impl NemoGpuModel {
         }
 
         let mxfp4 = CutileMxfp4Gemm::from_stream(stream.clone());
+        // pre-build the scratch cells BEFORE the struct literal moves
+        // `stream` (the closures borrow it)
         let scratch_len = 64usize;
         let mk_f32 = |n: usize| -> Arc<Tensor<f32>> {
             Arc::new(
@@ -351,6 +367,10 @@ impl NemoGpuModel {
                     .expect("nemo_gpu: scratch alloc"),
             )
         };
+        let x0 = mk_f32(scratch_len);
+        let act0 = mk_f32(scratch_len);
+        let routed0 = mk_f32(scratch_len);
+        let ids0 = mk_i32(scratch_len / 8);
         Ok(Self {
             stream,
             ctx,
@@ -358,10 +378,10 @@ impl NemoGpuModel {
             range,
             blobs,
             moe_layers,
-            x_up: std::cell::RefCell::new(mk_f32(scratch_len)),
-            act: std::cell::RefCell::new(mk_f32(scratch_len)),
-            routed: std::cell::RefCell::new(mk_f32(scratch_len)),
-            ids: std::cell::RefCell::new(mk_i32(scratch_len / 8)),
+            x_up: std::cell::RefCell::new(x0),
+            act: std::cell::RefCell::new(act0),
+            routed: std::cell::RefCell::new(routed0),
+            ids: std::cell::RefCell::new(ids0),
             r_capacity: std::cell::RefCell::new(0),
         })
     }
