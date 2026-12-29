@@ -205,8 +205,8 @@ fn main() {
         // the layer-3 up blob: parse via the loader to get the expert-0 ptr
         let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(std::path::Path::new(&gguf_path))
             .expect("loader");
+        let cfg = loader.config.clone();
         let qw = loader.to_quantized_weights();
-        let cfg = &loader.config;
         let nx = cfg.nemochonk.as_ref().unwrap();
         let (dtype, e0) = qw
             .get_typed("model.layers.3.mlp.experts.0.up_proj.weight")
