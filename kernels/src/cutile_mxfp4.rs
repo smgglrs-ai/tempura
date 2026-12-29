@@ -120,14 +120,14 @@ pub mod kernels {
             // scale: byte c of word 0 -> 2^(e-128); e == 0 -> the denormal
             let sc_bits: Tile<u32, { [1] }> = andi(
                 shri(w0, broadcast_scalar(c * 8, shape![1])),
-                mask_ff.clone(),
+                mask_ff,
             );
             let pow2_full: Tile<f32, { [1] }> =
-                bitcast(shli(sc_bits.clone(), shift_23.clone(), overflow::NoUnsignedWrap));
-            let scale_half: Tile<f32, { [1] }> = pow2_full * half.clone();
+                bitcast(shli(sc_bits, shift_23, overflow::NoUnsignedWrap));
+            let scale_half: Tile<f32, { [1] }> = pow2_full * half;
             let scale: Tile<f32, { [1] }> = select(
-                eq_tile(sc_bits.clone(), zero_u.clone()),
-                denorm0.clone(),
+                eq_tile(sc_bits, zero_u),
+                denorm0,
                 scale_half,
             );
 
@@ -139,66 +139,66 @@ pub mod kernels {
                 let word: Tile<u32, { [1] }> = part_w.load([base_w + wpos]);
                 let byte: Tile<u32, { [1] }> = andi(
                     shri(word, broadcast_scalar(bshift as u32, shape![1])),
-                    mask_ff.clone(),
+                    mask_ff,
                 );
-                let lo: Tile<u32, { [1] }> = andi(byte.clone(), mask_f.clone());
-                let hi: Tile<u32, { [1] }> = shri(byte, shift_4.clone());
+                let lo: Tile<u32, { [1] }> = andi(byte, mask_f);
+                let hi: Tile<u32, { [1] }> = shri(byte, shift_4);
 
                 // KVALUES_MXFP4 magnitude (integer, 2x E2M1):
                 // e2 = (nib >> 1) & 3, m = nib & 1;
                 // kv = e2 == 0 ? m : ((2+m) << e2) >> 1
                 let e2_lo: Tile<u32, { [1] }> =
-                    andi(shri(lo.clone(), shift_1.clone()), mask_f.clone());
-                let m_lo: Tile<u32, { [1] }> = andi(lo.clone(), mask_1.clone());
+                    andi(shri(lo, shift_1), mask_f);
+                let m_lo: Tile<u32, { [1] }> = andi(lo, mask_1);
                 let e2_hi: Tile<u32, { [1] }> =
-                    andi(shri(hi.clone(), shift_1.clone()), mask_f.clone());
-                let m_hi: Tile<u32, { [1] }> = andi(hi.clone(), mask_1.clone());
+                    andi(shri(hi, shift_1), mask_f);
+                let m_hi: Tile<u32, { [1] }> = andi(hi, mask_1);
 
                 let shifted_lo: Tile<u32, { [1] }> = shri(
                     shli(
-                        ori(m_lo.clone(), two.clone()),
-                        e2_lo.clone(),
+                        ori(m_lo, two),
+                        e2_lo,
                         overflow::NoUnsignedWrap,
                     ),
-                    shift_1.clone(),
+                    shift_1,
                 );
                 let kv_lo: Tile<u32, { [1] }> = select(
-                    eq_tile(e2_lo.clone(), zero_u.clone()),
-                    m_lo.clone(),
+                    eq_tile(e2_lo, zero_u),
+                    m_lo,
                     shifted_lo,
                 );
                 let shifted_hi: Tile<u32, { [1] }> = shri(
                     shli(
-                        ori(m_hi.clone(), two.clone()),
-                        e2_hi.clone(),
+                        ori(m_hi, two),
+                        e2_hi,
                         overflow::NoUnsignedWrap,
                     ),
-                    shift_1.clone(),
+                    shift_1,
                 );
                 let kv_hi: Tile<u32, { [1] }> = select(
-                    eq_tile(e2_hi.clone(), zero_u.clone()),
-                    m_hi.clone(),
+                    eq_tile(e2_hi, zero_u),
+                    m_hi,
                     shifted_hi,
                 );
 
                 // kv (<= 12) -> f32 via the IEEE trick; sign from bit 3.
                 let kvf_lo: Tile<f32, { [1] }> =
-                    bitcast(ori(kv_lo, magic.clone())) - bias.clone();
+                    bitcast(ori(kv_lo, magic)) - bias;
                 let kvf_hi: Tile<f32, { [1] }> =
-                    bitcast(ori(kv_hi, magic.clone())) - bias.clone();
-                let s_lo: Tile<u32, { [1] }> = andi(lo, mask_8.clone());
-                let s_hi: Tile<u32, { [1] }> = andi(hi, mask_8.clone());
+                    bitcast(ori(kv_hi, magic)) - bias;
+                let s_lo: Tile<u32, { [1] }> = andi(lo, mask_8);
+                let s_hi: Tile<u32, { [1] }> = andi(hi, mask_8);
                 let sign_lo: Tile<f32, { [1] }> = bitcast(ori(
-                    one_pos.clone(),
-                    shli(s_lo, shift_28.clone(), overflow::NoUnsignedWrap),
+                    one_pos,
+                    shli(s_lo, shift_28, overflow::NoUnsignedWrap),
                 ));
                 let sign_hi: Tile<f32, { [1] }> = bitcast(ori(
-                    one_pos.clone(),
-                    shli(s_hi, shift_28.clone(), overflow::NoUnsignedWrap),
+                    one_pos,
+                    shli(s_hi, shift_28, overflow::NoUnsignedWrap),
                 ));
 
-                let w_lo: Tile<f32, { [1] }> = kvf_lo * sign_lo * scale.clone();
-                let w_hi: Tile<f32, { [1] }> = kvf_hi * sign_hi * scale.clone();
+                let w_lo: Tile<f32, { [1] }> = kvf_lo * sign_lo * scale;
+                let w_hi: Tile<f32, { [1] }> = kvf_hi * sign_hi * scale;
 
                 let x_lo: Tile<f32, { [1] }> = part_x.load([x_base + blk * 32 + j]);
                 let x_hi: Tile<f32, { [1] }> = part_x.load([x_base + blk * 32 + 16 + j]);
