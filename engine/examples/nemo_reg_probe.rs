@@ -106,4 +106,39 @@ fn main() {
             println!("  unregistered rc ok");
         }
     }
+
+    // -- the HMM path: UNREGISTERED host VA as device pointer ----------------
+    // GB10 unified memory may fault host pages in on SM access without any
+    // registration. cuMemHostGetDevicePointer on unregistered memory returns
+    // the host VA itself when the architecture supports it.
+    let mut dptr = 0u64;
+    let rc = unsafe { get_dev_ptr(&mut dptr, data.as_ptr() as *mut _, 0) };
+    println!(
+        "HMM: get_dev_ptr(raw mmap ptr) rc={rc} dptr={dptr:#x} (host ptr {:#x})",
+        data.as_ptr() as usize
+    );
+    if rc == 0 && dptr != 0 {
+        // read through the device VA with cuMemcpyDtoH -- if HMM works, the
+        // bytes come back identical
+        let memcpy_dtoh: unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32 =
+            sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32,
+                  ["cuMemcpyDtoH_v2", "cuMemcpyDtoH"]);
+        let mut buf = vec![0u8; 4096];
+        let t0 = std::time::Instant::now();
+        let rc = unsafe { memcpy_dtoh(buf.as_mut_ptr() as *mut _, dptr, 4096) };
+        println!(
+            "HMM: cuMemcpyDtoH rc={rc} in {:.1?}; bytes match: {}",
+            t0.elapsed(),
+            buf == data[..4096]
+        );
+        // timing probe: 1 GiB D2H through the raw VA (the bandwidth class)
+        let mut big = vec![0u8; 1 << 30];
+        let t1 = std::time::Instant::now();
+        let rc = unsafe { memcpy_dtoh(big.as_mut_ptr() as *mut _, dptr, 1 << 30) };
+        println!(
+            "HMM: 1 GiB D2H rc={rc} in {:.2?} ({:.1} GB/s)",
+            t1.elapsed(),
+            (1u64 << 30) as f64 / 1024.0 / t1.elapsed().as_secs_f64()
+        );
+    }
 }
