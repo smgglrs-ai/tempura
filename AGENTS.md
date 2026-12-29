@@ -28,7 +28,9 @@ Hardware-agnostic core, Rust-native acceleration:
   - CPU SIMD for Intel, AMD and ARM processors (x86 AVX2/AVX-512/F16C/VNNI
     optimized today; ARM NEON/SVE pending),
   - NPU via zeolite (engine feature `npu-intel`, #26: the compiled-blob
-    ppl arm; kernels' `npu-intel`/`npu-qualcomm` remain stubs),
+    ppl arm; kernels' `npu-intel` remains a stub — `npu-qualcomm`
+    was DELETED 2026-12-29 per the org#10 audit R8: zero consumers,
+    todo!()-only, no roadmap backing),
   - NVIDIA via cuda-oxide (https://github.com/NVlabs/cuda-oxide).
 
 **GB10 CLUSTER (TP phase substrate, 2026-12-08):** three DGX Spark-class
@@ -1273,7 +1275,7 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - Tests go in `#[cfg(test)] mod tests` at bottom of each file
 - Feature flags:
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
-    `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
+    `oxide-gemv`, `npu-intel`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
     `nixl` (network KV transfer via the `nixl-sys` git dep from the
     tp-ring crate repo — the vendored seam's one home, pinned to
