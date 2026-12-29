@@ -443,9 +443,9 @@ impl NemoGpuModel {
                         // row: staged repacked (data at row start) vs the
                         // ggml view's first block (scale + 16 data)
                         let staged = unsafe {
-                            std::slice::from_raw_parts(staging_base.add(base + row), 64.min(row_bytes))
+                            std::slice::from_raw_parts(staging_base.add(base + row), row_bytes)
                         };
-                        let ggml_first = &view[..64.min(view.len())];
+                        let ggml_first = &view[..row_bytes.min(view.len())];
                         // rebuild ggml block bytes from the staged repack
                         let mut rebuilt = Vec::with_capacity(64);
                         for b in 0..(64.min(row_bytes) / 17).max(1) {
