@@ -146,13 +146,25 @@ fn main() {
         // per-element weight comparison for row 0, neurons 0..4
         for nn in 0..4.min(N) {
             println!(
-                "  W[{}, {}]: got {:e} want {:e}",
+                "  W[{}, {}]: got {:e} want {:e} ratio {:.6}",
                 nn,
                 "0",
                 got[nn],
-                expect[nn]
+                expect[nn],
+                if expect[nn] != 0.0 { got[nn] / expect[nn] } else { 0.0 }
             );
         }
+        // block 0 of expert 1 row 0: the exact bytes both sides decode
+        let b0 = &blob[(1 * N + 0) * K_BLOCKS * 17..][..17];
+        println!("  block bytes: {:02x?}", b0);
+        println!(
+            "  scale={} half={:e} qs0={:02x} lo_kv={} hi_kv={}",
+            b0[0],
+            tempura_kernels::mxfp4::ue8m0_to_f32(b0[0]) * 0.5,
+            b0[1],
+            tempura_kernels::ggml::iq_tables::KVALUES_MXFP4[(b0[1] & 0xF) as usize],
+            tempura_kernels::ggml::iq_tables::KVALUES_MXFP4[(b0[1] >> 4) as usize],
+        );
     }
     if max_rel > 1e-4 || max_abs.is_nan() {
         println!("FAIL: mxfp4_rows_gemm diverges from the ggml-faithful reference");
