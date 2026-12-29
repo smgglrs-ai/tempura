@@ -746,7 +746,7 @@ impl NemoGpuModel {
             )
             .expect("nemo-gpu: down mma");
         self.mxfp4
-            .gather_rows(&routed, &routed_pad, &row_src_dev, r, latent)
+            .gather_rows(&routed, &routed_pad, &row_src_dev, r, latent, g16 * latent)
             .expect("nemo-gpu: gather");
 
         // -- pinned D2H + the host fold (original slot order) ---------------

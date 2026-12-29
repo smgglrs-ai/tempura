@@ -700,6 +700,9 @@ impl CutileMxfp4Gemm {
     }
 
     /// The padded-to-compact gather: `out[r*N + nn] = padded[src[r]*N + nn]`.
+    /// `padded_len` must be the padded buffer's element count (the kernel
+    /// indexes it raw; the view needs a concrete shape).
+    #[allow(clippy::too_many_arguments)]
     pub fn gather_rows(
         &self,
         out: &Tensor<f32>,
@@ -707,6 +710,7 @@ impl CutileMxfp4Gemm {
         row_src: &Arc<Tensor<i32>>,
         r: usize,
         n: usize,
+        padded_len: usize,
     ) -> Result<()> {
         let stream = &self.stream;
         let ctx = out.context().clone();
@@ -714,7 +718,7 @@ impl CutileMxfp4Gemm {
             Tensor::borrow_raw_parts(out.device_pointer().cu_deviceptr(), ctx.clone(), vec![(r * n) as i32], vec![1])
         };
         let padded_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(padded.device_pointer().cu_deviceptr(), ctx, vec![-1], vec![1])
+            Tensor::borrow_raw_parts(padded.device_pointer().cu_deviceptr(), ctx, vec![padded_len as i32], vec![1])
         };
         let (_o, _p, _s, _n) = kernels::gather_rows(
             out_v.partition([1]),
