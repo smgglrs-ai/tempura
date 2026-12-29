@@ -526,7 +526,6 @@ fn main() {
                     let mut xb = vec![0.0f32; 10 * 4096];
                     for (i, v) in xb.iter_mut().enumerate() {
                         *v = (i as f32 * 0.11).sin();
-                    }
                     let ids_big_h: Vec<i32> = vec![0; 10];
                     let x_big_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xb).unwrap();
                     let x_big: Arc<Tensor<f32>> = Arc::new(unsafe {
@@ -539,7 +538,7 @@ fn main() {
                     let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
                         Tensor::borrow_raw_parts(rep as u64, ctx.clone(), vec![(rep_bytes / 4) as i32], vec![1])
                     });
-            for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
+                    for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
                 // warmup (JIT)
                 let _ = gemm.rows_gemm(&x_big, &flat, &ids_big, r, n, k);
                 let t0 = std::time::Instant::now();
@@ -649,6 +648,7 @@ fn main() {
                     d(acc), d(t_h2d), d(t_up), d(t_d2h), d(t_clamp), d(t_down)
                 );
             }
+                }
         }
     }
 }
