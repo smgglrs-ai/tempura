@@ -224,8 +224,6 @@ impl BlobRuntime {
         self.position = 0;
     }
 
-    /// `present -> past` shift: past[h] = present[h][1:] per KV head (the
-    /// rolling window -- the newest token keeps landing at the last slot).
     /// Save the live carried window (the past-KV input buffers, in
     /// layer-major K-then-V order) as the parked state of session `sid`
     /// -- a session switch-out. FIFO-capped.
