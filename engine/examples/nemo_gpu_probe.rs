@@ -409,142 +409,31 @@ fn main() {
                     std::process::exit(1);
                 }
                 println!("PASS: the registered-buffer read path is faithful");
-
-                // -- the repacked-kernel verify (the accurate tier's kernel
-                // over the repacked layout, vs the CPU dequant reference)
-                {
-                    let row_b = 24 * 17;
-                    let data_b = 24 * 16;
-                    let rep_bytes = E2 * 4096 * row_b;
-                    let rep = unsafe {
-                        let p = libc::mmap(
-                            std::ptr::null_mut(),
-                            rep_bytes + (64 * 1024),
-                            libc::PROT_READ | libc::PROT_WRITE,
-                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
-                            -1,
-                            0,
-                        );
-                        if p == libc::MAP_FAILED {
-                            println!("repacked verify: mmap failed");
-                            return;
-                        }
-                        p as *mut u8
-                    };
-                    let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
-                    if rc_r != 0 {
-                        println!("repacked verify: register rc={rc_r}");
-                        return;
-                    }
-                    for e in 0..E2 {
-                        for n_i in 0..4096usize {
-                            let src = unsafe {
-                                std::slice::from_raw_parts(reg_buf.add((e * 4096 + n_i) * row_b), row_b)
-                            };
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(rep.add((e * 4096 + n_i) * row_b), row_b)
-                            };
-                            for b in 0..24 {
-                                dst[b * 16..b * 16 + 16].copy_from_slice(&src[b * 17 + 1..b * 17 + 17]);
-                                dst[data_b + b] = src[b * 17];
-                            }
-                        }
-                    }
-                    let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(rep as u64, ctx.clone(), vec![(rep_bytes / 4) as i32], vec![1])
-                    });
-                    let mut xt = vec![0.0f32; 2 * 768];
-                    for k in 0..768 {
-                        xt[k] = (k as f32 * 0.21).sin() * 0.5;
-                        xt[768 + k] = (k as f32 * 0.13).cos();
-                    }
-                    let ids_t: Vec<i32> = vec![0, 1];
-                    let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
-                    let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 768) as i32], vec![1])
-                    });
-                    let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
-                    let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
-                    });
-                    let out_pool = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &vec![0.0f32; 2 * 4096]).unwrap();
-                    let out_v: Tensor<f32> = unsafe {
-                        Tensor::borrow_raw_parts(out_pool.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
-                    };
-                    let out = gemm
-                        .rows_gemm_repacked_into(&out_v, &x_v, &flat, &ids_v, 2, 4096, 768)
-                        .expect("repacked rows_gemm");
-                    let got = out.clone().to_host_vec().sync_on(&stream).unwrap();
-                    use tempura_kernels::ggml::blocks::BlockMxfp4;
-                    let mut deq = vec![0.0f32; 32];
-                    let mut expect = vec![0.0f32; 2 * 4096];
-                    for (r, &e) in ids_t.iter().enumerate() {
-                        let e = e as usize;
-                        for nn in 0..4096 {
-                            let row_base = (e * 4096 + nn) * row_b;
-                            let row = unsafe {
-                                std::slice::from_raw_parts(rep.add(row_base), row_b)
-                            };
-                            let mut blk_bytes = [0u8; 17];
-                            for b in 0..24 {
-                                blk_bytes[0] = row[data_b + b];
-                                blk_bytes[1..17].copy_from_slice(&row[b * 16..b * 16 + 16]);
-                                let rb = std::slice::from_raw_parts(
-                                    &blk_bytes as *const u8 as *const BlockMxfp4,
-                                    1,
-                                );
-                                tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
-                                for k in 0..32 {
-                                    expect[r * 4096 + nn] += deq[k] * xt[r * 768 + b * 32 + k];
-                                }
-                            }
-                        }
-                    }
-                    let mut max_rel = 0.0f32;
-                    let mut worst = 0usize;
-                    for i in 0..2 * 4096 {
-                        let d = (got[i] - expect[i]).abs();
-                        let rel = d / expect[i].abs().max(1e-2);
-                        if rel > max_rel {
-                            max_rel = rel;
-                            worst = i;
-                        }
-                    }
-                    println!(
-                        "repacked verify: max_rel={max_rel:.3e} worst={worst} (row {} nn {})",
-                        worst / 4096,
-                        worst % 4096
-                    );
-                    println!("  worst got={:.6e} expect={:.6e}", got[worst], expect[worst]);
-                    let a: Vec<String> = got[..4].iter().map(|v| format!("{v:.6}")).collect();
-                    let b: Vec<String> = expect[..4].iter().map(|v| format!("{v:.6}")).collect();
-                    println!("  got[0..4]=[{}] expect[0..4]=[{}]", a.join(","), b.join(","));
-                }
-
-                    // the decode-shape timing buffers (10 slots over the
-                    // repacked blob)
-                    let mut xb = vec![0.0f32; 10 * 4096];
-                    for (i, v) in xb.iter_mut().enumerate() {
-                        *v = (i as f32 * 0.11).sin();
-                    let ids_big_h: Vec<i32> = vec![0; 10];
-                    let x_big_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xb).unwrap();
-                    let x_big: Arc<Tensor<f32>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(x_big_dev.cu_deviceptr(), ctx.clone(), vec![(10 * 4096) as i32], vec![1])
-                    });
-                    let ids_big_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_big_h).unwrap();
-                    let ids_big: Arc<Tensor<i32>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(ids_big_dev.cu_deviceptr(), ctx.clone(), vec![10], vec![1])
-                    });
-                    let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(rep as u64, ctx.clone(), vec![(rep_bytes / 4) as i32], vec![1])
-                    });
-                    for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
+            }
+            let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
+                Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
+            });
+            // up: R=10 N=4096 K=768 ; down: R=10 N=768 K=4096
+            let mut xt = vec![0.0f32; 10 * 4096];
+            for (i, v) in xt.iter_mut().enumerate() {
+                *v = (i as f32 * 0.11).sin();
+            }
+            let ids_t: Vec<i32> = vec![0; 10];
+            let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
+            let x_t: Arc<Tensor<f32>> = Arc::new(unsafe {
+                Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(10 * 4096) as i32], vec![1])
+            });
+            let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
+            let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
+                Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![10], vec![1])
+            });
+            for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
                 // warmup (JIT)
-                let _ = gemm.rows_gemm(&x_big, &flat, &ids_big, r, n, k);
+                let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
                 let t0 = std::time::Instant::now();
                 let iters = 20;
                 for _ in 0..iters {
-                    let _ = gemm.rows_gemm(&x_big, &flat, &ids_big, r, n, k);
+                    let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
                 }
                 let per = t0.elapsed() / iters;
                 println!("timing {label}: R={r} N={n} K={k}: {per:?}/launch");
@@ -610,7 +499,7 @@ fn main() {
                     let t1 = std::time::Instant::now();
                     let x_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&x_pool, 10 * k));
                     let up = gemm
-                        .rows_gemm_into(&act_v, &x_arc, &flat, &ids_big, 10, n, k)
+                        .rows_gemm_into(&act_v, &x_arc, &weights, &ids_arc, 10, n, k)
                         .unwrap();
                     let t2 = std::time::Instant::now();
                     let mut act = up.clone().to_host_vec().sync_on(&stream).unwrap();
@@ -630,7 +519,7 @@ fn main() {
                     }
                     let up_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&act_pool, 10 * 4096));
                     let down = gemm
-                        .rows_gemm_into(&routed_v, &up_arc, &flat, &ids_big, 10, 768, 4096)
+                        .rows_gemm_into(&routed_v, &up_arc, &weights, &ids_arc, 10, 768, 4096)
                         .unwrap();
                     let routed = down.clone().to_host_vec().sync_on(&stream).unwrap();
                     let t5 = std::time::Instant::now();
@@ -648,10 +537,119 @@ fn main() {
                     d(acc), d(t_h2d), d(t_up), d(t_d2h), d(t_clamp), d(t_down)
                 );
             }
+
+                // -- the repacked-kernel verify (the accurate tier's kernel
+                // over the repacked layout, vs the CPU dequant reference) --
+                // self-contained: own repacked buffer, own registration
+                {
+                    let row_b = 24 * 17;
+                    let data_b = 24 * 16;
+                    let rep_bytes = E2 * 4096 * row_b;
+                    let rep = unsafe {
+                        let p = libc::mmap(
+                            std::ptr::null_mut(),
+                            rep_bytes + (64 * 1024),
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                            -1,
+                            0,
+                        );
+                        if p == libc::MAP_FAILED {
+                            println!("repacked verify: mmap failed");
+                        } else {
+                            p as *mut u8
+                        }
+                    };
+                    let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
+                    if rc_r == 0 {
+                        for e in 0..E2 {
+                            for n_i in 0..4096usize {
+                                let src = unsafe {
+                                    std::slice::from_raw_parts(reg_buf.add((e * 4096 + n_i) * row_b), row_b)
+                                };
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(rep.add((e * 4096 + n_i) * row_b), row_b)
+                                };
+                                for b in 0..24 {
+                                    dst[b * 16..b * 16 + 16].copy_from_slice(&src[b * 17 + 1..b * 17 + 17]);
+                                    dst[data_b + b] = src[b * 17];
+                                }
+                            }
+                        }
+                        let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
+                            Tensor::borrow_raw_parts(rep as u64, ctx.clone(), vec![(rep_bytes / 4) as i32], vec![1])
+                        });
+                        let mut xt = vec![0.0f32; 2 * 768];
+                        for k in 0..768 {
+                            xt[k] = (k as f32 * 0.21).sin() * 0.5;
+                            xt[768 + k] = (k as f32 * 0.13).cos();
+                        }
+                        let ids_t: Vec<i32> = vec![0, 1];
+                        let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
+                        let x_v2: Arc<Tensor<f32>> = Arc::new(unsafe {
+                            Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 768) as i32], vec![1])
+                        });
+                        let ids_dev2 = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
+                        let ids_v2: Arc<Tensor<i32>> = Arc::new(unsafe {
+                            Tensor::borrow_raw_parts(ids_dev2.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
+                        });
+                        let out_pool = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &vec![0.0f32; 2 * 4096]).unwrap();
+                        let out_v2: Tensor<f32> = unsafe {
+                            Tensor::borrow_raw_parts(out_pool.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
+                        };
+                        let out2 = gemm
+                            .rows_gemm_repacked_into(&out_v2, &x_v2, &flat, &ids_v2, 2, 4096, 768)
+                            .expect("repacked rows_gemm");
+                        let got2 = out2.clone().to_host_vec().sync_on(&stream).unwrap();
+                        use tempura_kernels::ggml::blocks::BlockMxfp4;
+                        let mut deq2 = vec![0.0f32; 32];
+                        let mut expect2 = vec![0.0f32; 2 * 4096];
+                        for (r, &e) in ids_t.iter().enumerate() {
+                            let e = e as usize;
+                            for nn in 0..4096 {
+                                let row_base = (e * 4096 + nn) * row_b;
+                                let row = unsafe {
+                                    std::slice::from_raw_parts(rep.add(row_base), row_b)
+                                };
+                                let mut blk_bytes = [0u8; 17];
+                                for b in 0..24 {
+                                    blk_bytes[0] = row[data_b + b];
+                                    blk_bytes[1..17].copy_from_slice(&row[b * 16..b * 16 + 16]);
+                                    let rb = std::slice::from_raw_parts(
+                                        &blk_bytes as *const u8 as *const BlockMxfp4,
+                                        1,
+                                    );
+                                    tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq2);
+                                    for k in 0..32 {
+                                        expect2[r * 4096 + nn] += deq2[k] * xt[r * 768 + b * 32 + k];
+                                    }
+                                }
+                            }
+                        }
+                        let mut max_rel2 = 0.0f32;
+                        let mut worst2 = 0usize;
+                        for i in 0..2 * 4096 {
+                            let d = (got2[i] - expect2[i]).abs();
+                            let rel = d / expect2[i].abs().max(1e-2);
+                            if rel > max_rel2 {
+                                max_rel2 = rel;
+                                worst2 = i;
+                            }
+                        }
+                        println!(
+                            "repacked verify: max_rel={max_rel2:.3e} worst={worst2} (row {} nn {})",
+                            worst2 / 4096,
+                            worst2 % 4096
+                        );
+                        println!("  worst got={:.6e} expect={:.6e}", got2[worst2], expect2[worst2]);
+                        let a: Vec<String> = got2[..4].iter().map(|v| format!("{v:.6}")).collect();
+                        let b: Vec<String> = expect2[..4].iter().map(|v| format!("{v:.6}")).collect();
+                        println!("  got[0..4]=[{}] expect[0..4]=[{}]", a.join(","), b.join(","));
+                    }
                 }
+
         }
     }
-}
 }
 
 fn get_dev_ptr_of(out: &mut u64, p: *mut std::ffi::c_void) -> i32 {
