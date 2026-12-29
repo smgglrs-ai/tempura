@@ -41,6 +41,14 @@ struct Args {
 
     #[arg(long, default_value_t = 42)]
     seed: u64,
+
+    /// Bearer token for servers that require auth; falls back to the
+    /// TEMPURA_API_KEY env (the same variable `tempura serve` reads). Sent
+    /// as `Authorization: Bearer <key>` on every request — the OpenAI
+    /// convention both tempura serve --api-key and navra-model-server
+    /// enforce on their inference routes.
+    #[arg(long)]
+    api_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -206,6 +214,21 @@ async fn bench_pp(
     }
 }
 
+/// One SSE item's token contribution under the bench's accounting: a
+/// chunk with NON-EMPTY delta.content counts as one token (the exact
+/// semantics of the hand-rolled loop rung D replaced; pinned by the
+/// recorded-stream fixture test).
+fn item_counts_token(item: &openai_wire::SseItem) -> bool {
+    match item {
+        openai_wire::SseItem::Chunk(c) => c
+            .choices
+            .first()
+            .and_then(|ch| ch.delta.content.as_deref())
+            .is_some_and(|s| !s.is_empty()),
+        _ => false,
+    }
+}
+
 async fn bench_tg(
     client: &Client,
     host: &str,
@@ -237,33 +260,49 @@ async fn bench_tg(
                 let mut last_token: Option<Instant> = None;
                 let mut token_count = 0usize;
 
-                // Stream chunks as they arrive -- r.bytes() buffers everything,
-                // collapsing first/last timestamps to near-zero.
+                // The SSE codec is the org's shared openai-wire SseParser
+                // (org #4 rung D): feed the byte stream, count NON-EMPTY
+                // delta.content chunks — the accounting is unchanged from the
+                // hand-rolled loop it replaces. Recorded delta: a malformed
+                // data payload now FAILS the run (the old parser silently
+                // skipped it) — fail-closed per the org law.
+                let mut sse = openai_wire::SseParser::new();
+                let mut done = false;
                 use futures_util::StreamExt;
                 let mut stream = r.bytes_stream();
-                let mut buf = String::new();
                 while let Some(chunk) = stream.next().await {
+                    if done {
+                        break;
+                    }
                     let chunk = chunk.unwrap_or_default();
-                    buf.push_str(&String::from_utf8_lossy(&chunk));
-                    // Process complete lines from buffer
-                    while let Some(nl) = buf.find('\n') {
-                        let line = buf[..nl].trim().to_string();
-                        buf = buf[nl + 1..].to_string();
-                        if let Some(data) = line.strip_prefix("data: ") {
-                            if data == "[DONE]" {
-                                break;
+                    let items = match sse.feed(&String::from_utf8_lossy(&chunk)) {
+                        Ok(items) => items,
+                        Err(e) => {
+                            eprintln!("  tg={tg} run {i}: malformed SSE stream: {e}");
+                            token_count = 0;
+                            break;
+                        }
+                    };
+                    for item in items {
+                        if item_counts_token(&item) {
+                            let now = Instant::now();
+                            if first_token.is_none() {
+                                first_token = Some(now);
                             }
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                                let content =
-                                    v["choices"][0]["delta"]["content"].as_str().unwrap_or("");
-                                if !content.is_empty() {
-                                    let now = Instant::now();
-                                    if first_token.is_none() {
-                                        first_token = Some(now);
-                                    }
-                                    last_token = Some(now);
-                                    token_count += 1;
-                                }
+                            last_token = Some(now);
+                            token_count += 1;
+                        }
+                        match item {
+                            openai_wire::SseItem::Chunk(_) => {}
+                            openai_wire::SseItem::Error(e) => {
+                                eprintln!(
+                                    "  tg={tg} run {i}: stream error object: {}",
+                                    e.error.message
+                                );
+                            }
+                            openai_wire::SseItem::Done => {
+                                done = true;
+                                break;
                             }
                         }
                     }
@@ -368,10 +407,25 @@ fn compare_to_baseline(
 async fn main() {
     let args = Args::parse();
 
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .build()
-        .expect("failed to build HTTP client");
+    let mut client_builder = Client::builder().timeout(std::time::Duration::from_secs(600));
+    if let Some(key) = args
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("TEMPURA_API_KEY").ok())
+    {
+        let mut value = match reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Invalid API key: {e}");
+                std::process::exit(1);
+            }
+        };
+        value.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        client_builder = client_builder.default_headers(headers);
+    }
+    let client = client_builder.build().expect("failed to build HTTP client");
 
     // Verify server reachable
     match client.get(format!("{}/health", args.host)).send().await {
@@ -495,5 +549,33 @@ mod tests {
     #[test]
     fn rfc3339_millis_and_time_of_day() {
         assert_eq!(rfc3339_from_unix(86_399, 999), "1970-01-01T23:59:59.999Z");
+    }
+}
+
+#[cfg(test)]
+mod recorded_stream_tests {
+    use super::item_counts_token;
+
+    // Rung D's token-count gate (org #4): a FIXED recorded SSE stream from
+    // a real `tempura serve` arm, pinned with the token count the pre-port
+    // hand-rolled loop produced. The SseParser-based accounting must be
+    // token-count-identical on this stream — the parser must not change
+    // what counts as a token.
+    const RECORDED_TOKEN_COUNT: usize = 32;
+
+    #[test]
+    fn recorded_stream_token_count_is_identical() {
+        let raw = include_str!("fixtures/recorded-stream.sse");
+        let mut parser = openai_wire::SseParser::new();
+        let mut items = parser
+            .feed(raw)
+            .expect("the recorded tempura stream must parse cleanly");
+        items.extend(parser.finish().expect("no unterminated tail"));
+        let count = items.iter().filter(|i| item_counts_token(i)).count();
+        assert_eq!(
+            count, RECORDED_TOKEN_COUNT,
+            "the SseParser accounting diverged from the recorded hand-parsed count"
+        );
+        assert!(matches!(items.last(), Some(openai_wire::SseItem::Done)));
     }
 }
