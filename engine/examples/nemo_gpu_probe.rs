@@ -370,7 +370,7 @@ fn main() {
                     let t1 = std::time::Instant::now();
                     let x_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&x_pool, 10 * k));
                     let up = gemm
-                        .rows_gemm_into(act_v.clone(), &x_arc, &weights, &ids_arc, 10, n, k)
+                        .rows_gemm_into(&act_v, &x_arc, &weights, &ids_arc, 10, n, k)
                         .unwrap();
                     let t2 = std::time::Instant::now();
                     let mut act = up.clone().to_host_vec().sync_on(&stream).unwrap();
@@ -390,7 +390,7 @@ fn main() {
                     }
                     let up_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&act_pool, 10 * 4096));
                     let down = gemm
-                        .rows_gemm_into(routed_v.clone(), &up_arc, &weights, &ids_arc, 10, 768, 4096)
+                        .rows_gemm_into(&routed_v, &up_arc, &weights, &ids_arc, 10, 768, 4096)
                         .unwrap();
                     let routed = down.clone().to_host_vec().sync_on(&stream).unwrap();
                     let t5 = std::time::Instant::now();
@@ -402,8 +402,10 @@ fn main() {
                     t_down += t5 - t4;
                     let _ = routed;
                 }
+                let d = |t: std::time::Duration| t / 20;
                 println!(
-                    "bridge chain (pageable): {acc / 20:?}/layer-iter | h2d {t_h2d / 20:?} | up {t_up / 20:?} | d2h {t_d2h / 20:?} | clamp {t_clamp / 20:?} | down {t_down / 20:?}"
+                    "bridge chain (pageable): {:?}/layer-iter | h2d {:?} | up {:?} | d2h {:?} | clamp {:?} | down {:?}",
+                    d(acc), d(t_h2d), d(t_up), d(t_d2h), d(t_clamp), d(t_down)
                 );
             }
         }
