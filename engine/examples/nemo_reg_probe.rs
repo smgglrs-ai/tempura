@@ -49,6 +49,9 @@ fn main() {
     let setcur: unsafe extern "C" fn(u64) -> i32 =
         sym2!(unsafe extern "C" fn(u64) -> i32,
               ["cuCtxSetCurrent_v2", "cuCtxSetCurrent"]);
+    let cu_init: unsafe extern "C" fn(u32) -> i32 = sym2!(unsafe extern "C" fn(u32) -> i32, ["cuInit"]);
+    let rc = unsafe { cu_init(0) };
+    println!("cuInit rc={rc}");
     let mut ctx = 0u64;
     let rc = unsafe { retain(&mut ctx, 0) };
     println!("primary_ctx_retain rc={rc}");
