@@ -171,12 +171,17 @@ pub struct NemoGpuModel {
     blobs: Vec<NemoMoeBlobs>,
     /// The GGUF layer index for each MoE ordinal (for name lookups).
     moe_layers: Vec<usize>,
-    /// Slot-major scratch: activations [R*latent], act [R*f], routed
-    /// [R*latent], expert ids [R] (grown on demand, reused per call).
-    x_up: std::cell::RefCell<Arc<Tensor<f32>>>,
-    act: std::cell::RefCell<Arc<Tensor<f32>>>,
-    routed: std::cell::RefCell<Arc<Tensor<f32>>>,
-    ids: std::cell::RefCell<Arc<Tensor<i32>>>,
+    /// The mma-path scratch pools (grown on demand, exact views per call).
+    mma_x_f32: std::cell::RefCell<Arc<Tensor<f32>>>,
+    mma_x_packed: std::cell::RefCell<Arc<Tensor<u8>>>,
+    mma_x_scales: std::cell::RefCell<Arc<Tensor<u8>>>,
+    mma_act_pad: std::cell::RefCell<Arc<Tensor<f32>>>,
+    mma_act_packed: std::cell::RefCell<Arc<Tensor<u8>>>,
+    mma_act_scales: std::cell::RefCell<Arc<Tensor<u8>>>,
+    mma_routed_pad: std::cell::RefCell<Arc<Tensor<f32>>>,
+    mma_routed: std::cell::RefCell<Arc<Tensor<f32>>>,
+    mma_group_expert: std::cell::RefCell<Arc<Tensor<i32>>>,
+    mma_row_src: std::cell::RefCell<Arc<Tensor<i32>>>,
     r_capacity: std::cell::RefCell<usize>,
     /// Pinned host staging (the stage-2a fix: pageable crossings cost
     /// ~1.6 ms each on this stack -- the per-phase probe's find).
@@ -469,10 +474,13 @@ impl NemoGpuModel {
                     .expect("nemo_gpu: scratch alloc"),
             )
         };
-        let x0 = mk_f32(scratch_len);
-        let act0 = mk_f32(scratch_len);
-        let routed0 = mk_f32(scratch_len);
-        let ids0 = mk_i32(scratch_len / 8);
+        let mk_u8 = |n: usize| -> Arc<Tensor<u8>> {
+            Arc::new(
+                cutile::api::zeros::<u8>(&[n])
+                    .sync_on(&stream)
+                    .expect("nemo_gpu: scratch alloc"),
+            )
+        };
         Ok(Self {
             stream,
             ctx,
@@ -481,10 +489,16 @@ impl NemoGpuModel {
             staging_len: total,
             blobs,
             moe_layers,
-            x_up: std::cell::RefCell::new(x0),
-            act: std::cell::RefCell::new(act0),
-            routed: std::cell::RefCell::new(routed0),
-            ids: std::cell::RefCell::new(ids0),
+            mma_x_f32: std::cell::RefCell::new(mk_f32(scratch_len)),
+            mma_x_packed: std::cell::RefCell::new(mk_u8(scratch_len / 2)),
+            mma_x_scales: std::cell::RefCell::new(mk_u8(scratch_len / 32 + 1)),
+            mma_act_pad: std::cell::RefCell::new(mk_f32(scratch_len)),
+            mma_act_packed: std::cell::RefCell::new(mk_u8(scratch_len / 2)),
+            mma_act_scales: std::cell::RefCell::new(mk_u8(scratch_len / 32 + 1)),
+            mma_routed_pad: std::cell::RefCell::new(mk_f32(scratch_len)),
+            mma_routed: std::cell::RefCell::new(mk_f32(scratch_len)),
+            mma_group_expert: std::cell::RefCell::new(mk_i32(16)),
+            mma_row_src: std::cell::RefCell::new(mk_i32(scratch_len / 8)),
             r_capacity: std::cell::RefCell::new(0),
             pinned_x: std::cell::RefCell::new(None),
             pinned_ids: std::cell::RefCell::new(None),
@@ -496,11 +510,17 @@ impl NemoGpuModel {
         &self.stream
     }
 
-    /// The grouped routed-expert MoE (stage 1, decode-shaped m=1..small):
-    /// `out[t*latent..] = sum_s w[t][s] * down[e_{t,s}](clamp(up[e_{t,s}](lat[t])))`
-    /// with the ascending-slot fold order (bit-identical to the CPU loop's
-    /// f32 accumulation). Returns None when the layer has no blob (the
-    /// caller falls back to the CPU expert loop).
+    /// The grouped routed-expert MoE (stage 2b, the tensor-core path):
+    /// slots grouped by expert (<=16 rows per group, m-padded), the
+    /// activations MXFP4-quantized ON DEVICE, ONE `mmaf_scaled` launch per
+    /// projection over the (n-tiles x groups) grid, the clamp on device,
+    /// and a padded-to-compact gather before the pinned D2H. The fold is
+    /// host-side in the ORIGINAL slot order (bit-identical accumulation
+    /// to the CPU loop).
+    ///
+    /// FAIL-CLOSED: kernel errors panic (a silent CPU fallback would make
+    /// the ppl gate vacuous). The m-gate (prefill stays CPU) is the ONE
+    /// intentional fallback.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_experts(
         &self,
@@ -520,12 +540,6 @@ impl NemoGpuModel {
         if r == 0 || m == 0 || topk == 0 {
             return None;
         }
-        // Decode-shaped: the scalar-FMA grouped kernel is memory-latency
-        // bound per program; at prefill's R=m*top_k (~5120 slots at ctx
-        // 512) it loses to the CPU loop by orders of magnitude. The
-        // m-gate keeps prefill on the rung-1 CPU path (the m>1 grouped
-        // tensor-core kernel is the stage-2 item). Env-tunable for
-        // experiments; the fold-order contract holds at every m.
         let max_m = std::env::var("TEMPURA_NEMO_GPU_MAX_M")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -533,109 +547,88 @@ impl NemoGpuModel {
         if m > max_m {
             return None;
         }
-        self.ensure_scratch(r, latent, f)?;
         let stream = &self.stream;
-        let x_pool = self.x_up.borrow().clone();
-        let ids_pool = self.ids.borrow().clone();
-        let act_pool = self.act.borrow().clone();
-        let routed_pool = self.routed.borrow().clone();
-        // exact-size views over the pooled storage (the kernel grid comes
-        // from the output partition; reshape cannot shrink)
-        let exact = |t: &Arc<Tensor<f32>>, len: usize| -> Arc<Tensor<f32>> {
-            Arc::new(unsafe {
-                Tensor::<f32>::borrow_raw_parts(
-                    t.device_pointer().cu_deviceptr(),
-                    t.context().clone(),
-                    vec![len as i32],
-                    vec![1],
-                )
-            })
-        };
 
-        // -- pack the slot-major inputs (row t*topk+s = lat[t]) -----------
-        // into PINNED staging: pageable H2D costs a driver bounce per
-        // crossing (the per-phase probe: ~0.4 ms each) -- pinned is
-        // truly async and the pack can overlap the launches below.
+        // -- group the slots by expert (stable, ascending expert id) ------
+        let mut group_of: Vec<usize> = vec![usize::MAX; r];
+        let mut group_expert: Vec<i32> = Vec::new();
+        let mut group_rows: Vec<Vec<usize>> = Vec::new();
+        {
+            // slot index = t*topk + s
+            let mut seen: std::collections::BTreeMap<u32, usize> = Default::default();
+            for t in 0..m {
+                for s in 0..topk {
+                    let slot = t * topk + s;
+                    let e = experts_per_tok[t][s];
+                    let g = *seen.entry(e).or_insert_with(|| {
+                        group_expert.push(e as i32);
+                        group_rows.push(Vec::new());
+                        group_expert.len() - 1
+                    });
+                    group_of[slot] = g;
+                    group_rows[g].push(slot);
+                }
+            }
+        }
+        let g = group_expert.len();
+        let g16 = g * 16;
+        // padded row of each slot: group*16 + position-in-group
+        let mut row_src: Vec<i32> = vec![0; r];
+        for (gi, rows) in group_rows.iter().enumerate() {
+            for (pos, &slot) in rows.iter().enumerate() {
+                row_src[slot] = (gi * 16 + pos) as i32;
+            }
+        }
+
+        self.ensure_mma_scratch(g16, r, latent, f)?;
+        // pools (device)
+        let x_f32 = self.mma_x_f32.borrow().clone();
+        let x_packed = self.mma_x_packed.borrow().clone();
+        let x_scales = self.mma_x_scales.borrow().clone();
+        let act_pad = self.mma_act_pad.borrow().clone();
+        let act_packed = self.mma_act_packed.borrow().clone();
+        let act_scales = self.mma_act_scales.borrow().clone();
+        let routed_pad = self.mma_routed_pad.borrow().clone();
+        let routed = self.mma_routed.borrow().clone();
+        let group_expert_dev = self.mma_group_expert.borrow().clone();
+        let row_src_dev = self.mma_row_src.borrow().clone();
+
+        // -- pack the permuted, zero-padded activations into pinned -------
         {
             let mut px = self.pinned_x.borrow_mut();
-            if px.as_ref().map(|b| b.len() < r * latent).unwrap_or(true) {
+            if px.as_ref().map(|b| b.len() < g16 * latent).unwrap_or(true) {
                 *px = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r * latent)
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, g16 * latent)
                         .expect("nemo-gpu: pinned x staging"),
                 );
             }
             let buf = px.as_mut().expect("pinned x");
             {
-                // slot-major: row (t*topk + s) = lat[t]
                 let slice = buf.as_mut_slice();
+                slice[..g16 * latent].fill(0.0);
                 for t in 0..m {
-                    for s_i in 0..topk {
-                        let base = (t * topk + s_i) * latent;
+                    for s in 0..topk {
+                        let slot = t * topk + s;
+                        let base = row_src[slot] as usize * latent;
                         slice[base..base + latent]
                             .copy_from_slice(&lat[t * latent..(t + 1) * latent]);
                     }
                 }
             }
             let mut pi = self.pinned_ids.borrow_mut();
-            if pi.as_ref().map(|b| b.len() < r).unwrap_or(true) {
+            if pi.as_ref().map(|b| b.len() < g.max(r)).unwrap_or(true) {
                 *pi = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r)
-                        .expect("nemo-gpu: pinned ids staging"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, g.max(r))
+                        .expect("nemo-gpu: pinned tables staging"),
                 );
             }
-            let ibuf = pi.as_mut().expect("pinned ids");
+            let tbl = pi.as_mut().expect("pinned tables");
             {
-                let slice = ibuf.as_mut_slice();
-                for t in 0..m {
-                    for (s_i, &e) in experts_per_tok[t].iter().enumerate() {
-                        slice[t * topk + s_i] = e as i32;
-                    }
+                let slice = tbl.as_mut_slice();
+                for (i, &e) in group_expert.iter().enumerate() {
+                    slice[i] = e;
                 }
             }
-            unsafe {
-                cuda_core::memcpy_htod_async::<f32>(
-                    x_pool.device_pointer().cu_deviceptr(),
-                    buf.as_ptr(),
-                    r * latent,
-                    stream,
-                )
-                .expect("nemo-gpu: x H2D");
-                cuda_core::memcpy_htod_async::<i32>(
-                    ids_pool.device_pointer().cu_deviceptr(),
-                    ibuf.as_ptr(),
-                    r,
-                    stream,
-                )
-                .expect("nemo-gpu: ids H2D");
-            }
-        }
-        let x = exact(&x_pool, r * latent);
-        let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
-            Tensor::<i32>::borrow_raw_parts(
-                ids_pool.device_pointer().cu_deviceptr(),
-                ids_pool.context().clone(),
-                vec![r as i32],
-                vec![1],
-            )
-        });
-
-        // -- up projection + the DEVICE clamp (no act round-trip) --------
-        let act_view = exact(&act_pool, r * f);
-        let act_arc = self
-            .mxfp4
-            .rows_gemm_into(&act_view, &x, &blob.up, &ids, r, f, latent)
-            .ok()?;
-        self.mxfp4
-            .relu_clamp_sq(&act_arc, relu_clamp, r * f)
-            .ok()?;
-
-        // -- down projection + pinned D2H ----------------------------------
-        let routed_view = exact(&routed_pool, r * latent);
-        let routed_arc = self
-            .mxfp4
-            .rows_gemm_into(&routed_view, &act_arc, &blob.down, &ids, r, latent, f)
-            .ok()?;
-        let routed: Vec<f32> = {
             let mut pr = self.pinned_routed.borrow_mut();
             if pr.as_ref().map(|b| b.len() < r * latent).unwrap_or(true) {
                 *pr = Some(
@@ -643,11 +636,85 @@ impl NemoGpuModel {
                         .expect("nemo-gpu: pinned routed staging"),
                 );
             }
+            let rbuf = pr.as_mut().expect("pinned routed");
+            let _ = rbuf;
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_f32.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    g16 * latent,
+                    stream,
+                )
+                .expect("nemo-gpu: x H2D");
+                cuda_core::memcpy_htod_async::<i32>(
+                    group_expert_dev.device_pointer().cu_deviceptr(),
+                    tbl.as_ptr(),
+                    g,
+                    stream,
+                )
+                .expect("nemo-gpu: group_expert H2D");
+                cuda_core::memcpy_htod_async::<i32>(
+                    row_src_dev.device_pointer().cu_deviceptr(),
+                    tbl.as_ptr(),
+                    r,
+                    stream,
+                )
+                .expect("nemo-gpu: row_src H2D");
+            }
+        }
+        // zero the pad rows of the PACKED/scale buffers is unnecessary:
+        // the quantizer writes every row of [g16, K] (pad rows = 0 input
+        // -> e=1 scale, all-zero nibbles -- harmless: the mma's pad-row
+        // outputs are never read by the gather).
+
+        // -- quantize + up mma + clamp --------------------------------------
+        self.mxfp4
+            .quantize_rows(&x_f32, &x_packed, &x_scales, g16, latent)
+            .expect("nemo-gpu: x quantize");
+        self.mxfp4
+            .mma_grouped(
+                &act_pad,
+                &x_packed,
+                &x_scales,
+                &blob.up_data,
+                &blob.up_scales,
+                &group_expert_dev,
+                g16,
+                f,
+                blob.up_kb,
+            )
+            .expect("nemo-gpu: up mma");
+        self.mxfp4
+            .relu_clamp_sq(&act_pad, relu_clamp, g16 * f)
+            .expect("nemo-gpu: act clamp");
+        self.mxfp4
+            .quantize_rows(&act_pad, &act_packed, &act_scales, g16, f)
+            .expect("nemo-gpu: act quantize");
+        self.mxfp4
+            .mma_grouped(
+                &routed_pad,
+                &act_packed,
+                &act_scales,
+                &blob.down_data,
+                &blob.down_scales,
+                &group_expert_dev,
+                g16,
+                latent,
+                blob.down_kb,
+            )
+            .expect("nemo-gpu: down mma");
+        self.mxfp4
+            .gather_rows(&routed, &routed_pad, &row_src_dev, r, latent)
+            .expect("nemo-gpu: gather");
+
+        // -- pinned D2H + the host fold (original slot order) ---------------
+        let routed_host: Vec<f32> = {
+            let mut pr = self.pinned_routed.borrow_mut();
             let buf = pr.as_mut().expect("pinned routed");
             unsafe {
                 cuda_core::memcpy_dtoh_async::<f32>(
                     buf.as_mut_ptr(),
-                    routed_arc.device_pointer().cu_deviceptr(),
+                    routed.device_pointer().cu_deviceptr(),
                     r * latent,
                     stream,
                 )
@@ -656,15 +723,14 @@ impl NemoGpuModel {
             stream.synchronize().expect("nemo-gpu: stream sync");
             buf.as_slice()[..r * latent].to_vec()
         };
-
-        // -- fold in ascending slot order (the CPU loop's accumulation) ---
         let mut out = vec![0.0f32; m * latent];
         for t in 0..m {
             let dst = &mut out[t * latent..(t + 1) * latent];
-            for s_i in 0..topk {
-                let src = &routed[(t * topk + s_i) * latent..(t * topk + s_i + 1) * latent];
-                let wv = weights_per_tok[t][s_i];
-                if s_i == 0 {
+            for s in 0..topk {
+                let slot = t * topk + s;
+                let src = &routed_host[slot * latent..(slot + 1) * latent];
+                let wv = weights_per_tok[t][s];
+                if s == 0 {
                     for (o, v) in dst.iter_mut().zip(src) {
                         *o = wv * v;
                     }
@@ -678,64 +744,76 @@ impl NemoGpuModel {
         Some(out)
     }
 
-    fn ensure_scratch(&self, r: usize, latent: usize, f: usize) -> Option<()> {
+    fn ensure_mma_scratch(
+        &self,
+        g16: usize,
+        r: usize,
+        latent: usize,
+        f: usize,
+    ) -> Option<()> {
         let mut cap = self.r_capacity.borrow_mut();
-        if *cap >= r {
+        if *cap >= g16 {
             return Some(());
         }
         let stream = &self.stream;
-        let want_x = r * latent;
-        let want_act = r * f;
-        let want_routed = r * latent;
+        let mk_f32 = |n: usize| -> Arc<Tensor<f32>> {
+            Arc::new(
+                cutile::api::zeros::<f32>(&[n])
+                    .sync_on(stream)
+                    .expect("nemo-gpu: mma scratch alloc"),
+            )
+        };
+        let mk_u8 = |n: usize| -> Arc<Tensor<u8>> {
+            Arc::new(
+                cutile::api::zeros::<u8>(&[n])
+                    .sync_on(stream)
+                    .expect("nemo-gpu: mma scratch alloc"),
+            )
+        };
+        let mk_i32 = |n: usize| -> Arc<Tensor<i32>> {
+            Arc::new(
+                cutile::api::zeros::<i32>(&[n])
+                    .sync_on(stream)
+                    .expect("nemo-gpu: mma scratch alloc"),
+            )
+        };
         // clone-out first: RefCell::replace while borrow() is live panics
-        let x_cur = self.x_up.borrow().clone();
-        if x_cur.size() < want_x {
-            let grown = Arc::new(
-                cutile::api::zeros::<f32>(&[want_x])
-                    .sync_on(stream)
-                    .expect("nemo-gpu: x scratch grow"),
-            );
-            *self.x_up.borrow_mut() = grown;
+        let grows: Vec<(&std::cell::RefCell<Arc<Tensor<f32>>>, usize)> = vec![
+            (&self.mma_x_f32, g16 * latent),
+            (&self.mma_act_pad, g16 * f),
+            (&self.mma_routed_pad, g16 * latent),
+            (&self.mma_routed, r.max(1) * latent),
+        ];
+        for (cell, want) in grows {
+            let cur = cell.borrow().clone();
+            if cur.size() < want {
+                *cell.borrow_mut() = mk_f32(want);
+            }
         }
-        let act_cur = self.act.borrow().clone();
-        if act_cur.size() < want_act {
-            let grown = Arc::new(
-                cutile::api::zeros::<f32>(&[want_act])
-                    .sync_on(stream)
-                    .expect("nemo-gpu: act scratch grow"),
-            );
-            *self.act.borrow_mut() = grown;
+        let grows_u8: Vec<(&std::cell::RefCell<Arc<Tensor<u8>>>, usize)> = vec![
+            (&self.mma_x_packed, g16 * latent / 2),
+            (&self.mma_x_scales, g16 * latent / 32),
+            (&self.mma_act_packed, g16 * f / 2),
+            (&self.mma_act_scales, g16 * f / 32),
+        ];
+        for (cell, want) in grows_u8 {
+            let cur = cell.borrow().clone();
+            if cur.size() < want {
+                *cell.borrow_mut() = mk_u8(want);
+            }
         }
-        let routed_cur = self.routed.borrow().clone();
-        if routed_cur.size() < want_routed {
-            let grown = Arc::new(
-                cutile::api::zeros::<f32>(&[want_routed])
-                    .sync_on(stream)
-                    .expect("nemo-gpu: routed scratch grow"),
-            );
-            *self.routed.borrow_mut() = grown;
+        for (cell, want) in [
+            (&self.mma_group_expert, g16 / 16),
+            (&self.mma_row_src, r.max(1)),
+        ] {
+            let cur = cell.borrow().clone();
+            if cur.size() < want {
+                *cell.borrow_mut() = mk_i32(want);
+            }
         }
-        let ids_cur = self.ids.borrow().clone();
-        if ids_cur.size() < r {
-            let grown = Arc::new(
-                cutile::api::zeros::<i32>(&[r])
-                    .sync_on(stream)
-                    .expect("nemo-gpu: ids scratch grow"),
-            );
-            *self.ids.borrow_mut() = grown;
-        }
-        *cap = r;
+        *cap = g16;
         Some(())
     }
-}
-
-/// The clamped squared-ReLU (llama.cpp build_relu_clamp): `relu(tanh(x /
-/// limit) * limit)` then squared -- the rung-1 port trap.
-#[inline]
-fn relu_clamp_sq(x: f32, limit: f32) -> f32 {
-    let clamped = (x / limit).tanh() * limit;
-    let r = if clamped > 0.0 { clamped } else { 0.0 };
-    r * r
 }
 
 /// Bisect: env TEMPURA_NO_NEMO_GPU=1 disables the bridge (the pure-CPU
