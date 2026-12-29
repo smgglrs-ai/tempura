@@ -1151,9 +1151,37 @@ impl NemoGpuModel {
             .mxfp4
             .rows_gemm_repacked_into(&act_v, &x_v, &blob.up_flat, &ids_v, r, f, latent)
             .expect("nemo-gpu: scalar up");
+        if std::env::var("NEMO_LADDER").is_ok() {
+            let mut pre = vec![0f32; 8];
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    pre.as_mut_ptr(),
+                    up.device_pointer().cu_deviceptr(),
+                    8,
+                    stream,
+                )
+            }
+            .expect("pre-clamp D2H");
+            stream.synchronize().expect("sync");
+            eprintln!("NEMO-PRECLAMP up[0..8]={pre:?}");
+        }
         self.mxfp4
             .relu_clamp_sq(&up, relu_clamp, r * f)
             .expect("nemo-gpu: scalar clamp");
+        if std::env::var("NEMO_LADDER").is_ok() {
+            let mut post = vec![0f32; 8];
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    post.as_mut_ptr(),
+                    up.device_pointer().cu_deviceptr(),
+                    8,
+                    stream,
+                )
+            }
+            .expect("post-clamp D2H");
+            stream.synchronize().expect("sync");
+            eprintln!("NEMO-POSTCLAMP up[0..8]={post:?}");
+        }
         let out = self
             .mxfp4
             .rows_gemm_repacked_into(&routed_v, &up, &blob.down_flat, &ids_v, r, latent, f)

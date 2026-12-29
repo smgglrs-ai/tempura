@@ -931,6 +931,10 @@ fn latent_moe(
                 let up_name = format!("{prefix}.mlp.experts.{eid}.up_proj.weight");
                 let down_name = format!("{prefix}.mlp.experts.{eid}.down_proj.weight");
                 qmm(qw, lat_row, &up_name, &mut c_act, 1, f, latent);
+                if slot == 0 && t == 0 {
+                    let a: Vec<String> = c_act[..8].iter().map(|v| format!("{v:.5}")).collect();
+                    eprintln!("NEMO-BRIDGE cpu-preclamp-3 slot0: [{}]", a.join(","));
+                }
                 for a in c_act.iter_mut() {
                     *a = relu_clamp_sq(*a, nx.relu_clamp);
                 }
