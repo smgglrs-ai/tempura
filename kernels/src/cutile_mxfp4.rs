@@ -303,7 +303,7 @@ impl CutileMxfp4Gemm {
                 vec![1],
             )
         };
-        let (z, _x, _w, _e) = kernels::mxfp4_rows_gemm(
+        let (z, _x, _w, _e, _n, _k) = kernels::mxfp4_rows_gemm(
             z_view.partition([1]),
             Arc::clone(x),
             Arc::clone(weights),
