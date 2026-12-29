@@ -438,7 +438,7 @@ pub mod kernels {
             let rs0: Tile<f8e8m0fnu, { [8, 2] }> = part_rs.load([row, kt * 2]);
             let rs: Tile<f8e8m0fnu, { [2, 8] }> = rs0.transpose();
             acc = mmaf_scaled(lf, rf, acc, ls, rs);
-            kt += 1;
+            kt = kt + 1;
         }
         out.store(acc);
     }
