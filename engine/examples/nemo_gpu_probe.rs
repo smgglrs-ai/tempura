@@ -634,6 +634,7 @@ fn main() {
         }
     }
 }
+}
 
 fn get_dev_ptr_of(out: &mut u64, p: *mut std::ffi::c_void) -> i32 {
     unsafe {
