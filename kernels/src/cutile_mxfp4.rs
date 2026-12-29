@@ -707,9 +707,11 @@ impl CutileMxfp4Gemm {
                 vec![1],
             )
         };
-        let (_b, _lim) = kernels::relu_clamp_sq_inplace(view.partition([1]), limit as f32)
-            .async_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (_b, _lim) = unsafe {
+            kernels::relu_clamp_sq_inplace(view.partition([1]), limit as f32)
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
         Ok(())
     }
 
