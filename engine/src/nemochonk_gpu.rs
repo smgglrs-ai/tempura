@@ -1164,6 +1164,66 @@ impl NemoGpuModel {
             .expect("pre-clamp D2H");
             stream.synchronize().expect("sync");
             eprintln!("NEMO-PRECLAMP up[0..8]={pre:?}");
+            // THE NUCLEAR BISECT: the host-side expected GEMV for slot 0
+            // (nn=0..7) read DIRECTLY from the staged host bytes at the
+            // kernel's own computed offsets
+            let kb = blob.up_kb;
+            let row_bytes = kb * 17;
+            let e0 = experts_per_tok[0][0] as usize;
+            for nn in 0..2usize {
+                // the kernel's byte offsets for (e0, nn): data at
+                // layer_base + e0*n*f*row_bytes... we need layer_base --
+                // recompute it from the blob order the same way the
+                // staging was written: moe ordinal -> offset
+                let ord0 = self
+                    .moe_layers
+                    .iter()
+                    .position(|&l| l == self.moe_layers[0])
+                    .unwrap_or(0);
+                let _ = ord0;
+                // THE FIRST MoE LAYER ONLY (the ladder dumps layer 3 =
+                // ordinal 0? moe_layers[0] is the first MoE layer = layer
+                // 3): its up blob starts at staging offset 0
+                let base = 0usize; // layer-3 up is the FIRST blob staged
+                let row_off = base + (e0 * blob.up_n + nn) * row_bytes;
+                let staged_row = unsafe {
+                    std::slice::from_raw_parts(
+                        (self.staging_base as *const u8).add(row_off),
+                        row_bytes,
+                    )
+                };
+                // dequant row (repacked: data at [0..kb*16], scales at
+                // [kb*16..]) and dot with lat[0..latent]
+                let mut expect_vals = vec![0f32; 1];
+                let mut acc = 0.0f64;
+                for b in 0..kb {
+                    let e_byte = staged_row[kb * 16 + b];
+                    let d = if e_byte == 0 {
+                        f32::from_bits(0x00200000)
+                    } else {
+                        f32::from_bits((e_byte as u32) << 23) * 0.5
+                    };
+                    for j in 0..16 {
+                        let byte = staged_row[b * 16 + j];
+                        let lo = (byte & 0xF) as usize;
+                        let hi = (byte >> 4) as usize;
+                        let kv = |nib: usize| -> f32 {
+                            let m = (nib & 1) as u32;
+                            let e2 = ((nib >> 1) & 3) as u32;
+                            let v = if e2 == 0 { m } else { ((2 + m) << e2) >> 1 };
+                            let sign = if nib & 8 != 0 { -1.0f32 } else { 1.0 };
+                            sign * (f32::from_bits(0x4B000000 | v) - 8388608.0)
+                        };
+                        acc += (kv(lo) * d * lat[b * 32 + j]) as f64;
+                        acc += (kv(hi) * d * lat[b * 32 + 16 + j]) as f64;
+                    }
+                }
+                expect_vals[0] = acc as f32;
+                eprintln!(
+                    "NEMO-NUCLEAR nn={nn}: kernel={:.6} host_staged={:.6} (e0={e0} row_off={row_off})",
+                    pre[nn], expect_vals[0]
+                );
+            }
         }
         self.mxfp4
             .relu_clamp_sq(&up, relu_clamp, r * f)
