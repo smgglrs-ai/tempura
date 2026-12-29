@@ -396,6 +396,36 @@ impl BlobRuntime {
     }
 }
 
+/// TokenLogprob for a generated token: the sampled-probs log + the
+/// top-N alternates (mirrors model.rs's private extract_logprob).
+fn extract_logprob_blob(probs: &[f32], token_id: u32, top_n: usize) -> crate::model::TokenLogprob {
+    let logprob = if probs[token_id as usize] > 0.0 {
+        probs[token_id as usize].ln()
+    } else {
+        f32::NEG_INFINITY
+    };
+    let mut indexed: Vec<(u32, f32)> = probs
+        .iter()
+        .enumerate()
+        .filter(|(_, &p)| p > 0.0)
+        .map(|(i, &p)| (i as u32, p))
+        .collect();
+    indexed.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let top_logprobs: Vec<crate::model::TopLogprob> = indexed
+        .iter()
+        .take(top_n.min(20))
+        .map(|&(id, p)| crate::model::TopLogprob {
+            token_id: id,
+            logprob: p.ln(),
+        })
+        .collect();
+    crate::model::TokenLogprob {
+        token_id,
+        logprob,
+        top_logprobs,
+    }
+}
+
 /// VpuJob::wait_for_completion takes an absolute CLOCK_MONOTONIC deadline.
 fn monotonic_deadline_ns(timeout_ms: u64) -> i64 {
     let mut ts = libc::timespec {
@@ -894,49 +924,158 @@ impl InferenceModel for ZeoliteBlobModel {
 
     fn generate(
         &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
     ) -> Vec<u32> {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
+        // The CpuModel::generate semantics on the blob's forward: greedy
+        // = argmax (penalties are zero by the greedy definition); the
+        // sampled arm applies penalties then samples (the fused path).
+        if max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let greedy = params.temperature == 0.0
+            && params.presence_penalty == 0.0
+            && params.frequency_penalty == 0.0;
+        let mut logits = self.forward(session, token_ids);
+        let first = if greedy {
+            crate::model::argmax(&logits)
+        } else {
+            self.sample_from_logits(&logits, params, session)
+        };
+        let mut generated = vec![first];
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            let tok = if greedy {
+                crate::model::argmax(&logits)
+            } else {
+                params.apply_penalties(&mut logits, &generated);
+                self.sample_from_logits(&logits, params, session)
+            };
+            generated.push(tok);
+        }
+        generated
     }
 
     fn generate_with_logprobs(
         &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
-        _top_n: usize,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
+        top_n: usize,
     ) -> (Vec<u32>, Vec<crate::model::TokenLogprob>) {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
+        // Mirrors CpuModel::generate_with_logprobs: the greedy/sampled
+        // loop + a TokenLogprob per generated token (top-N alternates).
+        let mut generated = Vec::new();
+        let mut logprobs = Vec::new();
+        if max_new_tokens == 0 {
+            return (generated, logprobs);
+        }
+        use tempura_kernels::Sampler as _;
+        let mut logits = self.forward(session, token_ids);
+        let mut probs = vec![0.0f32; logits.len()];
+        self.sampler.apply(&logits, &mut probs, params).unwrap();
+        let rng_ref: Option<&mut dyn rand::RngCore> = if params.temperature == 0.0 {
+            None
+        } else {
+            Some(&mut session.rng)
+        };
+        let tok = self.sampler.sample_token(&probs, rng_ref);
+        logprobs.push(extract_logprob_blob(&probs, tok, top_n));
+        generated.push(tok);
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            params.apply_penalties(&mut logits, &generated);
+            self.sampler.apply(&logits, &mut probs, params).unwrap();
+            let rng_ref: Option<&mut dyn rand::RngCore> = if params.temperature == 0.0 {
+                None
+            } else {
+                Some(&mut session.rng)
+            };
+            let tok = self.sampler.sample_token(&probs, rng_ref);
+            logprobs.push(extract_logprob_blob(&probs, tok, top_n));
+            generated.push(tok);
+        }
+        (generated, logprobs)
     }
 
     fn generate_with_callback(
         &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
-        _on_token: &mut dyn FnMut(u32) -> bool,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
+        on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Vec<u32> {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
+        // Mirrors CpuModel::generate_with_callback: on_token returns
+        // false to stop; the sampler runs WITHOUT the penalty pre-pass
+        // (the reference's own semantics).
+        if max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let mut logits = self.forward(session, token_ids);
+        let first = self.sample_from_logits(&logits, params, session);
+        let mut generated = vec![first];
+        if !on_token(first) {
+            return generated;
+        }
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            let tok = self.sample_from_logits(&logits, params, session);
+            generated.push(tok);
+            if !on_token(tok) {
+                break;
+            }
+        }
+        generated
     }
 
     fn generate_guided(
         &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
-        _decoder: &mut dyn tempura_kernels::GuidedDecoder,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
+        decoder: &mut dyn tempura_kernels::GuidedDecoder,
     ) -> Vec<u32> {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
+        // Mirrors CpuModel::generate_guided: the decoder masks the
+        // logits before each sample.
+        if max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let mut logits = self.forward(session, token_ids);
+        decoder.mask_logits(&[], &mut logits);
+        let first = self.sample_from_logits(&logits, params, session);
+        let mut generated = vec![first];
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            decoder.mask_logits(&generated, &mut logits);
+            let tok = self.sample_from_logits(&logits, params, session);
+            generated.push(tok);
+        }
+        generated
     }
 
     fn prefix_cache_eligible(&self) -> bool {
