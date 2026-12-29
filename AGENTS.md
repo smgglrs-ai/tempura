@@ -529,7 +529,7 @@ kernel-api ──── traits only, zero impls (the verification contract)
     │
 kernels ─────── all kernel implementations (CPU ref + optimized + GPU)
     │             ├─ crates/staticpar: static-partition thread pool
-    │             └─ tp-ring (git dep, smgglrs-ai/collectives @ v0.1.0): the
+    │             └─ tp-ring (git dep, smgglrs-ai/collectives @ v0.2.0): the
                   collectives — chunked ring allreduce/allgather (TP) +
                   the EP all-to-all (dispatch + ordered combine) over
                   NIXL/UCX and the pure-Rust uverbs UvWire; drivers are
@@ -649,7 +649,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   pattern), epoch GraphBarrier, raw-pointer graph dispatch. Used by kernels
   for decode GEMV parallelism.
 
-- **tp-ring** (git dep `smgglrs-ai/collectives`, tag `v0.1.0`; extracted
+- **tp-ring** (git dep `smgglrs-ai/collectives`, tag `v0.2.0`; extracted
   from this workspace org #7, 2026-12-26) — the collective engine: the
   chunked ring allreduce/allgather (TP, rounds 22-28, `RingWire` over
   NIXL/UCX + the pure-Rust uverbs UvWire) AND the EP all-to-all
