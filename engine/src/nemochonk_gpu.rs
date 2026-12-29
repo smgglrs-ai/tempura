@@ -1088,6 +1088,48 @@ impl NemoGpuModel {
                 vec![1],
             )
         });
+        if std::env::var("NEMO_LADDER").is_ok() {
+            // x-pack + device roundtrip verify: the pinned pack vs lat and
+            // the device copy vs the pinned pack
+            let pinned_first: Vec<f32> = {
+                let px = self.pinned_x.borrow();
+                let b = px.as_ref().expect("pinned x");
+                b.as_slice()[..8.min(latent)].to_vec()
+            };
+            let lat_first: Vec<f32> = lat[..8.min(latent)].to_vec();
+            let dev_first: Vec<f32> = {
+                let mut tmp = vec![0f32; 8.min(latent)];
+                unsafe {
+                    cuda_core::memcpy_dtoh_async::<f32>(
+                        tmp.as_mut_ptr(),
+                        x_f32.device_pointer().cu_deviceptr(),
+                        tmp.len(),
+                        stream,
+                    )
+                }
+                .expect("x roundtrip");
+                stream.synchronize().expect("sync");
+                tmp
+            };
+            let ids_dev_first: Vec<i32> = {
+                let mut tmp = vec![0i32; r.min(4)];
+                unsafe {
+                    cuda_core::memcpy_dtoh_async::<i32>(
+                        tmp.as_mut_ptr(),
+                        ids_dev.device_pointer().cu_deviceptr(),
+                        tmp.len(),
+                        stream,
+                    )
+                }
+                .expect("ids roundtrip");
+                stream.synchronize().expect("sync");
+                tmp
+            };
+            eprintln!(
+                "NEMO-XPACK lat={lat_first:?}\n  pinned={pinned_first:?}\n  dev={dev_first:?}\n  ids={ids_dev_first:?} (want {:?})",
+                &experts_per_tok[0][..r.min(4)]
+            );
+        }
         // exact act/routed views
         let act_v: Tensor<f32> = unsafe {
             Tensor::<f32>::borrow_raw_parts(
