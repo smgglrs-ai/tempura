@@ -19,22 +19,36 @@ fn main() {
         libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)
     };
     assert!(!lib.is_null(), "dlopen libcuda failed");
-    macro_rules! sym {
-        ($n:literal) => {{
-            let c = CString::new($n).unwrap();
-            let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
-            assert!(!p.is_null(), "dlsym {} failed", $n);
-            unsafe { std::mem::transmute(p) }
+    macro_rules! sym2 {
+        ($t:ty, [$($n:literal),+]) => {{
+            let mut found: Option<$t> = None;
+            $(
+                if found.is_none() {
+                    let c = CString::new($n).unwrap();
+                    let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
+                    if !p.is_null() {
+                        found = Some(unsafe { std::mem::transmute(p) });
+                    }
+                }
+            )+
+            found.expect("dlsym failed for all spellings")
         }};
     }
     let host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
-        sym!("cuMemHostRegister_v2");
+        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+              ["cuMemHostRegister_v2", "cuMemHostRegister"]);
     let host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 =
-        sym!("cuMemHostUnregister_v2");
+        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+              ["cuMemHostUnregister", "cuMemHostUnregister_v2"]);
     let get_dev_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
-        sym!("cuMemHostGetDevicePointer_v2");
-    let retain: unsafe extern "C" fn(*mut u64, i32) -> i32 = sym!("cuDevicePrimaryCtxRetain_v2");
-    let setcur: unsafe extern "C" fn(u64) -> i32 = sym!("cuCtxSetCurrent_v2");
+        sym2!(unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+              ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]);
+    let retain: unsafe extern "C" fn(*mut u64, i32) -> i32 =
+        sym2!(unsafe extern "C" fn(*mut u64, i32) -> i32,
+              ["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"]);
+    let setcur: unsafe extern "C" fn(u64) -> i32 =
+        sym2!(unsafe extern "C" fn(u64) -> i32,
+              ["cuCtxSetCurrent_v2", "cuCtxSetCurrent"]);
     let mut ctx = 0u64;
     let rc = unsafe { retain(&mut ctx, 0) };
     println!("primary_ctx_retain rc={rc}");
