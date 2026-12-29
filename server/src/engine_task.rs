@@ -473,9 +473,8 @@ impl EngineTask {
         // Block-granular entries are the DEFAULT (#25); the full-prompt
         // scheme stays as the TEMPURA_NO_PREFIX_BLOCK_CACHE=1 bisect
         // arm.  Exactly one of the two tables is Some.
-        let block_mode =
-            std::env::var("TEMPURA_NO_PREFIX_CACHE").as_deref() != Ok("1")
-                && std::env::var("TEMPURA_NO_PREFIX_BLOCK_CACHE").as_deref() != Ok("1");
+        let block_mode = std::env::var("TEMPURA_NO_PREFIX_CACHE").as_deref() != Ok("1")
+            && std::env::var("TEMPURA_NO_PREFIX_BLOCK_CACHE").as_deref() != Ok("1");
         let prefix_cache = if std::env::var("TEMPURA_NO_PREFIX_CACHE").as_deref() == Ok("1") {
             None
         } else {
@@ -523,9 +522,7 @@ impl EngineTask {
                 _ => None,
             };
             table
-                .filter(|_| {
-                    std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref() != Ok("1")
-                })
+                .filter(|_| std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref() != Ok("1"))
                 .map(crate::prefix_store::PrefixSnapshotter::new)
         };
         Self {
@@ -916,8 +913,10 @@ impl EngineTask {
         let Some((victim_run, target_run)) = plan else {
             return false; // no strictly-coalescing single move: defer as today
         };
-        let Some((victim_id, _, copy_bytes)) =
-            candidates.iter().find(|(_, r, _)| *r == victim_run).cloned()
+        let Some((victim_id, _, copy_bytes)) = candidates
+            .iter()
+            .find(|(_, r, _)| *r == victim_run)
+            .cloned()
         else {
             return false;
         };
@@ -1187,9 +1186,7 @@ impl EngineTask {
     /// prompt_len-1: the last prompt token must still run through the
     /// forward to produce the first token's logits.
     fn try_prefix_reuse(&mut self, sessions: &mut HashMap<String, ActiveSession>, id: &str) {
-        if !self.prefix_eligible
-            || (self.prefix_cache.is_none() && self.prefix_blocks.is_none())
-        {
+        if !self.prefix_eligible || (self.prefix_cache.is_none() && self.prefix_blocks.is_none()) {
             return;
         }
         let (prompt_len, prompt) = match sessions.get(id) {
@@ -1262,9 +1259,7 @@ impl EngineTask {
     /// / TEMPURA_NO_ASYNC_PREFIX_STORE=1 -> the old SYNCHRONOUS store.
     /// CPU path: store straight from the session's cache.
     fn store_prompt_prefix(&mut self, sessions: &mut HashMap<String, ActiveSession>, id: &str) {
-        if !self.prefix_eligible
-            || (self.prefix_cache.is_none() && self.prefix_blocks.is_none())
-        {
+        if !self.prefix_eligible || (self.prefix_cache.is_none() && self.prefix_blocks.is_none()) {
             return;
         }
         // Block mode stores the FULL run (prompt + reply) at request
@@ -1375,11 +1370,7 @@ impl EngineTask {
     /// the prefill-completion store relies on).  Swapped-out sessions
     /// are skipped -- their device run is freed and the prefix lives in
     /// the DRAM mirror (store-from-mirror is the recorded follow-up).
-    fn store_run_prefix_blocks(
-        &mut self,
-        sessions: &mut HashMap<String, ActiveSession>,
-        id: &str,
-    ) {
+    fn store_run_prefix_blocks(&mut self, sessions: &mut HashMap<String, ActiveSession>, id: &str) {
         if !self.prefix_eligible || self.prefix_blocks.is_none() {
             return;
         }
@@ -1435,8 +1426,13 @@ impl EngineTask {
             if gpu_run {
                 let kv = self.kv_caches.get_mut(id).expect("kv checked above");
                 if let Some(store) = self.prefix_store.as_ref() {
-                    if store.try_enqueue_blocks(kv, &tokens, span_start, specs.clone(), salt.clone())
-                    {
+                    if store.try_enqueue_blocks(
+                        kv,
+                        &tokens,
+                        span_start,
+                        specs.clone(),
+                        salt.clone(),
+                    ) {
                         return; // the snapshot thread completes the store
                     }
                     eprintln!(
@@ -1474,13 +1470,21 @@ impl EngineTask {
                 let k_span: Vec<std::sync::Arc<tempura_engine::KvSnapshot>> = (0..n_layers)
                     .map(|l| {
                         let (k, _) = kv.get_kv_host_slices(l, tokens.len());
-                        make(span_of(k, span_start * kv_dim, (span_start + span) * kv_dim))
+                        make(span_of(
+                            k,
+                            span_start * kv_dim,
+                            (span_start + span) * kv_dim,
+                        ))
                     })
                     .collect();
                 let v_span: Vec<std::sync::Arc<tempura_engine::KvSnapshot>> = (0..n_layers)
                     .map(|l| {
                         let (_, v) = kv.get_kv_host_slices(l, tokens.len());
-                        make(span_of(v, span_start * kv_dim, (span_start + span) * kv_dim))
+                        make(span_of(
+                            v,
+                            span_start * kv_dim,
+                            (span_start + span) * kv_dim,
+                        ))
                     })
                     .collect();
                 let kv_dims = vec![kv_dim; n_layers];
@@ -1509,16 +1513,18 @@ impl EngineTask {
         };
         let k_span: Vec<std::sync::Arc<tempura_engine::KvSnapshot>> = (0..n_layers)
             .map(|l| {
-                std::sync::Arc::new(tempura_engine::KvSnapshot::from_f32(
-                    &span_of(cache.k_data(l, tokens.len()), l),
-                ))
+                std::sync::Arc::new(tempura_engine::KvSnapshot::from_f32(&span_of(
+                    cache.k_data(l, tokens.len()),
+                    l,
+                )))
             })
             .collect();
         let v_span: Vec<std::sync::Arc<tempura_engine::KvSnapshot>> = (0..n_layers)
             .map(|l| {
-                std::sync::Arc::new(tempura_engine::KvSnapshot::from_f32(
-                    &span_of(cache.v_data(l, tokens.len()), l),
-                ))
+                std::sync::Arc::new(tempura_engine::KvSnapshot::from_f32(&span_of(
+                    cache.v_data(l, tokens.len()),
+                    l,
+                )))
             })
             .collect();
         if let Ok(mut table) = self.prefix_blocks.as_ref().unwrap().lock() {
@@ -3542,7 +3548,8 @@ mod tests {
     ) -> (mpsc::Sender<EngineRequest>, EngineTask) {
         let (engine_tx, engine_rx) = mpsc::channel::<EngineRequest>(16);
         let scheduler = Arc::new(Mutex::new(BatchScheduler::new(4, 4096, 4)));
-        let task = EngineTask::new(model, None, engine_rx, scheduler).with_prefix_block_cache(cache);
+        let task =
+            EngineTask::new(model, None, engine_rx, scheduler).with_prefix_block_cache(cache);
         (engine_tx, task)
     }
 
@@ -3635,7 +3642,10 @@ mod tests {
         let _ = run_request_salt(&tx, "a2", prompt.clone(), Some("tenant-a")).await;
         let (hits2, saved2, _, _) = task_stats_blocks(&cache).await;
         assert!(hits2 > hits1, "same-salt probe must hit");
-        assert!(saved2 >= (n - 1) as u64, "same-salt reuse must save the span");
+        assert!(
+            saved2 >= (n - 1) as u64,
+            "same-salt reuse must save the span"
+        );
 
         let _ = run_request_salt(&tx, "b1", prompt.clone(), Some("tenant-b")).await;
         let (hits3, saved3, _, _) = task_stats_blocks(&cache).await;

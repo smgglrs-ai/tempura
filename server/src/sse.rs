@@ -1,64 +1,12 @@
 use axum::response::sse::{Event, KeepAlive};
-use serde::Serialize;
-use tokio_stream::Stream;
 
-#[derive(Debug, Serialize)]
-pub struct ChatCompletionChunk {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChunkChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<ChunkUsage>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChunkUsage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChunkChoice {
-    pub index: u32,
-    pub delta: ChunkDelta,
-    pub finish_reason: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChunkDelta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    /// Reasoning-block text (Qwen reasoning_content convention): emitted
-    /// before content when the template opens a think block.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ChunkToolCall>>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChunkToolCall {
-    pub index: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "type")]
-    pub call_type: Option<String>,
-    pub function: ChunkFunction,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChunkFunction {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<String>,
-}
+// The SSE chunk types are the org's shared `openai-wire` crate (org #4
+// rung A): extracted byte-faithfully from this file; tempura remains the
+// semantic authority (tempura changes a chunk shape -> the crate follows
+// in the same round). Exactly one definition exists.
+pub use openai_wire::{
+    ChatCompletionChunk, ChunkChoice, ChunkDelta, ChunkFunction, ChunkToolCall, ChunkUsage,
+};
 
 pub fn keep_alive() -> KeepAlive {
     KeepAlive::default()

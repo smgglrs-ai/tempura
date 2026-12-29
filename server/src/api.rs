@@ -17,20 +17,73 @@ use crate::engine_task::{EngineEvent, EngineRequest};
 use crate::sse::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
 use crate::AppState;
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum StringOrArray {
-    Single(String),
-    Array(Vec<String>),
+// The OpenAI wire types are the org's shared `openai-wire` crate (org #4
+// rung A): tempura REMAINS THE SEMANTIC AUTHORITY — these shapes were
+// extracted byte-faithfully from this file (plus sse.rs and the engine's
+// tool serde shapes), and when tempura changes a wire shape the crate
+// follows in the same round. Re-exported here so exactly one definition
+// exists and every `crate::api::{...}` path keeps working.
+pub use openai_wire::{
+    ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChoiceLogprobs,
+    CompletionChoice, CompletionRequest, CompletionResponse, JsonSchemaSpec, ModelInfo, ModelList,
+    ResponseFormat, StreamOptions, StringOrArray, TokenLogprobInfo, TopLogprobInfo, Usage,
+};
+// The serde default fns the wire request types reference; the crate's
+// root does not re-export them (the recorded v0.1.0 gap), the types
+// module does — and tempura's own extension request types
+// (CompareRequest, DebugLogitsRequest) share the same defaults.
+pub use openai_wire::types::{default_max_tokens, default_temperature};
+
+// The engine's tool serde shapes (engine/src/tool_call.rs) stay in the
+// engine — they are the AUTHORITY the crate mirrors; the wire request
+// carries the crate's byte-faithful copies, so this boundary converts
+// with plain field moves (no serde round-trips, no trait impls).
+fn engine_tool_defs(
+    tools: &Option<Vec<openai_wire::ToolDefinition>>,
+) -> Option<Vec<tempura_engine::tool_call::ToolDefinition>> {
+    tools.as_ref().map(|ts| {
+        ts.iter()
+            .map(|t| tempura_engine::tool_call::ToolDefinition {
+                tool_type: t.tool_type.clone(),
+                function: tempura_engine::tool_call::FunctionDefinition {
+                    name: t.function.name.clone(),
+                    description: t.function.description.clone(),
+                    parameters: t.function.parameters.clone(),
+                },
+            })
+            .collect()
+    })
 }
 
-impl StringOrArray {
-    pub fn into_vec(self) -> Vec<String> {
-        match self {
-            StringOrArray::Single(s) => vec![s],
-            StringOrArray::Array(v) => v.into_iter().take(4).collect(),
-        }
-    }
+fn engine_tool_choice(
+    choice: &Option<openai_wire::ToolChoice>,
+) -> Option<tempura_engine::tool_call::ToolChoice> {
+    choice.as_ref().map(|c| match c {
+        openai_wire::ToolChoice::Mode(m) => tempura_engine::tool_call::ToolChoice::Mode(m.clone()),
+        openai_wire::ToolChoice::Specific {
+            tool_type,
+            function,
+        } => tempura_engine::tool_call::ToolChoice::Specific {
+            tool_type: tool_type.clone(),
+            function: tempura_engine::tool_call::ToolChoiceFunction {
+                name: function.name.clone(),
+            },
+        },
+    })
+}
+
+fn wire_tool_calls(calls: Vec<tempura_engine::tool_call::ToolCall>) -> Vec<openai_wire::ToolCall> {
+    calls
+        .into_iter()
+        .map(|c| openai_wire::ToolCall {
+            id: c.id,
+            call_type: c.call_type,
+            function: openai_wire::FunctionCall {
+                name: c.function.name,
+                arguments: c.function.arguments,
+            },
+        })
+        .collect()
 }
 
 pub fn router() -> Router<AppState> {
@@ -63,289 +116,6 @@ pub fn router() -> Router<AppState> {
         r = r.route("/tempura/v1/pd/prefill", post(crate::pd::pd_prefill));
     }
     r
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChatCompletionRequest {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens", alias = "max_completion_tokens")]
-    pub max_tokens: u32,
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default)]
-    pub top_p: Option<f32>,
-    #[serde(default)]
-    pub stream: bool,
-    #[serde(default)]
-    pub presence_penalty: Option<f32>,
-    #[serde(default)]
-    pub frequency_penalty: Option<f32>,
-    #[serde(default)]
-    pub logprobs: Option<bool>,
-    #[serde(default)]
-    pub top_logprobs: Option<u8>,
-    #[serde(default)]
-    pub stop: Option<StringOrArray>,
-    #[serde(default = "default_n")]
-    pub n: u32,
-    #[serde(default)]
-    pub response_format: Option<ResponseFormat>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub tools: Option<Vec<tempura_engine::tool_call::ToolDefinition>>,
-    #[serde(default)]
-    pub tool_choice: Option<tempura_engine::tool_call::ToolChoice>,
-    #[serde(default)]
-    pub stream_options: Option<StreamOptions>,
-    #[serde(default)]
-    pub seed: Option<u64>,
-    #[serde(default)]
-    pub cache_salt: Option<String>,
-    #[serde(default)]
-    pub top_k: Option<usize>,
-    #[serde(default)]
-    pub min_p: Option<f32>,
-    #[serde(default)]
-    pub typical_p: Option<f32>,
-    #[serde(default)]
-    pub repeat_penalty: Option<f32>,
-    #[serde(default)]
-    pub penalty_last_n: Option<usize>,
-    #[serde(default)]
-    pub mirostat: Option<u8>,
-    #[serde(default)]
-    pub mirostat_tau: Option<f32>,
-    #[serde(default)]
-    pub mirostat_eta: Option<f32>,
-    #[serde(default)]
-    pub logit_bias: Option<std::collections::HashMap<String, f32>>,
-    #[serde(default)]
-    pub dry_multiplier: Option<f32>,
-    #[serde(default)]
-    pub dry_base: Option<f32>,
-    #[serde(default)]
-    pub dry_allowed_length: Option<usize>,
-    /// Qwen-style thinking toggle, passed through to the chat template
-    /// (templates that do not read it ignore it).
-    #[serde(default)]
-    pub enable_thinking: Option<bool>,
-    /// OpenAI-style reasoning effort ("low"|"high"|"xhigh"|"off" for
-    /// Qwen4), passed through to the chat template.
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StreamOptions {
-    #[serde(default)]
-    pub include_usage: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ResponseFormat {
-    #[serde(rename = "type")]
-    pub format_type: String,
-    #[serde(default)]
-    pub json_schema: Option<JsonSchemaSpec>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct JsonSchemaSpec {
-    pub name: String,
-    #[serde(default)]
-    pub schema: Option<serde_json::Value>,
-}
-
-fn default_n() -> u32 {
-    1
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ChatMessage {
-    pub role: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_content"
-    )]
-    pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<tempura_engine::tool_call::ToolCall>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-}
-
-// The OpenAI spec allows message content as a plain string OR an array of
-// typed parts; benchmarking clients (GuideLLM) send the array form for
-// plain-text prompts. Non-text parts are dropped (text-only models).
-fn deserialize_content<'de, D>(d: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(value.map(|v| match v {
-        serde_json::Value::String(s) => s,
-        serde_json::Value::Array(parts) => parts
-            .into_iter()
-            .filter_map(|p| {
-                p.get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
-    }))
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChatCompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub system_fingerprint: String,
-    pub choices: Vec<ChatChoice>,
-    pub usage: Usage,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChatChoice {
-    pub index: u32,
-    pub message: ChatMessage,
-    pub finish_reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<ChoiceLogprobs>,
-}
-
-impl ChatMessage {
-    fn content_str(&self) -> String {
-        self.content.clone().unwrap_or_default()
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChoiceLogprobs {
-    pub content: Vec<TokenLogprobInfo>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TokenLogprobInfo {
-    pub token: String,
-    pub logprob: f32,
-    pub top_logprobs: Vec<TopLogprobInfo>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TopLogprobInfo {
-    pub token: String,
-    pub logprob: f32,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CompletionRequest {
-    pub model: String,
-    pub prompt: String,
-    #[serde(default = "default_max_tokens", alias = "max_completion_tokens")]
-    pub max_tokens: u32,
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default)]
-    pub top_p: Option<f32>,
-    #[serde(default)]
-    pub stream: bool,
-    #[serde(default)]
-    pub presence_penalty: Option<f32>,
-    #[serde(default)]
-    pub frequency_penalty: Option<f32>,
-    #[serde(default)]
-    pub logprobs: Option<u8>,
-    #[serde(default)]
-    pub stop: Option<StringOrArray>,
-    #[serde(default = "default_n")]
-    pub n: u32,
-    #[serde(default)]
-    pub response_format: Option<ResponseFormat>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub seed: Option<u64>,
-    #[serde(default)]
-    pub cache_salt: Option<String>,
-    #[serde(default)]
-    pub top_k: Option<usize>,
-    #[serde(default)]
-    pub min_p: Option<f32>,
-    #[serde(default)]
-    pub typical_p: Option<f32>,
-    #[serde(default)]
-    pub repeat_penalty: Option<f32>,
-    #[serde(default)]
-    pub penalty_last_n: Option<usize>,
-    #[serde(default)]
-    pub mirostat: Option<u8>,
-    #[serde(default)]
-    pub mirostat_tau: Option<f32>,
-    #[serde(default)]
-    pub mirostat_eta: Option<f32>,
-    #[serde(default)]
-    pub logit_bias: Option<std::collections::HashMap<String, f32>>,
-    #[serde(default)]
-    pub dry_multiplier: Option<f32>,
-    #[serde(default)]
-    pub dry_base: Option<f32>,
-    #[serde(default)]
-    pub dry_allowed_length: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<CompletionChoice>,
-    pub usage: Usage,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CompletionChoice {
-    pub index: u32,
-    pub text: String,
-    pub finish_reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<ChoiceLogprobs>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Usage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelList {
-    object: String,
-    data: Vec<ModelInfo>,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelInfo {
-    id: String,
-    object: String,
-    owned_by: String,
-}
-
-fn default_max_tokens() -> u32 {
-    256
-}
-fn default_temperature() -> f32 {
-    1.0
 }
 
 async fn acquire_slot(
@@ -420,7 +190,8 @@ fn tp_active(_state: &AppState) -> bool {
     false
 }
 
-fn resolve_timeout(state: &AppState, timeout_secs: Option<u64>) -> std::time::Duration {    match timeout_secs {
+fn resolve_timeout(state: &AppState, timeout_secs: Option<u64>) -> std::time::Duration {
+    match timeout_secs {
         Some(secs) => std::time::Duration::from_secs(secs),
         None => state.request_timeout,
     }
@@ -457,12 +228,17 @@ async fn chat_completions(
         .map(|m| tempura_engine::ChatMessageInput {
             role: m.role.clone(),
             content: m.content_str(),
-            tool_calls: m.tool_calls.as_ref().map(|tc| serde_json::to_value(tc).unwrap_or_default()),
+            tool_calls: m
+                .tool_calls
+                .as_ref()
+                .map(|tc| serde_json::to_value(tc).unwrap_or_default()),
             tool_call_id: m.tool_call_id.clone(),
             reasoning_content: m.reasoning_content.clone(),
         })
         .collect();
 
+    let engine_tools = engine_tool_defs(&req.tools);
+    let engine_tool_choice = engine_tool_choice(&req.tool_choice);
     let tools_json: Vec<serde_json::Value> = req
         .tools
         .as_ref()
@@ -890,7 +666,7 @@ async fn chat_completions(
         let engine_routable = req.n == 1
             && !want_logprobs
             && build_guided_decoder(&req.response_format, tokenizer).is_none()
-            && build_tool_guided_decoder(&req.tools, &req.tool_choice, tokenizer).is_none()
+            && build_tool_guided_decoder(&engine_tools, &engine_tool_choice, tokenizer).is_none()
             && sampler_chain.is_empty();
         if engine_routable {
             let engine_tx = state.engine_tx.clone();
@@ -955,22 +731,19 @@ async fn chat_completions(
                 finish_reason = "stop";
             }
 
-            let (msg, fr) = if let Some(ref tools) = req.tools {
-                if !tools.is_empty()
-                    && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
-                {
-                    let parser =
-                        tempura_engine::tool_call::ToolCallParser::for_template(
-                            tools,
-                            tokenizer.chat_template().source(),
-                        );
+            let (msg, fr) = if let Some(ref tools) = engine_tools {
+                if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none()) {
+                    let parser = tempura_engine::tool_call::ToolCallParser::for_template(
+                        tools,
+                        tokenizer.chat_template().source(),
+                    );
                     if let Some(tool_calls) = parser.parse(text) {
                         (
                             ChatMessage {
                                 role: "assistant".to_string(),
                                 content: None,
                                 reasoning_content: reasoning.clone(),
-                                tool_calls: Some(tool_calls),
+                                tool_calls: Some(wire_tool_calls(tool_calls)),
                                 tool_call_id: None,
                             },
                             "tool_calls".to_string(),
@@ -1049,7 +822,9 @@ async fn chat_completions(
                     InferenceSession::new(state.model.config(), TraceLevel::Off, seed);
 
                 let mut guided_decoder = build_guided_decoder(&req.response_format, tokenizer)
-                    .or_else(|| build_tool_guided_decoder(&req.tools, &req.tool_choice, tokenizer));
+                    .or_else(|| {
+                        build_tool_guided_decoder(&engine_tools, &engine_tool_choice, tokenizer)
+                    });
 
                 let (generated, token_logprobs) = if want_logprobs {
                     state.model.generate_with_logprobs(
@@ -1094,7 +869,8 @@ async fn chat_completions(
                 let full_text = tokenizer
                     .decode_keep_special(&generated)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
+                let (reasoning, body) =
+                    crate::thinking::split_thinking(&full_text, expect_thinking);
                 let (text, mut finish_reason) = check_stop_sequences(&body, &stop_sequences);
                 if finish_reason == "length"
                     && (generated.len() as u32) < req.max_tokens
@@ -1126,21 +902,20 @@ async fn chat_completions(
                     None
                 };
 
-                let (msg, fr) = if let Some(ref tools) = req.tools {
+                let (msg, fr) = if let Some(ref tools) = engine_tools {
                     if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
                     {
-                        let parser =
-                            tempura_engine::tool_call::ToolCallParser::for_template(
-                                tools,
-                                tokenizer.chat_template().source(),
-                            );
+                        let parser = tempura_engine::tool_call::ToolCallParser::for_template(
+                            tools,
+                            tokenizer.chat_template().source(),
+                        );
                         if let Some(tool_calls) = parser.parse(text) {
                             (
                                 ChatMessage {
                                     role: "assistant".to_string(),
                                     content: None,
                                     reasoning_content: reasoning.clone(),
-                                    tool_calls: Some(tool_calls),
+                                    tool_calls: Some(wire_tool_calls(tool_calls)),
                                     tool_call_id: None,
                                 },
                                 "tool_calls".to_string(),
@@ -1749,7 +1524,7 @@ async fn responses(
         messages.push(tempura_engine::ChatMessageInput {
             role: "system".to_string(),
             content: instructions.clone(),
-        ..Default::default()
+            ..Default::default()
         });
     }
 
@@ -1758,7 +1533,7 @@ async fn responses(
             messages.push(tempura_engine::ChatMessageInput {
                 role: "user".to_string(),
                 content: text.clone(),
-            ..Default::default()
+                ..Default::default()
             });
         }
         ResponsesInput::Messages(msgs) => {
@@ -1766,7 +1541,7 @@ async fn responses(
                 messages.push(tempura_engine::ChatMessageInput {
                     role: m.role.clone(),
                     content: m.content.clone(),
-                ..Default::default()
+                    ..Default::default()
                 });
             }
         }

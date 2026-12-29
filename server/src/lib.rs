@@ -3,10 +3,10 @@ pub mod api;
 pub mod auth;
 pub mod batch;
 pub mod engine_task;
-#[cfg(feature = "cutile")]
-pub mod prefix_store;
 #[cfg(feature = "nixl")]
 pub mod pd;
+#[cfg(feature = "cutile")]
+pub mod prefix_store;
 pub mod replay;
 pub mod sse;
 pub mod thinking;
@@ -371,9 +371,7 @@ pub async fn run_server(args: ServeArgs) {
     }
     if use_npu {
         if std::env::var("TEMPURA_NPU_BLOB").is_err() {
-            eprintln!(
-                "Error: --device npu requires TEMPURA_NPU_BLOB=<path> (the compiled .blob)"
-            );
+            eprintln!("Error: --device npu requires TEMPURA_NPU_BLOB=<path> (the compiled .blob)");
             std::process::exit(1);
         }
         tracing::info!("Using NPU kernels (zeolite blob forward)");
@@ -437,7 +435,9 @@ pub async fn run_server(args: ServeArgs) {
             std::process::exit(1);
         }
         if args.pd_vram_arena && !cfg!(feature = "nixl-vram") {
-            eprintln!("Error: --pd-vram-arena requires building with --features nixl-vram (cuda-core)");
+            eprintln!(
+                "Error: --pd-vram-arena requires building with --features nixl-vram (cuda-core)"
+            );
             std::process::exit(1);
         }
         tracing::info!(
@@ -495,14 +495,19 @@ pub async fn run_server(args: ServeArgs) {
                 .unwrap_or(8);
             let per_rank = (cores / args.tp_world as usize).max(1);
             std::env::set_var("TEMPURA_POOL_THREADS", per_rank.to_string());
-            eprintln!("tp: pinning inference pool to {per_rank} threads/rank ({cores} cores / world {})", args.tp_world);
+            eprintln!(
+                "tp: pinning inference pool to {per_rank} threads/rank ({cores} cores / world {})",
+                args.tp_world
+            );
         }
         if pd_wanted {
             eprintln!("Error: --tp-world and --pd-role cannot be combined");
             std::process::exit(1);
         }
         if use_gpu {
-            eprintln!("Error: --tp-world requires --device cpu (the sharded forward is the CPU path)");
+            eprintln!(
+                "Error: --tp-world requires --device cpu (the sharded forward is the CPU path)"
+            );
             std::process::exit(1);
         }
         if args.tp_rank >= args.tp_world {
@@ -513,7 +518,9 @@ pub async fn run_server(args: ServeArgs) {
             std::process::exit(1);
         }
         if !is_gguf {
-            eprintln!("Error: --tp-world requires a GGUF model (the sharded loader reads typed blobs)");
+            eprintln!(
+                "Error: --tp-world requires a GGUF model (the sharded loader reads typed blobs)"
+            );
             std::process::exit(1);
         }
         let model_p = model_path.unwrap();
@@ -539,20 +546,22 @@ pub async fn run_server(args: ServeArgs) {
                 })
                 .expect("spawn tp bootstrap coordinator");
         }
-        let engine =
-            tp::build_tp_cluster(
-                model_p,
-                args.tp_rank,
-                args.tp_world,
-                args.max_seq_len,
-                &args.tp_coord,
-                args.tp_seg_elems,
-                args.tp_slots,
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("Error: --tp-world rank {} failed to start: {e}", args.tp_rank);
-                std::process::exit(1);
-            });
+        let engine = tp::build_tp_cluster(
+            model_p,
+            args.tp_rank,
+            args.tp_world,
+            args.max_seq_len,
+            &args.tp_coord,
+            args.tp_seg_elems,
+            args.tp_slots,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "Error: --tp-world rank {} failed to start: {e}",
+                args.tp_rank
+            );
+            std::process::exit(1);
+        });
         tracing::info!(
             "TP cluster ready: rank {}/{} ({} shards)",
             args.tp_rank,
@@ -572,11 +581,7 @@ pub async fn run_server(args: ServeArgs) {
             eprintln!("Error: tp control hub failed: {e}");
             std::process::exit(1);
         });
-        Some(Arc::new(tp::spawn_tp_engine(
-            engine,
-            hub,
-            args.tp_world,
-        )))
+        Some(Arc::new(tp::spawn_tp_engine(engine, hub, args.tp_world)))
     } else {
         None
     };
@@ -781,8 +786,13 @@ pub async fn run_server(args: ServeArgs) {
             .name("tempura-engine".to_string())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                engine_task::EngineTask::new(engine_model, engine_draft, engine_rx, engine_scheduler)
-                    .run();
+                engine_task::EngineTask::new(
+                    engine_model,
+                    engine_draft,
+                    engine_rx,
+                    engine_scheduler,
+                )
+                .run();
             })
             .expect("failed to spawn engine thread");
 

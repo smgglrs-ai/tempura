@@ -2666,6 +2666,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openai-wire"
+version = "0.1.0"
+source = "git+https://github.com/smgglrs-ai/openai-wire?tag=v0.1.0#4c90b50efcf48eb50e59649284785aafd57f2f37"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "openssl"
 version = "0.10.81"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4193,6 +4202,7 @@ dependencies = [
  "cutile",
  "metrics",
  "metrics-exporter-prometheus",
+ "openai-wire",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

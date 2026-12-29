@@ -30,6 +30,14 @@ tp-ring = { git = "https://github.com/smgglrs-ai/collectives", tag = "v0.2.1" }
 # npu-intel feature.
 zeolite = { git = "https://github.com/smgglrs-ai/zeolite.git", rev = "2f9729e" }
 
+# The org's shared OpenAI wire layer (org #4): tempura is the SEMANTIC
+# AUTHORITY — the crate's types are tempura's wire surface, extracted
+# byte-faithfully and re-exported from server/src/{api,sse}.rs so exactly
+# one definition exists; tempura changes a wire shape -> the crate follows
+# in the same round. serde-only core (default-features = false); consumers:
+# tempura-server (rung A) + tools/bench (rung D).
+openai-wire = { git = "https://github.com/smgglrs-ai/openai-wire", tag = "v0.1.0", default-features = false }
+
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }
 
