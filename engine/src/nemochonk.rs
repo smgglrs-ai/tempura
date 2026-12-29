@@ -915,6 +915,44 @@ fn latent_moe(
     if ladder() && layer == 3 {
         dump_row("ffn_moe_out-3", &moe, m, latent);
     }
+    // THE IN-BRIDGE A/B: recompute the expert loop on the CPU for the
+    // ladder's layer-3 dump even when the GPU path filled moe
+    if ladder() && layer == 3 && gpu_done && m == 1 {
+        let mut cpu_moe = vec![0.0f32; m * latent];
+        let mut c_act = vec![0.0f32; f];
+        let mut c_down = vec![0.0f32; latent];
+        for t in 0..m {
+            let lat_row = &lat[t * latent..(t + 1) * latent];
+            for (slot, (&eid, &wv)) in experts_per_tok[t]
+                .iter()
+                .zip(&weights_per_tok[t])
+                .enumerate()
+            {
+                let up_name = format!("{prefix}.mlp.experts.{eid}.up_proj.weight");
+                let down_name = format!("{prefix}.mlp.experts.{eid}.down_proj.weight");
+                qmm(qw, lat_row, &up_name, &mut c_act, 1, f, latent);
+                for a in c_act.iter_mut() {
+                    *a = relu_clamp_sq(*a, nx.relu_clamp);
+                }
+                if slot == 0 && t == 0 {
+                    let a: Vec<String> = c_act[..8].iter().map(|v| format!("{v:.5}")).collect();
+                    eprintln!("NEMO-BRIDGE cpu-act-3 slot0: [{}]", a.join(","));
+                }
+                qmm(qw, &c_act, &down_name, &mut c_down, 1, latent, f);
+                let dst = &mut cpu_moe[t * latent..(t + 1) * latent];
+                if slot == 0 {
+                    for (o, dv) in dst.iter_mut().zip(&c_down) {
+                        *o = wv * dv;
+                    }
+                } else {
+                    for (o, dv) in dst.iter_mut().zip(&c_down) {
+                        *o += wv * dv;
+                    }
+                }
+            }
+        }
+        dump_row("ffn_moe_out-3-cpu-twin", &cpu_moe, m, latent);
+    }
     // routed norm at the latent width, then latent_up
     let routed_norm = weight_f32(qw, &format!("{prefix}.mlp.routed_norm.weight"));
     for t in 0..m {

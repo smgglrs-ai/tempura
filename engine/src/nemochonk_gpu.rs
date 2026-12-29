@@ -722,6 +722,18 @@ impl NemoGpuModel {
         let act_packed_v = typed(&act_packed, f / 2);
         let act_scales_v = typed_s(&act_scales, f / 32);
 
+        let lad = std::env::var("NEMO_LADDER").is_ok();
+        if lad {
+            let lat0: Vec<String> = lat[..8.min(lat.len())]
+                .iter()
+                .map(|v| format!("{v:.5}"))
+                .collect();
+            eprintln!("NEMO-BRIDGE lat-3: [{}]", lat0.join(","));
+            eprintln!(
+                "NEMO-BRIDGE ids-3: {:?} w-3: {:?}",
+                experts_per_tok[0], weights_per_tok[0]
+            );
+        }
         // -- quantize + up mma + clamp --------------------------------------
         self.mxfp4
             .quantize_rows(&x_f32, &x_packed, &x_scales, g16, latent)
@@ -761,6 +773,27 @@ impl NemoGpuModel {
         self.mxfp4
             .gather_rows(&routed, &routed_pad, &row_src_dev, r, latent, g16 * latent)
             .expect("nemo-gpu: gather");
+        if lad {
+            // dump the padded up-output (act) row of slot 0 + the gathered
+            // routed row of slot 0, straight off the device
+            let actrow = {
+                let mut pr = self.pinned_routed.borrow_mut();
+                let buf = pr.as_mut().expect("pinned routed");
+                unsafe {
+                    cuda_core::memcpy_dtoh_async::<f32>(
+                        buf.as_mut_ptr(),
+                        act_pad.device_pointer().cu_deviceptr(),
+                        8.min(latent * 16),
+                        stream,
+                    )
+                }
+                .expect("act row D2H");
+                stream.synchronize().expect("sync");
+                buf.as_slice()[..8.min(latent * 16)].to_vec()
+            };
+            let a: Vec<String> = actrow[..8].iter().map(|v| format!("{v:.5}")).collect();
+            eprintln!("NEMO-BRIDGE act-3 slot0: [{}]", a.join(","));
+        }
 
         // -- pinned D2H + the host fold (original slot order) ---------------
         let routed_host: Vec<f32> = {
