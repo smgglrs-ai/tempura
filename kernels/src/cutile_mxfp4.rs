@@ -95,6 +95,7 @@ pub mod kernels {
         let bias: Tile<f32, { [1] }> = broadcast_scalar(8388608.0_f32, shape![1]);
         let mask_ff: Tile<u32, { [1] }> = broadcast_scalar(0xFF_u32, shape![1]);
         let mask_f: Tile<u32, { [1] }> = broadcast_scalar(0xF_u32, shape![1]);
+        let mask_3: Tile<u32, { [1] }> = broadcast_scalar(3_u32, shape![1]);
         let mask_8: Tile<u32, { [1] }> = broadcast_scalar(8_u32, shape![1]);
         let mask_1: Tile<u32, { [1] }> = broadcast_scalar(1_u32, shape![1]);
         let two: Tile<u32, { [1] }> = broadcast_scalar(2_u32, shape![1]);
@@ -148,10 +149,10 @@ pub mod kernels {
                 // e2 = (nib >> 1) & 3, m = nib & 1;
                 // kv = e2 == 0 ? m : ((2+m) << e2) >> 1
                 let e2_lo: Tile<u32, { [1] }> =
-                    andi(shri(lo, shift_1), mask_f);
+                    andi(shri(lo, shift_1), mask_3);
                 let m_lo: Tile<u32, { [1] }> = andi(lo, mask_1);
                 let e2_hi: Tile<u32, { [1] }> =
-                    andi(shri(hi, shift_1), mask_f);
+                    andi(shri(hi, shift_1), mask_3);
                 let m_hi: Tile<u32, { [1] }> = andi(hi, mask_1);
 
                 let shifted_lo: Tile<u32, { [1] }> = shri(
