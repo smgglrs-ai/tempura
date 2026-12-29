@@ -295,8 +295,10 @@ fn main() {
         if rc == 0 {
             let part = 4096 * 24 * 17;
             for e in 0..E2 {
-                let src = blob_base.add(e * part);
-                unsafe { std::ptr::copy_nonoverlapping(src, reg_buf.add(e * part), part) };
+                unsafe {
+                    let src = blob_base.add(e * part);
+                    std::ptr::copy_nonoverlapping(src, reg_buf.add(e * part), part);
+                }
             }
         }
         if rc == 0 {
