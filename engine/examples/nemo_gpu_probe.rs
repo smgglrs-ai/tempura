@@ -194,4 +194,98 @@ fn main() {
         std::process::exit(1);
     }
     println!("PASS: mxfp4_rows_gemm matches the reference class");
+
+    // -- the GGUF-over-HMM arm: the REAL expert blob through the RAW host
+    // VA (no registration -- the GB10's unified addressing), SM-side reads.
+    if let Ok(gguf_path) = std::env::var("NEMO_PROBE_GGUF") {
+        use cuda_core::CudaContext;
+        let file = std::fs::File::open(&gguf_path).expect("open gguf");
+        let map = unsafe { memmap2::MmapOptions::new().map(&file).expect("mmap") };
+        println!("gguf mmapped {} bytes; raw VA {:#x}", map.len(), map.as_ptr() as usize);
+        // the layer-3 up blob: parse via the loader to get the expert-0 ptr
+        let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(std::path::Path::new(&gguf_path))
+            .expect("loader");
+        let qw = loader.to_quantized_weights();
+        let cfg = &loader.config;
+        let nx = cfg.nemochonk.as_ref().unwrap();
+        let (dtype, e0) = qw
+            .get_typed("model.layers.3.mlp.experts.0.up_proj.weight")
+            .expect("expert tensor");
+        println!(
+            "layer.3 experts.0.up: dtype={:?} len={}",
+            dtype,
+            e0.len()
+        );
+        const E: usize = 8; // probe a few experts
+        const N: usize = 512; // probe a few neurons
+        let K = nx.moe_latent; // 768
+        const KB: usize = 768 / 32;
+        // blob byte range for E experts
+        let blob_base = e0.as_ptr();
+        let blob_bytes = E * N * KB * 17;
+        // x: one-hot row 0 (element 0) + random row 1
+        let mut x_host = vec![0.0f32; 2 * K];
+        x_host[0] = 1.0;
+        for k in 0..K {
+            x_host[K + k] = (k as f32 * 0.37).sin();
+        }
+        let ids_host: Vec<i32> = vec![0, 5];
+        // CPU reference: dequant rows 0..N of experts 0 and 5
+        use tempura_kernels::ggml::blocks::BlockMxfp4;
+        let blocks: &[BlockMxfp4] = unsafe {
+            std::slice::from_raw_parts(blob_base as *const BlockMxfp4, E * N * KB)
+        };
+        let mut expect = vec![0.0f32; 2 * N];
+        let mut deq = vec![0.0f32; K];
+        for (r, &e) in ids_host.iter().enumerate() {
+            for nn in 0..N {
+                let rb = &blocks[(e * N + nn) * KB..(e * N + nn + 1) * KB];
+                tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
+                let mut acc = 0.0f64;
+                for k in 0..K {
+                    acc += (deq[k] * x_host[r * K + k]) as f64;
+                }
+                expect[r * N + nn] = acc as f32;
+            }
+        }
+        // device views over the RAW VA (no registration)
+        let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
+            Tensor::borrow_raw_parts(
+                blob_base as u64,
+                ctx.clone(),
+                vec![(blob_bytes / 4) as i32],
+                vec![1],
+            )
+        });
+        let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).unwrap();
+        let x: Arc<Tensor<f32>> = Arc::new(unsafe {
+            Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * K) as i32], vec![1])
+        });
+        let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_host).unwrap();
+        let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
+            Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
+        });
+        let t0 = std::time::Instant::now();
+        let out = gemm.rows_gemm(&x, &weights, &ids, 2, N, K).expect("rows_gemm");
+        let got = out.clone().to_host_vec().sync_on(&stream).expect("D2H");
+        println!("kernel over raw VA: {:.2?} (incl. device-side faults)", t0.elapsed());
+        // second run: steady-state (faults amortized)
+        let t1 = std::time::Instant::now();
+        let out2 = gemm.rows_gemm(&x, &weights, &ids, 2, N, K).expect("rows_gemm 2");
+        let got2 = out2.clone().to_host_vec().sync_on(&stream).expect("D2H 2");
+        println!("kernel over raw VA (warm): {:.3?}", t1.elapsed());
+        let mut max_rel = 0.0f32;
+        for i in 0..2 * N {
+            let d = (got[i] - expect[i]).abs();
+            let rel = d / expect[i].abs().max(1e-3);
+            max_rel = max_rel.max(rel);
+        }
+        let warm_ok = got2.iter().zip(got.iter()).all(|(a, b)| a == b);
+        println!("gguf raw-VA probe: max_rel={max_rel:.3e} deterministic={warm_ok}");
+        if max_rel > 1e-4 || !warm_ok {
+            println!("FAIL: the raw-VA (HMM) kernel path diverges");
+            std::process::exit(1);
+        }
+        println!("PASS: SMs read the GGUF pages through the raw VA");
+    }
 }
