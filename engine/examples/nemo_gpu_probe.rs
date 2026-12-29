@@ -78,19 +78,11 @@ fn main() {
 
     // -- upload + run the kernel ------------------------------------------
     let blob_words = blob_bytes / 4;
-    let blob_dev = {
-        let t = cuda_core::DeviceBuffer::<u32>::new(&ctx, blob_words).expect("blob alloc");
-        unsafe {
-            cuda_core::memcpy_htod_async::<u32>(
-                t.device_pointer().cu_deviceptr(),
-                blob.as_ptr() as *const u32,
-                blob_words,
-                &stream,
-            )
-        }
-        .expect("blob H2D");
-        t
-    };
+    let blob_dev =
+        cuda_core::DeviceBuffer::<u32>::from_host(&stream, unsafe {
+            std::slice::from_raw_parts(blob.as_ptr() as *const u32, blob_words)
+        })
+        .expect("blob alloc+H2D");
     let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
         Tensor::borrow_raw_parts(
             blob_dev.device_pointer().cu_deviceptr(),
@@ -99,16 +91,7 @@ fn main() {
             vec![1],
         )
     });
-    let x_dev = cuda_core::DeviceBuffer::<f32>::new(&ctx, R * K).expect("x alloc");
-    unsafe {
-        cuda_core::memcpy_htod_async::<f32>(
-            x_dev.device_pointer().cu_deviceptr(),
-            x_host.as_ptr(),
-            R * K,
-            &stream,
-        )
-    }
-    .expect("x H2D");
+    let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).expect("x alloc+H2D");
     let x: Arc<Tensor<f32>> = Arc::new(unsafe {
         Tensor::borrow_raw_parts(
             x_dev.device_pointer().cu_deviceptr(),
@@ -117,16 +100,8 @@ fn main() {
             vec![1],
         )
     });
-    let ids_dev = cuda_core::DeviceBuffer::<i32>::new(&ctx, R).expect("ids alloc");
-    unsafe {
-        cuda_core::memcpy_htod_async::<i32>(
-            ids_dev.device_pointer().cu_deviceptr(),
-            ids_host.as_ptr(),
-            R,
-            &stream,
-        )
-    }
-    .expect("ids H2D");
+    let ids_dev =
+        cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_host).expect("ids alloc+H2D");
     let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
         Tensor::borrow_raw_parts(
             ids_dev.device_pointer().cu_deviceptr(),
