@@ -292,7 +292,7 @@ fn main() {
             for (i, v) in xt.iter_mut().enumerate() {
                 *v = (i as f32 * 0.11).sin();
             }
-            let ids_t: Vec<i32> = (0..10).map(|i| (i % 8) as i32).collect();
+            let ids_t: Vec<i32> = vec![0; 10];
             let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
             let x_t: Arc<Tensor<f32>> = Arc::new(unsafe {
                 Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(10 * 4096) as i32], vec![1])
