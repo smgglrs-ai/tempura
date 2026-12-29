@@ -331,12 +331,34 @@ fn main() {
                     }
                 }
                 let mut max_rel = 0.0f32;
+                let mut worst = 0usize;
+                let mut n_zero_got = 0usize;
+                let mut n_doubled = 0usize;
                 for i in 0..2 * 4096 {
                     let d = (got[i] - expect[i]).abs();
                     let rel = d / expect[i].abs().max(1e-3);
-                    max_rel = max_rel.max(rel);
+                    if rel > max_rel {
+                        max_rel = rel;
+                        worst = i;
+                    }
+                    if got[i] == 0.0 && expect[i].abs() > 1e-6 {
+                        n_zero_got += 1;
+                    }
+                    if (got[i] - 2.0 * expect[i]).abs() < 1e-6 {
+                        n_doubled += 1;
+                    }
                 }
-                println!("registered-buffer verify: max_rel={max_rel:.3e}");
+                println!("registered-buffer verify: max_rel={max_rel:.3e} worst={worst} (row {} nn {}) zero_got={n_zero_got} doubled={n_doubled}", worst / 4096, worst % 4096);
+                println!("  worst got={:.6e} expect={:.6e}", got[worst], expect[worst]);
+                // per-row-block pattern: count mismatches per 512-neuron chunk
+                let mut by_chunk = vec![0usize; 8];
+                for i in 0..2 * 4096 {
+                    let d = (got[i] - expect[i]).abs();
+                    if d > 1e-5 * expect[i].abs().max(1e-3) {
+                        by_chunk[(i % 4096) / 512] += 1;
+                    }
+                }
+                println!("  mismatches per 512-chunk: {by_chunk:?}");
                 println!("  got[0..4] = {:?}", &got[..4]);
                 println!("  expect[0..4] = {:?}", &expect[..4]);
                 // driver-copy view: cuMemcpyDtoH through the registered dptr
