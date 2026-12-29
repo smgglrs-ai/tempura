@@ -1,3 +1,130 @@
+**STATUS 2026-12-28c/29a (the routed-findings round: #43's TP stop arm +
+#44's tokenizer decode findings).** Session: subagent of the org master,
+laptop-authored + fishtank gates, branch `routed-fixes` (6 commits on
+main @ 5d4d2a2c, pushed, NOT merged — the master integrates; per the
+partial law the tp-stop commit rides BEHIND the two pre-existing TP
+findings below). Both routed gaps closed, each verified against the
+llama.cpp arbiter FIRST (harness /tmp/opencode/spm_arbiter.c vs libllama
+@ 786da859 + llama-tokenize, Mistral-7B-Instruct-v0.3; the tempura twin
+probe ran before/after at the same GGUF — logs under /tmp/opencode/rf-*
+on fishtank):
+
+1. **byte-fallback UTF-8 (`b38636b2`)** — `SpmModel::decode` rendered
+   byte-fallback tokens as `char::from(b)` (Latin-1 mojibake: "é" →
+   "Ã©", hex c3 83 c2 a9). llama.cpp appends the RAW BYTE
+   (`_try_copy((char*)&byte, 1)`) and the std::string reassembles
+   UTF-8. Arbiter rows pinned: ids [966,940] → c3 a9 "é";
+   [997,901,943] → "€"; interleaved [x,C3,A9,!,A] → 78 c3 a9 21 41;
+   real fallback "ᚠ" → e1 9a a0; index-0 <0x20> strip → "A". decode
+   now assembles raw bytes and converts once; invalid sequences
+   (llama keeps raw c3 41) degrade to U+FFFD — the String API's
+   documented lossy mapping, pinned in test.
+
+2. **decode_keep_special (`e9b78e4a`)** — the SPM arm routed to the
+   special-SKIPPING decode: think-boundary tags never rendered for
+   SPM-vocab models on every chat path. The new
+   `SpmModel::decode_keep_special` mirrors llama.cpp's
+   `unparse_special=true`: specials VERBATIM (no ▁ unescaping; the
+   attr_special|USER_DEFINED branch precedes NORMAL), index-0 lstrip
+   consumed by the first token whatever it is. Arbiter rows:
+   "left</s>right" keep → "left</s> right"; [</s>,' right'] → "</s>
+   right"; [BOS,' right'] → "<s> right". Same class source-cited
+   (Mistral carries zero USER_DEFINED tokens): USER_DEFINED pieces
+   render verbatim in BOTH detokenize arms.
+
+3. **pd chat non-stream (`760069d0`)** — the pd-server-equivalence
+   chat arm (gemma, SPM) FAILED at the tip: mono rendered
+   "Paris\n<end_of_turn>", pd "Paris". pd's chat non-stream used the
+   skipping decode while mono and pd's own stream loop use
+   keep-specials — pre-fix both sides dropped SPM specials and the
+   arm passed vacuously on that class. One line; pd completions keep
+   the skipping decode (mono parity).
+
+4. **tp-stream stop (`e10e4486`)** — both `stream_tp_sse` shapes now
+   consult `req.stop` through the shared `sse::StopSequenceFilter`
+   (the exact pd.rs pattern: text arm filters the prefix-delta, chat
+   arm filters post-thinking content, holdback across chunk edges,
+   both tails flush on no-match, flushes guarded on !matched).
+   No-stop streams byte-identical (the c2 gate run's streaming arm
+   PASSED with this code before the stall class struck later runs).
+   Unit tests drive the pump WITHOUT a cluster (synthetic TpEvent
+   channel + the byte-level fixture): truncation ==
+   check_stop_sequences of the full text, no leak, finish + [DONE]
+   tail, passthrough, held-tail flush. The gate's NEW stop arms
+   (vacuity-guarded: FAIL if the mono truncation did not happen or
+   the stop leaks) exist on the branch (plus two window-hardening
+   commits 123075ec/e8baeec9) but have NO completed end-to-end
+   execution — blocked by the TP findings below. **Per the partial
+   law this commit rides the branch behind them.**
+
+**Adjacent tokenizer findings recorded, NOT fixed (want their own
+arbiter run):** (a) the SPM special partition is not
+earliest-occurrence-first — the loop takes the longest special found
+ANYWHERE, so Mistral's "[INST] ... [/INST]" raw-tokenizes the prefix
+(longer-but-later [/INST] wins; llama.cpp emits [INST] as one CTRL id);
+(b) the per-token `decode_keep_special(&[t])` chat-relay pattern
+strips each SPM piece's leading space (index-0 lstrip per single-token
+call — faithful per-call, but the assembled mono chat stream drops
+inter-word spaces on SPM models; invisible to the standing gates
+because both arms stream; the PD text path is immune via the
+full-sequence PrefixDeltaAssembler).
+
+**TWO PRE-EXISTING TP FINDINGS (the tp gate is RED at base AND tip;
+my delta exonerated by direct controls — it touches no numerics, ring,
+or engine-thread code):**
+
+- **(1) TP-vs-mono greedy NEAR-TIE divergence (deterministic,
+  prompt-dependent).** The concurrent arm fails on prompt "The capital
+  of Italy is": mono "Rome, and the capital of France..." vs tp
+  "Rome. The capital of France...". PROBE A: the SOLO arm fails
+  byte-identically on that prompt — concurrency is NOT involved.
+  PROBE B: the PRE-FIX base (5d4d2a2c) fails byte-identically. Class:
+  the sharded forward is bit-exact only vs its own order-faithful
+  reference, never vs mono's full forward (different f32 association,
+  round 23's design); greedy text identity holds until a near-tie —
+  prompt 2's "Rome"+punctuation is one on this tree; the flip
+  free-runs. The default prompt's arm-1 PASS is luck-of-the-bits
+  (prompt 0's chain has no near-tie today). Precedent: the Dec-11
+  a772 concurrent-arm failure that "did not reproduce". The gate's
+  greedy TP-vs-mono identity is inherently fragile across trees;
+  redesign option (recorded for the owner): compare concurrent-TP vs
+  solo-TP per request (like-for-like numerics, preserves the
+  isolation contract).
+- **(2) INTERMITTENT ring stall in the serving shape (the round-26
+  class, fix incomplete).** RING_AG_STALL on rank 0 (allgather,
+  expected_tag deep in a run, outstanding=0) with rank 1 silent at
+  its control socket — rank 0 waits for a segment rank 1 never sends;
+  the request then hangs (curl error / truncated stream when the
+  stall detector errors the forward; the stream pump ends cleanly on
+  Failed — silent to the client, pre-existing shape). Hit 4 of the
+  last 6 parameterized runs on BOTH trees (c2 concurrent arm ×2,
+  base-C solo arm, c1 streaming arm); the overnight default runs and
+  the first c2 run did NOT hit it (intermittent, timing-dependent).
+  Evidence: /tmp/opencode/rf-tp-*.log + the KEEP=1 tp-srv.* dirs on
+  fishtank. Routed to the tp-ring/serving owners (the collectives
+  repo's arrival/ack progression in the serving shape).
+
+**Gates (fishtank, branch tip e8baeec9-class):** workspace battery
+**1,485/0** (55 suites, 28 ignored) + server --features nixl **124/0**
++ engine --features nixl **428/0**; streaming_boundaries 6/6 (incl.
+the three #43 stop E2Es); `scripts/pd-server-equivalence.sh` **ALL
+ARMS PASS** (after the pd chat fix: mono/PD text identity,
+3-concurrent, PD streaming, chat non-stream + chat stream-vs-stream);
+`scripts/tp-server-equivalence.sh` **RED — blocked by findings (1)+(2)
+above, both pre-existing at base** (probes A/B/C; the default-prompt
+arm-1 identity itself passes). Kani bill (verify-delta @ 5d4d2a2c):
+EMPTY — no harnesses cover the touched files (Tier-1/2: arbiter +
+equivalence gates). Laptop per-fix: engine 423/0, server 98/0, +nixl
+124/0, streaming_boundaries 6/6.
+
+**Infra note (org-wide):** every post-org6 fishtank build hits a
+toolchain wall — the repo's `rust-toolchain.toml` pins
+nightly-2026-04-03 (1.96.0-nightly) but model-hub@v0.1.0 requires
+rustc >=1.98; `rustup override list` was EMPTY so any fresh fishtank
+worktree silently falls to the pin. Fixed for this round with
+`rustup override set 1.99.1 --path <worktree>` (the file's own
+documented intent). The org6 owner should bake the override into the
+fishtank recipe or raise the pin.
 **STATUS 2026-12-28b (org #6 — THE FLIP: model-hub graduates to its
 own repo; tempura re-points the pin at tag v0.1.0).** Session:
 subagent of the org master (autonomy to 2026-12-29 20:00 CET),
