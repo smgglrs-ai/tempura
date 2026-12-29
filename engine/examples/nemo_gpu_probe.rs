@@ -236,8 +236,11 @@ fn main() {
             dtype,
             e0.len()
         );
-        const E: usize = 8; // probe a few experts
-        const N: usize = 512; // probe a few neurons
+        // ONE FULL expert (4096 rows) -- the timing arm launches N=4096
+        // rows, so the copied blob must cover them (the earlier 512-row
+        // copy caused OOB reads: bounds warnings, then 719)
+        const E: usize = 1;
+        const N: usize = 4096;
         let k_lat = nx.moe_latent; // 768
         let kb_lat = k_lat / 32;
         // blob byte range for E experts
@@ -249,7 +252,7 @@ fn main() {
         for k in 0..k_lat {
             x_host[k_lat + k] = (k as f32 * 0.37).sin();
         }
-        let ids_host: Vec<i32> = vec![0, 5];
+        let ids_host: Vec<i32> = vec![0, 0];
         // (the raw-VA kernel arm was REMOVED: the probe ladder proved SMs
         // cannot dereference unregistered host VAs -- core dump; the
         // registered staging copy below is the ship path)
@@ -318,7 +321,7 @@ fn main() {
                 for (i, v) in x_host.iter_mut().enumerate() {
                     *v = (i as f32 * 0.11).sin();
                 }
-                let ids_host: Vec<i32> = (0..10).map(|i| (i % 8) as i32).collect();
+                let ids_host: Vec<i32> = vec![0; 10];
                 let x_pool =
                     cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).unwrap();
                 let act_pool = cuda_core::DeviceBuffer::<f32>::from_host(
