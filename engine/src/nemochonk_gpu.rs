@@ -414,6 +414,19 @@ impl NemoGpuModel {
         if r == 0 || m == 0 || topk == 0 {
             return None;
         }
+        // Decode-shaped: the scalar-FMA grouped kernel is memory-latency
+        // bound per program; at prefill's R=m*top_k (~5120 slots at ctx
+        // 512) it loses to the CPU loop by orders of magnitude. The
+        // m-gate keeps prefill on the rung-1 CPU path (the m>1 grouped
+        // tensor-core kernel is the stage-2 item). Env-tunable for
+        // experiments; the fold-order contract holds at every m.
+        let max_m = std::env::var("TEMPURA_NEMO_GPU_MAX_M")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        if m > max_m {
+            return None;
+        }
         self.ensure_scratch(r, latent, f)?;
         let stream = &self.stream;
         let x_pool = self.x_up.borrow().clone();
