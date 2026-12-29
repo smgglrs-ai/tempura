@@ -481,6 +481,17 @@ impl NemoGpuModel {
                     .expect("nemo_gpu: scratch alloc"),
             )
         };
+        // pre-build the cells BEFORE the struct literal moves `stream`
+        let c_xf = mk_f32(scratch_len);
+        let c_xp = mk_u8(scratch_len / 2);
+        let c_xs = mk_u8(scratch_len / 32 + 1);
+        let c_ap = mk_f32(scratch_len);
+        let c_app = mk_u8(scratch_len / 2);
+        let c_aps = mk_u8(scratch_len / 32 + 1);
+        let c_rp = mk_f32(scratch_len);
+        let c_r = mk_f32(scratch_len);
+        let c_ge = mk_i32(16);
+        let c_rs = mk_i32(scratch_len / 8);
         Ok(Self {
             stream,
             ctx,
@@ -489,16 +500,16 @@ impl NemoGpuModel {
             staging_len: total,
             blobs,
             moe_layers,
-            mma_x_f32: std::cell::RefCell::new(mk_f32(scratch_len)),
-            mma_x_packed: std::cell::RefCell::new(mk_u8(scratch_len / 2)),
-            mma_x_scales: std::cell::RefCell::new(mk_u8(scratch_len / 32 + 1)),
-            mma_act_pad: std::cell::RefCell::new(mk_f32(scratch_len)),
-            mma_act_packed: std::cell::RefCell::new(mk_u8(scratch_len / 2)),
-            mma_act_scales: std::cell::RefCell::new(mk_u8(scratch_len / 32 + 1)),
-            mma_routed_pad: std::cell::RefCell::new(mk_f32(scratch_len)),
-            mma_routed: std::cell::RefCell::new(mk_f32(scratch_len)),
-            mma_group_expert: std::cell::RefCell::new(mk_i32(16)),
-            mma_row_src: std::cell::RefCell::new(mk_i32(scratch_len / 8)),
+            mma_x_f32: std::cell::RefCell::new(c_xf),
+            mma_x_packed: std::cell::RefCell::new(c_xp),
+            mma_x_scales: std::cell::RefCell::new(c_xs),
+            mma_act_pad: std::cell::RefCell::new(c_ap),
+            mma_act_packed: std::cell::RefCell::new(c_app),
+            mma_act_scales: std::cell::RefCell::new(c_aps),
+            mma_routed_pad: std::cell::RefCell::new(c_rp),
+            mma_routed: std::cell::RefCell::new(c_r),
+            mma_group_expert: std::cell::RefCell::new(c_ge),
+            mma_row_src: std::cell::RefCell::new(c_rs),
             r_capacity: std::cell::RefCell::new(0),
             pinned_x: std::cell::RefCell::new(None),
             pinned_ids: std::cell::RefCell::new(None),
@@ -667,6 +678,37 @@ impl NemoGpuModel {
         // -> e=1 scale, all-zero nibbles -- harmless: the mma's pad-row
         // outputs are never read by the gather).
 
+        // typed views over the packed/scale pools for the mma args (the
+        // bytes are identical; the element type is the mma operand's)
+        let typed = |t: &Arc<Tensor<u8>>,
+                     cols: usize|
+         -> Arc<Tensor<cuda_core::f4e2m1fnx2> {
+            Arc::new(unsafe {
+                Tensor::<cuda_core::f4e2m1fnx2>::borrow_raw_parts(
+                    t.device_pointer().cu_deviceptr(),
+                    self.ctx.clone(),
+                    vec![g16 as i32, cols as i32],
+                    vec![cols as i32, 1],
+                )
+            })
+        };
+        let typed_s = |t: &Arc<Tensor<u8>>,
+                       cols: usize|
+         -> Arc<Tensor<cuda_core::f8e8m0fnu> {
+            Arc::new(unsafe {
+                Tensor::<cuda_core::f8e8m0fnu>::borrow_raw_parts(
+                    t.device_pointer().cu_deviceptr(),
+                    self.ctx.clone(),
+                    vec![g16 as i32, cols as i32],
+                    vec![cols as i32, 1],
+                )
+            })
+        };
+        let x_packed_v = typed(&x_packed, latent / 2);
+        let x_scales_v = typed_s(&x_scales, latent / 32);
+        let act_packed_v = typed(&act_packed, f / 2);
+        let act_scales_v = typed_s(&act_scales, f / 32);
+
         // -- quantize + up mma + clamp --------------------------------------
         self.mxfp4
             .quantize_rows(&x_f32, &x_packed, &x_scales, g16, latent)
@@ -674,8 +716,8 @@ impl NemoGpuModel {
         self.mxfp4
             .mma_grouped(
                 &act_pad,
-                &x_packed,
-                &x_scales,
+                &x_packed_v,
+                &x_scales_v,
                 &blob.up_data,
                 &blob.up_scales,
                 &group_expert_dev,
@@ -693,8 +735,8 @@ impl NemoGpuModel {
         self.mxfp4
             .mma_grouped(
                 &routed_pad,
-                &act_packed,
-                &act_scales,
+                &act_packed_v,
+                &act_scales_v,
                 &blob.down_data,
                 &blob.down_scales,
                 &group_expert_dev,
