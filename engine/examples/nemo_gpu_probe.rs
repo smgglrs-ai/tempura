@@ -281,6 +281,9 @@ fn main() {
         let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
             sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
                   ["cuMemHostRegister_v2", "cuMemHostRegister"]);
+        let sym_gdp: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
+            sym2!(unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+                  ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]);
         let rc = unsafe { sym_reg(reg_buf as *mut _, blob_bytes, 0x2) };
         println!("timing arm: register rc={rc}");
         if rc == 0 {
@@ -334,6 +337,28 @@ fn main() {
                     max_rel = max_rel.max(rel);
                 }
                 println!("registered-buffer verify: max_rel={max_rel:.3e}");
+                println!("  got[0..4] = {:?}", &got[..4]);
+                println!("  expect[0..4] = {:?}", &expect[..4]);
+                // driver-copy view: cuMemcpyDtoH through the registered dptr
+                {
+                    let memcpy_dtoh: unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32 =
+                        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32,
+                              ["cuMemcpyDtoH_v2", "cuMemcpyDtoH"]);
+                    let mut dptr2 = 0u64;
+                    let rc2 = unsafe { get_dev_ptr_of(&mut dptr2, reg_buf as *mut _) };
+                    println!("  get_dev_ptr rc={rc2} dptr={dptr2:#x}");
+                    let mut buf = vec![0u8; 64];
+                    let rc3 = unsafe { memcpy_dtoh(buf.as_mut_ptr() as *mut _, dptr2, 64) };
+                    let host_first: Vec<u8> = (0..64)
+                        .map(|i| unsafe { *reg_buf.add(i) })
+                        .collect();
+                    println!(
+                        "  DtoH rc={rc3} match={} (dev {:02x?} host {:02x?})",
+                        buf == host_first,
+                        &buf[..8],
+                        &host_first[..8]
+                    );
+                }
                 if max_rel > 1e-4 {
                     println!("FAIL: the kernel over the REGISTERED buffer diverges -- the DEVICEMAP read path is the bug");
                     std::process::exit(1);
@@ -468,6 +493,25 @@ fn main() {
                 );
             }
         }
+    }
+}
+
+fn get_dev_ptr_of(out: &mut u64, p: *mut std::ffi::c_void) -> i32 {
+    unsafe {
+        let name = CString::new("libcuda.so.1").unwrap();
+        let lib = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let c = CString::new("cuMemHostGetDevicePointer_v2").unwrap();
+        let s = libc::dlsym(lib, c.as_ptr());
+        if s.is_null() {
+            let c2 = CString::new("cuMemHostGetDevicePointer").unwrap();
+            let s2 = libc::dlsym(lib, c2.as_ptr());
+            let f: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
+                unsafe { std::mem::transmute(s2) };
+            return f(out, p, 0);
+        }
+        let f: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
+            unsafe { std::mem::transmute(s) };
+        f(out, p, 0)
     }
 }
 
