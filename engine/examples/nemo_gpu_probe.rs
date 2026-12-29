@@ -431,7 +431,6 @@ fn main() {
                         }
                         p as *mut u8
                     };
-                    // register FIRST, write SECOND (the composite protocol)
                     let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
                     if rc_r != 0 {
                         println!("repacked verify: register rc={rc_r}");
@@ -472,26 +471,21 @@ fn main() {
                     let out_v: Tensor<f32> = unsafe {
                         Tensor::borrow_raw_parts(out_pool.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
                     };
-                    eprintln!("repacked verify: launching");
                     let out = gemm
                         .rows_gemm_repacked_into(&out_v, &x_v, &flat, &ids_v, 2, 4096, 768)
                         .expect("repacked rows_gemm");
-                    eprintln!("repacked verify: kernel done");
                     let got = out.clone().to_host_vec().sync_on(&stream).unwrap();
-                    // CPU reference from the REPACKED bytes (the dequant of
-                    // data-then-scales rows)
                     use tempura_kernels::ggml::blocks::BlockMxfp4;
-                    let mut deq = vec![0.0f32; 768];
+                    let mut deq = vec![0.0f32; 32];
                     let mut expect = vec![0.0f32; 2 * 4096];
                     for (r, &e) in ids_t.iter().enumerate() {
                         let e = e as usize;
                         for nn in 0..4096 {
                             let row_base = (e * 4096 + nn) * row_b;
-                            // rebuild the 24 ggml blocks from the repacked row
-                            let mut blk_bytes = [0u8; 17];
                             let row = unsafe {
                                 std::slice::from_raw_parts(rep.add(row_base), row_b)
                             };
+                            let mut blk_bytes = [0u8; 17];
                             for b in 0..24 {
                                 blk_bytes[0] = row[data_b + b];
                                 blk_bytes[1..17].copy_from_slice(&row[b * 16..b * 16 + 16]);
@@ -501,8 +495,7 @@ fn main() {
                                 );
                                 tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
                                 for k in 0..32 {
-                                    let acc = &mut expect[r * 4096 + nn];
-                                    *acc += deq[k] * xt[r * 768 + b * 32 + k];
+                                    expect[r * 4096 + nn] += deq[k] * xt[r * 768 + b * 32 + k];
                                 }
                             }
                         }
@@ -527,6 +520,7 @@ fn main() {
                     let b: Vec<String> = expect[..4].iter().map(|v| format!("{v:.6}")).collect();
                     println!("  got[0..4]=[{}] expect[0..4]=[{}]", a.join(","), b.join(","));
                 }
+
             for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
                 // warmup (JIT)
                 let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
