@@ -409,6 +409,84 @@ fn main() {
                     std::process::exit(1);
                 }
                 println!("PASS: the registered-buffer read path is faithful");
+
+                // -- the mma-vs-scalar A/B (identical data, both paths) --
+                // quantize the SAME x on device, run the mma over the
+                // repacked-bytes view, gather, and compare against the
+                // scalar kernel's verified output.
+                {
+                    // repack the registered 3-expert buffer's expert 0+1
+                    // into a second anon region (data-then-scales rows)
+                    let row_b = 24 * 17;
+                    let data_b = 24 * 16;
+                    let rep_bytes = E2 * 4096 * row_b;
+                    let rep = unsafe {
+                        let p = libc::mmap(
+                            std::ptr::null_mut(),
+                            rep_bytes + (64 * 1024),
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                            -1,
+                            0,
+                        );
+                        if p == libc::MAP_FAILED {
+                            println!("mma AB: mmap failed");
+                            return;
+                        }
+                        p as *mut u8
+                    };
+                    // register FIRST (the composite protocol), then write
+                    let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
+                    if rc_r != 0 {
+                        println!("mma AB: register rc={rc_r}");
+                        return;
+                    }
+                    for e in 0..E2 {
+                        for n_i in 0..4096usize {
+                            let src = unsafe {
+                                std::slice::from_raw_parts(reg_buf.add((e * 4096 + n_i) * row_b), row_b)
+                            };
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(rep.add((e * 4096 + n_i) * row_b), row_b)
+                            };
+                            for b in 0..24 {
+                                dst[b * 16..b * 16 + 16].copy_from_slice(&src[b * 17 + 1..b * 17 + 17]);
+                                dst[data_b + b] = src[b * 17];
+                            }
+                        }
+                    }
+                    // the strided views (f4 data + f8 scales)
+                    let d_view: Arc<Tensor<cuda_core::f4e2m1fnx2>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(
+                            rep as u64,
+                            ctx.clone(),
+                            vec![(E2 * 4096) as i32, data_b as i32],
+                            vec![row_b as i32, 1],
+                        )
+                    });
+                    let s_view: Arc<Tensor<cuda_core::f8e8m0fnu>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(
+                            (rep as u64) + data_b as u64,
+                            ctx.clone(),
+                            vec![(E2 * 4096) as i32, 24],
+                            vec![row_b as i32, 1],
+                        )
+                    });
+                    // activations: quantize the SAME xt rows on device
+                    let xq_pool = cuda_core::DeviceBuffer::<u8>::from_host(
+                        &stream,
+                        &vec![0u8; 2 * 768 / 2],
+                    )
+                    .unwrap();
+                    let xs_pool = cuda_core::DeviceBuffer::<u8>::from_host(
+                        &stream,
+                        &vec![0u8; 2 * 768 / 32],
+                    )
+                    .unwrap();
+                    gemm.quantize_rows(&x_dev_buf_for(&stream, &xt), &Tensor_or_view(&xq_pool), &Tensor_or_view(&xs_pool), 2, 768)
+                        .expect("quantize");
+                    // hmm: quantize_rows takes &Tensor<u8> -- build views
+                }
             }
             let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
                 Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])

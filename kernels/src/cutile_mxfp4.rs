@@ -226,6 +226,139 @@ pub mod kernels {
         x.store(r * r);
     }
 
+    /// The scalar rows-GEMV over the REPACKED staging layout (the accurate
+    /// tier): per row `[KB*16 data bytes][KB scale bytes]` -- the 16-byte
+    /// data blocks are word-aligned (no 17-byte window math), scales at
+    /// `row_base + KB*16`. One program per output element (the same
+    /// grid discipline as the original kernel; f32 activations, the
+    /// ggml-faithful per-row scales -- probe-verified end to end).
+    #[cutile::entry()]
+    pub fn mxfp4_rows_gemm_repacked<const KB: i32>(
+        z: &mut Tensor<f32, { [1] }>,
+        x: &Tensor<f32, { [-1] }>,
+        weights: &Tensor<u32, { [-1] }>,
+        expert_ids: &Tensor<i32, { [-1] }>,
+        n: i32,
+        k: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / n;
+        let nn = pid % n;
+        let part_x = x.partition(shape![1]);
+        let part_w = weights.partition(shape![1]);
+        let es = expert_ids.partition(shape![1]);
+        let e_t: Tile<i32, { [1] }> = es.load([r]);
+        let e: i32 = tile_to_scalar(e_t.reshape(shape![]));
+
+        let row_bytes = KB * 17; // repacked: KB*16 data + KB scales
+        let e_words = e * n * row_bytes / 4;
+        let row_w = e_words + nn * row_bytes / 4;
+        let x_base = r * k;
+
+        let magic: Tile<u32, { [1] }> = broadcast_scalar(0x4B000000_u32, shape![1]);
+        let bias: Tile<f32, { [1] }> = broadcast_scalar(8388608.0_f32, shape![1]);
+        let mask_ff: Tile<u32, { [1] }> = broadcast_scalar(0xFF_u32, shape![1]);
+        let mask_f: Tile<u32, { [1] }> = broadcast_scalar(0xF_u32, shape![1]);
+        let mask_3: Tile<u32, { [1] }> = broadcast_scalar(3_u32, shape![1]);
+        let mask_8: Tile<u32, { [1] }> = broadcast_scalar(8_u32, shape![1]);
+        let mask_1: Tile<u32, { [1] }> = broadcast_scalar(1_u32, shape![1]);
+        let two: Tile<u32, { [1] }> = broadcast_scalar(2_u32, shape![1]);
+        let zero_u: Tile<u32, { [1] }> = broadcast_scalar(0_u32, shape![1]);
+        let half: Tile<f32, { [1] }> = broadcast_scalar(0.5_f32, shape![1]);
+        let one_pos: Tile<u32, { [1] }> = broadcast_scalar(0x3F800000_u32, shape![1]);
+        let shift_28: Tile<u32, { [1] }> = broadcast_scalar(28_u32, shape![1]);
+        let shift_4: Tile<u32, { [1] }> = broadcast_scalar(4_u32, shape![1]);
+        let shift_23: Tile<u32, { [1] }> = broadcast_scalar(23_u32, shape![1]);
+        let shift_1: Tile<u32, { [1] }> = broadcast_scalar(1_u32, shape![1]);
+        // e == 0 -> e8m0_to_f32_half(0) = 2^-128 (denormal bits 0x00200000)
+        let denorm0: Tile<f32, { [1] }> = bitcast(broadcast_scalar(0x00200000_u32, shape![1]));
+
+        let mut acc: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+
+        let mut blk: i32 = 0;
+        while blk < KB {
+            // 4 aligned words = this block's 16 data bytes
+            let w0: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4]);
+            let w1: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4 + 1]);
+            let w2: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4 + 2]);
+            let w3: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4 + 3]);
+            // the scale byte lives in the row's scale region (byte KB*16
+            // + blk), read through its word: (KB*16 + blk)/4, byte (blk%4)
+            let sc_word_idx = row_w + (KB * 16 + blk) / 4;
+            let sc_word: Tile<u32, { [1] }> = part_w.load([sc_word_idx]);
+            let sc_byte_shift: Tile<u32, { [1] }> = broadcast_scalar(
+                (((KB * 16 + blk) % 4) * 8) as u32,
+                shape![1],
+            );
+            let sc_bits: Tile<u32, { [1] }> =
+                andi(shri(sc_word, sc_byte_shift), mask_ff);
+            let pow2_full: Tile<f32, { [1] }> =
+                bitcast(shli(sc_bits, shift_23, overflow::NoUnsignedWrap));
+            let scale_half: Tile<f32, { [1] }> = pow2_full * half;
+            let scale: Tile<f32, { [1] }> = select(
+                eq_tile(sc_bits, zero_u),
+                denorm0,
+                scale_half,
+            );
+
+            // 16 data bytes: byte j = word j/4, byte position j%4
+            let mut j: i32 = 0;
+            while j < 16 {
+                let word: Tile<u32, { [1] }> = match j / 4 {
+                    0 => w0,
+                    1 => w1,
+                    2 => w2,
+                    _ => w3,
+                };
+                let bshift: u32 = ((j % 4) * 8) as u32;
+                let byte: Tile<u32, { [1] }> = andi(
+                    shri(word, broadcast_scalar(bshift, shape![1])),
+                    mask_ff,
+                );
+                let lo: Tile<u32, { [1] }> = andi(byte, mask_f);
+                let hi: Tile<u32, { [1] }> = shri(byte, shift_4);
+
+                let e2_lo: Tile<u32, { [1] }> = andi(shri(lo, shift_1), mask_3);
+                let m_lo: Tile<u32, { [1] }> = andi(lo, mask_1);
+                let e2_hi: Tile<u32, { [1] }> = andi(shri(hi, shift_1), mask_3);
+                let m_hi: Tile<u32, { [1] }> = andi(hi, mask_1);
+
+                let shifted_lo: Tile<u32, { [1] }> = shri(
+                    shli(ori(m_lo, two), e2_lo, overflow::NoUnsignedWrap),
+                    shift_1,
+                );
+                let kv_lo: Tile<u32, { [1] }> =
+                    select(eq_tile(e2_lo, zero_u), m_lo, shifted_lo);
+                let shifted_hi: Tile<u32, { [1] }> = shri(
+                    shli(ori(m_hi, two), e2_hi, overflow::NoUnsignedWrap),
+                    shift_1,
+                );
+                let kv_hi: Tile<u32, { [1] }> =
+                    select(eq_tile(e2_hi, zero_u), m_hi, shifted_hi);
+
+                let kvf_lo: Tile<f32, { [1] }> = bitcast(ori(kv_lo, magic)) - bias;
+                let kvf_hi: Tile<f32, { [1] }> = bitcast(ori(kv_hi, magic)) - bias;
+                let s_lo: Tile<u32, { [1] }> = andi(lo, mask_8);
+                let s_hi: Tile<u32, { [1] }> = andi(hi, mask_8);
+                let sign_lo: Tile<f32, { [1] }> =
+                    bitcast(ori(one_pos, shli(s_lo, shift_28, overflow::NoUnsignedWrap)));
+                let sign_hi: Tile<f32, { [1] }> =
+                    bitcast(ori(one_pos, shli(s_hi, shift_28, overflow::NoUnsignedWrap)));
+
+                let w_lo: Tile<f32, { [1] }> = kvf_lo * sign_lo * scale;
+                let w_hi: Tile<f32, { [1] }> = kvf_hi * sign_hi * scale;
+
+                let x_lo: Tile<f32, { [1] }> = part_x.load([x_base + blk * 32 + j]);
+                let x_hi: Tile<f32, { [1] }> = part_x.load([x_base + blk * 32 + 16 + j]);
+                acc = acc + w_lo * x_lo;
+                acc = acc + w_hi * x_hi;
+                j = j + 1;
+            }
+            blk = blk + 1;
+        }
+        z.store(acc);
+    }
+
     /// The MXFP4 activation quantizer (stage 2b): one program per
     /// (row, 32-element block). The `packed` arg's [16]-byte tile blocks
     /// set the grid (rows*K/32 programs -- exactly the block count);
@@ -489,6 +622,56 @@ impl CutileMxfp4Gemm {
     /// Blob byte length the kernel expects for `[E, N, K]` native MXFP4.
     pub fn blob_bytes(n_experts: usize, n: usize, k: usize) -> usize {
         n_experts * n * (k / 32) * MXFP4_BLOCK_BYTES
+    }
+
+    /// The repacked-layout scalar rows-GEMV (the accurate tier) writing
+    /// into a pooled buffer (see `rows_gemm_into` for the contract).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows_gemm_repacked_into(
+        &self,
+        out: &Tensor<f32>,
+        x: &Arc<Tensor<f32>>,
+        weights: &Arc<Tensor<u32>>,
+        expert_ids: &Arc<Tensor<i32>>,
+        r: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let k_blocks = k / 32;
+        if k % 32 != 0 || k_blocks % 4 != 0 {
+            return Err(KernelError::InvalidConfig(format!(
+                "mxfp4_rows_gemm_repacked: k={k} must be a multiple of 128"
+            )));
+        }
+        if out.size() < r * n || x.size() < r * k || expert_ids.size() < r {
+            return Err(KernelError::InvalidConfig("rows_gemm_repacked: sizes".into()));
+        }
+        let stream = &self.stream;
+        let z_view: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(
+                out.device_pointer().cu_deviceptr(),
+                out.context().clone(),
+                vec![(r * n) as i32],
+                vec![1],
+            )
+        };
+        // the weights arg is a u32 view over the REPACKED staging blob
+        let (z, _x, _w, _e, _n, _k) = kernels::mxfp4_rows_gemm_repacked(
+            z_view.partition([1]),
+            Arc::clone(x),
+            Arc::clone(weights),
+            Arc::clone(expert_ids),
+            n as i32,
+            k as i32,
+        )
+        .generics(vec![k_blocks.to_string()])
+        .sync_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let out = z
+            .unpartition()
+            .reshape(&[r * n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(Arc::new(out))
     }
 
     /// Elementwise `out[i] = relu(tanh(x[i]/limit)*limit)^2` IN-PLACE over
