@@ -521,13 +521,28 @@ fn main() {
                     println!("  got[0..4]=[{}] expect[0..4]=[{}]", a.join(","), b.join(","));
                 }
 
+                    // the decode-shape timing buffers (10 slots over the
+                    // repacked blob)
+                    let mut xb = vec![0.0f32; 10 * 4096];
+                    for (i, v) in xb.iter_mut().enumerate() {
+                        *v = (i as f32 * 0.11).sin();
+                    }
+                    let ids_big_h: Vec<i32> = vec![0; 10];
+                    let x_big_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xb).unwrap();
+                    let x_big: Arc<Tensor<f32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(x_big_dev.cu_deviceptr(), ctx.clone(), vec![(10 * 4096) as i32], vec![1])
+                    });
+                    let ids_big_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_big_h).unwrap();
+                    let ids_big: Arc<Tensor<i32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(ids_big_dev.cu_deviceptr(), ctx.clone(), vec![10], vec![1])
+                    });
             for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
                 // warmup (JIT)
-                let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
+                let _ = gemm.rows_gemm(&x_big, &flat, &ids_big, r, n, k);
                 let t0 = std::time::Instant::now();
                 let iters = 20;
                 for _ in 0..iters {
-                    let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
+                    let _ = gemm.rows_gemm(&x_big, &flat, &ids_big, r, n, k);
                 }
                 let per = t0.elapsed() / iters;
                 println!("timing {label}: R={r} N={n} K={k}: {per:?}/launch");
@@ -593,7 +608,7 @@ fn main() {
                     let t1 = std::time::Instant::now();
                     let x_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&x_pool, 10 * k));
                     let up = gemm
-                        .rows_gemm_into(&act_v, &x_arc, &weights, &ids_arc, 10, n, k)
+                        .rows_gemm_into(&act_v, &x_arc, &flat, &ids_big, 10, n, k)
                         .unwrap();
                     let t2 = std::time::Instant::now();
                     let mut act = up.clone().to_host_vec().sync_on(&stream).unwrap();
@@ -613,7 +628,7 @@ fn main() {
                     }
                     let up_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&act_pool, 10 * 4096));
                     let down = gemm
-                        .rows_gemm_into(&routed_v, &up_arc, &weights, &ids_arc, 10, 768, 4096)
+                        .rows_gemm_into(&routed_v, &up_arc, &flat, &ids_big, 10, 768, 4096)
                         .unwrap();
                     let routed = down.clone().to_host_vec().sync_on(&stream).unwrap();
                     let t5 = std::time::Instant::now();
