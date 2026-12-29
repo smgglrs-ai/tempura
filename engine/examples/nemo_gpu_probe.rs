@@ -615,10 +615,12 @@ fn main() {
                                 for b in 0..24 {
                                     blk_bytes[0] = row[data_b + b];
                                     blk_bytes[1..17].copy_from_slice(&row[b * 16..b * 16 + 16]);
-                                    let rb = std::slice::from_raw_parts(
-                                        &blk_bytes as *const u8 as *const BlockMxfp4,
-                                        1,
-                                    );
+                                    let rb = unsafe {
+                                        std::slice::from_raw_parts(
+                                            &blk_bytes as *const u8 as *const BlockMxfp4,
+                                            1,
+                                        )
+                                    };
                                     tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq2);
                                     for k in 0..32 {
                                         expect2[r * 4096 + nn] += deq2[k] * xt[r * 768 + b * 32 + k];
