@@ -36,7 +36,7 @@
 use crate::{KernelError, Result};
 use cuda_core::Stream;
 use cutile::api;
-use cutile::prelude::DeviceOp;
+use cutile::prelude::{DeviceOp, IntoPartition};
 use cutile::tensor::{Reshape, Tensor};
 use std::sync::Arc;
 
