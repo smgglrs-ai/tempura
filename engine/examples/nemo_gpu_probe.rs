@@ -14,9 +14,29 @@
 
 use cuda_core::CudaContext;
 use cutile::prelude::{DeviceOp, ToHostVec};
+use std::ffi::CString;
 use cutile::tensor::Tensor;
 use std::sync::Arc;
 use tempura_kernels::cutile_mxfp4::CutileMxfp4Gemm;
+
+macro_rules! sym2 {
+    ($t:ty, [$($n:literal),+]) => {{
+        let name = CString::new("libcuda.so.1").unwrap();
+        let lib = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+        assert!(!lib.is_null(), "dlopen failed");
+        let mut found: Option<$t> = None;
+        $(
+            if found.is_none() {
+                let c = CString::new($n).unwrap();
+                let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
+                if !p.is_null() {
+                    found = Some(unsafe { std::mem::transmute(p) });
+                }
+            }
+        )+
+        found.expect("dlsym failed")
+    }};
+}
 
 fn main() {
     // shapes: E experts, N outputs, K inputs; K_BLOCKS = K/32 must be %4
@@ -288,5 +308,62 @@ fn main() {
             std::process::exit(1);
         }
         println!("PASS: SMs read the GGUF pages through the raw VA");
+
+        // -- decode-shape timing over the registered staging copy ----------
+        // (this arm ran before the staging copy existed; re-point the
+        // weights view at a REGISTERED anon copy of the same blob bytes
+        // to time the kernel as the bridge runs it)
+        let reg_bytes = blob_bytes + (64 * 1024);
+        let reg_buf = unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                reg_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                println!("timing arm: anon mmap failed");
+                return;
+            }
+            std::ptr::copy_nonoverlapping(blob_base, p as *mut u8, blob_bytes);
+            p as *mut u8
+        };
+        let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
+            sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+                  ["cuMemHostRegister_v2", "cuMemHostRegister"]);
+        let rc = unsafe { sym_reg(reg_buf as *mut _, blob_bytes, 0x2) };
+        println!("timing arm: register rc={rc}");
+        if rc == 0 {
+            let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
+                Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
+            });
+            // up: R=10 N=4096 K=768 ; down: R=10 N=768 K=4096
+            let mut xt = vec![0.0f32; 10 * 4096];
+            for (i, v) in xt.iter_mut().enumerate() {
+                *v = (i as f32 * 0.11).sin();
+            }
+            let ids_t: Vec<i32> = (0..10).map(|i| (i % 8) as i32).collect();
+            let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
+            let x_t: Arc<Tensor<f32>> = Arc::new(unsafe {
+                Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(10 * 4096) as i32], vec![1])
+            });
+            let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
+            let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
+                Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![10], vec![1])
+            });
+            for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
+                // warmup (JIT)
+                let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
+                let t0 = std::time::Instant::now();
+                let iters = 20;
+                for _ in 0..iters {
+                    let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
+                }
+                let per = t0.elapsed() / iters;
+                println!("timing {label}: R={r} N={n} K={k}: {per:?}/launch");
+            }
+        }
     }
 }
