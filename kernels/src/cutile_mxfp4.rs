@@ -870,9 +870,9 @@ impl CutileMxfp4Gemm {
         };
         let (_p, _s, _x) = unsafe {
             kernels::mxfp4_quantize_block(p_v.partition([16]), &s_v, &x_v)
-        }
-        .async_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
         Ok(())
     }
 
@@ -974,10 +974,10 @@ impl CutileMxfp4Gemm {
                 Arc::clone(group_expert),
                 n as i32,
             )
-        }
-        .generics(vec![k_blocks.to_string()])
-        .async_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+            .generics(vec![k_blocks.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
         Ok(())
     }
 
@@ -1032,14 +1032,16 @@ impl CutileMxfp4Gemm {
         let padded_v: Tensor<f32> = unsafe {
             Tensor::borrow_raw_parts(padded.device_pointer().cu_deviceptr(), ctx, vec![padded_len as i32], vec![1])
         };
-        let (_o, _p, _s, _n) = kernels::gather_rows(
-            out_v.partition([1]),
-            Arc::new(padded_v),
-            Arc::clone(row_src),
-            n as i32,
-        )
-        .async_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (_o, _p, _s, _n) = unsafe {
+            kernels::gather_rows(
+                out_v.partition([1]),
+                Arc::new(padded_v),
+                Arc::clone(row_src),
+                n as i32,
+            )
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
         Ok(())
     }
 }
