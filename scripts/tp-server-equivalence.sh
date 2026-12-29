@@ -206,9 +206,11 @@ echo "PASS: TP streaming completion is text-identical to the monolithic server"
 # BOTH sides and the stop never leaks into any stream event.
 echo "== stop sequences (TP stream vs mono non-stream, same stop) =="
 # The stop is drawn from the model's own greedy continuation: the first
-# run of >=5 printable ASCII chars of the no-stop mono text (byte-safe:
-# a raw byte window could split a multi-byte char into invalid JSON).
-STOP=$(printf '%s' "$MONO_TEXT" | tr -d '"\\' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
+# run of >=5 printable ASCII chars after any leading spaces of the
+# no-stop mono text (byte-safe: a raw byte window could split a
+# multi-byte char into invalid JSON; leading spaces are skipped so the
+# stop never lands at position 0 and truncates to an empty text).
+STOP=$(printf '%s' "$MONO_TEXT" | tr -d '"\\' | sed 's/^ *//' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
 if [ ${#STOP} -lt 3 ]; then
     echo "FAIL: no usable stop window in mono text '$MONO_TEXT'"; exit 1
 fi
@@ -283,7 +285,7 @@ echo "PASS: TP streaming chat is text-identical to the monolithic streaming chat
 # The stop is drawn from the chat stream's OWN no-stop text so it
 # provably fires on both engines.
 echo "== chat completions stop parity (stream vs stream) =="
-CHAT_STOP=$(printf '%s' "$MONO_CHAT_STREAM" | tr -d '"\\' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
+CHAT_STOP=$(printf '%s' "$MONO_CHAT_STREAM" | tr -d '"\\' | sed 's/^ *//' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
 if [ ${#CHAT_STOP} -lt 3 ]; then
     echo "FAIL: no usable stop window in mono chat text '$MONO_CHAT_STREAM'"; exit 1
 fi
