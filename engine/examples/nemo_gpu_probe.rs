@@ -536,6 +536,9 @@ fn main() {
                     let ids_big: Arc<Tensor<i32>> = Arc::new(unsafe {
                         Tensor::borrow_raw_parts(ids_big_dev.cu_deviceptr(), ctx.clone(), vec![10], vec![1])
                     });
+                    let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(rep as u64, ctx.clone(), vec![(rep_bytes / 4) as i32], vec![1])
+                    });
             for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
                 // warmup (JIT)
                 let _ = gemm.rows_gemm(&x_big, &flat, &ids_big, r, n, k);
