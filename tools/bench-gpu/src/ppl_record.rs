@@ -10,6 +10,9 @@
 //   - a missing member of ANY pairing = FAIL, never a skip
 //   - records that disagree on git_sha / model hash / corpus / eval shape
 //     are REFUSED (hard error) -- they do not measure the same thing
+//   - an npu record that does not name its executed blob
+//     (artifact_path/artifact_sha256) is REFUSED -- a vacuous npu arm is
+//     worse than absent (#26)
 //   - a PASS computed with bisect env set must be VISIBLE as such
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,9 @@ use std::collections::BTreeMap;
 pub const SCHEMA_VERSION: u32 = 1;
 
 pub const ENGINES: &[&str] = &["tempura", "llama"];
-/// `npu` is reserved: the feature stubs exist, no arm implements it yet.
+/// `npu` = the zeolite-compiled-blob arm (#26): engine tempura only, the
+/// Lunar Lake NPU host, the executed artifact named by the record's
+/// artifact fields.
 pub const DEVICES: &[&str] = &["cpu", "cuda", "npu"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -50,6 +55,14 @@ pub struct PplRecord {
     pub engine_version: Option<String>,
     /// RFC3339 UTC
     pub timestamp: String,
+    /// The EXECUTED artifact for device=npu: the zeolite-compiled blob the
+    /// arm ran (model_* above stay the GGUF identity shared by every arm --
+    /// the join's same-model check; these fields make the actual executed
+    /// bytes attributable). An npu record without them is REFUSED.
+    #[serde(default)]
+    pub artifact_path: Option<String>,
+    #[serde(default)]
+    pub artifact_sha256: Option<String>,
 }
 
 /// The identity a set of records must share before they may be compared.
@@ -96,16 +109,30 @@ pub fn check_joinable(records: &[PplRecord]) -> Result<JoinKey, String> {
         Some(r) => r,
         None => return Err("no records to join".to_string()),
     };
+    // per-record well-formedness (fail-closed): the npu arm must name the
+    // blob it executed -- model_* is the shared GGUF identity, the
+    // artifact fields are the executed bytes.
+    for r in records {
+        if r.device == "npu" {
+            match (&r.artifact_path, &r.artifact_sha256) {
+                (Some(p), Some(s)) if !p.is_empty() && !s.is_empty() => {}
+                _ => {
+                    return Err(format!(
+                        "refusing to join {}: npu record without artifact_path/artifact_sha256 \
+                         (a vacuous npu arm is worse than absent)",
+                        r.arm()
+                    ))
+                }
+            }
+        }
+    }
     let key = JoinKey::of(first);
     for r in it {
         let rk = JoinKey::of(r);
         if rk != key {
             let mut reasons = Vec::new();
             if rk.git_sha != key.git_sha {
-                reasons.push(format!(
-                    "git_sha {} != {}",
-                    rk.git_sha, key.git_sha
-                ));
+                reasons.push(format!("git_sha {} != {}", rk.git_sha, key.git_sha));
             }
             if rk.model_sha256 != key.model_sha256 {
                 reasons.push(format!(
@@ -157,12 +184,16 @@ pub struct Pairing {
 pub fn parse_pairing(spec: &str) -> Result<Pairing, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     if parts.len() != 3 {
-        return Err(format!("bad pairing '{spec}' (want engine/device:engine/device:ratio)"));
+        return Err(format!(
+            "bad pairing '{spec}' (want engine/device:engine/device:ratio)"
+        ));
     }
     for side in [&parts[0], &parts[1]] {
         let ed: Vec<&str> = side.split('/').collect();
         if ed.len() != 2 {
-            return Err(format!("bad arm '{side}' in pairing '{spec}' (want engine/device)"));
+            return Err(format!(
+                "bad arm '{side}' in pairing '{spec}' (want engine/device)"
+            ));
         }
         if !ENGINES.contains(&ed[0]) {
             return Err(format!("unknown engine '{}' in pairing '{spec}'", ed[0]));
@@ -175,7 +206,10 @@ pub fn parse_pairing(spec: &str) -> Result<Pairing, String> {
         .parse()
         .map_err(|_| format!("bad ratio '{}' in pairing '{spec}'", parts[2]))?;
     if !(max_ratio >= 1.0) {
-        return Err(format!("ratio '{}' must be >= 1.0 in pairing '{spec}'", parts[2]));
+        return Err(format!(
+            "ratio '{}' must be >= 1.0 in pairing '{spec}'",
+            parts[2]
+        ));
     }
     Ok(Pairing {
         a: parts[0].to_string(),
@@ -266,8 +300,8 @@ pub fn evaluate(records: &[PplRecord], pairings: &[Pairing]) -> GateOutcome {
                 (false, None, false)
             }
         };
-        let bisected = ra.map(|r| r.bisected()).unwrap_or(false)
-            || rb.map(|r| r.bisected()).unwrap_or(false);
+        let bisected =
+            ra.map(|r| r.bisected()).unwrap_or(false) || rb.map(|r| r.bisected()).unwrap_or(false);
         pairs.push(PairOutcome {
             pairing: format!("{}:{}:{:.4}", p.a, p.b, p.max_ratio),
             a: p.a.clone(),
@@ -316,6 +350,8 @@ mod tests {
             bisect_env: BTreeMap::new(),
             engine_version: None,
             timestamp: "2026-12-07T00:00:00Z".into(),
+            artifact_path: None,
+            artifact_sha256: None,
         }
     }
 
@@ -368,7 +404,10 @@ mod tests {
         let records = vec![rec("tempura", "cuda", 8.0), rec("llama", "cuda", 8.0)];
         let out = evaluate(
             &records,
-            &pairs(&["tempura/cuda:llama/cuda:1.10", "tempura/cpu:tempura/cuda:1.10"]),
+            &pairs(&[
+                "tempura/cuda:llama/cuda:1.10",
+                "tempura/cpu:tempura/cuda:1.10",
+            ]),
         );
         assert!(!out.passed);
         assert!(out.missing_arms.contains(&"tempura/cpu".to_string()));
@@ -387,7 +426,10 @@ mod tests {
         let records = vec![rec("tempura", "cuda", 9.8), rec("llama", "cuda", 8.0)];
         let out = evaluate(&records, &pairs(&["tempura/cuda:llama/cuda:1.10"]));
         assert!(!out.passed);
-        assert!(out.pairs[0].reasons.iter().any(|r| r.contains("outside band")));
+        assert!(out.pairs[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("outside band")));
     }
 
     #[test]
@@ -415,7 +457,11 @@ mod tests {
         let b = rec("llama", "cuda", 8.0);
         let out = evaluate(&[a, b], &pairs(&["tempura/cuda:llama/cuda:1.10"]));
         assert!(!out.passed);
-        assert!(out.join_error.as_deref().unwrap_or("").contains("corpus_sha256"));
+        assert!(out
+            .join_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("corpus_sha256"));
     }
 
     #[test]
@@ -446,5 +492,42 @@ mod tests {
         assert!(parse_pairing("tempura/cuda:llama/cuda:0.5").is_err());
         assert!(parse_pairing("tempura/fpga:llama/cuda:1.1").is_err());
         assert!(parse_pairing("tempura/npu:llama/cpu:1.1").is_ok());
+    }
+
+    #[test]
+    fn npu_record_without_artifact_is_refused() {
+        let records = vec![rec("tempura", "npu", 8.0), rec("tempura", "cpu", 8.0)];
+        let out = evaluate(&records, &pairs(&["tempura/npu:tempura/cpu:1.10"]));
+        assert!(!out.passed);
+        assert!(out.join_error.as_deref().unwrap_or("").contains("artifact"));
+    }
+
+    #[test]
+    fn npu_record_with_artifact_joins() {
+        let mut a = rec("tempura", "npu", 8.0);
+        a.artifact_path = Some("/blobs/qwen-genai.blob".into());
+        a.artifact_sha256 = Some("9ad746749e".into());
+        let b = rec("tempura", "cpu", 8.0);
+        let out = evaluate(&[a, b], &pairs(&["tempura/npu:tempura/cpu:1.10"]));
+        assert!(out.passed);
+        assert!(out.pairs[0].ratio.unwrap().abs() - 1.0 < 1e-12);
+    }
+
+    #[test]
+    fn old_records_without_artifact_fields_still_parse() {
+        // records written before #26 carry no artifact fields; serde
+        // defaults keep them joinable (the npu rule is per-device)
+        let legacy = r#"{
+            "schema": 1, "git_sha": "abc", "model_path": "/m.gguf",
+            "model_sha256": "d", "engine": "tempura", "device": "cuda",
+            "corpus_path": "/c.raw", "corpus_sha256": "c", "n_ctx": 512,
+            "max_chunks": 32, "chunk_offset": 0, "nll": 2.0, "ppl": 8.0,
+            "count": 1000, "chunks": 32, "nan_steps": 0, "elapsed_s": 1.0,
+            "bisect_env": {}, "engine_version": null,
+            "timestamp": "2026-12-07T00:00:00Z"
+        }"#;
+        let r: PplRecord = serde_json::from_str(legacy).expect("legacy record parses");
+        assert_eq!(r.device, "cuda");
+        assert!(r.artifact_path.is_none());
     }
 }

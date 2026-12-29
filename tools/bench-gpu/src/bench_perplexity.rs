@@ -12,12 +12,21 @@
 // the difference is only which kernel path computes them).
 //
 // ARMS (2026-12-07 benchsplit redesign): --engine tempura|llama x
-// --device cpu|cuda (npu reserved).  Each arm invocation runs ONLY its arm
-// and writes a STRUCTURED RESULT RECORD (PplRecord JSON, see
-// src/ppl_record.rs) -- no verdict printing from a single arm.  The gate
-// runner scripts/ppl-gate.sh launches the arms (CPU arms and one GPU arm
-// in parallel) and ppl-gate-join computes the ratios, FAILING CLOSED on a
-// missing arm (the 2026-12-01 GLU vacuous-PASS lesson).
+// --device cpu|cuda|npu.  Each arm invocation runs ONLY its arm and writes
+// a STRUCTURED RESULT RECORD (PplRecord JSON, see src/ppl_record.rs) -- no
+// verdict printing from a single arm.  The gate runner scripts/ppl-gate.sh
+// launches the arms (CPU arms and one GPU arm in parallel) and
+// ppl-gate-join computes the ratios, FAILING CLOSED on a missing arm (the
+// 2026-12-01 GLU vacuous-PASS lesson).
+//
+// The npu arm (#26): engine tempura only -- a zeolite-compiled
+// static-window stateless genai blob driven through zeolite's translated
+// exec path on the Lunar Lake NPU (engine/src/npu.rs; the feature
+// npu-intel).  TEMPURA_NPU_BLOB names the .blob; the positional model arg
+// stays the GGUF (the tokenizer + the model identity every arm shares).
+// The record's artifact_* fields name the executed blob (fail-closed at
+// the join: an npu record without them is refused).  Builds on CPU-only
+// NPU hosts with --no-default-features --features npu-intel.
 //
 // Run (laptop -> fishtank):
 //   scripts/gpu-remote.sh bench perplexity Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf
@@ -51,9 +60,9 @@ use std::time::Instant;
 use tempura_bench_gpu::ppl_record::{PplRecord, SCHEMA_VERSION};
 use tempura_engine::eval::{perplexity, PplOptions, PplResult};
 use tempura_engine::gguf_loader::GgufLoader;
-use tempura_engine::model::TransformerModel;
 #[cfg(feature = "cutile")]
 use tempura_engine::model::CutileInferenceWrapper;
+use tempura_engine::model::TransformerModel;
 use tempura_engine::pipeline::KernelPipeline;
 use tempura_engine::tokenizer::Tokenizer;
 
@@ -77,9 +86,8 @@ fn env_f64(name: &str, default: f64) -> f64 {
 
 fn resolve_model_path(arg: Option<String>) -> PathBuf {
     let store = {
-        let cache = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| {
-            format!("{}/.cache", std::env::var("HOME").unwrap_or_default())
-        });
+        let cache = std::env::var("XDG_CACHE_HOME")
+            .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
         Path::new(&cache).join("tempura/models")
     };
     match arg {
@@ -104,14 +112,16 @@ fn resolve_corpus_path(arg: Option<String>) -> PathBuf {
     if let Some(p) = arg {
         return PathBuf::from(p);
     }
-    let cache = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
+    let cache = std::env::var("XDG_CACHE_HOME")
+        .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
     let default = Path::new(&cache).join("tempura/eval/wikitext-2-raw/wiki.test.raw");
     if default.exists() {
         default
     } else {
         // llama.cpp keeps a copy under its tests/ in some checkouts.
         let home = std::env::var("HOME").unwrap_or_default();
-        let alt = Path::new(&home).join("Code/github.com/llama.cpp/tests/wikitext-2-raw/wiki.test.raw");
+        let alt =
+            Path::new(&home).join("Code/github.com/llama.cpp/tests/wikitext-2-raw/wiki.test.raw");
         if alt.exists() {
             alt
         } else {
@@ -164,14 +174,19 @@ fn timestamp_utc() -> String {
 
 /// Every TEMPURA_* env var that was set, EXCEPT the eval-shape knobs that
 /// are join-key members (ctx/chunks/offset) -- those change WHAT is
-/// measured, not which code path computes it.
+/// measured, not which code path computes it -- and TEMPURA_NPU_BLOB,
+/// which names the executed ARTIFACT (recorded in the record's artifact
+/// fields, not a code-path bisect).
 fn collect_bisect_env() -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     for (k, v) in std::env::vars() {
         if k.starts_with("TEMPURA_")
             && !matches!(
                 k.as_str(),
-                "TEMPURA_PPL_CTX" | "TEMPURA_PPL_CHUNKS" | "TEMPURA_PPL_OFFSET"
+                "TEMPURA_PPL_CTX"
+                    | "TEMPURA_PPL_CHUNKS"
+                    | "TEMPURA_PPL_OFFSET"
+                    | "TEMPURA_NPU_BLOB"
             )
         {
             m.insert(k, v);
@@ -210,10 +225,14 @@ fn llama_perplexity_arm(
 ) -> Option<LlamaPplOutcome> {
     let t0 = Instant::now();
     let mut cmd = std::process::Command::new(bin);
-    cmd.arg("-m").arg(model)
-        .arg("-f").arg(corpus)
-        .arg("-c").arg(n_ctx.to_string())
-        .arg("-ngl").arg(if cuda { "99" } else { "0" })
+    cmd.arg("-m")
+        .arg(model)
+        .arg("-f")
+        .arg(corpus)
+        .arg("-c")
+        .arg(n_ctx.to_string())
+        .arg("-ngl")
+        .arg(if cuda { "99" } else { "0" })
         .arg("--no-warmup");
     if let Some(n) = max_chunks {
         cmd.arg("--chunks").arg(n.to_string());
@@ -227,7 +246,11 @@ fn llama_perplexity_arm(
     );
     if !out.status.success() {
         eprintln!("  llama-perplexity exited with {:?}:", out.status.code());
-        for line in text.lines().filter(|l| l.contains("error") || l.contains("ERR")).take(5) {
+        for line in text
+            .lines()
+            .filter(|l| l.contains("error") || l.contains("ERR"))
+            .take(5)
+        {
             eprintln!("    {line}");
         }
         return None;
@@ -239,21 +262,43 @@ fn llama_perplexity_arm(
     for line in text.lines().rev() {
         if ppl.is_none() {
             if let Some(rest) = line.split("PPL =").nth(1) {
-                if let Ok(v) = rest.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                if let Ok(v) = rest
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .parse::<f64>()
+                {
                     ppl = Some(v);
                 }
             }
             if ppl.is_none() {
                 if let Some(rest) = line.split("perplexity:").nth(1) {
-                    if let Ok(v) = rest.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                    if let Ok(v) = rest
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .parse::<f64>()
+                    {
                         ppl = Some(v);
                     }
                 }
             }
         }
         if nll.is_none() {
-            if let Some(rest) = line.split("NLL:").nth(1).or_else(|| line.split("NLL =").nth(1)) {
-                if let Ok(v) = rest.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+            if let Some(rest) = line
+                .split("NLL:")
+                .nth(1)
+                .or_else(|| line.split("NLL =").nth(1))
+            {
+                if let Ok(v) = rest
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .parse::<f64>()
+                {
                     nll = Some(v);
                 }
             }
@@ -323,20 +368,35 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
     if !matches!(engine, "tempura" | "llama") {
         die(&format!("unknown engine '{engine}' (tempura | llama)"));
     }
+    // the npu arm is tempura-only: there is no llama.cpp NPU device
+    if device == "npu" && engine != "tempura" {
+        die("device 'npu' exists only on the tempura engine (no llama.cpp NPU arm)");
+    }
     match device {
-        "cpu" | "cuda" => {}
-        "npu" => die("device 'npu' is reserved (feature stubs only) -- no arm implements it yet"),
+        "cpu" | "cuda" | "npu" => {}
         d => die(&format!("unknown device '{d}' (cpu | cuda | npu)")),
     }
-    for e in ["TEMPURA_PPL_PROBE", "TEMPURA_PPL_PROBE_ALL", "TEMPURA_PPL_DUMP_TOKENS", "TEMPURA_PPL_DUMP_LOGPROBS", "TEMPURA_PPL_DUMP_KV"] {
+    for e in [
+        "TEMPURA_PPL_PROBE",
+        "TEMPURA_PPL_PROBE_ALL",
+        "TEMPURA_PPL_DUMP_TOKENS",
+        "TEMPURA_PPL_DUMP_LOGPROBS",
+        "TEMPURA_PPL_DUMP_KV",
+    ] {
         if std::env::var(e).is_ok() {
             die(&format!("{e} is a legacy-mode debug knob; run it via the monolithic (no --engine) invocation"));
         }
     }
     // legacy side-skip knobs make no sense for a single arm
-    for e in ["TEMPURA_PPL_NO_CPU", "TEMPURA_PPL_NO_GPU", "TEMPURA_NO_LLAMA"] {
+    for e in [
+        "TEMPURA_PPL_NO_CPU",
+        "TEMPURA_PPL_NO_GPU",
+        "TEMPURA_NO_LLAMA",
+    ] {
         if std::env::var(e).is_ok() {
-            die(&format!("{e} is a legacy-mode knob and has no effect on a single arm; unset it"));
+            die(&format!(
+                "{e} is a legacy-mode knob and has no effect on a single arm; unset it"
+            ));
         }
     }
 
@@ -344,32 +404,67 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
     let corpus_path = resolve_corpus_path(positional.get(1).cloned());
     let n_ctx = env_i64("TEMPURA_PPL_CTX", DEFAULT_CTX as i64).max(64) as usize;
     let max_chunks_raw = env_i64("TEMPURA_PPL_CHUNKS", DEFAULT_MAX_CHUNKS);
-    let max_chunks = if max_chunks_raw < 0 { None } else { Some(max_chunks_raw as usize) };
+    let max_chunks = if max_chunks_raw < 0 {
+        None
+    } else {
+        Some(max_chunks_raw as usize)
+    };
     let chunk_offset = env_i64("TEMPURA_PPL_OFFSET", 0).max(0) as usize;
 
     println!("=== bench-perplexity arm: {engine}/{device} ===");
     println!("  Model:  {}", model_path.display());
     println!("  Corpus: {}", corpus_path.display());
-    println!("  n_ctx: {n_ctx}, max chunks: {}, offset: {chunk_offset}", match max_chunks {
-        Some(n) => n.to_string(),
-        None => "all".to_string(),
-    });
+    println!(
+        "  n_ctx: {n_ctx}, max chunks: {}, offset: {chunk_offset}",
+        match max_chunks {
+            Some(n) => n.to_string(),
+            None => "all".to_string(),
+        }
+    );
 
     println!("  Hashing model (sha256)...");
     let t0 = Instant::now();
-    let model_sha256 = sha256_file(&model_path)
-        .unwrap_or_else(|e| die(&format!("failed to hash model {}: {e}", model_path.display())));
-    let corpus_sha256 = sha256_file(&corpus_path)
-        .unwrap_or_else(|e| die(&format!("failed to hash corpus {}: {e}", corpus_path.display())));
+    let model_sha256 = sha256_file(&model_path).unwrap_or_else(|e| {
+        die(&format!(
+            "failed to hash model {}: {e}",
+            model_path.display()
+        ))
+    });
+    let corpus_sha256 = sha256_file(&corpus_path).unwrap_or_else(|e| {
+        die(&format!(
+            "failed to hash corpus {}: {e}",
+            corpus_path.display()
+        ))
+    });
     println!("  sha256 in {:.1}s", t0.elapsed().as_secs_f64());
 
-    let (ppl, nll, count, chunks, nan_steps, elapsed_s, engine_version) = if engine == "llama" {
+    let (ppl, nll, count, chunks, nan_steps, elapsed_s, engine_version, artifact): (
+        f64,
+        f64,
+        usize,
+        usize,
+        usize,
+        f64,
+        Option<String>,
+        Option<(String, String)>,
+    ) = if engine
+        == "llama"
+    {
         let bin = llama_bin();
         if !Path::new(&bin).exists() {
-            die(&format!("llama-perplexity not found at {bin}; set LLAMA_PPL"));
+            die(&format!(
+                "llama-perplexity not found at {bin}; set LLAMA_PPL"
+            ));
         }
         println!("\n--- llama.cpp ({device}) ---");
-        match llama_perplexity_arm(&bin, &model_path, &corpus_path, n_ctx, max_chunks, device == "cuda") {
+        match llama_perplexity_arm(
+            &bin,
+            &model_path,
+            &corpus_path,
+            n_ctx,
+            max_chunks,
+            device == "cuda",
+        ) {
             Some(o) => {
                 println!("  llama.cpp ppl {:.4} in {:.1}s", o.ppl, o.elapsed_s);
                 (
@@ -380,9 +475,12 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
                     0,
                     o.elapsed_s,
                     llama_engine_version(&bin),
+                    None,
                 )
             }
-            None => die("llama-perplexity run failed (arm FAILURE -- the gate fails closed on this)"),
+            None => {
+                die("llama-perplexity run failed (arm FAILURE -- the gate fails closed on this)")
+            }
         }
     } else {
         // tempura arm: load, tokenize, score
@@ -398,17 +496,23 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
         let metadata = loader.metadata.clone();
         println!("  Parsed in {:.2}s", t1.elapsed().as_secs_f64());
 
-        let tokenizer = Tokenizer::from_gguf_metadata(&metadata)
-            .unwrap_or_else(|_| die("tokenizer extraction failed (perplexity needs the real tokenizer)"));
+        let tokenizer = Tokenizer::from_gguf_metadata(&metadata).unwrap_or_else(|_| {
+            die("tokenizer extraction failed (perplexity needs the real tokenizer)")
+        });
         let add_bos = metadata
             .get("tokenizer.ggml.add_bos_token")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let bos = if add_bos { tokenizer.bos_token_id() } else { None };
+        let bos = if add_bos {
+            tokenizer.bos_token_id()
+        } else {
+            None
+        };
         let corpus_text = std::fs::read_to_string(&corpus_path)
             .unwrap_or_else(|e| die(&format!("failed to read corpus: {e}")));
         let t2 = Instant::now();
-        let corpus_tokens = tokenizer.encode(&corpus_text)
+        let corpus_tokens = tokenizer
+            .encode(&corpus_text)
             .unwrap_or_else(|_| die("corpus tokenization failed"));
         println!(
             "  Corpus: {} chars -> {} tokens in {:.1}s",
@@ -430,12 +534,22 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
             "cpu" => {
                 println!("\n--- tempura CPU ---");
                 let qw = loader.to_quantized_weights();
-                let mut cpu_model = TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
+                let mut cpu_model =
+                    TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
                 cpu_model.quantized_weights = Some(qw);
                 let r = perplexity(&cpu_model, &config, &corpus_tokens, &opts)
                     .unwrap_or_else(|| die("corpus too short for one chunk"));
                 report_line("tempura CPU", &r);
-                (r.ppl, r.nll, r.count, r.chunks, r.nan_steps, r.elapsed_s, None)
+                (
+                    r.ppl,
+                    r.nll,
+                    r.count,
+                    r.chunks,
+                    r.nan_steps,
+                    r.elapsed_s,
+                    None,
+                    None,
+                )
             }
             #[cfg(feature = "cutile")]
             "cuda" => {
@@ -456,10 +570,56 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
                         .unwrap_or_else(|| die("corpus too short for one chunk"))
                 };
                 report_line("tempura CUDA", &r);
-                (r.ppl, r.nll, r.count, r.chunks, r.nan_steps, r.elapsed_s, None)
+                (
+                    r.ppl,
+                    r.nll,
+                    r.count,
+                    r.chunks,
+                    r.nan_steps,
+                    r.elapsed_s,
+                    None,
+                    None,
+                )
             }
             #[cfg(not(feature = "cutile"))]
-            "cuda" => die("device cuda requires the cutile feature (build bench-gpu with defaults)"),
+            "cuda" => {
+                die("device cuda requires the cutile feature (build bench-gpu with defaults)")
+            }
+            #[cfg(feature = "npu-intel")]
+            "npu" => {
+                println!("\n--- tempura NPU (zeolite) ---");
+                let blob_path = std::env::var("TEMPURA_NPU_BLOB").unwrap_or_else(|_| {
+                    die("device npu requires TEMPURA_NPU_BLOB=<zeolite-compiled .blob>")
+                });
+                let model = tempura_engine::npu::ZeoliteBlobModel::load(&blob_path, config.clone())
+                    .unwrap_or_else(|e| die(&format!("npu arm failed to load: {e}")));
+                let r = perplexity(&model, &config, &corpus_tokens, &opts)
+                    .unwrap_or_else(|| die("corpus too short for one chunk"));
+                report_line("tempura NPU", &r);
+                println!(
+                    "  blob: {} (sha256 {}), {} exec steps",
+                    model.blob_path(),
+                    model.blob_sha256(),
+                    model.steps(),
+                );
+                (
+                    r.ppl,
+                    r.nll,
+                    r.count,
+                    r.chunks,
+                    r.nan_steps,
+                    r.elapsed_s,
+                    None,
+                    Some((
+                        model.blob_path().to_string(),
+                        model.blob_sha256().to_string(),
+                    )),
+                )
+            }
+            #[cfg(not(feature = "npu-intel"))]
+            "npu" => die("device npu requires the npu-intel feature \
+                 (cargo build --manifest-path tools/bench-gpu/Cargo.toml --release \
+                 --bin bench-perplexity --no-default-features --features npu-intel)"),
             _ => unreachable!(),
         }
     };
@@ -485,6 +645,8 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
         bisect_env: collect_bisect_env(),
         engine_version,
         timestamp: timestamp_utc(),
+        artifact_path: artifact.as_ref().map(|(p, _)| p.clone()),
+        artifact_sha256: artifact.as_ref().map(|(_, s)| s.clone()),
     };
     let path = out_path.unwrap_or_else(|| format!("ppl-record-{engine}-{device}.json"));
     let json = serde_json::to_string_pretty(&record).expect("serialize record");
@@ -522,10 +684,13 @@ fn run_legacy(positional: &[String]) {
 
     println!("  Model:  {}", model_path.display());
     println!("  Corpus: {}", corpus_path.display());
-    println!("  n_ctx: {n_ctx}, max chunks: {}", match max_chunks {
-        Some(n) => n.to_string(),
-        None => "all".to_string(),
-    });
+    println!(
+        "  n_ctx: {n_ctx}, max chunks: {}",
+        match max_chunks {
+            Some(n) => n.to_string(),
+            None => "all".to_string(),
+        }
+    );
 
     let corpus = if std::env::var("TEMPURA_PPL_PROBE").is_ok() {
         // Probe mode: exact token ids come from the probe file; no corpus
@@ -567,7 +732,9 @@ fn run_legacy(positional: &[String]) {
     println!("  Tokenizer: ok (bos={bos:?})");
 
     let t1 = Instant::now();
-    let corpus_tokens = tokenizer.encode(&corpus).expect("corpus tokenization failed");
+    let corpus_tokens = tokenizer
+        .encode(&corpus)
+        .expect("corpus tokenization failed");
     println!(
         "  Corpus: {} chars -> {} tokens in {:.1}s ({} full chunks of {n_ctx})",
         corpus.len(),
@@ -579,9 +746,19 @@ fn run_legacy(positional: &[String]) {
     // TEMPURA_PPL_DUMP_TOKENS=path: write one token id per line and exit --
     // tokenization diff against llama.cpp's --save-all-logits token block.
     if let Ok(path) = std::env::var("TEMPURA_PPL_DUMP_TOKENS") {
-        std::fs::write(&path, corpus_tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join("\n"))
-            .expect("failed to write token dump");
-        println!("  Token dump written to {path} ({} tokens), exiting", corpus_tokens.len());
+        std::fs::write(
+            &path,
+            corpus_tokens
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("failed to write token dump");
+        println!(
+            "  Token dump written to {path} ({} tokens), exiting",
+            corpus_tokens.len()
+        );
         std::process::exit(0);
     }
 
@@ -617,8 +794,7 @@ fn run_legacy(positional: &[String]) {
     let loader_cpu =
         GgufLoader::from_file_quantized(&model_path).expect("failed to re-open GGUF file");
     let qw_cpu = loader_cpu.to_quantized_weights();
-    let mut cpu_model =
-        TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
+    let mut cpu_model = TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
     cpu_model.quantized_weights = Some(qw_cpu);
     println!("  Ready in {:.2}s", t3.elapsed().as_secs_f64());
 
@@ -631,9 +807,9 @@ fn run_legacy(positional: &[String]) {
     // stack; divergence appearing only at longer lengths indicts
     // attention/RoPE/KV.
     if let Ok(p) = std::env::var("TEMPURA_PPL_PROBE") {
+        use tempura_engine::model::InferenceModel;
         use tempura_engine::session::InferenceSession;
         use tempura_engine::trace::TraceLevel;
-        use tempura_engine::model::InferenceModel;
         let ids: Vec<u32> = std::fs::read_to_string(&p)
             .expect("failed to read probe token file")
             .split_whitespace()
@@ -654,7 +830,10 @@ fn run_legacy(positional: &[String]) {
         };
         #[cfg(feature = "cutile")]
         let sides: Vec<(&str, &dyn InferenceModel)> = if let Some(ref w) = wrapper {
-            vec![("cpu", &cpu_model as &dyn InferenceModel), ("gpu", w as &dyn InferenceModel)]
+            vec![
+                ("cpu", &cpu_model as &dyn InferenceModel),
+                ("gpu", w as &dyn InferenceModel),
+            ]
         } else {
             vec![("cpu", &cpu_model as &dyn InferenceModel)]
         };
@@ -666,16 +845,14 @@ fn run_legacy(positional: &[String]) {
             let l = model.forward(&mut s, &ids);
             stats(name, &l);
             let bytes: Vec<u8> = l.iter().flat_map(|v| v.to_le_bytes()).collect();
-            std::fs::write(format!("{p}.{name}.bin"), bytes)
-                .expect("failed to write probe logits");
+            std::fs::write(format!("{p}.{name}.bin"), bytes).expect("failed to write probe logits");
             // TEMPURA_PPL_DUMP_KV=1 (CPU side): the raw f16 K cache for every
             // layer, position-major [token, kv_heads, head_dim] -- byte-level
             // diff against llama.cpp's llama_state_seq_get_data K blocks.
             if name == "cpu" && std::env::var("TEMPURA_PPL_DUMP_KV").is_ok() {
                 let stride = config.num_kv_heads * config.head_dim;
-                let mut out: Vec<u8> = Vec::with_capacity(
-                    config.num_layers * ids.len() * stride * 2,
-                );
+                let mut out: Vec<u8> =
+                    Vec::with_capacity(config.num_layers * ids.len() * stride * 2);
                 for layer in 0..config.num_attention_layers() {
                     let k = s.cache.k_data_f16(layer, ids.len());
                     for v in k {
@@ -684,8 +861,11 @@ fn run_legacy(positional: &[String]) {
                 }
                 std::fs::write(format!("{p}.kcache.bin"), out)
                     .expect("failed to write K cache dump");
-                println!("  K cache ({} layers x {} tokens) written to {p}.kcache.bin",
-                    config.num_attention_layers(), ids.len());
+                println!(
+                    "  K cache ({} layers x {} tokens) written to {p}.kcache.bin",
+                    config.num_attention_layers(),
+                    ids.len()
+                );
             }
         }
         // TEMPURA_PPL_PROBE_ALL=1: also feed the tokens ONE AT A TIME
@@ -777,7 +957,10 @@ fn run_legacy(positional: &[String]) {
     // TEMPURA_PPL_DUMP_LOGPROBS: per-scored-position logprobs of the actual
     // next token (GPU side), one f64 per line -- diff against llama.cpp's
     // --save-all-logits log_prob block to localize divergence.
-    if let (Ok(path), Some(gpu_res)) = (std::env::var("TEMPURA_PPL_DUMP_LOGPROBS"), gpu_res_opt.as_ref()) {
+    if let (Ok(path), Some(gpu_res)) = (
+        std::env::var("TEMPURA_PPL_DUMP_LOGPROBS"),
+        gpu_res_opt.as_ref(),
+    ) {
         std::fs::write(
             &path,
             gpu_res
@@ -788,7 +971,10 @@ fn run_legacy(positional: &[String]) {
                 .join("\n"),
         )
         .expect("failed to write logprob dump");
-        println!("  GPU logprob dump written to {path} ({} positions)", gpu_res.logprobs.len());
+        println!(
+            "  GPU logprob dump written to {path} ({} positions)",
+            gpu_res.logprobs.len()
+        );
     }
 
     // --- llama.cpp reference ---
@@ -821,10 +1007,11 @@ fn run_legacy(positional: &[String]) {
     // When the CPU side was skipped, the reference ppl comes from
     // TEMPURA_PPL_CPU_REF (the recorded stable CPU number for this
     // model+corpus); without it the ratio gate is skipped.
-    let cpu_ref_ppl: Option<f64> = cpu_res
-        .as_ref()
-        .map(|r| r.ppl)
-        .or_else(|| std::env::var("TEMPURA_PPL_CPU_REF").ok().and_then(|v| v.parse().ok()));
+    let cpu_ref_ppl: Option<f64> = cpu_res.as_ref().map(|r| r.ppl).or_else(|| {
+        std::env::var("TEMPURA_PPL_CPU_REF")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    });
     println!("\n--- Comparison ---");
     let gpu_cpu_ratio = match (&gpu_res_opt, cpu_ref_ppl) {
         (Some(g), Some(cp)) => Some(g.ppl / cp),
@@ -855,7 +1042,9 @@ fn run_legacy(positional: &[String]) {
     println!(
         "\n--- Verdict ---\n  {} (GPU/CPU ratio {} vs gate {:.2}, NaN steps: gpu {} cpu {})",
         if passed { "PASS" } else { "FAIL" },
-        gpu_cpu_ratio.map(|v| format!("{v:.4}")).unwrap_or_else(|| "skipped".into()),
+        gpu_cpu_ratio
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "skipped".into()),
         max_ratio,
         gpu_res_opt.as_ref().map(|g| g.nan_steps).unwrap_or(0),
         cpu_res.as_ref().map(|c| c.nan_steps).unwrap_or(0),
@@ -872,8 +1061,7 @@ fn run_legacy(positional: &[String]) {
         gpu_cpu_ratio.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into()),
         gpu_res_opt.as_ref().map(|g| g.nan_steps).unwrap_or(0),
     );
-    std::fs::write("bench-perplexity.json", json)
-        .expect("failed to write bench-perplexity.json");
+    std::fs::write("bench-perplexity.json", json).expect("failed to write bench-perplexity.json");
     println!("  Report written to bench-perplexity.json");
 
     if !passed {
@@ -889,8 +1077,12 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--engine" => engine = Some(args.next().unwrap_or_else(|| die("--engine needs a value"))),
-            "--device" => device = Some(args.next().unwrap_or_else(|| die("--device needs a value"))),
+            "--engine" => {
+                engine = Some(args.next().unwrap_or_else(|| die("--engine needs a value")))
+            }
+            "--device" => {
+                device = Some(args.next().unwrap_or_else(|| die("--device needs a value")))
+            }
             "--out" => out = Some(args.next().unwrap_or_else(|| die("--out needs a value"))),
             p if p.starts_with("--") => die(&format!("unknown flag '{p}'")),
             p => positional.push(p.to_string()),

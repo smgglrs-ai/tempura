@@ -27,6 +27,13 @@
 #                    hid).  GPU-only pairings still parallelize.
 #   PPL_GATE_SERIAL=1  alias for PPL_GATE_SCHED=serial (A/B validation;
 #                    numbers are identical -- the arms are deterministic)
+#   PPL_GATE_BUILD_FEATURES  override the bench-gpu feature set (e.g.
+#                    "npu-intel" on CPU-only NPU hosts -- the laptop:
+#                    cargo would otherwise build cutile and fail without
+#                    a CUDA toolkit)
+#   TEMPURA_NPU_BLOB  the zeolite-compiled .blob for --device npu arms
+#                    (#26; laptop-only, /dev/accel/accel0 required; see
+#                    scripts/ppl-gate-npu.md for the cross-host run)
 #   TEMPURA_PPL_CHUNKS / _CTX / _OFFSET   eval shape (passthrough; join key)
 #   every other TEMPURA_* knob is recorded in the arm's bisect_env and a
 #   PASS computed with any of them set is printed as BISECTED
@@ -55,11 +62,49 @@ for pair in "${PAIR_LIST[@]}"; do
         ARMS["$side"]=1
     done
 done
+NPU_IN_SET=0
+for arm in "${!ARMS[@]}"; do
+    case "$arm" in
+        */npu) NPU_IN_SET=1 ;;
+    esac
+done
+
+# --- npu preflight (fail closed BEFORE any arm runs) -------------------------
+if [ "$NPU_IN_SET" = "1" ]; then
+    if [ ! -e /dev/accel/accel0 ]; then
+        echo "[ppl-gate] FAIL-CLOSED: the pairing set demands an npu arm but this host has no NPU"
+        echo "    (/dev/accel/accel0 absent). Run the npu arm on the NPU host per"
+        echo "    scripts/ppl-gate-npu.md, gather the records, and join with ppl-gate-join."
+        exit 2
+    fi
+    if [ -z "${TEMPURA_NPU_BLOB:-}" ]; then
+        echo "[ppl-gate] FAIL-CLOSED: npu arms need TEMPURA_NPU_BLOB=<zeolite-compiled .blob>"
+        exit 2
+    fi
+    if [ ! -f "$TEMPURA_NPU_BLOB" ]; then
+        echo "[ppl-gate] FAIL-CLOSED: TEMPURA_NPU_BLOB='$TEMPURA_NPU_BLOB' is not a file"
+        exit 2
+    fi
+fi
 
 # --- build ------------------------------------------------------------------
-log "building bench-perplexity + ppl-gate-join (release)..."
+# Feature set: npu arms need npu-intel (on top of the default cutile set on
+# GPU hosts); PPL_GATE_BUILD_FEATURES replaces the set outright for
+# CPU-only NPU hosts (the laptop: --no-default-features --features npu-intel).
+BUILD_ARGS=()
+if [ -n "${PPL_GATE_BUILD_FEATURES:-}" ]; then
+    BUILD_ARGS+=(--no-default-features --features "$PPL_GATE_BUILD_FEATURES")
+elif [ "$NPU_IN_SET" = "1" ]; then
+    BUILD_ARGS+=(--features npu-intel)
+fi
+if [ -n "${PPL_GATE_BUILD_FEATURES:-}" ]; then
+    BUILD_ARGS+=(--no-default-features --features "$PPL_GATE_BUILD_FEATURES")
+elif [ "$NPU_IN_SET" = "1" ]; then
+    BUILD_ARGS+=(--features npu-intel)
+fi
+log "building bench-perplexity + ppl-gate-join (release)${BUILD_ARGS[*]+ (features: ${BUILD_ARGS[*]})}..."
 cargo build --manifest-path tools/bench-gpu/Cargo.toml --release \
-    --bin bench-perplexity --bin ppl-gate-join || exit 1
+    --bin bench-perplexity --bin ppl-gate-join "${BUILD_ARGS[@]}" || exit 1
 # WHY: a rebuild lands tempura-kernels in a new fingerprinted out dir; the
 # oxide PTX must be copied there again or the loader silently falls back to
 # cuTile and the benchmark numbers are wrong (same loop as gpu-remote.sh).
@@ -109,13 +154,16 @@ if [ "$SCHED" = "serial" ]; then
     done
 else
     # CPU arms all in parallel + ONE GPU arm at a time (the GPU serializes
-    # VRAM/context; the CPU arms fill the otherwise-idle host)
-    CPU_ARMS=() GPU_ARMS=()
+    # VRAM/context; the CPU arms fill the otherwise-idle host).  npu arms
+    # run serially in the foreground too -- one NPU, and its LPDDR shares
+    # the host (never contend with a saturating CPU arm).
+    CPU_ARMS=() GPU_ARMS=() NPU_ARMS=()
     for arm in "${!ARMS[@]}"; do
         case "$arm" in
             */cpu) CPU_ARMS+=("$arm") ;;
             */cuda) GPU_ARMS+=("$arm") ;;
-            *) echo "unsupported device in arm '$arm' (npu reserved)"; exit 2 ;;
+            */npu) NPU_ARMS+=("$arm") ;;
+            *) echo "unsupported device in arm '$arm'"; exit 2 ;;
         esac
     done
     for arm in "${CPU_ARMS[@]}"; do
@@ -126,6 +174,11 @@ else
     for arm in "${GPU_ARMS[@]}"; do
         IFS='/' read -r engine device <<< "$arm"
         log "running (fg, GPU-exclusive): $engine/$device"
+        run_arm "$engine" "$device" || FAILED["$arm"]=1
+    done
+    for arm in "${NPU_ARMS[@]}"; do
+        IFS='/' read -r engine device <<< "$arm"
+        log "running (fg, NPU-exclusive): $engine/$device"
         run_arm "$engine" "$device" || FAILED["$arm"]=1
     done
     for arm in "${!PIDS[@]}"; do

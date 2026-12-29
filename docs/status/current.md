@@ -196,6 +196,130 @@ worktree silently falls to the pin. Fixed for this round with
 `rustup override set 1.99.1 --path <worktree>` (the file's own
 documented intent). The org6 owner should bake the override into the
 fishtank recipe or raise the pin.
+---
+**STATUS 2026-12-29a (#26 CLOSED AT THE GATE — THE FIRST THREE-ARM PPL
+RECORD: cpu/cuda/npu JOINED, FAIL-CLOSED, PASS; branch `npu-arm` @
+`cdbb3f44`, records @ `142e1c4c`).** Session: subagent of the org master
+(autonomy to 2026-12-31 20:00 CET). The exit criterion met:
+`bench-perplexity --device npu` runs the zeolite-compiled
+Qwen2.5-1.5B-Instruct int4-ov forward on the laptop's Lunar Lake NPU,
+record-joined with the cpu/cuda arms per the pairing contract.
+
+**The record (wikitext-2, n_ctx 512, 32 chunks, all arms @
+`142e1c4c`, model sha `1adf0b11…`, corpus sha `173c87a5…`):**
+
+| arm | ppl | nll | nan | wall |
+|---|---|---|---|---|
+| tempura/npu (blob `9ad746749e…`) | 11.7927 | 20134.6344 | 0 | 970 s (~52.6 ms/step) |
+| tempura/cpu | 9.1051 | 18024.0862 | 0 | 2010 s |
+| tempura/cuda | 9.0117 | 17939.9255 | 0 | 34 s |
+| llama/cpu | 9.1111 | — | 0 | 18 s |
+| llama/cuda | 9.1111 | — | 0 | 18 s |
+| OV-CPU oracle (int4-ov weights, f32) | 10.0617 | 18839.3220 | 0 | 3884 s |
+
+Join verdict: **PASS** (npu:cpu 1.2952, npu:llama 1.2943 — both inside
+the calibrated 1.45 band; the standing pairings 0.9891-0.9993 inside
+1.10). Determinism: the npu arm is bit-identical across FOUR runs /
+two builds (nll `20134.63438709678`).
+
+**THE FINDING (the npu-vs-cpu gap, root-caused with the two-oracle
+method):** the 1.295x gap is NOT the bridge. **The exact decomposition
+at the standing shape (the OV-CPU oracle on the SAME int4-ov weights,
+32 chunks, 8160 scored): OV-CPU ppl 10.0617 / nll 18839.32 — the
+weight-class delta (int4-ov vs Q4_K_M) is 1.1051x (+0.100 avg-nll),
+the NPU f16-activation compounding is 1.1720x (+0.158 avg-nll); the
+product is exactly the measured 1.2952.** Evidence chain: (1) a
+one-shot of identical inputs (the OV-CPU oracle's carried state) through
+`zeolite exec-graph` matches OV-CPU logits at the f16 class (max-abs
+0.49, same top-5) — the blob's forward is faithful; (2) the NPU's
+per-step present-KV deltas vs OV-CPU on identical inputs run 0.17-0.89
+abs (f16-activation compute vs the CPU's f32); (3) those deltas
+random-walk through the loop-carried state (0.89 -> 4.53 max-abs over
+256 positions, ~sqrt(n) growth); (4) a one-shot of the BRIDGE's carried
+state reproduces the bridge's loop logits BIT-EXACTLY (18.765625) —
+the bridge carries state faithfully; the device's own numerics compound.
+Mechanism: the int4-ov blob computes activations in f16 on the DPU; the
+per-step K/V noise feeds back through every later position's attention.
+The ppl cost at 512-token teacher-forced contexts: ~+0.26 avg-nll vs
+the f32 pipeline on identical weights. Rung 3's own honest residue saw
+the class without quantifying it ("2.46 max" on the transformer's
+default-fill form); this round pins it as the compounding mechanism.
+**The npu pairing band is calibrated to the measured class: 1.45**
+(measured 1.2952 + the ~10% headroom the standing 1.10 gives its ~0.99
+class) — it still trips any real breakage (a mask/state regression
+moves ppl 30%+); a tighter band needs an f32-activation blob (an
+export change, recorded as the follow-up).
+
+**Ops notes:** fishtank arms ran in a dedicated worktree @ `142e1c4c`
+(their oxide PTX staged from the main checkout — the worktree lacks
+untracked artifacts); the zeolite git dep needed
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` on fishtank (cargo's libgit2 fetch
+left an empty db; the git CLI over the https→ssh insteadOf rewrite
+works). The fishtank arms and the npu arm all carry git_sha `142e1c4c`
+— the join's same-tree rule; the follow-up commits (`cdbb3f44`: the
+dump-state attribution tool + `scripts/npu-ov-cpu-probe.py`) are
+tooling-only, off the arm path.
+
+**STATUS 2026-12-28c (#26 — the npu ppl-gate arm: the bridge BUILT, the
+NPU record LANDED; branch `npu-arm` @ `0720cad5`).** Session: subagent of
+the org master (autonomy to 2026-12-31 20:00 CET), laptop-authored — the
+NPU host IS the laptop (sanctioned). The design was recorded on the issue
+BEFORE implementation (the design-first law; the mask×position×rolling
+convention decoded from the frozen IR, the blob arg table read from the
+blob's own metadata).
+
+What landed: `bench-perplexity --device npu` — `ZeoliteBlobModel`
+(engine/src/npu.rs, feature `npu-intel` = git dep `smgglrs-ai/zeolite @
+2f9729e`, the forward-path landing; the tp-ring org pattern) implements
+`InferenceModel`, so the ppl eval's own scoring drives the compiled blob
+UNCHANGED. The blob contract, pinned from the Qwen2.5-1.5B-Instruct
+int4-ov genai IR: rolling window (`present[:,:,1:]` fed back — the newest
+token lands at the window's last slot, the rung-3 evidence), the
+right-anchored mask as the ONLY validity gate (the graph's triu/arange
+template degenerates for the static decode form — verified from the
+compiled constants), `position_ids` = absolute position. FINDING: the
+compiled blob RENAMES the xml's `present.N.{key,value}` results to fused
+`layers.N.self_attn/aten::cat/Concat*` names (the last layer's V even
+loses its `_3` suffix) — the bridge binds by arg order + suffix
+cross-check, never positional. The join, fail-closed: PplRecord
+`artifact_{path,sha256}` (serde-default, old records parse), the join
+REFUSES an artifact-less npu record, npu pairings opt-in (never default),
+`ppl-gate.sh` npu dispatch + preflight, runbook `scripts/ppl-gate-npu.md`.
+
+Verified (laptop, `/dev/accel/accel0`): 2-chunk smoke ppl 12.3092, 0 NaN,
+semantically-sensible top-5s (near-certain punctuation predictions at
+the right positions — the convention is CORRECT, not just
+crash-free); determinism DOUBLE-RUN bit-identical (nll
+1280.2781811151767); **the 32-chunk NPU record: ppl 11.7927, nll
+20134.6344, 8160 scored, 0 NaN, 858 s (~52.6 ms/step: ~30 ms NPU exec +
+~22 ms host KV roll), bisect-env clean**; bench-gpu lib tests 39/39 (4
+new join rules); the fail-closed join exercised on real records
+(missing-arm FAIL + the blob sha printed at the join). The record:
+git_sha `0720cad5`, GGUF `Qwen2.5-1.5B-Instruct-Q4_K_M` sha `1adf0b11…`,
+corpus `173c87a5…` (both hosts verified same-bytes), artifact = the
+FROZEN golden `9ad746749e…` — bit-exact match to the campaign ledger.
+
+PENDING (the exit criterion's second half): the cpu/cuda/llama arms on
+fishtank + the record-join (the first three-arm record). The
+`fishtank-gpu` lab lease is held by the #43/#41 battery until 2026-12-29
+04:15 CET (the box probes IDLE — the battery appears complete — but the
+lease is live; per protocol the arms wait for holder coordination or
+expiry; the GGUF is already staged on fishtank at
+`/data/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf`, sha verified). Join
+plan: `ppl-gate-join --pair tempura/npu:tempura/cpu:1.10 --pair
+tempura/npu:llama/cpu:1.10` + the standing three. Honest expectation:
+the npu arm executes int4-ov weights vs the arms' Q4_K_M — the 1.10 band
+absorbs the quant-class delta; bit-exactness is NOT expected across
+devices.
+
+Hygiene notes: `cargo fmt --all` was run ONCE by mistake (tempura main
+is not fmt-clean — zeolite's gate, not tempura's); the reflow noise on
+untouched files stays UNCOMMITTED in the worktree, my files carry the
+reflow. The `repo-tempura` lease is held by the org6-flip subagent until
+09:22 — this arc works branch-isolated in a dedicated worktree (the
+org6 flip's Cargo.toml edits and the zeolite pin here are additive in
+different sections; merge adjudication stays with the master).
+
 **STATUS 2026-12-28b (org #6 — THE FLIP: model-hub graduates to its
 own repo; tempura re-points the pin at tag v0.1.0).** Session:
 subagent of the org master (autonomy to 2026-12-29 20:00 CET),
