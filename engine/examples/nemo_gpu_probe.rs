@@ -284,6 +284,61 @@ fn main() {
         let rc = unsafe { sym_reg(reg_buf as *mut _, blob_bytes, 0x2) };
         println!("timing arm: register rc={rc}");
         if rc == 0 {
+            // VERIFY the kernel over the REGISTERED buffer (the ship path --
+            // the synthetic-blob arms used cudaMalloc'd device memory and
+            // never exercised the DEVICEMAP read path)
+            {
+                let w_view: Arc<Tensor<u32>> = Arc::new(unsafe {
+                    Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
+                });
+                let mut xt = vec![0.0f32; 2 * 4096];
+                for k in 0..768 {
+                    xt[k] = (k as f32 * 0.21).sin() * 0.5;
+                    xt[4096 + k] = (k as f32 * 0.13).cos();
+                }
+                let ids_t: Vec<i32> = vec![0, 1];
+                let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
+                let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
+                    Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
+                });
+                let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
+                let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
+                    Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
+                });
+                let out = gemm.rows_gemm(&x_v, &w_view, &ids_v, 2, 4096, 768).expect("verify rows_gemm");
+                let got = out.clone().to_host_vec().sync_on(&stream).unwrap();
+                // CPU reference from the SAME registered host bytes (host side)
+                use tempura_kernels::ggml::blocks::BlockMxfp4;
+                let blocks: &[BlockMxfp4] = unsafe {
+                    std::slice::from_raw_parts(reg_buf as *const BlockMxfp4, blob_bytes / 17)
+                };
+                let mut deq = vec![0.0f32; 768];
+                let mut expect = vec![0.0f32; 2 * 4096];
+                for (r, &e) in ids_t.iter().enumerate() {
+                    let e = e as usize;
+                    for nn in 0..4096 {
+                        let rb = &blocks[(e * 4096 + nn) * 24..(e * 4096 + nn + 1) * 24];
+                        tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
+                        let mut acc = 0.0f64;
+                        for k in 0..768 {
+                            acc += (deq[k] * xt[r * 4096 + k]) as f64;
+                        }
+                        expect[r * 4096 + nn] = acc as f32;
+                    }
+                }
+                let mut max_rel = 0.0f32;
+                for i in 0..2 * 4096 {
+                    let d = (got[i] - expect[i]).abs();
+                    let rel = d / expect[i].abs().max(1e-3);
+                    max_rel = max_rel.max(rel);
+                }
+                println!("registered-buffer verify: max_rel={max_rel:.3e}");
+                if max_rel > 1e-4 {
+                    println!("FAIL: the kernel over the REGISTERED buffer diverges -- the DEVICEMAP read path is the bug");
+                    std::process::exit(1);
+                }
+                println!("PASS: the registered-buffer read path is faithful");
+            }
             let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
                 Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
             });
