@@ -556,9 +556,9 @@ fn main() {
                         );
                         if p == libc::MAP_FAILED {
                             println!("repacked verify: mmap failed");
-                        } else {
-                            p as *mut u8
+                            std::process::exit(1);
                         }
+                        p as *mut u8
                     };
                     let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
                     if rc_r == 0 {
