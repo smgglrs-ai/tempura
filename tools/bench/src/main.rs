@@ -106,6 +106,35 @@ fn stats(values: &[f64]) -> (f64, f64) {
     (mean, variance.sqrt())
 }
 
+/// RFC3339 UTC timestamp from a unix epoch split, std-only (the chrono
+/// elimination: RUSTSEC-2026-0592 declared chrono unmaintained, and this
+/// informational BenchOutput field was the bench's only use of it).
+/// Civil-from-days is Howard Hinnant's algorithm; the pinned unit tests
+/// cover the epoch, a leap day, and year boundaries.
+fn rfc3339_from_unix(secs: u64, ms: u32) -> String {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (h, m, s) = (tod / 3600, (tod / 60) % 60, tod % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mth <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z")
+}
+
+fn rfc3339_utc_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    rfc3339_from_unix(now.as_secs(), now.subsec_millis())
+}
+
 async fn bench_pp(
     client: &Client,
     host: &str,
@@ -390,7 +419,7 @@ async fn main() {
     }
 
     let output = BenchOutput {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: rfc3339_utc_now(),
         host: args.host.clone(),
         model: args.model.clone(),
         results: results.clone(),
@@ -430,5 +459,41 @@ async fn main() {
             }
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rfc3339_from_unix;
+
+    #[test]
+    fn rfc3339_epoch() {
+        assert_eq!(rfc3339_from_unix(0, 0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn rfc3339_leap_day() {
+        // 2000-02-29: the leap-year corner the civil algorithm must handle
+        assert_eq!(
+            rfc3339_from_unix(951_782_400, 0),
+            "2000-02-29T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn rfc3339_year_boundary() {
+        assert_eq!(
+            rfc3339_from_unix(1_735_689_600, 0),
+            "2025-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            rfc3339_from_unix(1_767_139_200, 0),
+            "2025-12-31T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn rfc3339_millis_and_time_of_day() {
+        assert_eq!(rfc3339_from_unix(86_399, 999), "1970-01-01T23:59:59.999Z");
     }
 }
