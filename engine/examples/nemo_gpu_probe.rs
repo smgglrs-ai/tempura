@@ -167,6 +167,7 @@ fn main() {
         // block 0 of expert 1 row 0: the exact bytes both sides decode
         let b0 = &blob[(1 * N + 0) * K_BLOCKS * 17..][..17];
         println!("  block bytes: {:02x?}", b0);
+        println!("  b0[0] dec={} hex={:02x} blob[13056] dec={}", b0[0], b0[0], blob[13056]);
         for nn in 0..2.min(N) {
             println!("  got[0..8] for nn={nn}: {:?}", &got[nn*N..nn*N+8].to_vec());
         }
