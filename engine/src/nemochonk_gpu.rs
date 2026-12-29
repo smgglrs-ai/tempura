@@ -406,6 +406,80 @@ impl NemoGpuModel {
             "[nemo-gpu] blob repack+copy done in {:.1}s",
             t_copy.elapsed().as_secs_f32()
         );
+        // THE LAYOUT GROUND-TRUTH CHECK: the staged bytes vs the LOADER's
+        // own per-expert views (get_typed returns the fused tensor's
+        // e-th slice -- if my e-stride assumption were wrong, every probe
+        // that reads the staging would be self-consistently blind to it)
+        {
+            let mut checked = 0usize;
+            let mut mismatches = 0usize;
+            let mut off = 0usize;
+            for (li, &layer) in moe_layers.iter().enumerate() {
+                let f = nx.ffn_exp_len[layer];
+                let latent = nx.moe_latent;
+                let e_count = nx.n_experts;
+                for &(proj, kb, n_rows) in [
+                    ("up", latent / 32, f),
+                    ("down", f / 32, latent),
+                ] {
+                    for &e_probe in &[0usize, 1, 7, 144, 313, 511] {
+                        let name = format!("model.layers.{layer}.mlp.experts.{e_probe}.{proj}_proj.weight");
+                        let Some((_, view)) = qw.get_typed(&name) else {
+                            continue;
+                        };
+                        // my staged layout for this (layer, proj, e):
+                        // li-th layer's blobs: up at offset computed by
+                        // walking blob_meta -- recompute
+                        let mut base = 0usize;
+                        for (k, &(_, len, _, _, _)) in blob_meta.iter().enumerate() {
+                            if k / 2 == li && k % 2 == if proj == "up" { 0 } else { 1 } {
+                                break;
+                            }
+                            base += len;
+                        }
+                        let row_bytes = kb * 17;
+                        let row = e_probe * n_rows * row_bytes;
+                        // compare the first 64 bytes of the expert's first
+                        // row: staged repacked (data at row start) vs the
+                        // ggml view's first block (scale + 16 data)
+                        let staged = unsafe {
+                            std::slice::from_raw_parts(staging_base.add(base + row), 64.min(row_bytes))
+                        };
+                        let ggml_first = &view[..64.min(view.len())];
+                        // rebuild ggml block bytes from the staged repack
+                        let mut rebuilt = Vec::with_capacity(64);
+                        for b in 0..(64.min(row_bytes) / 17).max(1) {
+                            if b * 17 + 17 <= ggml_first.len() {
+                                // staged data bytes + scale
+                                rebuilt.push(staged[kb * 16 + b.min(kb)]);
+                                for j in 0..16 {
+                                    rebuilt.push(staged[b * 16 + j]);
+                                }
+                            }
+                        }
+                        let n = rebuilt.len().min(ggml_first.len());
+                        let ok = rebuilt[..n] == ggml_first[..n];
+                        if !ok {
+                            mismatches += 1;
+                            eprintln!(
+                                "[nemo-gpu] LAYOUT MISMATCH: {name} (staged rebuilt {:02x?} vs ggml {:02x?})",
+                                &rebuilt[..n.min(8)],
+                                &ggml_first[..n.min(8)]
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+                let _ = off;
+                off += 0;
+            }
+            eprintln!(
+                "[nemo-gpu] layout ground-truth check: {checked} probes, {mismatches} mismatches"
+            );
+            if mismatches > 0 {
+                return Err("nemo_gpu: staged layout diverges from the loader's expert views".into());
+            }
+        }
         let range = RegisteredRange {
             host_start: staging_base as usize,
             len: total,
