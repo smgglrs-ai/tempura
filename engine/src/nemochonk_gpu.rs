@@ -418,7 +418,7 @@ impl NemoGpuModel {
                 let f = nx.ffn_exp_len[layer];
                 let latent = nx.moe_latent;
                 let e_count = nx.n_experts;
-                for &(proj, kb, n_rows) in [
+                for (proj, kb, n_rows) in [
                     ("up", latent / 32, f),
                     ("down", f / 32, latent),
                 ] {
