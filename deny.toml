@@ -1,0 +1,83 @@
+# tempura's cargo-deny policy — the org shared default (copied from
+# smgglrs-ai/.github deny.toml @ v5) plus THIS repo's tracked exceptions,
+# each with its recorded rationale. Consumed by
+# .github/workflows/deny.yml -> smgglrs-ai/.github/.github/workflows/
+# cargo-deny.yml@v5 with `config: deny.toml`.
+#
+# Protocol (the org #9 sweep, per noren's precedent): the shared default
+# ships an EMPTY advisory ignore list; a repo whose tree carries
+# unfixable advisories records them HERE, one commented entry each, and
+# the removal condition travels with the entry. Never blanket-ignore.
+
+[licenses]
+version = 2
+# The shared allowlist plus tempura's one extension:
+# - "Apache-2.0 WITH LLVM-exception" — ar_archive_writer 0.5.3 (via the
+#   rustc_codegen_cuda/cutile toolchain chain the GPU feature set pulls
+#   in). Permissive: Apache-2.0 plus the LLVM exception removing the
+#   attribution requirement for derivative works in object form. No
+#   copyleft obligation.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSD-1-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+]
+private = { ignore = true }
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# tempura's git-dep set (the org's extracted crates; the tp-ring
+# precedent — consumers pin TAGs, never branches):
+# - collectives: the tp-ring collective engine (workspace dep, tag pin)
+# - model-hub: the org model-fetch crate (model/, tag pin)
+# - zeolite: the Intel-NPU stack (engine npu-intel feature, rev pin)
+# - openai-wire: the org's shared OpenAI wire layer (server, tag pin;
+#   org #4 rung A)
+allow-git = [
+    "https://github.com/smgglrs-ai/collectives",
+    "https://github.com/smgglrs-ai/model-hub",
+    "https://github.com/smgglrs-ai/zeolite.git",
+    "https://github.com/smgglrs-ai/openai-wire",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+# TEMPURA'S TRACKED EXCEPTIONS (unmaintained-crate advisories with no
+# safe upgrade; removal conditions recorded per entry):
+ignore = [
+    # paste 1.0.15 (RUSTSEC-2024-0436, unmaintained) — pulled by
+    # gemm 0.18.2 (pulp's f32 GEMM, the kernels' numerics-path
+    # dependency). The creator archived the repo; no safe upgrade
+    # exists without replacing gemm (a kernels-owner decision).
+    # Removal: a gemm/pulp release dropping paste, or the gemm
+    # replacement round.
+    "RUSTSEC-2024-0436",
+    # number_prefix 0.4.0 (RUSTSEC-2025-0119, unmaintained) — pulled
+    # by indicatif <- tokenizers 0.21 (the HF tokenizer, engine's
+    # parse path). Dev-progress-bar display only, no numerics surface.
+    # Removal: an indicatif/tokenizers release dropping it.
+    "RUSTSEC-2025-0119",
+]
