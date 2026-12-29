@@ -80,4 +80,15 @@ ignore = [
     # parse path). Dev-progress-bar display only, no numerics surface.
     # Removal: an indicatif/tokenizers release dropping it.
     "RUSTSEC-2025-0119",
+    # bincode 1.3.3 (RUSTSEC-2025-0141, unmaintained) — the SAME
+    # tracked exception collectives carries (its deny.toml): a direct,
+    # load-bearing dep of the vendored nixl-sys (descriptor-list
+    # serialization), reachable ONLY through tempura's opt-in nixl
+    # feature, which shares collectives' vendored seam. No safe
+    # upgrade (the advisory's named alternatives break the descriptor
+    # wire format vs nixl's C side); elimination is an owner-gated
+    # nixl upstream re-pin decision. Removal: the same trigger as
+    # collectives' entry (an ai-dynamo/nixl release migrating off
+    # bincode), landed there first.
+    "RUSTSEC-2025-0141",
 ]
