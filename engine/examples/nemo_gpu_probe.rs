@@ -238,6 +238,7 @@ fn main() {
         let mut expect = vec![0.0f32; 2 * N];
         let mut deq = vec![0.0f32; K];
         for (r, &e) in ids_host.iter().enumerate() {
+            let e = e as usize;
             for nn in 0..N {
                 let rb = &blocks[(e * N + nn) * KB..(e * N + nn + 1) * KB];
                 tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
