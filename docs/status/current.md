@@ -1,5 +1,98 @@
 ---
 
+**STATUS 2026-12-30a (main, the org #9 sweep round + the org #4 OpenAI wiring
+— one sequenced round; cites org #9 issuecomment-8202456981 + the org #4 rung
+comments). Session: subagent of the org master (window to >= 2026-12-30 07:00
+CET; fishtank-gpu/cpu claimed through the delta arms, heartbeats via lab
+touch).**
+
+**THE SWEEP (org #9, the last reachable repo; baseline tip 3d804fd6, all
+deltas measured against tonight's fresh pre-round baselines):**
+
+- 7 security advisories FIXED (rustls 0.23.45 -> 0.23.49 x RUSTSEC-2026-0346..0349,
+  rustls-webpki 0.103.17 x 0382, tokio 1.54.2 x 0386, url 2.5.9 --precise x
+  0543) — one commit each, deliberate `cargo update -p`, seeded locks.
+- 5 yanked pins cleared (serde trio 1.0.230, pin-project-lite 0.2.19, yoke pair
+  0.8.4); chrono ELIMINATED (RUSTSEC-2026-0592 — tools/bench's one timestamp ->
+  a std RFC3339 formatter with 4 pinned tests; the lock sheds the whole chain);
+  paste (via gemm) + number_prefix (via tokenizers) + bincode (under the opt-in
+  nixl feature — collectives' same tracked exception) carried in-tree with
+  removal conditions. The standing "bench-gpu reqwest unused-dep" item: NOT
+  PRESENT at HEAD — closed with evidence.
+- 33 cargo-deny wildcard errors cleared by `publish = false` (the shared
+  policy's versionless-path-dep convention), NOT by versioning 33 path deps.
+- The deny gate ADOPTED (first green run 52623578215): an in-tree
+  .github/workflows/deny.yml — NOT the turnkey reusable call, because the
+  action's container cannot resolve tempura's cuda-oxide SIBLING path deps
+  (the kani.yml-2026-11-10 error class; org #10 D3/R2's queued git-dep
+  conversion flips it). The graph = the maximal tempura-owned feature set
+  (nixl,uverbs,npu-intel,otlp,openmp); the in-tree deny.toml = shared default
+  @ v5 + the LLVM-exception license + the 4-git-source allowlist + 3 tracked
+  advisory ignores.
+- tp-ring v0.2.0 -> v0.2.1 re-pin (with tempura's direct nixl-sys pin moving
+  in the same commit — the share-one-copy invariant breaks otherwise).
+- THE VERDICT DELTAS: workspace battery 1362/0 (laptop) / 1363/0 (fishtank;
+  the AVX-512 pin twins vs the loud-skip arm) -> 1366/0 post-round (+4 = the
+  new bench tests), 0 failures at every step; the ppl gate (Llama-3.1-8B
+  Q4_K_M, 32 chunks, 0 NaN): ALL THREE PAIRINGS PASS with ratios IDENTICAL to
+  the baseline (t/c:l/c 1.0151, t/cpu:l/cpu 1.0187, t/c:t/cpu 0.9965) and the
+  nll values BIT-IDENTICAL (16109.70853767568 / 16138.48311484014) — lock
+  churn is numerics-bit-neutral; the Kani attribution (fishtank, capped 32G,
+  Kani 0.69.0 vs the CI 0.67.0 pin — the org #6 version note): the 5-harness
+  engine sample 5/5 SUCCESSFUL both sides, ZERO verdict flips; the server
+  batch.rs trio's Kani build unblocked by the #52 merge's model-hub v0.1.2
+  (was: the v0.1.0 cfg(kani) breakage), the harnesses compile + hit their
+  recorded SKIP-table walls.
+- Toolchain-pin findings (org #6 class, recorded not forced): the repo's
+  nightly-2026-04-03 pin (=1.96-nightly) vs model-hub's rustc-1.98 floor —
+  inert on the laptop (system cargo first in PATH), ACTIVE on fishtank's
+  rustup shim (RUSTUP_TOOLCHAIN=1.99.1 is the standing recipe); fishtank
+  cargo-kani 0.69.0 vs CI's 0.67.0; tempura's CI has NO fmt gate (the server
+  crate's standing drift landed as a class-1 rider with this round;
+  cli/src/main.rs drift + server/Cargo.toml's unused tempura-model/
+  core_affinity deps recorded for org #10's class-1 round).
+- The R9 rider: pages.yml -> the shared zola-pages.yml@v1 (first green run
+  52624238320 — the shared workflow's first consumer); the .github README
+  consumer-map rows corrected (94bd55a).
+
+**THE OPENAI WIRING (org #4; the owner's directive: "Let's wire OpenAI, so we
+can more easily run benchmarks or any suite that talk OpenAI API by default"):**
+
+- RUNG A (2d00aca4): the server's 17 wire structs + 6 chunk types DELETED,
+  re-exported from openai-wire (tag v0.1.0, default-features = false — the
+  serde-only core; the crate's axum middleware stays OFF, tempura keeps its
+  own auth.rs). tempura remains the SEMANTIC AUTHORITY (a wire-shape change
+  lands in the crate in the same round). The engine's tool serde shapes stay
+  in the engine and convert at the server boundary via three field-move
+  helpers. PrefixDeltaAssembler/StopSequenceFilter stay local (the PD decode
+  contract, not wire format). Gates: server battery 107/0 == baseline,
+  workspace 1366/0, all four deny sections green with the openai-wire git
+  source (run 52626166228), the server Kani compile probe against the
+  re-exported types [below], the full CI matrix on the round tip.
+- RUNG D (0fe4efae): tools/bench's hand-rolled SSE loop ->
+  openai_wire::SseParser; the accounting extracted to item_counts_token and
+  pinned by the FIXED RECORDED STREAM (a live tempura serve capture,
+  Qwen3-0.6B seeded greedy, 32 tokens; the parser is token-count-identical —
+  test green). Recorded delta: malformed payloads now fail the run
+  (fail-closed; the old parser silently skipped).
+- BENCH-DEFAULT-OPENAI (0fe4efae): tools/bench --api-key / TEMPURA_API_KEY ->
+  Authorization: Bearer (sensitive header) on every request — any
+  OpenAI-speaking suite points at tempura serve --api-key or a bearer-gated
+  navra-model-server out of the box. The wired shape: /health open; inference
+  routes Bearer-or-x-api-key; OpenAI-shaped 401. Live smoke (fishtank,
+  Qwen3-0.6B, auth on): no-auth 401 / Bearer 200 / x-api-key 200; the bench
+  e2e pp128 mean 1127 tok/s, tg64 12.9 tok/s (exact 64-token counts through
+  the new parser), the --api-key flag arm tg32 21.2 tok/s.
+
+**Commits** (all -s, pushed): the sweep 16299cd1 -> 6871d7de -> 6138f83d ->
+9527c497 -> 3587445f -> 659488b0 -> 7a1c7228 -> 45bf0c71 -> a007cb02 ->
+345513e1 -> e65fa46e; the wiring 2d00aca4 (rung A + the fmt rider —
+honestly mixed after a staging slip; the split was blocked by the session's
+git guards) -> 0fe4efae (rungs D + bench-default-OpenAI). The round-close CI
+Kani run on the tip: [CITED AT CLOSE].
+
+---
+
 **STATUS 2026-12-29c (branch `npu-serve`, worktree `tempura-wt-npu-serve` —
 tempura issue #52: THE NPU SERVING PATH — RUNG 1 (THE f32-ACTIVATION
 EXPORT) + RUNG 2 (THE SERVING INTEGRATION) LANDED AND GATED.** Session:
