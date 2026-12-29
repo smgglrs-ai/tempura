@@ -309,6 +309,119 @@ fn main() {
                 let per = t0.elapsed() / iters;
                 println!("timing {label}: R={r} N={n} K={k}: {per:?}/launch");
             }
+            // the FULL bridge chain as moe_experts runs it: pageable H2D ->
+            // up -> pageable D2H -> clamp -> H2D -> down -> pageable D2H
+            {
+                let n = 4096usize;
+                let k = 768usize;
+                let mut x_host = vec![0.0f32; 10 * k];
+                for (i, v) in x_host.iter_mut().enumerate() {
+                    *v = (i as f32 * 0.11).sin();
+                }
+                let ids_host: Vec<i32> = (0..10).map(|i| (i % 8) as i32).collect();
+                let x_pool =
+                    cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).unwrap();
+                let act_pool = cuda_core::DeviceBuffer::<f32>::from_host(
+                    &stream,
+                    &vec![0.0f32; 10 * 4096],
+                )
+                .unwrap();
+                let routed_pool = cuda_core::DeviceBuffer::<f32>::from_host(
+                    &stream,
+                    &vec![0.0f32; 10 * 768],
+                )
+                .unwrap();
+                let mk_view = |buf: &cuda_core::DeviceBuffer<f32>, len: usize| -> Tensor<f32> {
+                    unsafe {
+                        Tensor::borrow_raw_parts(
+                            buf.cu_deviceptr(),
+                            ctx.clone(),
+                            vec![len as i32],
+                            vec![1],
+                        )
+                    }
+                };
+                let x_v = mk_view(&x_pool, 10 * k);
+                let act_v = mk_view(&act_pool, 10 * 4096);
+                let routed_v = mk_view(&routed_pool, 10 * 768);
+                let ids_arc: Arc<Tensor<i32>> = Arc::new(mk_view_i32(&ids_dev_for(&stream, &ids_host), &ctx));
+                let mut acc = std::time::Duration::ZERO;
+                let mut t_h2d = std::time::Duration::ZERO;
+                let mut t_up = std::time::Duration::ZERO;
+                let mut t_d2h = std::time::Duration::ZERO;
+                let mut t_clamp = std::time::Duration::ZERO;
+                let mut t_down = std::time::Duration::ZERO;
+                for _it in 0..20 {
+                    let t0 = std::time::Instant::now();
+                    // pack + pageable H2D (exactly as the bridge)
+                    let mut xh = Vec::with_capacity(10 * k);
+                    for t in 0..10 {
+                        xh.extend_from_slice(&x_host[t * k..(t + 1) * k]);
+                    }
+                    unsafe {
+                        cuda_core::memcpy_htod_async::<f32>(
+                            x_pool.cu_deviceptr(),
+                            xh.as_ptr(),
+                            10 * k,
+                            &stream,
+                        )
+                        .unwrap();
+                    }
+                    let t1 = std::time::Instant::now();
+                    let x_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&x_pool, 10 * k));
+                    let up = gemm
+                        .rows_gemm_into(act_v.clone(), &x_arc, &weights, &ids_arc, 10, n, k)
+                        .unwrap();
+                    let t2 = std::time::Instant::now();
+                    let mut act = up.clone().to_host_vec().sync_on(&stream).unwrap();
+                    let t3 = std::time::Instant::now();
+                    for a in act.iter_mut() {
+                        *a = a.tanh();
+                    }
+                    let t4 = std::time::Instant::now();
+                    unsafe {
+                        cuda_core::memcpy_htod_async::<f32>(
+                            act_pool.cu_deviceptr(),
+                            act.as_ptr(),
+                            10 * 4096,
+                            &stream,
+                        )
+                        .unwrap();
+                    }
+                    let up_arc: Arc<Tensor<f32>> = Arc::new(mk_view(&act_pool, 10 * 4096));
+                    let down = gemm
+                        .rows_gemm_into(routed_v.clone(), &up_arc, &weights, &ids_arc, 10, 768, 4096)
+                        .unwrap();
+                    let routed = down.clone().to_host_vec().sync_on(&stream).unwrap();
+                    let t5 = std::time::Instant::now();
+                    acc += t5 - t0;
+                    t_h2d += (t1 - t0) + (t4 - t3);
+                    t_up += t2 - t1;
+                    t_d2h += (t3 - t2) + (t5 - t4 - (t4 - t3).mul_f64(0.0));
+                    t_clamp += t4 - t3;
+                    t_down += t5 - t4;
+                    let _ = routed;
+                }
+                println!(
+                    "bridge chain (pageable): {acc / 20:?}/layer-iter | h2d {t_h2d / 20:?} | up {t_up / 20:?} | d2h {t_d2h / 20:?} | clamp {t_clamp / 20:?} | down {t_down / 20:?}"
+                );
+            }
         }
     }
+}
+
+fn mk_view_i32(
+    buf: &cuda_core::DeviceBuffer<i32>,
+    ctx: &std::sync::Arc<cuda_core::Context>,
+) -> Tensor<i32> {
+    unsafe {
+        Tensor::borrow_raw_parts(buf.cu_deviceptr(), ctx.clone(), vec![buf.len() as i32], vec![1])
+    }
+}
+
+fn ids_dev_for(
+    stream: &cuda_core::Stream,
+    ids: &[i32],
+) -> cuda_core::DeviceBuffer<i32> {
+    cuda_core::DeviceBuffer::<i32>::from_host(stream, ids).unwrap()
 }
