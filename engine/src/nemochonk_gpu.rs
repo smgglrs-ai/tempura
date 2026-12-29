@@ -137,11 +137,26 @@ struct NemoMoeBlobs {
 }
 
 /// The stage-1 nemochonk GPU bridge.
+///
+/// MEMORY ARCHITECTURE (the d33b probe ladder's verdict): the GGUF's
+/// file-backed tmpfs pages are REFUSED by `cuMemHostRegister` at every
+/// size (rc=1; only anon memory registers), and SMs cannot dereference
+/// unregistered host VAs (the raw-VA kernel run core-dumps -- the
+/// `cuMemcpyDtoH` "HMM" success was a driver-side CPU fallback, not SM
+/// access). So the experts get ONE anon staging copy (~47.9 GB, memcpy
+/// from the mmap, ~2-3 s) registered DEVICEMAP -- the round-33 wire
+/// buffer pattern: the SAME anon pages serve the CPU (the copy step) and
+/// the SMs (coherent reads). The tmpfs residency stays untouched for the
+/// CPU/oracle arms; total ~106 GB of the 123 GB unified pool at arms
+/// time.
 pub struct NemoGpuModel {
     stream: Arc<Stream>,
     ctx: Arc<cuda_core::Context>,
     mxfp4: CutileMxfp4Gemm,
-    range: RegisteredRange,
+    /// The anon staging copy (owns the registered pages; never freed --
+    /// process-lifetime, the OnceLock model).
+    staging_base: *mut u8,
+    staging_len: usize,
     /// Blobs indexed by MoE-LAYER ORDINAL (order of `ffn_exp_len > 0`).
     blobs: Vec<NemoMoeBlobs>,
     /// The GGUF layer index for each MoE ordinal (for name lookups).
@@ -278,32 +293,55 @@ impl NemoGpuModel {
             moe_layers.push(layer);
         }
 
-        // One registration covering every blob page (page-aligned window
-        // over the span; the blobs live inside the GGUF data section).
-        // ALIGNMENT: cuMemHostRegister requires the SYSTEM page size --
-        // the GB10's RHEL aarch64 kernel uses 64 KB pages (rc=1
-        // INVALID_VALUE under 4 KB alignment, the d33b smoke's find).
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let page = if page == 0 { 4096 } else { page };
-        let min_ptr = blob_ranges
-            .iter()
-            .map(|&(p, _)| p as usize)
-            .min()
-            .ok_or("nemo_gpu: no MoE layers")?;
-        let max_end = blob_ranges
-            .iter()
-            .map(|&(p, l)| p as usize + l)
-            .max()
-            .unwrap();
-        let reg_start = min_ptr & !(page - 1);
-        let reg_end = (max_end + page - 1) & !(page - 1);
-        let reg_len = reg_end - reg_start;
-        let t0 = std::time::Instant::now();
+        // The anon staging copy + ONE registration over it (the probe
+        // ladder's verdict: file-backed pages are REFUSED at every size,
+        // and SMs cannot dereference unregistered host VAs -- the raw-VA
+        // kernel run core-dumped; only anon memory registers. The
+        // round-33 wire-buffer pattern: same anon pages serve the CPU
+        // copy step and the SMs, coherent both directions).
+        let total: usize = blob_ranges.iter().map(|&(_, l)| l).sum();
+        eprintln!(
+            "[nemo-gpu] staging {total} bytes ({:.1} GiB) of expert blobs",
+            total as f64 / (1 << 30) as f64
+        );
+        let staging_base = unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return Err("nemo_gpu: anon staging mmap failed".into());
+            }
+            p as *mut u8
+        };
+        let t_copy = std::time::Instant::now();
+        {
+            let mut off = 0usize;
+            for &(src, len) in &blob_ranges {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, staging_base.add(off), len);
+                }
+                off += len;
+            }
+        }
+        eprintln!(
+            "[nemo-gpu] blob copy done in {:.1}s",
+            t_copy.elapsed().as_secs_f32()
+        );
+        let t_reg = std::time::Instant::now();
         unsafe {
-            let rc = (api.host_register)(reg_start as *mut std::ffi::c_void, reg_len, HOST_REGISTER_FLAGS);
+            let rc = (api.host_register)(
+                staging_base as *mut std::ffi::c_void,
+                total,
+                HOST_REGISTER_FLAGS,
+            );
             if rc != 0 {
                 return Err(format!(
-                    "nemo_gpu: cuMemHostRegister({reg_len} bytes) rc={rc}"
+                    "nemo_gpu: cuMemHostRegister({total} bytes) rc={rc}"
                 ));
             }
         }
@@ -311,7 +349,7 @@ impl NemoGpuModel {
         unsafe {
             let rc = (api.host_get_device_ptr)(
                 &mut dev_base,
-                reg_start as *mut std::ffi::c_void,
+                staging_base as *mut std::ffi::c_void,
                 0,
             );
             if rc != 0 {
@@ -319,28 +357,31 @@ impl NemoGpuModel {
             }
         }
         eprintln!(
-            "[nemo-gpu] registered {reg_len} bytes of GGUF pages (dev base {dev_base:#x}) in {:.1}s; {} MoE layers",
-            t0.elapsed().as_secs_f32(),
-            moe_layers.len()
+            "[nemo-gpu] registered {total} bytes (dev base {dev_base:#x}) in {:.1}s",
+            t_reg.elapsed().as_secs_f32()
         );
         let range = RegisteredRange {
-            host_start: reg_start,
-            len: reg_len,
+            host_start: staging_base as usize,
+            len: total,
             dev_base,
         };
+        // per-blob device views now index the STAGING copy
+        let mut staging_off = 0usize;
 
-        // Build the blob views (u32 words over the registered pages),
-        // one (up, down) pair per MoE layer.
+        // Build the blob views (u32 words over the registered staging
+        // pages), one (up, down) pair per MoE layer.
         let mut blobs = Vec::with_capacity(moe_layers.len());
         for chunk in blob_ranges.chunks_exact(2) {
-            let view = |(ptr, len): &(*const u8, usize)| -> Result<Arc<Tensor<u32>>, String> {
-                if len % 4 != 0 || ((*ptr) as usize) % 4 != 0 {
+            let mut view = |len: usize| -> Result<Arc<Tensor<u32>>, String> {
+                if len % 4 != 0 || (staging_base as usize + staging_off) % 4 != 0 {
                     return Err("nemo_gpu: blob range not 4-aligned".into());
                 }
                 let words = len / 4;
+                let host_ptr = unsafe { staging_base.add(staging_off) };
+                staging_off += len;
                 Ok(Arc::new(unsafe {
                     Tensor::<u32>::borrow_raw_parts(
-                        range.dev_ptr(*ptr),
+                        range.dev_ptr(host_ptr),
                         ctx.clone(),
                         vec![words as i32],
                         vec![1],
@@ -348,8 +389,8 @@ impl NemoGpuModel {
                 }))
             };
             blobs.push(NemoMoeBlobs {
-                up: view(&chunk[0])?,
-                down: view(&chunk[1])?,
+                up: view(chunk[0].1)?,
+                down: view(chunk[1].1)?,
             });
         }
 
@@ -379,7 +420,8 @@ impl NemoGpuModel {
             stream,
             ctx,
             mxfp4,
-            range,
+            staging_base,
+            staging_len: total,
             blobs,
             moe_layers,
             x_up: std::cell::RefCell::new(x0),
