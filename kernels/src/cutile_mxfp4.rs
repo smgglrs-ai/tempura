@@ -227,6 +227,209 @@ pub mod kernels {
     }
 }
 
+
+    /// The MXFP4 activation quantizer (stage 2b): one program per
+    /// (row, 32-element block). The `packed` arg's [16]-byte tile blocks
+    /// set the grid (rows*K/32 programs -- exactly the block count);
+    /// `scales` stores one UE8M0 byte per program at a computed index.
+    ///
+    /// Writes the GGML SPLIT-nibble layout (byte j: lo = element j, hi =
+    /// element j+16) so the weights' native bytes unpack consistently
+    /// (the dot is permute-invariant when both sides share the order).
+    /// The E2M1 ladder uses midpoints (the CPU reference's exact-tie
+    /// even-index rule differs on measure-zero inputs -- the noted
+    /// class).
+    #[cutile::entry()]
+    pub unsafe fn mxfp4_quantize_block(
+        packed: &mut Tensor<u8, { [16] }>,
+        scales: &Tensor<u8, { [-1] }>,
+        x: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let part_x = x.partition(shape![16]);
+        let a: Tile<f32, { [16] }> = part_x.load([pid * 2]);
+        let b: Tile<f32, { [16] }> = part_x.load([pid * 2 + 1]);
+        let zero_f: Tile<f32, { [16] }> = broadcast_scalar(0.0_f32, shape![16]);
+        let abs_a: Tile<f32, { [16] }> = select(gt_tile(a, zero_f), a, zero_f - a);
+        let abs_b: Tile<f32, { [16] }> = select(gt_tile(b, zero_f), b, zero_f - b);
+        let max_a: Tile<f32, { [] }> = reduce_max(abs_a, 0i32);
+        let max_b: Tile<f32, { [] }> = reduce_max(abs_b, 0i32);
+        let max_ab: Tile<f32, { [] }> = maxf(max_a, max_b, nan::PropagateNaN, ftz::Disabled);
+        let max_t: Tile<f32, { [1] }> = max_ab.reshape(shape![1]);
+        // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
+        let six: Tile<f32, { [1] }> = broadcast_scalar(6.0_f32, shape![1]);
+        let ratio: Tile<f32, { [1] }> = max_t / six;
+        let log2e: Tile<f32, { [1] }> = broadcast_scalar(1.4426950408889634_f32, shape![1]);
+        let l2: Tile<f32, { [1] }> = log(ratio) * log2e;
+        let fl: Tile<f32, { [1] }> = floor(l2);
+        let one_f1: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
+        let zero_f1: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+        let ceil_l2: Tile<f32, { [1] }> = fl + select(gt_tile(l2, fl), one_f1, zero_f1);
+        let e127: Tile<f32, { [1] }> = ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
+        let e_clamped: Tile<f32, { [1] }> = minf(
+            maxf(
+                e127,
+                broadcast_scalar(1.0_f32, shape![1]),
+                nan::PropagateNaN,
+                ftz::Disabled,
+            ),
+            broadcast_scalar(254.0_f32, shape![1]),
+            nan::PropagateNaN,
+            ftz::Disabled,
+        );
+        let magic_bias1: Tile<f32, { [1] }> = broadcast_scalar(8388608.0_f32, shape![1]);
+        let e_bits: Tile<u32, { [1] }> = andi(
+            bitcast(e_clamped + magic_bias1),
+            broadcast_scalar(0xFF_u32, shape![1]),
+        );
+        // scale value = 2^(e-127)
+        let scale_pow2: Tile<f32, { [1] }> = bitcast(shli(
+            e_bits,
+            broadcast_scalar(23_u32, shape![1]),
+            overflow::NoUnsignedWrap,
+        ));
+        let qa: Tile<f32, { [16] }> = a / scale_pow2.broadcast(shape![16]);
+        let qb: Tile<f32, { [16] }> = b / scale_pow2.broadcast(shape![16]);
+        let abs_qa: Tile<f32, { [16] }> = select(gt_tile(qa, zero_f), qa, zero_f - qa);
+        let abs_qb: Tile<f32, { [16] }> = select(gt_tile(qb, zero_f), qb, zero_f - qb);
+        let ladder = |v: Tile<f32, { [16] }>| -> Tile<f32, { [16] }> {
+            let f = |x: f32| broadcast_scalar(x, shape![16]);
+            select(
+                lt_tile(v, broadcast_scalar(0.25_f32, shape![16])),
+                f(0.0),
+                select(
+                    lt_tile(v, broadcast_scalar(0.75_f32, shape![16])),
+                    f(1.0),
+                    select(
+                        lt_tile(v, broadcast_scalar(1.25_f32, shape![16])),
+                        f(2.0),
+                        select(
+                            lt_tile(v, broadcast_scalar(1.75_f32, shape![16])),
+                            f(3.0),
+                            select(
+                                lt_tile(v, broadcast_scalar(2.5_f32, shape![16])),
+                                f(4.0),
+                                select(
+                                    lt_tile(v, broadcast_scalar(3.5_f32, shape![16])),
+                                    f(5.0),
+                                    select(
+                                        lt_tile(v, broadcast_scalar(5.0_f32, shape![16])),
+                                        f(6.0),
+                                        f(7.0),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        };
+        let idx_a: Tile<f32, { [16] }> = ladder(abs_qa);
+        let idx_b: Tile<f32, { [16] }> = ladder(abs_qb);
+        let mb: Tile<f32, { [16] }> = broadcast_scalar(8388608.0_f32, shape![16]);
+        let nib_a: Tile<u32, { [16] }> =
+            andi(bitcast(idx_a + mb), broadcast_scalar(0x7_u32, shape![16]));
+        let nib_b: Tile<u32, { [16] }> =
+            andi(bitcast(idx_b + mb), broadcast_scalar(0x7_u32, shape![16]));
+        let sign_a: Tile<u32, { [16] }> = shri(
+            andi(bitcast(a), broadcast_scalar(0x80000000_u32, shape![16])),
+            broadcast_scalar(28_u32, shape![16]),
+        );
+        let sign_b: Tile<u32, { [16] }> = shri(
+            andi(bitcast(b), broadcast_scalar(0x80000000_u32, shape![16])),
+            broadcast_scalar(28_u32, shape![16]),
+        );
+        let sa: Tile<u32, { [16] }> = ori(nib_a, sign_a);
+        let sb: Tile<u32, { [16] }> = ori(nib_b, sign_b);
+        // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
+        let bytes: Tile<u32, { [16] }> = ori(
+            sa,
+            shli(sb, broadcast_scalar(4_u32, shape![16]), overflow::NoUnsignedWrap),
+        );
+        let bytes8: Tile<u8, { [16] }> = trunci(bytes, overflow::NoUnsignedWrap);
+        packed.store(bytes8);
+        // the scale byte at computed index (a second mut arg would need a
+        // matching tile count -- the [1]-tile grid differs from [16])
+        let part_s = scales.partition_full_mut(shape![1]);
+        let scale8: Tile<u8, { [1] }> = trunci(e_bits, overflow::NoUnsignedWrap);
+        part_s.store(scale8, [pid]);
+    }
+
+    /// The grouped MXFP4 tensor-core GEMM (stage 2b, `mmaf_scaled`):
+    /// `out[g*16 + r, n] = sum_k W[e_g][n][k] * act[g*16 + r, k]` over G
+    /// expert groups of <= 16 slot rows (m-padded; pad rows write into
+    /// the padded region -- the gather reads only valid rows).
+    ///
+    /// `out`'s [16, 8] tile blocks set the grid: (G, N/8) programs.
+    /// Weights read the REPACKED staging layout -- per row
+    /// `[KB*16 data bytes][KB scale bytes]` -- through the dispatcher's
+    /// strided 2D views (data at byte 0, scales at byte KB*16). Both
+    /// operands carry the GGML split-nibble order (the activation
+    /// quantizer writes it; the weights were born with it) so the
+    /// unpack is consistent and the dot is the permute-invariant one.
+    /// The hardware mma applies per-k32-group scales: lhs [16, 2],
+    /// rhs [2, 8] per k64 tile -- exactly the MXFP4 group size.
+    #[cutile::entry()]
+    pub unsafe fn mxfp4_mma_grouped<const KB: i32>(
+        out: &mut Tensor<f32, { [16, 8] }>,
+        lhs_packed: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        lhs_scales: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        rhs_data: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        rhs_scales: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        group_expert: &Tensor<i32, { [-1] }>,
+        n: i32,
+    ) {
+        let g = program_id(0);
+        let n_tile = program_id(1);
+        let es = group_expert.partition(shape![1]);
+        let e_t: Tile<i32, { [1] }> = es.load([g]);
+        let e: i32 = tile_to_scalar(e_t.reshape(shape![]));
+        let n0 = n_tile * 8;
+        let lhs_row0 = g * 16;
+        let row = e * n + n0; // the rhs view's row base (8 n-rows)
+        let mut acc: Tile<f32, { [16, 8] }> = constant(0.0_f32, shape![16, 8]);
+        let k64_tiles = KB / 2;
+        let part_l = lhs_packed.partition(shape![16, 32]);
+        let part_ls = lhs_scales.partition(shape![16, 2]);
+        let part_r = rhs_data.partition(shape![8, 32]);
+        let part_rs = rhs_scales.partition(shape![8, 2]);
+        let mut kt: i32 = 0;
+        while kt < k64_tiles {
+            let lp: Tile<f4e2m1fnx2, { [16, 32] }> = part_l.load([lhs_row0, kt * 32]);
+            let lf: Tile<f4e2m1fn, { [16, 64] }> = lp.unpack(shape![16, 64]);
+            let rp: Tile<f4e2m1fnx2, { [8, 32] }> = part_r.load([row, kt * 32]);
+            let rf0: Tile<f4e2m1fn, { [8, 64] }> = rp.unpack(shape![8, 64]);
+            let rf: Tile<f4e2m1fn, { [64, 8] }> = rf0.transpose();
+            let ls: Tile<f8e8m0fnu, { [16, 2] }> = part_ls.load([lhs_row0, kt * 2]);
+            let rs0: Tile<f8e8m0fnu, { [8, 2] }> = part_rs.load([row, kt * 2]);
+            let rs: Tile<f8e8m0fnu, { [2, 8] }> = rs0.transpose();
+            acc = mmaf_scaled(lf, rf, acc, ls, rs);
+            kt += 1;
+        }
+        out.store(acc);
+    }
+
+    /// The padded-to-compact row gather (stage 2b): one program per
+    /// output element; `row_src[r]` is the padded row index for slot r.
+    #[cutile::entry()]
+    pub fn gather_rows(
+        out: &mut Tensor<f32, { [1] }>,
+        padded: &Tensor<f32, { [-1] }>,
+        row_src: &Tensor<i32, { [-1] }>,
+        n: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / n;
+        let nn = pid % n;
+        let rs = row_src.partition(shape![1]);
+        let src_t: Tile<i32, { [1] }> = rs.load([r]);
+        let src: i32 = tile_to_scalar(src_t.reshape(shape![]));
+        let pp = padded.partition(shape![1]);
+        let v: Tile<f32, { [1] }> = pp.load([src * n + nn]);
+        out.store(v);
+    }
+}
+
 /// GPU-side grouped rows-GEMV dispatcher (the CutileQ2Gemv pattern).
 pub struct CutileMxfp4Gemm {
     stream: Arc<Stream>,
