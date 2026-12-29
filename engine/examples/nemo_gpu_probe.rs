@@ -46,6 +46,16 @@ fn main() {
     for i in 0..blob.len() / 17 {
         blob[i * 17] = blob[i * 17] % 201;
     }
+    // NEMO_PROBE_KNOWN=1: nibble 2 (E2M1=1.0 -> kv=2) + scale 127 (half
+    // = 0.5) -> EVERY weight element decodes to exactly 1.0
+    if std::env::var("NEMO_PROBE_KNOWN").is_ok() {
+        for i in 0..blob.len() / 17 {
+            blob[i * 17] = 127;
+            for j in 1..17 {
+                blob[i * 17 + j] = 0x22;
+            }
+        }
+    }
 
     // -- the routed activations + expert ids ------------------------------
     let onehot = std::env::var("NEMO_PROBE_ONEHOT").is_ok();
@@ -157,6 +167,9 @@ fn main() {
         // block 0 of expert 1 row 0: the exact bytes both sides decode
         let b0 = &blob[(1 * N + 0) * K_BLOCKS * 17..][..17];
         println!("  block bytes: {:02x?}", b0);
+        for nn in 0..2.min(N) {
+            println!("  got[0..8] for nn={nn}: {:?}", &got[nn*N..nn*N+8].to_vec());
+        }
         println!(
             "  scale={} half={:e} qs0={:02x} lo_kv={} hi_kv={}",
             b0[0],
