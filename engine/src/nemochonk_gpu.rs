@@ -280,6 +280,11 @@ impl NemoGpuModel {
 
         // One registration covering every blob page (page-aligned window
         // over the span; the blobs live inside the GGUF data section).
+        // ALIGNMENT: cuMemHostRegister requires the SYSTEM page size --
+        // the GB10's RHEL aarch64 kernel uses 64 KB pages (rc=1
+        // INVALID_VALUE under 4 KB alignment, the d33b smoke's find).
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let page = if page == 0 { 4096 } else { page };
         let min_ptr = blob_ranges
             .iter()
             .map(|&(p, _)| p as usize)
@@ -290,7 +295,6 @@ impl NemoGpuModel {
             .map(|&(p, l)| p as usize + l)
             .max()
             .unwrap();
-        let page = 4096;
         let reg_start = min_ptr & !(page - 1);
         let reg_end = (max_end + page - 1) & !(page - 1);
         let reg_len = reg_end - reg_start;
