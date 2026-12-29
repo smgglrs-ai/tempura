@@ -1,0 +1,92 @@
+//! #50 rung 2 — the cuMemHostRegister(DEVICEMAP) ladder probe.
+//!
+//! The full-range registration of the GGUF mmap failed rc=1 on the GB10;
+//! this probe isolates WHY by laddening the registration size over the
+//! REAL GGUF mmap (64 MB .. full) plus an anon-malloc control, all with
+//! system-page alignment. Prints the rc per rung.
+//!
+//! Usage: nemo_reg_probe <model.gguf>
+
+use std::ffi::CString;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let gguf = args
+        .get(1)
+        .expect("usage: nemo_reg_probe <model.gguf>");
+    let lib = unsafe {
+        let name = CString::new("libcuda.so.1").unwrap();
+        libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)
+    };
+    assert!(!lib.is_null(), "dlopen libcuda failed");
+    macro_rules! sym {
+        ($n:literal) => {{
+            let c = CString::new($n).unwrap();
+            let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
+            assert!(!p.is_null(), "dlsym {} failed", $n);
+            unsafe { std::mem::transmute(p) }
+        }};
+    }
+    let host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
+        sym!("cuMemHostRegister_v2");
+    let host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 =
+        sym!("cuMemHostUnregister_v2");
+    let get_dev_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
+        sym!("cuMemHostGetDevicePointer_v2");
+    let retain: unsafe extern "C" fn(*mut u64, i32) -> i32 = sym!("cuDevicePrimaryCtxRetain_v2");
+    let setcur: unsafe extern "C" fn(u64) -> i32 = sym!("cuCtxSetCurrent_v2");
+    let mut ctx = 0u64;
+    let rc = unsafe { retain(&mut ctx, 0) };
+    println!("primary_ctx_retain rc={rc}");
+    let rc = unsafe { setcur(ctx) };
+    println!("ctx_set_current rc={rc}");
+
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    println!("system page size: {page}");
+
+    // -- the anon-malloc control -------------------------------------------
+    let anon = vec![0u8; 64 << 20];
+    let rc = unsafe {
+        host_register(
+            (anon.as_ptr() as usize & !(page - 1)) as *mut std::ffi::c_void,
+            64 << 20,
+            0x2,
+        )
+    };
+    println!("anon malloc 64 MB: rc={rc}");
+    if rc == 0 {
+        let mut dptr = 0u64;
+        let r2 = unsafe { get_dev_ptr(&mut dptr, anon.as_ptr() as *mut _, 0) };
+        println!("  anon dev ptr rc={r2} dptr={dptr:#x}");
+        // read through the device pointer? not here -- just the registration
+        let _ = unsafe { host_unregister(anon.as_ptr() as *mut _) };
+    }
+
+    // -- the GGUF mmap ladder ------------------------------------------------
+    let file = std::fs::File::open(&gguf).expect("open gguf");
+    let len = file.metadata().unwrap().len() as usize;
+    let map = unsafe {
+        memmap2::MmapOptions::new()
+            .map(&file)
+            .expect("mmap gguf")
+    };
+    println!("gguf {len} bytes mmapped ({} GiB)", len >> 30);
+    // touch a page to fault it in (tmpfs pages are present already)
+    let data = &map[..];
+    let _ = data[len / 2];
+
+    for frac_gb in [1u64 >> 6, 1, 4, 16, 32, (len >> 30) as u64] {
+        let want = ((frac_gb << 30) as usize).min(len);
+        let start = (data.as_ptr() as usize & !(page - 1)) as *mut std::ffi::c_void;
+        let reg_len = (want + page - 1) & !(page - 1);
+        let rc = unsafe { host_register(start, reg_len, 0x2) };
+        println!("gguf mmap {reg_len} bytes ({:.1} GiB): rc={rc}", reg_len as f64 / (1 << 30) as f64);
+        if rc == 0 {
+            let mut dptr = 0u64;
+            let r2 = unsafe { get_dev_ptr(&mut dptr, start, 0) };
+            println!("  dev ptr rc={r2} dptr={dptr:#x}");
+            let _ = unsafe { host_unregister(start) };
+            println!("  unregistered rc ok");
+        }
+    }
+}
