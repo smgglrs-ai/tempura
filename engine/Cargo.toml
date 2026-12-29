@@ -69,6 +69,10 @@ required-features = ["nixl"]
 name = "ep_gate"
 required-features = ["uverbs"]
 
+[[example]]
+name = "nemo_gpu_probe"
+required-features = ["cutile"]
+
 [[bench]]
 name = "inference_bench"
 harness = false
