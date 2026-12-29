@@ -94,13 +94,13 @@ kernel bodies; the 2^31 literal overflows the JIT parser (build
 0x80000000 as `1<<31`); partition loads take TILE-BLOCK indices, not
 element indices; `f32::from_bits` isn't JIT-resolvable (bitcast
 instead); Tensor::reshape cannot shrink (borrow_raw_parts views for
-exact sizes); the blockscaled-mma hardware applies scales per m16×n8
-TILE (the per-row-scale incompatibility is why the scalar tier exists
-— the mma tier's activation quantizer is per-ROW and correct only
-because the A-side scales ride the lhs_scale operand per-row... the
-B-side per-row scales work because the rhs_scale tile is per-COLUMN
-over n8 — the hardware's per-tile broadcast does NOT apply on the
-cutile path).
+exact sizes). UNRESOLVED (the rung-3 kernel round's first question):
+whether the blockscaled-mma hardware applies its scale operands per
+m16×n8 TILE (broadcast from thread 0 — the mxf4-gemv tool's
+tile-shared quantization suggests it does) or per-row/column as the
+cutile tile shapes imply — the mma tier's 1.0129x gate is consistent
+with EITHER (the activation quantization dominates the class); a
+deliberate per-row-scale-divergence probe answers it.
 
 **Batteries:** engine 422/422 + kernels 713/713 (laptop, CPU-only);
 the fishtank x86 compile-check green at every step; the CPU ppl arm
