@@ -225,8 +225,6 @@ pub mod kernels {
         let r: Tile<f32, { [1] }> = select(gt_tile(clamped, zero), clamped, zero);
         x.store(r * r);
     }
-}
-
 
     /// The MXFP4 activation quantizer (stage 2b): one program per
     /// (row, 32-element block). The `packed` arg's [16]-byte tile blocks
