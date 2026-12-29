@@ -277,11 +277,6 @@ pub mod kernels {
 
         let mut blk: i32 = 0;
         while blk < KB {
-            // 4 aligned words = this block's 16 data bytes
-            let w0: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4]);
-            let w1: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4 + 1]);
-            let w2: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4 + 2]);
-            let w3: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4 + 3]);
             // the scale byte lives in the row's scale region (byte KB*16
             // + blk), read through its word: (KB*16 + blk)/4, byte (blk%4)
             let sc_word_idx = row_w + (KB * 16 + blk) / 4;
@@ -301,15 +296,12 @@ pub mod kernels {
                 scale_half,
             );
 
-            // 16 data bytes: byte j = word j/4, byte position j%4
+            // 16 data bytes: byte j = word j/4 -- no `match` on runtime
+            // values (the JIT rejects it); reload the word per byte (L1)
             let mut j: i32 = 0;
             while j < 16 {
-                let word: Tile<u32, { [1] }> = match j / 4 {
-                    0 => w0,
-                    1 => w1,
-                    2 => w2,
-                    _ => w3,
-                };
+                let word: Tile<u32, { [1] }> =
+                    part_w.load([row_w + blk * 4 + j / 4]);
                 let bshift: u32 = ((j % 4) * 8) as u32;
                 let byte: Tile<u32, { [1] }> = andi(
                     shri(word, broadcast_scalar(bshift, shape![1])),
