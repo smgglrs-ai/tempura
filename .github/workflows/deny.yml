@@ -1,13 +1,62 @@
 name: cargo-deny
 
+# tempura's supply-chain gate (org #9 sweep, the org #5 rung).
+#
+# NOT the shared reusable call (smgglrs-ai/.github cargo-deny.yml@v5): the
+# EmbarkStudios action runs cargo-deny in a Docker container that mounts ONLY
+# the caller repo at /github/workspace, but tempura's cuda-oxide deps are
+# RELATIVE SIBLING path deps (../../NVLabs from the workspace root — the D3
+# anti-pattern class, org #10 R2's queued fix), so cargo metadata cannot
+# resolve inside the container. The kani.yml layout (checkout tempura +
+# cuda-oxide as siblings) is the established mechanism; this job is that
+# pattern applied to the same four-section fail-closed check, against the
+# same in-tree deny.toml policy (shared default @ v5 + tempura's tracked
+# exceptions). When R2 converts the path deps to git deps, this can flip to
+# the reusable call with config: deny.toml.
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
+env:
+  CARGO_DENY_VERSION: "0.21.0"
+
 jobs:
   deny:
-    uses: smgglrs-ai/.github/.github/workflows/cargo-deny.yml@v5
-    with:
-      config: deny.toml
+    name: cargo-deny (check advisories bans licenses sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Layout: tempura at smgglrs-ai/tempura, cuda-oxide at NVLabs/cuda-oxide
+      # (the kani.yml sibling contract; cargo resolves optional path-dep
+      # manifests even with features off).
+      - uses: actions/checkout@v4
+        with:
+          path: smgglrs-ai/tempura
+
+      - uses: actions/checkout@v4
+        with:
+          repository: NVLabs/cuda-oxide
+          path: NVLabs/cuda-oxide
+          fetch-depth: 1
+
+      - name: Install cargo-deny
+        run: cargo install --version ${CARGO_DENY_VERSION} --locked cargo-deny
+
+      - name: Check advisories, bans, licenses, sources
+        working-directory: smgglrs-ai/tempura
+        env:
+          # The repo's rust-toolchain.toml pins the cargo-oxide nightly; this
+          # job only runs cargo metadata + the deny checks, and model-hub's
+          # rust-version floor (1.98) needs a newer rustc than that pin. The
+          # env override takes precedence over the toolchain file.
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          CFG="deny.toml"
+          if [ ! -f "$CFG" ]; then
+            echo "::error::deny config '$CFG' not found (adoption misconfigured)"
+            exit 1
+          fi
+          cargo deny --config "$CFG" --all-features check advisories bans licenses sources
