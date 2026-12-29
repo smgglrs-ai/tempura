@@ -6,6 +6,13 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+# Unpublished application workspace (org #9): the members are never
+# published to crates.io (cuda-oxide sibling path deps make them
+# unpublishable), so cargo-deny's wildcard exemption for non-public
+# crates covers the versionless intra-workspace path deps — the shared
+# deny.toml's own convention note. Forcing version= onto every path dep
+# instead would add a version-sync obligation to every future re-pin.
+publish = false
 # `repository` dropped (org #7): tp-ring — its only `.workspace = true`
 # inheritor — left for its own repo; no member misses the field.
 

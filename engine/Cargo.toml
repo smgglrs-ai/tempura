@@ -3,6 +3,7 @@ name = "tempura-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Inference engine for tempura: model loading, KV-cache, forward pass"
 
 [features]

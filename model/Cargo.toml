@@ -3,6 +3,7 @@ name = "tempura-model"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Model management for tempura: download, store, list, inspect"
 
 [dependencies]

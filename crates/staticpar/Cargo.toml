@@ -3,6 +3,7 @@ name = "staticpar"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Static-partition spin-wait thread pool for embarrassingly parallel workloads"
 
 [lints]
