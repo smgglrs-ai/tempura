@@ -129,11 +129,21 @@ impl RegisteredRange {
     }
 }
 
-/// The per-MoE-layer fused expert blobs (up + down), as u32 device views
-/// over the registered GGUF pages.
+/// The per-MoE-layer fused expert blobs over the REPACKED staging rows:
+/// per expert row `[KB*16 data bytes][KB scale bytes]` (the 17-byte ggml
+/// blocks de-interleaved at the staging copy -- same row size, aligned
+/// data). The tensor views are strided 2D: shape [E*N, cols], row stride
+/// KB*17, in the mma operand element types (f4e2m1fnx2 = the packed
+/// nibble byte; f8e8m0fnu = the UE8M0 scale byte).
 struct NemoMoeBlobs {
-    up: Arc<Tensor<u32>>,
-    down: Arc<Tensor<u32>>,
+    up_data: Arc<Tensor<cuda_core::f4e2m1fnx2>>,
+    up_scales: Arc<Tensor<cuda_core::f8e8m0fnu>>,
+    up_kb: usize,
+    up_n: usize,
+    down_data: Arc<Tensor<cuda_core::f4e2m1fnx2>>,
+    down_scales: Arc<Tensor<cuda_core::f8e8m0fnu>>,
+    down_kb: usize,
+    down_n: usize,
 }
 
 /// The stage-1 nemochonk GPU bridge.
@@ -235,7 +245,8 @@ impl NemoGpuModel {
         // with expert 0's: the loader split one fused tensor).
         let e_count = nx.n_experts;
         let mut moe_layers = Vec::new();
-        let mut blob_ranges: Vec<(*const u8, usize)> = Vec::new(); // (base, len) up,down per layer
+        // (base, len, kb, n_rows, e_count) per projection; up,down per layer
+        let mut blob_meta: Vec<(*const u8, usize, usize, usize, usize)> = Vec::new();
         for layer in 0..cfg.num_layers {
             if *nx.ffn_exp_len.get(layer).unwrap_or(&0) == 0 {
                 continue;
@@ -293,8 +304,8 @@ impl NemoGpuModel {
                     "nemo_gpu: layer {layer} down experts not contiguous"
                 ));
             }
-            blob_ranges.push((up0.as_ptr(), up_ebytes * e_count));
-            blob_ranges.push((down0.as_ptr(), down_ebytes * e_count));
+            blob_meta.push((up0.as_ptr(), up_ebytes * e_count, latent / 32, f, e_count));
+            blob_meta.push((down0.as_ptr(), down_ebytes * e_count, f / 32, latent, e_count));
             moe_layers.push(layer);
         }
 
@@ -304,7 +315,7 @@ impl NemoGpuModel {
         // kernel run core-dumped; only anon memory registers. The
         // round-33 wire-buffer pattern: same anon pages serve the CPU
         // copy step and the SMs, coherent both directions).
-        let total: usize = blob_ranges.iter().map(|&(_, l)| l).sum();
+        let total: usize = blob_meta.iter().map(|&(_, l, _, _, _)| l).sum();
         eprintln!(
             "[nemo-gpu] staging {total} bytes ({:.1} GiB) of expert blobs",
             total as f64 / (1 << 30) as f64
@@ -325,16 +336,33 @@ impl NemoGpuModel {
         };
         let t_copy = std::time::Instant::now();
         {
+            // REPACK while copying: each expert row's 17-byte ggml blocks
+            // -> [KB*16 contiguous data bytes][KB scale bytes] (same row
+            // size; the mma kernel's aligned tile loads need the data
+            // de-interleaved). The blob geometry rides blob_meta.
             let mut off = 0usize;
-            for &(src, len) in &blob_ranges {
+            for &(src, len, kb, n_rows, e_count) in &blob_meta {
+                let row_bytes = kb * 17;
+                let data_bytes = kb * 16;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src, staging_base.add(off), len);
+                    for r in 0..(n_rows * e_count) {
+                        let s_row = src.add(r * row_bytes);
+                        let d_row = staging_base.add(off + r * row_bytes);
+                        for b in 0..kb {
+                            std::ptr::copy_nonoverlapping(
+                                s_row.add(b * 17 + 1),
+                                d_row.add(b * 16),
+                                16,
+                            );
+                            *d_row.add(data_bytes + b) = *s_row.add(b * 17);
+                        }
+                    }
                 }
                 off += len;
             }
         }
         eprintln!(
-            "[nemo-gpu] blob copy done in {:.1}s",
+            "[nemo-gpu] blob repack+copy done in {:.1}s",
             t_copy.elapsed().as_secs_f32()
         );
         let t_reg = std::time::Instant::now();
@@ -373,29 +401,53 @@ impl NemoGpuModel {
         // per-blob device views now index the STAGING copy
         let mut staging_off = 0usize;
 
-        // Build the blob views (u32 words over the registered staging
-        // pages), one (up, down) pair per MoE layer.
+        // Build the strided 2D blob views over the repacked staging rows,
+        // one (up, down) pair per MoE layer.
         let mut blobs = Vec::with_capacity(moe_layers.len());
-        for chunk in blob_ranges.chunks_exact(2) {
-            let mut view = |len: usize| -> Result<Arc<Tensor<u32>>, String> {
-                if len % 4 != 0 || (staging_base as usize + staging_off) % 4 != 0 {
-                    return Err("nemo_gpu: blob range not 4-aligned".into());
-                }
-                let words = len / 4;
-                let host_ptr = unsafe { staging_base.add(staging_off) };
-                staging_off += len;
-                Ok(Arc::new(unsafe {
-                    Tensor::<u32>::borrow_raw_parts(
+        for chunk in blob_meta.chunks_exact(2) {
+            let mut views = |meta: &(*const u8, usize, usize, usize, usize),
+                             staging_off: &mut usize|
+             -> Result<
+                (
+                    Arc<Tensor<cuda_core::f4e2m1fnx2>>,
+                    Arc<Tensor<cuda_core::f8e8m0fnu>>,
+                ),
+                String,
+            > {
+                let &(_, len, kb, n_rows, e_count) = meta;
+                let row_bytes = kb * 17;
+                let data_bytes = kb * 16;
+                let host_ptr = unsafe { staging_base.add(*staging_off) };
+                *staging_off += len;
+                let data: Tensor<cuda_core::f4e2m1fnx2> = unsafe {
+                    Tensor::borrow_raw_parts(
                         range.dev_ptr(host_ptr),
                         ctx.clone(),
-                        vec![words as i32],
-                        vec![1],
+                        vec![(n_rows * e_count) as i32, data_bytes as i32],
+                        vec![row_bytes as i32, 1],
                     )
-                }))
+                };
+                let scales: Tensor<cuda_core::f8e8m0fnu> = unsafe {
+                    Tensor::borrow_raw_parts(
+                        range.dev_ptr(unsafe { host_ptr.add(data_bytes) }),
+                        ctx.clone(),
+                        vec![(n_rows * e_count) as i32, kb as i32],
+                        vec![row_bytes as i32, 1],
+                    )
+                };
+                Ok((Arc::new(data), Arc::new(scales)))
             };
+            let (ud, us) = views(&chunk[0], &mut staging_off)?;
+            let (dd, ds) = views(&chunk[1], &mut staging_off)?;
             blobs.push(NemoMoeBlobs {
-                up: view(chunk[0].1)?,
-                down: view(chunk[1].1)?,
+                up_data: ud,
+                up_scales: us,
+                up_kb: chunk[0].2,
+                up_n: chunk[0].3,
+                down_data: dd,
+                down_scales: ds,
+                down_kb: chunk[1].2,
+                down_n: chunk[1].3,
             });
         }
 
