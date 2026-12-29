@@ -42,6 +42,8 @@ pub mod cutile_matmul_host;
 #[cfg(feature = "cutile")]
 pub mod cutile_mla;
 #[cfg(feature = "cutile")]
+pub mod cutile_mxfp4;
+#[cfg(feature = "cutile")]
 pub mod cutile_paged_gather;
 #[cfg(feature = "cutile")]
 pub mod cutile_qsa;

@@ -848,35 +848,65 @@ fn latent_moe(
         experts_per_tok.push(top);
     }
 
+    // The GPU grouped path (rung 2 stage 1): ONE grouped rows-GEMV launch
+    // per projection over the m*top_k slot rows (the mla-fast3 blob
+    // shape), the ascending-slot fold order preserved. Falls back to the
+    // CPU per-(token, slot) loop below when the bridge is absent,
+    // disabled (TEMPURA_NO_NEMO_GPU=1), or refuses the shape.
+    let mut moe = vec![0.0f32; m * latent];
+    #[cfg(feature = "cutile")]
+    let mut gpu_done = false;
+    #[cfg(feature = "cutile")]
+    if m > 0 && crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(gpu_out) = gpu.moe_experts(
+                layer,
+                routed,
+                &experts_per_tok,
+                &weights_per_tok,
+                m,
+                latent,
+                f,
+                nx.relu_clamp,
+            ) {
+                moe.copy_from_slice(&gpu_out);
+                gpu_done = true;
+            }
+        }
+    }
+    #[cfg(not(feature = "cutile"))]
+    let gpu_done = false;
+
     // experts: per (token, slot) in llama.cpp's ascending-slot fold order
     // (the left fold over the pre-scaled views — the values are the same
     // as the fused mul_mat_id per-row numerics; the fold ORDER is what
     // carries the bits).
-    let mut moe = vec![0.0f32; m * latent];
     let mut act = vec![0.0f32; f];
     let mut down = vec![0.0f32; latent];
-    for t in 0..m {
-        let lat_row = &lat[t * latent..(t + 1) * latent];
-        for (slot, (&eid, &wv)) in experts_per_tok[t]
-            .iter()
-            .zip(&weights_per_tok[t])
-            .enumerate()
-        {
-            let up_name = format!("{prefix}.mlp.experts.{eid}.up_proj.weight");
-            let down_name = format!("{prefix}.mlp.experts.{eid}.down_proj.weight");
-            qmm(qw, lat_row, &up_name, &mut act, 1, f, latent);
-            for a in act.iter_mut() {
-                *a = relu_clamp_sq(*a, nx.relu_clamp);
-            }
-            qmm(qw, &act, &down_name, &mut down, 1, latent, f);
-            let dst = &mut moe[t * latent..(t + 1) * latent];
-            if slot == 0 {
-                for (o, dv) in dst.iter_mut().zip(&down) {
-                    *o = wv * dv;
+    if !gpu_done {
+        for t in 0..m {
+            let lat_row = &lat[t * latent..(t + 1) * latent];
+            for (slot, (&eid, &wv)) in experts_per_tok[t]
+                .iter()
+                .zip(&weights_per_tok[t])
+                .enumerate()
+            {
+                let up_name = format!("{prefix}.mlp.experts.{eid}.up_proj.weight");
+                let down_name = format!("{prefix}.mlp.experts.{eid}.down_proj.weight");
+                qmm(qw, lat_row, &up_name, &mut act, 1, f, latent);
+                for a in act.iter_mut() {
+                    *a = relu_clamp_sq(*a, nx.relu_clamp);
                 }
-            } else {
-                for (o, dv) in dst.iter_mut().zip(&down) {
-                    *o += wv * dv;
+                qmm(qw, &act, &down_name, &mut down, 1, latent, f);
+                let dst = &mut moe[t * latent..(t + 1) * latent];
+                if slot == 0 {
+                    for (o, dv) in dst.iter_mut().zip(&down) {
+                        *o = wv * dv;
+                    }
+                } else {
+                    for (o, dv) in dst.iter_mut().zip(&down) {
+                        *o += wv * dv;
+                    }
                 }
             }
         }

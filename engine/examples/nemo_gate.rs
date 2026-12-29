@@ -121,6 +121,25 @@ fn main() {
     let tokenizer = Tokenizer::from_gguf_metadata(&metadata).expect("tokenizer extraction failed");
     let t1 = std::time::Instant::now();
     let qw = loader.to_quantized_weights();
+    // rung 2: the GPU bridge (TEMPURA_NEMO_GPU=1) — registers the GGUF
+    // pages DEVICEMAP + builds the MXFP4 expert blob views. Fail LOUDLY:
+    // a gate arm that silently fell back to CPU would be a vacuous PASS.
+    #[cfg(feature = "cutile")]
+    let gpu_arm = std::env::var("TEMPURA_NEMO_GPU").as_deref() == Ok("1");
+    #[cfg(feature = "cutile")]
+    if gpu_arm {
+        let t_gpu = std::time::Instant::now();
+        match tempura_engine::nemochonk_gpu::init_nemo_gpu(&qw, &config) {
+            Ok(_) => println!(
+                "NEMO-GPU bridge ready in {:.1}s",
+                t_gpu.elapsed().as_secs_f32()
+            ),
+            Err(e) => {
+                println!("FAIL: nemo gpu bridge: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let mut model = TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
     model.quantized_weights = Some(qw);
     println!("NEMO-WEIGHTS ready in {:.1}s", t1.elapsed().as_secs_f32());

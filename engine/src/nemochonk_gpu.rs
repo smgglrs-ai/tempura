@@ -1,0 +1,579 @@
+//! #50 rung 2 — the nemochonk composed-GPU bridge (stage 1).
+//!
+//! The MXFP4 experts (94.5% of the model, 45.5 GB) never move: the GGUF
+//! mmap pages are registered once with `cuMemHostRegister(DEVICEMAP)` (the
+//! round-32/33 composite protocol -- the SAME tmpfs-resident pages serve
+//! the CPU oracle arms and the SMs, coherent both directions, zero extra
+//! RAM on the 123 GB unified GB10 where the residency already holds 50 GB)
+//! and the grouped rows-GEMV (`kernels::cutile_mxfp4::mxfp4_rows_gemm`)
+//! reads the native ggml bytes in place through device-VA views.
+//!
+//! Scope (stage 1, the Q4Exec host-bridge pattern): ONLY the routed-expert
+//! GEMVs of the latent shortcut MoE go through the device, ONE grouped
+//! launch per projection per layer over the m*top_k slot rows (the
+//! mla-fast3 blob shape; the fused `[E, n, k]` GGUF tensor IS the blob).
+//! Routing, latent_down/latent_up, the shared expert, routed_norm, every
+//! GDP/MQA/trunk projection and all state stay on the rung-1 CPU forward;
+//! the host fold order (ascending slot) is preserved bit-exactly. Prefill
+//! (m > 1) keeps the CPU expert loop -- the grouped kernel is decode-shaped
+//! and the prefill MoE kernel is the stage-2 item.
+//!
+//! SAFETY: the registration covers the GGUF data pages and the device
+//! views borrow them; the `QuantizedWeights` (and its mmap) must outlive
+//! the `NemoGpuModel`. The harness holds the loader for the process
+//! lifetime; the process-lifetime `OnceLock` handle below makes that
+//! explicit. Serving-tier restructuring (per-model handle, TP shards) is
+//! the rung-3 item.
+
+use crate::config::{ModelConfig, NemoChonkExtras};
+use crate::weights::QuantizedWeights;
+use cuda_core::{Device, Stream};
+use cutile::prelude::{DeviceOp, ToHostVec};
+use cutile::tensor::Tensor;
+use std::ffi::CString;
+use std::sync::{Arc, OnceLock};
+
+use tempura_kernels::cutile_mxfp4::CutileMxfp4Gemm;
+
+/// CU_MEMHOSTREGISTER_DEVICEMAP (the round-33 flag value).
+const HOST_REGISTER_FLAGS: u32 = 0x2;
+
+/// The dlopen'd driver surface for the composite registration (the
+/// tp-ring `composite.rs` protocol -- the v2 symbols FIRST: the
+/// unversioned legacy entry points return rc=201 INVALID_CONTEXT under a
+/// retained primary context on this driver stack).
+struct CuRegisterApi {
+    lib: *mut std::ffi::c_void,
+    primary_ctx_retain: unsafe extern "C" fn(*mut u64, i32) -> i32,
+    ctx_set_current: unsafe extern "C" fn(u64) -> i32,
+    host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+    host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+    host_get_device_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+}
+
+unsafe impl Send for CuRegisterApi {}
+unsafe impl Sync for CuRegisterApi {}
+
+impl CuRegisterApi {
+    fn load() -> Option<&'static Self> {
+        static API: OnceLock<Option<CuRegisterApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let name = CString::new("libcuda.so.1").ok()?;
+            let lib = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+            if lib.is_null() {
+                eprintln!("[nemo-gpu] dlopen libcuda.so.1 failed");
+                return None;
+            }
+            // resolve the _v2 spelling FIRST (the round-33 context lesson),
+            // falling back to the unversioned name
+            fn dlsym_fn<T>(lib: *mut std::ffi::c_void, names: &[&str]) -> Option<T> {
+                for n in names {
+                    let c = CString::new(*n).ok()?;
+                    let p = libc::dlsym(lib, c.as_ptr());
+                    if !p.is_null() {
+                        return Some(std::mem::transmute(p));
+                    }
+                }
+                None
+            }
+            let primary_ctx_retain: unsafe extern "C" fn(*mut u64, i32) -> i32 =
+                dlsym_fn(lib, &["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"])?;
+            let ctx_set_current: unsafe extern "C" fn(u64) -> i32 =
+                dlsym_fn(lib, &["cuCtxSetCurrent_v2", "cuCtxSetCurrent"])?;
+            let host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
+                dlsym_fn(lib, &["cuMemHostRegister_v2", "cuMemHostRegister"])?;
+            let host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 =
+                dlsym_fn(lib, &["cuMemHostUnregister_v2", "cuMemHostUnregister"])?;
+            let host_get_device_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
+                dlsym_fn(lib, &["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"])?;
+            Some(CuRegisterApi {
+                lib,
+                primary_ctx_retain,
+                ctx_set_current,
+                host_register,
+                host_unregister,
+                host_get_device_ptr,
+            })
+        })
+        .as_ref()
+    }
+}
+
+/// One registered host-page window (page-aligned) and its device VA base.
+struct RegisteredRange {
+    host_start: usize,
+    len: usize,
+    dev_base: u64,
+}
+
+impl RegisteredRange {
+    /// Device pointer for a host pointer inside the range.
+    fn dev_ptr(&self, host_ptr: *const u8) -> u64 {
+        debug_assert!(host_ptr as usize >= self.host_start);
+        debug_assert!(host_ptr as usize < self.host_start + self.len);
+        self.dev_base + (host_ptr as usize - self.host_start) as u64
+    }
+}
+
+/// The per-MoE-layer fused expert blobs (up + down), as u32 device views
+/// over the registered GGUF pages.
+struct NemoMoeBlobs {
+    up: Arc<Tensor<u32>>,
+    down: Arc<Tensor<u32>>,
+}
+
+/// The stage-1 nemochonk GPU bridge.
+pub struct NemoGpuModel {
+    stream: Arc<Stream>,
+    ctx: Arc<cuda_core::Context>,
+    mxfp4: CutileMxfp4Gemm,
+    range: RegisteredRange,
+    /// Blobs indexed by MoE-LAYER ORDINAL (order of `ffn_exp_len > 0`).
+    blobs: Vec<NemoMoeBlobs>,
+    /// The GGUF layer index for each MoE ordinal (for name lookups).
+    moe_layers: Vec<usize>,
+    /// Slot-major scratch: activations [R*latent], act [R*f], routed
+    /// [R*latent], expert ids [R] (grown on demand, reused per call).
+    x_up: std::cell::RefCell<Arc<Tensor<f32>>>,
+    act: std::cell::RefCell<Arc<Tensor<f32>>>,
+    routed: std::cell::RefCell<Arc<Tensor<f32>>>,
+    ids: std::cell::RefCell<Arc<Tensor<i32>>>,
+    r_capacity: std::cell::RefCell<usize>,
+}
+
+unsafe impl Send for NemoGpuModel {}
+unsafe impl Sync for NemoGpuModel {}
+
+/// The process-lifetime handle (the harness sets it after load; the CPU
+/// forward consults it). `None` = the pure-CPU rung-1 path.
+static NEMO_GPU: OnceLock<Arc<NemoGpuModel>> = OnceLock::new();
+
+/// Initialize the GPU bridge for this process. Fails loudly (returns Err)
+/// when the GPU path was requested but cannot be built -- the harness
+/// decides whether that is fatal (gate arms fail closed).
+pub fn init_nemo_gpu(qw: &QuantizedWeights, cfg: &ModelConfig) -> Result<Arc<NemoGpuModel>, String> {
+    if NEMO_GPU.get().is_some() {
+        return Ok(NEMO_GPU.get().unwrap().clone());
+    }
+    let model = Arc::new(NemoGpuModel::new(qw, cfg)?);
+    let _ = NEMO_GPU.set(model.clone());
+    Ok(model)
+}
+
+/// The live bridge, if initialized.
+pub fn nemo_gpu() -> Option<Arc<NemoGpuModel>> {
+    NEMO_GPU.get().cloned()
+}
+
+impl NemoGpuModel {
+    pub fn new(qw: &QuantizedWeights, cfg: &ModelConfig) -> Result<Self, String> {
+        let nx = cfg
+            .nemochonk
+            .as_ref()
+            .ok_or("nemo_gpu: not a nemochonk config")?;
+        let api = CuRegisterApi::load().ok_or("nemo_gpu: libcuda dlopen failed")?;
+        let device = Arc::new(Device::new(0).map_err(|e| format!("nemo_gpu: Device::new {e}"))?);
+        let ctx = device
+            .primary_context()
+            .map_err(|e| format!("nemo_gpu: primary ctx {e}"))?;
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| format!("nemo_gpu: stream {e}"))?;
+        // The registration needs the primary context CURRENT on this
+        // thread (rc=201 without one -- the round-33 COH gate's find).
+        // cuda-core's Context::new already retained THIS primary context;
+        // retaining again is idempotent and setting it current is a no-op
+        // if it already is.
+        unsafe {
+            let mut cctx = 0u64;
+            let rc = (api.primary_ctx_retain)(&mut cctx, 0);
+            if rc != 0 {
+                return Err(format!("nemo_gpu: primary_ctx_retain rc={rc}"));
+            }
+            let rc = (api.ctx_set_current)(cctx);
+            if rc != 0 {
+                return Err(format!("nemo_gpu: ctx_set_current rc={rc}"));
+            }
+        }
+
+        // Collect the per-MoE-layer fused blob host ranges from the
+        // per-expert mmap-typed views (expert e's slice is contiguous
+        // with expert 0's: the loader split one fused tensor).
+        let e_count = nx.n_experts;
+        let mut moe_layers = Vec::new();
+        let mut blob_ranges: Vec<(*const u8, usize)> = Vec::new(); // (base, len) up,down per layer
+        for layer in 0..cfg.num_layers {
+            if *nx.ffn_exp_len.get(layer).unwrap_or(&0) == 0 {
+                continue;
+            }
+            let f = nx.ffn_exp_len[layer];
+            let up_name = format!("model.layers.{layer}.mlp.experts.0.up_proj.weight");
+            let up_last =
+                format!("model.layers.{layer}.mlp.experts.{}.up_proj.weight", e_count - 1);
+            let down_name = format!("model.layers.{layer}.mlp.experts.0.down_proj.weight");
+            let down_last =
+                format!("model.layers.{layer}.mlp.experts.{}.down_proj.weight", e_count - 1);
+            let (up_dtype, up0) = qw
+                .get_typed(&up_name)
+                .ok_or_else(|| format!("nemo_gpu: missing {up_name}"))?;
+            let (_, upn) = qw
+                .get_typed(&up_last)
+                .ok_or_else(|| format!("nemo_gpu: missing {up_last}"))?;
+            let (down_dtype, down0) = qw
+                .get_typed(&down_name)
+                .ok_or_else(|| format!("nemo_gpu: missing {down_name}"))?;
+            let (_, downn) = qw
+                .get_typed(&down_last)
+                .ok_or_else(|| format!("nemo_gpu: missing {down_last}"))?;
+            if !matches!(
+                up_dtype,
+                tempura_kernels::ggml::GgmlType::MXFP4
+            ) || !matches!(down_dtype, tempura_kernels::ggml::GgmlType::MXFP4)
+            {
+                return Err(format!(
+                    "nemo_gpu: {up_name} is {up_dtype:?}, expected MXFP4 (the GPU expert path is MXFP4-native)"
+                ));
+            }
+            let latent = nx.moe_latent;
+            let up_ebytes = up0.len();
+            let down_ebytes = down0.len();
+            if up_ebytes * e_count != CutileMxfp4Gemm::blob_bytes(e_count, f, latent)
+                || down_ebytes * e_count != CutileMxfp4Gemm::blob_bytes(e_count, latent, f)
+            {
+                return Err(format!(
+                    "nemo_gpu: layer {layer} expert bytes up={up_ebytes} down={down_ebytes} \
+                     (expected {} / {})",
+                    CutileMxfp4Gemm::blob_bytes(e_count, f, latent),
+                    CutileMxfp4Gemm::blob_bytes(e_count, latent, f),
+                ));
+            }
+            // contiguity: the last expert starts exactly (E-1)*part after
+            // the first -- the per-expert views must tile ONE fused tensor
+            if (upn.as_ptr() as usize - up0.as_ptr() as usize) != up_ebytes * (e_count - 1) {
+                return Err(format!(
+                    "nemo_gpu: layer {layer} up experts not contiguous"
+                ));
+            }
+            if (downn.as_ptr() as usize - down0.as_ptr() as usize) != down_ebytes * (e_count - 1) {
+                return Err(format!(
+                    "nemo_gpu: layer {layer} down experts not contiguous"
+                ));
+            }
+            blob_ranges.push((up0.as_ptr(), up_ebytes * e_count));
+            blob_ranges.push((down0.as_ptr(), down_ebytes * e_count));
+            moe_layers.push(layer);
+        }
+
+        // One registration covering every blob page (page-aligned window
+        // over the span; the blobs live inside the GGUF data section).
+        let min_ptr = blob_ranges
+            .iter()
+            .map(|&(p, _, _, _)| p as usize)
+            .min()
+            .ok_or("nemo_gpu: no MoE layers")?;
+        let max_end = blob_ranges
+            .iter()
+            .map(|&(p, l, _, _)| p as usize + l)
+            .max()
+            .unwrap();
+        let page = 4096;
+        let reg_start = min_ptr & !(page - 1);
+        let reg_end = (max_end + page - 1) & !(page - 1);
+        let reg_len = reg_end - reg_start;
+        let t0 = std::time::Instant::now();
+        unsafe {
+            let rc = (api.host_register)(reg_start as *mut std::ffi::c_void, reg_len, HOST_REGISTER_FLAGS);
+            if rc != 0 {
+                return Err(format!(
+                    "nemo_gpu: cuMemHostRegister({reg_len} bytes) rc={rc}"
+                ));
+            }
+        }
+        let mut dev_base = 0u64;
+        unsafe {
+            let rc = (api.host_get_device_ptr)(
+                &mut dev_base,
+                reg_start as *mut std::ffi::c_void,
+                0,
+            );
+            if rc != 0 {
+                return Err(format!("nemo_gpu: cuMemHostGetDevicePointer rc={rc}"));
+            }
+        }
+        eprintln!(
+            "[nemo-gpu] registered {reg_len} bytes of GGUF pages (dev base {dev_base:#x}) in {:.1}s; {} MoE layers",
+            t0.elapsed().as_secs_f32(),
+            moe_layers.len()
+        );
+        let range = RegisteredRange {
+            host_start: reg_start,
+            len: reg_len,
+            dev_base,
+        };
+
+        // Build the blob views (u32 words over the registered pages),
+        // one (up, down) pair per MoE layer.
+        let mut blobs = Vec::with_capacity(moe_layers.len());
+        for chunk in blob_ranges.chunks_exact(2) {
+            let mut view = |(ptr, len): &(*const u8, usize)| -> Result<Arc<Tensor<u32>>, String> {
+                if len % 4 != 0 || ((*ptr) as usize) % 4 != 0 {
+                    return Err("nemo_gpu: blob range not 4-aligned".into());
+                }
+                let words = len / 4;
+                Ok(Arc::new(unsafe {
+                    Tensor::<u32>::borrow_raw_parts(
+                        range.dev_ptr(*ptr),
+                        ctx.clone(),
+                        vec![words as i32],
+                        vec![1],
+                    )
+                }))
+            };
+            blobs.push(NemoMoeBlobs {
+                up: view(&chunk[0])?,
+                down: view(&chunk[1])?,
+            });
+        }
+
+        let mxfp4 = CutileMxfp4Gemm::from_stream(stream.clone());
+        let scratch_len = 64usize;
+        let mk_f32 = |n: usize| -> Arc<Tensor<f32>> {
+            Arc::new(
+                cutile::api::zeros::<f32>(&[n])
+                    .sync_on(&stream)
+                    .expect("nemo_gpu: scratch alloc"),
+            )
+        };
+        let mk_i32 = |n: usize| -> Arc<Tensor<i32>> {
+            Arc::new(
+                cutile::api::zeros::<i32>(&[n])
+                    .sync_on(&stream)
+                    .expect("nemo_gpu: scratch alloc"),
+            )
+        };
+        Ok(Self {
+            stream,
+            ctx,
+            mxfp4,
+            range,
+            blobs,
+            moe_layers,
+            x_up: std::cell::RefCell::new(mk_f32(scratch_len)),
+            act: std::cell::RefCell::new(mk_f32(scratch_len)),
+            routed: std::cell::RefCell::new(mk_f32(scratch_len)),
+            ids: std::cell::RefCell::new(mk_i32(scratch_len / 8)),
+            r_capacity: std::cell::RefCell::new(0),
+        })
+    }
+
+    pub fn stream(&self) -> &Arc<Stream> {
+        &self.stream
+    }
+
+    /// The grouped routed-expert MoE (stage 1, decode-shaped m=1..small):
+    /// `out[t*latent..] = sum_s w[t][s] * down[e_{t,s}](clamp(up[e_{t,s}](lat[t])))`
+    /// with the ascending-slot fold order (bit-identical to the CPU loop's
+    /// f32 accumulation). Returns None when the layer has no blob (the
+    /// caller falls back to the CPU expert loop).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_experts(
+        &self,
+        layer: usize,
+        lat: &[f32],
+        experts_per_tok: &[Vec<u32>],
+        weights_per_tok: &[Vec<f32>],
+        m: usize,
+        latent: usize,
+        f: usize,
+        relu_clamp: f32,
+    ) -> Option<Vec<f32>> {
+        let ord = self.moe_layers.iter().position(|&l| l == layer)?;
+        let blob = self.blobs.get(ord)?;
+        let topk = experts_per_tok.first()?.len();
+        let r = m * topk;
+        if r == 0 || m == 0 || topk == 0 {
+            return None;
+        }
+        self.ensure_scratch(r, latent, f)?;
+        let stream = &self.stream;
+        let x_pool = self.x_up.borrow().clone();
+        let ids_pool = self.ids.borrow().clone();
+        let act_pool = self.act.borrow().clone();
+        let routed_pool = self.routed.borrow().clone();
+        // exact-size views over the pooled storage (the kernel grid comes
+        // from the output partition; reshape cannot shrink)
+        let exact = |t: &Arc<Tensor<f32>>, len: usize| -> Arc<Tensor<f32>> {
+            Arc::new(unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    t.device_pointer().cu_deviceptr(),
+                    t.context().clone(),
+                    vec![len as i32],
+                    vec![1],
+                )
+            })
+        };
+
+        // -- pack the slot-major inputs (row t*topk+s = lat[t]) -----------
+        let mut x_host = Vec::with_capacity(r * latent);
+        for t in 0..m {
+            let row = &lat[t * latent..(t + 1) * latent];
+            for _s in 0..topk {
+                x_host.extend_from_slice(row);
+            }
+        }
+        let mut ids_host: Vec<i32> = Vec::with_capacity(r);
+        for t in 0..m {
+            for &e in &experts_per_tok[t] {
+                ids_host.push(e as i32);
+            }
+        }
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                x_pool.device_pointer().cu_deviceptr(),
+                x_host.as_ptr(),
+                r * latent,
+                stream,
+            )
+            .expect("nemo-gpu: x H2D");
+            cuda_core::memcpy_htod_async::<i32>(
+                ids_pool.device_pointer().cu_deviceptr(),
+                ids_host.as_ptr(),
+                r,
+                stream,
+            )
+            .expect("nemo-gpu: ids H2D");
+        }
+        let x = exact(&x_pool, r * latent);
+        let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
+            Tensor::<i32>::borrow_raw_parts(
+                ids_pool.device_pointer().cu_deviceptr(),
+                ids_pool.context().clone(),
+                vec![r as i32],
+                vec![1],
+            )
+        });
+
+        // -- up projection (grouped over the R slots) ---------------------
+        let act_view = exact(&act_pool, r * f);
+        let act_arc = self
+            .mxfp4
+            .rows_gemm_into(&act_view, &x, &blob.up, &ids, r, f, latent)
+            .ok()?;
+        // clamp on host (the CPU reference's exact libm class; the
+        // device-clamp kernel is the stage-2 item)
+        let mut act = act_arc
+            .clone()
+            .to_host_vec()
+            .sync_on(stream)
+            .expect("nemo-gpu: act D2H");
+        for a in act.iter_mut() {
+            *a = relu_clamp_sq(*a, relu_clamp);
+        }
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                act_arc.device_pointer().cu_deviceptr(),
+                act.as_ptr(),
+                r * f,
+                stream,
+            )
+            .expect("nemo-gpu: act H2D");
+        }
+
+        // -- down projection ------------------------------------------------
+        let routed_view = exact(&routed_pool, r * latent);
+        let routed_arc = self
+            .mxfp4
+            .rows_gemm_into(&routed_view, &act_arc, &blob.down, &ids, r, latent, f)
+            .ok()?;
+        let routed = routed_arc
+            .clone()
+            .to_host_vec()
+            .sync_on(stream)
+            .expect("nemo-gpu: routed D2H");
+
+        // -- fold in ascending slot order (the CPU loop's accumulation) ---
+        let mut out = vec![0.0f32; m * latent];
+        for t in 0..m {
+            let dst = &mut out[t * latent..(t + 1) * latent];
+            for s in 0..topk {
+                let src = &routed[(t * topk + s) * latent..(t * topk + s + 1) * latent];
+                let wv = weights_per_tok[t][s];
+                if s == 0 {
+                    for (o, v) in dst.iter_mut().zip(src) {
+                        *o = wv * v;
+                    }
+                } else {
+                    for (o, v) in dst.iter_mut().zip(src) {
+                        *o += wv * v;
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn ensure_scratch(&self, r: usize, latent: usize, f: usize) -> Option<()> {
+        let mut cap = self.r_capacity.borrow_mut();
+        if *cap >= r {
+            return Some(());
+        }
+        let stream = &self.stream;
+        let want_x = r * latent;
+        let want_act = r * f;
+        let want_routed = r * latent;
+        // clone-out first: RefCell::replace while borrow() is live panics
+        let x_cur = self.x_up.borrow().clone();
+        if x_cur.size() < want_x {
+            let grown = Arc::new(
+                cutile::api::zeros::<f32>(&[want_x])
+                    .sync_on(stream)
+                    .expect("nemo-gpu: x scratch grow"),
+            );
+            *self.x_up.borrow_mut() = grown;
+        }
+        let act_cur = self.act.borrow().clone();
+        if act_cur.size() < want_act {
+            let grown = Arc::new(
+                cutile::api::zeros::<f32>(&[want_act])
+                    .sync_on(stream)
+                    .expect("nemo-gpu: act scratch grow"),
+            );
+            *self.act.borrow_mut() = grown;
+        }
+        let routed_cur = self.routed.borrow().clone();
+        if routed_cur.size() < want_routed {
+            let grown = Arc::new(
+                cutile::api::zeros::<f32>(&[want_routed])
+                    .sync_on(stream)
+                    .expect("nemo-gpu: routed scratch grow"),
+            );
+            *self.routed.borrow_mut() = grown;
+        }
+        let ids_cur = self.ids.borrow().clone();
+        if ids_cur.size() < r {
+            let grown = Arc::new(
+                cutile::api::zeros::<i32>(&[r])
+                    .sync_on(stream)
+                    .expect("nemo-gpu: ids scratch grow"),
+            );
+            *self.ids.borrow_mut() = grown;
+        }
+        *cap = r;
+        Some(())
+    }
+}
+
+/// The clamped squared-ReLU (llama.cpp build_relu_clamp): `relu(tanh(x /
+/// limit) * limit)` then squared -- the rung-1 port trap.
+#[inline]
+fn relu_clamp_sq(x: f32, limit: f32) -> f32 {
+    let clamped = (x / limit).tanh() * limit;
+    let r = if clamped > 0.0 { clamped } else { 0.0 };
+    r * r
+}
+
+/// Bisect: env TEMPURA_NO_NEMO_GPU=1 disables the bridge (the pure-CPU
+/// rung-1 path) even when the handle is initialized.
+pub fn nemo_gpu_enabled() -> bool {
+    std::env::var("TEMPURA_NO_NEMO_GPU").as_deref() != Ok("1")
+}
