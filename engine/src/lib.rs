@@ -24,6 +24,8 @@ pub mod model;
 pub mod moe;
 pub mod qwen4;
 pub mod nemochonk;
+#[cfg(feature = "cutile")]
+pub mod nemochonk_gpu;
 pub mod multi_token;
 pub mod net_transfer;
 #[cfg(feature = "nixl")]

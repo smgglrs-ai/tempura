@@ -1,3 +1,124 @@
+
+---
+
+**STATUS 2026-12-29b (branch `nemochonk-r2`, worktree `tempura-nemor2` —
+tempura issue #50 RUNG 2: THE COMPOSED GPU ENGINE FOR NemoChonk-NANO,
+STAGE 1 LANDED AND GATED.** Session: subagent of the org master
+(autonomy to 2026-12-30 20:00 CET; d33b the gate host — the rung-1
+residency, GGUF in /dev/shm + the oracle builds, held throughout).
+
+**The gate (the ratio band vs the CPU reference, both arms same node,
+same GGUF, same corpus, ctx=512 x 4 chunks, 1020 positions, 0 NaN):**
+
+| Arm | nll | bits | wall | ratio |
+|---|---|---|---|---|
+| CPU (the rung-1 forward, bit-identical to the pre-rung-2 arm) | 1907.837347 | 409dcf59719f257b | 370.3 s | 1.0 |
+| **GPU scalar tier** (f32 activations, ggml-faithful per-row scales) | 1907.618287 | 409dce7920420bc3 | 548.7 s | **0.99989x PASS** |
+| **GPU mma tier** (`mmaf_scaled` tensor cores, MXFP4-quantized activations) | 1932.481124 | 409e31ecabdeffea | 474.5 s | **1.0129x PASS** |
+
+The mma tier's +1.3% nll is the activation-quantization class (every
+expert GEMV's input MXFP4-quantized on device) — measured, inside the
+1.10 band, bisected by `TEMPURA_NEMO_MMA=0` (the scalar tier, the
+default).
+
+**What landed (91 commits over main):**
+- `kernels/src/cutile_mxfp4.rs`: the MXFP4 kernels in the cuTile DSL,
+  JIT-compiled for **sm_121** (the mxf4 cubin is sm_120a-only and its
+  tile-shared-scale layout never matched the GGUF's per-row scales
+  anyway): the scalar rows-GEMV (both the native 17-byte-block layout
+  and the repacked `[KB*16 data][KB scales]` row), the device
+  activation quantizer (GGML split-nibble + UE8M0, bit-exact vs a host
+  twin), the `mmaf_scaled` grouped tensor-core GEMM (the DSL's native
+  block-scaled MXFP4 MMA, min_arch sm_100 — the GGUF B-packing taken
+  as-is, per-row scales as the rhs_scale tile operands), the
+  device-side relu-clamp-sq, the padded-to-compact gather. The LUT-free
+  ggml-faithful dequant: `kv = select(e2==0, m, ((2+m)<<e2)>>1)` (the
+  integer KVALUES), the IEEE `bitcast(kv | 0x4B000000) − 2^23`
+  conversion, the ±1 sign via `bitcast(0x3F800000 | s<<28)`, the scale
+  `bitcast(e<<23) × 0.5` with the e=0 denormal — bit-exact vs
+  `e8m0_to_f32_half_build`.
+- `engine/src/nemochonk_gpu.rs`: the bridge. **The memory architecture
+  (the probe-ladder verdict): file-backed mmap pages are REFUSED by
+  `cuMemHostRegister` at every size; SMs cannot dereference
+  unregistered host VAs (the raw-VA "HMM" run core-dumped — the
+  cuMemcpyDtoH success was a driver-side CPU fallback); so the experts
+  get ONE anon staging copy (47.9 GB, repack during the copy,
+  MAP_POPULATE) REGISTERED FIRST and written second (the round-32/33
+  composite protocol — registering pre-written pages races the device
+  PTE setup: the sanitizer-serialized run passed, the racing runs
+  crashed or returned stale bytes).** ~106 GB of the 123 GB unified
+  pool at arms time; the tmpfs residency untouched for the CPU/oracle
+  arms. A fail-closed **layout ground-truth check** at init (336
+  probes: staged bytes vs the loader's own per-expert views, 0
+  mismatches). Pinned host staging for the crossings; exact-size
+  device-VA views over pooled buffers (reshape cannot shrink).
+- The m-gate (`TEMPURA_NEMO_GPU_MAX_M`, default 4): prefill keeps the
+  rung-1 CPU expert loop (the bridge is decode-shaped); the ppl gate
+  is ~99.6% decode so the GPU path carries the scored positions.
+- `nemo_gate`: `TEMPURA_NEMO_GPU=1` arms the bridge (fail-loud init);
+  `nemo_gpu_probe` — the verification harness (one-hot
+  element-extraction, known-values mode, the registration ladder, the
+  sanitizer-run proof, the repacked-kernel verify, the quantizer A/B).
+
+**THE BRIDGE BUG (the round's lesson):** the first gate FAILED (GPU arm
+2.81x). Every verification layer passed while one wrong buffer rode
+through all of them — the probes were self-consistent because both
+sides of each probe read the same (wrong) thing. The hunt: the in-bridge
+CPU twin (recomputing the expert loop beside the GPU path, both dumped
+per-block) localized it to the up-projection's pre-clamp output; the
+quantizer verified bit-exact; the repacked kernel verified at 3.5e-5;
+the layout check 0/336 mismatches; the x-pack roundtrip bit-exact; the
+NUCLEAR step (the host re-reading the staged bytes at the kernel's own
+computed offsets) showed kernel == staged-GEMV exactly — the kernel was
+never wrong — and the contradiction resolved to: **`latent_moe` computes
+`lat = latent_down(routed)` and the experts read the 768-dim LATENT;
+the bridge was passing the raw 3072-dim routed stream.** One line. The
+`lat`/`routed` distinction is now comment-pinned at the call site.
+
+**Perf (the honest framing):** decode m=1 — CPU 193 ms/step (5.2 tok/s,
+the rung-1 class ✓); the GPU scalar tier 363 ms; the mma tier 285 ms —
+**the composed engine does not yet beat the CPU at decode.** The
+attribution: the expert-read physics floor is 0.94 GB/step ÷ ~200 GB/s
+≈ 4.7 ms — the mma kernels run at µs scale (5.7 µs/launch measured at
+the decode shapes when reads L2-hit) — but the bridge's host path
+(packs, per-layer crossings, launch-site overhead) costs ~90 ms/step,
+20x the floor. The async-launch pipelining (one sync per layer) moved
+nothing — the wall is deeper in the host chain (the per-layer pack
+zero-fills 0.5 MB × 28, the group-building, the pinned round-trips).
+The 36-tok/s class (28 ms/step) needs the bridge overhead to ~10 ms
+AND the ~70-80 ms CPU trunk (GDP + MQA + norms + lm_head) on the GPU.
+
+**DSL/JIT boundaries recorded for future kernel rounds:** closures,
+`match`-on-runtime-values, and compound assignment are rejected in
+kernel bodies; the 2^31 literal overflows the JIT parser (build
+0x80000000 as `1<<31`); partition loads take TILE-BLOCK indices, not
+element indices; `f32::from_bits` isn't JIT-resolvable (bitcast
+instead); Tensor::reshape cannot shrink (borrow_raw_parts views for
+exact sizes). UNRESOLVED (the rung-3 kernel round's first question):
+whether the blockscaled-mma hardware applies its scale operands per
+m16×n8 TILE (broadcast from thread 0 — the mxf4-gemv tool's
+tile-shared quantization suggests it does) or per-row/column as the
+cutile tile shapes imply — the mma tier's 1.0129x gate is consistent
+with EITHER (the activation quantization dominates the class); a
+deliberate per-row-scale-divergence probe answers it.
+
+**Batteries:** engine 422/422 + kernels 713/713 (laptop, CPU-only);
+the fishtank x86 compile-check green at every step; the CPU ppl arm
+BIT-IDENTICAL to the pre-rung-2 fingerprint (1907.837347 /
+409dcf59719f257b).
+
+**Rung 3 (the master's integration decisions):** (1) the bridge
+overhead cut — batch all 28 layers' H2D/D2H into per-STEP crossings,
+profile the launch-site overhead; (2) the GDP on the cutile_deltanet
+chain — the Householder replay as a group-structured row-parallel
+kernel (state [24,128,128], r=3, decay-on-first/read-on-last — the
+gdn_recurrent template + the transposed-state delta rule); (3) the
+trunk projections through the standard dispatch (Q8_0→Q6K requant,
+the qwen4 stage-1 precedent at 0.6% ppl cost); (4) TP on the fabric —
+the staging shards expert-major per rank, the GDP state shards 24
+groups, the MQA 1-KV-head replicates; (5) MTP sidecar. The GGUF
+residency + the oracle builds stand on d33b.
+
 **STATUS 2026-12-28c (branch `q2k-q3k-vectors`, issue #47 — THE
 q2k/q3k mb-vector ORACLE GAP CLOSED: the #47 close-out's last recorded
 residual, gone; the q2_K/q3_K kernels now gate against the EXTERNAL
