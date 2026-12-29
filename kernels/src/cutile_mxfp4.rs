@@ -107,7 +107,7 @@ pub mod kernels {
         let shift_1: Tile<u32, { [1] }> = broadcast_scalar(1_u32, shape![1]);
         // e == 0 -> e8m0_to_f32_half(0) = 2^-128 (denormal bits 0x00200000)
         let denorm0: Tile<f32, { [1] }> =
-            broadcast_scalar(f32::from_bits(0x00200000), shape![1]);
+            bitcast(broadcast_scalar(0x00200000_u32, shape![1]));
 
         let mut acc: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
 
