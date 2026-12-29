@@ -49,8 +49,12 @@ fn main() {
     // NEMO_PROBE_KNOWN=1: nibble 2 (E2M1=1.0 -> kv=2) + scale 127 (half
     // = 0.5) -> EVERY weight element decodes to exactly 1.0
     if std::env::var("NEMO_PROBE_KNOWN").is_ok() {
+        let scale_byte: u8 = std::env::var("NEMO_PROBE_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(127);
         for i in 0..blob.len() / 17 {
-            blob[i * 17] = 127;
+            blob[i * 17] = scale_byte;
             for j in 1..17 {
                 blob[i * 17 + j] = 0x22;
             }
