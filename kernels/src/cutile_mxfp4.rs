@@ -427,15 +427,20 @@ pub mod kernels {
         let part_ls = lhs_scales.partition(shape![16, 2]);
         let part_r = rhs_data.partition(shape![8, 32]);
         let part_rs = rhs_scales.partition(shape![8, 2]);
+        // partition loads take TILE-BLOCK indices: the [16,32] lhs tile
+        // (g, kt) covers rows [g*16, +16) x bytes [kt*32, +32)
+        let row_tile = row / 8; // (e*n + n0)/8 -- n0 is 8-aligned
         let mut kt: i32 = 0;
         while kt < k64_tiles {
-            let lp: Tile<f4e2m1fnx2, { [16, 32] }> = part_l.load([lhs_row0, kt * 32]);
+            let lp: Tile<f4e2m1fnx2, { [16, 32] }> = part_l.load([g, kt]);
             let lf: Tile<f4e2m1fn, { [16, 64] }> = lp.unpack(shape![16, 64]);
-            let rp: Tile<f4e2m1fnx2, { [8, 32] }> = part_r.load([row, kt * 32]);
+            let rp: Tile<f4e2m1fnx2, { [8, 32] }> = part_r.load([row_tile, kt]);
             let rf0: Tile<f4e2m1fn, { [8, 64] }> = rp.unpack(shape![8, 64]);
             let rf: Tile<f4e2m1fn, { [64, 8] }> = rf0.transpose();
-            let ls: Tile<f8e8m0fnu, { [16, 2] }> = part_ls.load([lhs_row0, kt * 2]);
-            let rs0: Tile<f8e8m0fnu, { [8, 2] }> = part_rs.load([row, kt * 2]);
+            // the scale tiles: [16, 2] per k64 (2 UE8M0 bytes = the two
+            // k32 halves); rhs [8, 2] -> transpose [2, 8]
+            let ls: Tile<f8e8m0fnu, { [16, 2] }> = part_ls.load([g, kt]);
+            let rs0: Tile<f8e8m0fnu, { [8, 2] }> = part_rs.load([row_tile, kt]);
             let rs: Tile<f8e8m0fnu, { [2, 8] }> = rs0.transpose();
             acc = mmaf_scaled(lf, rf, acc, ls, rs);
             kt = kt + 1;
