@@ -168,6 +168,11 @@ pub struct NemoGpuModel {
     routed: std::cell::RefCell<Arc<Tensor<f32>>>,
     ids: std::cell::RefCell<Arc<Tensor<i32>>>,
     r_capacity: std::cell::RefCell<usize>,
+    /// Pinned host staging (the stage-2a fix: pageable crossings cost
+    /// ~1.6 ms each on this stack -- the per-phase probe's find).
+    pinned_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_ids: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<i32>>>,
+    pinned_routed: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
 }
 
 unsafe impl Send for NemoGpuModel {}
@@ -429,6 +434,9 @@ impl NemoGpuModel {
             routed: std::cell::RefCell::new(routed0),
             ids: std::cell::RefCell::new(ids0),
             r_capacity: std::cell::RefCell::new(0),
+            pinned_x: std::cell::RefCell::new(None),
+            pinned_ids: std::cell::RefCell::new(None),
+            pinned_routed: std::cell::RefCell::new(None),
         })
     }
 
@@ -493,34 +501,61 @@ impl NemoGpuModel {
         };
 
         // -- pack the slot-major inputs (row t*topk+s = lat[t]) -----------
-        let mut x_host = Vec::with_capacity(r * latent);
-        for t in 0..m {
-            let row = &lat[t * latent..(t + 1) * latent];
-            for _s in 0..topk {
-                x_host.extend_from_slice(row);
+        // into PINNED staging: pageable H2D costs a driver bounce per
+        // crossing (the per-phase probe: ~0.4 ms each) -- pinned is
+        // truly async and the pack can overlap the launches below.
+        {
+            let mut px = self.pinned_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < r * latent).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r * latent)
+                        .expect("nemo-gpu: pinned x staging"),
+                );
             }
-        }
-        let mut ids_host: Vec<i32> = Vec::with_capacity(r);
-        for t in 0..m {
-            for &e in &experts_per_tok[t] {
-                ids_host.push(e as i32);
+            let buf = px.as_mut().expect("pinned x");
+            {
+                // slot-major: row (t*topk + s) = lat[t]
+                let slice = buf.as_mut_slice();
+                for t in 0..m {
+                    for s_i in 0..topk {
+                        let base = (t * topk + s_i) * latent;
+                        slice[base..base + latent]
+                            .copy_from_slice(&lat[t * latent..(t + 1) * latent]);
+                    }
+                }
             }
-        }
-        unsafe {
-            cuda_core::memcpy_htod_async::<f32>(
-                x_pool.device_pointer().cu_deviceptr(),
-                x_host.as_ptr(),
-                r * latent,
-                stream,
-            )
-            .expect("nemo-gpu: x H2D");
-            cuda_core::memcpy_htod_async::<i32>(
-                ids_pool.device_pointer().cu_deviceptr(),
-                ids_host.as_ptr(),
-                r,
-                stream,
-            )
-            .expect("nemo-gpu: ids H2D");
+            let mut pi = self.pinned_ids.borrow_mut();
+            if pi.as_ref().map(|b| b.len() < r).unwrap_or(true) {
+                *pi = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r)
+                        .expect("nemo-gpu: pinned ids staging"),
+                );
+            }
+            let ibuf = pi.as_mut().expect("pinned ids");
+            {
+                let slice = ibuf.as_mut_slice();
+                for t in 0..m {
+                    for (s_i, &e) in experts_per_tok[t].iter().enumerate() {
+                        slice[t * topk + s_i] = e as i32;
+                    }
+                }
+            }
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_pool.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    r * latent,
+                    stream,
+                )
+                .expect("nemo-gpu: x H2D");
+                cuda_core::memcpy_htod_async::<i32>(
+                    ids_pool.device_pointer().cu_deviceptr(),
+                    ibuf.as_ptr(),
+                    r,
+                    stream,
+                )
+                .expect("nemo-gpu: ids H2D");
+            }
         }
         let x = exact(&x_pool, r * latent);
         let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
@@ -532,52 +567,52 @@ impl NemoGpuModel {
             )
         });
 
-        // -- up projection (grouped over the R slots) ---------------------
+        // -- up projection + the DEVICE clamp (no act round-trip) --------
         let act_view = exact(&act_pool, r * f);
         let act_arc = self
             .mxfp4
             .rows_gemm_into(&act_view, &x, &blob.up, &ids, r, f, latent)
             .ok()?;
-        // clamp on host (the CPU reference's exact libm class; the
-        // device-clamp kernel is the stage-2 item)
-        let mut act = act_arc
-            .clone()
-            .to_host_vec()
-            .sync_on(stream)
-            .expect("nemo-gpu: act D2H");
-        for a in act.iter_mut() {
-            *a = relu_clamp_sq(*a, relu_clamp);
-        }
-        unsafe {
-            cuda_core::memcpy_htod_async::<f32>(
-                act_arc.device_pointer().cu_deviceptr(),
-                act.as_ptr(),
-                r * f,
-                stream,
-            )
-            .expect("nemo-gpu: act H2D");
-        }
+        self.mxfp4
+            .relu_clamp_sq(&act_arc, relu_clamp, r * f)
+            .ok()?;
 
-        // -- down projection ------------------------------------------------
+        // -- down projection + pinned D2H ----------------------------------
         let routed_view = exact(&routed_pool, r * latent);
         let routed_arc = self
             .mxfp4
             .rows_gemm_into(&routed_view, &act_arc, &blob.down, &ids, r, latent, f)
             .ok()?;
-        let routed = routed_arc
-            .clone()
-            .to_host_vec()
-            .sync_on(stream)
-            .expect("nemo-gpu: routed D2H");
+        let routed: Vec<f32> = {
+            let mut pr = self.pinned_routed.borrow_mut();
+            if pr.as_ref().map(|b| b.len() < r * latent).unwrap_or(true) {
+                *pr = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r * latent)
+                        .expect("nemo-gpu: pinned routed staging"),
+                );
+            }
+            let buf = pr.as_mut().expect("pinned routed");
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    routed_arc.device_pointer().cu_deviceptr(),
+                    r * latent,
+                    stream,
+                )
+                .expect("nemo-gpu: routed D2H");
+            }
+            stream.synchronize().expect("nemo-gpu: stream sync");
+            buf.as_slice()[..r * latent].to_vec()
+        };
 
         // -- fold in ascending slot order (the CPU loop's accumulation) ---
         let mut out = vec![0.0f32; m * latent];
         for t in 0..m {
             let dst = &mut out[t * latent..(t + 1) * latent];
-            for s in 0..topk {
-                let src = &routed[(t * topk + s) * latent..(t * topk + s + 1) * latent];
-                let wv = weights_per_tok[t][s];
-                if s == 0 {
+            for s_i in 0..topk {
+                let src = &routed[(t * topk + s_i) * latent..(t * topk + s_i + 1) * latent];
+                let wv = weights_per_tok[t][s_i];
+                if s_i == 0 {
                     for (o, v) in dst.iter_mut().zip(src) {
                         *o = wv * v;
                     }
