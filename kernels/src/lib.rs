@@ -126,7 +126,7 @@ pub mod mxfp4;
 pub mod mxfp4_dispatch;
 #[cfg(feature = "cutile")]
 pub mod mxfp4_quant_ptx;
-#[cfg(any(feature = "npu-intel", feature = "npu-qualcomm"))]
+#[cfg(feature = "npu-intel")]
 pub mod npu;
 #[cfg(feature = "openmp")]
 pub mod openmp_gemv;

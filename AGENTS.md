@@ -28,7 +28,9 @@ Hardware-agnostic core, Rust-native acceleration:
   - CPU SIMD for Intel, AMD and ARM processors (x86 AVX2/AVX-512/F16C/VNNI
     optimized today; ARM NEON/SVE pending),
   - NPU via zeolite (engine feature `npu-intel`, #26: the compiled-blob
-    ppl arm; kernels' `npu-intel`/`npu-qualcomm` remain stubs),
+    ppl arm; kernels' `npu-intel` remains a stub — `npu-qualcomm`
+    was DELETED 2026-12-29 per the org#10 audit R8: zero consumers,
+    todo!()-only, no roadmap backing),
   - NVIDIA via cuda-oxide (https://github.com/NVlabs/cuda-oxide).
 
 **GB10 CLUSTER (TP phase substrate, 2026-12-08):** three DGX Spark-class
@@ -529,7 +531,7 @@ kernel-api ──── traits only, zero impls (the verification contract)
     │
 kernels ─────── all kernel implementations (CPU ref + optimized + GPU)
     │             ├─ crates/staticpar: static-partition thread pool
-    │             └─ tp-ring (git dep, smgglrs-ai/collectives @ v0.1.0): the
+    │             └─ tp-ring (git dep, smgglrs-ai/collectives @ v0.2.0): the
                   collectives — chunked ring allreduce/allgather (TP) +
                   the EP all-to-all (dispatch + ordered combine) over
                   NIXL/UCX and the pure-Rust uverbs UvWire; drivers are
@@ -649,7 +651,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   pattern), epoch GraphBarrier, raw-pointer graph dispatch. Used by kernels
   for decode GEMV parallelism.
 
-- **tp-ring** (git dep `smgglrs-ai/collectives`, tag `v0.1.0`; extracted
+- **tp-ring** (git dep `smgglrs-ai/collectives`, tag `v0.2.0`; extracted
   from this workspace org #7, 2026-12-26) — the collective engine: the
   chunked ring allreduce/allgather (TP, rounds 22-28, `RingWire` over
   NIXL/UCX + the pure-Rust uverbs UvWire) AND the EP all-to-all
@@ -1273,7 +1275,7 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - Tests go in `#[cfg(test)] mod tests` at bottom of each file
 - Feature flags:
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
-    `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
+    `oxide-gemv`, `npu-intel`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
     `nixl` (network KV transfer via the `nixl-sys` git dep from the
     tp-ring crate repo — the vendored seam's one home, pinned to
@@ -1282,12 +1284,16 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
     `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas),
     `npu-intel` (the zeolite git dep @ rev 2f9729e — `ZeoliteBlobModel`
     implements InferenceModel over a compiled genai blob on the Lunar Lake
-    NPU; the ppl gate's --device npu arm, #26)
+    NPU; the ppl gate's --device npu arm, #26; `tempura serve --device
+    npu` through the same seam since #52 — the blob's weights ride
+    `TEMPURA_NPU_BLOB`, the GGUF stays the tokenizer/config source)
   - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD
     coordinator mode — enables tempura-engine/nixl), `nixl-vram`
-    (--pd-vram-arena: the decode role's arrival arena in GPU memory)
-  - cli: same six, forwarded to tempura-server (the `tempura` binary lives
-    here — `cargo build -p tempura --features otlp` etc.)
+    (--pd-vram-arena: the decode role's arrival arena in GPU memory),
+    `npu-intel` (--device npu serving, #52 — enables
+    tempura-engine/npu-intel)
+  - cli: same seven, forwarded to tempura-server (the `tempura` binary
+    lives here — `cargo build -p tempura --features otlp` etc.)
 - NEVER RUN MULTIPLE INSTANCES AT THE SAME TIME. CHECK AVAILABLE MEMORY.
 - Update this file when adding crates/modules/capabilities — CLAUDE.md is a
   symlink to it, so one edit covers both.

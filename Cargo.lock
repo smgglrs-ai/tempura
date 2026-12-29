@@ -1733,7 +1733,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -2313,8 +2313,8 @@ dependencies = [
 
 [[package]]
 name = "model-hub"
-version = "0.1.0"
-source = "git+https://github.com/smgglrs-ai/model-hub?tag=v0.1.0#67f3be657af6b03fe18c1dc6c3bdae2e9a8949f8"
+version = "0.1.1"
+source = "git+https://github.com/smgglrs-ai/model-hub?tag=v0.1.2#cfd91029fbdbf0798ee68b62672eaca0df717642"
 dependencies = [
  "dirs",
  "futures-util",
@@ -3112,7 +3112,7 @@ dependencies = [
  "once_cell",
  "socket2 0.5.10",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3583,7 +3583,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

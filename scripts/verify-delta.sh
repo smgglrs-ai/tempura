@@ -55,7 +55,10 @@ HAZARD_MSG=(
 
 lint_harness() {
   local fn="$1" file="" body="" hit=0
-  file=$(grep -rl "fn ${fn}\b" kernels/src engine/src 2>/dev/null | head -1)
+  # server/src joined the search paths 2026-12-29: the batch.rs Kani trio
+  # (issue #35's vacuity repair) lives there and any round pulling those
+  # manifest rows tripped SOURCE NOT FOUND (the pre-existing miss).
+  file=$(grep -rl "fn ${fn}\b" kernels/src engine/src server/src 2>/dev/null | head -1)
   [ -z "$file" ] && { echo "  LINT: $fn — SOURCE NOT FOUND"; return 1; }
   body=$(awk "/fn ${fn}\(/,/^}/" "$file")
   for i in "${!HAZARD_PATTERNS[@]}"; do

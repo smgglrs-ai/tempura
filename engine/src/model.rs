@@ -431,6 +431,16 @@ pub trait InferenceModel: Send + Sync {
         params: &SamplingParams,
         session: &mut InferenceSession,
     ) -> u32;
+    /// Serving prefix-cache reuse is sound only when the session state
+    /// at position N is fully captured by the session's `KvCache` (a
+    /// probe hit reseeds exactly that). Plain-attention CPU/GPU models:
+    /// true (the EngineTask layer additionally excludes families that
+    /// carry extra state). Blob-backed models whose context lives in
+    /// device IO buffers (the npu bridge) override with false -- a hit
+    /// there must degrade to a full re-prefill.
+    fn prefix_cache_eligible(&self) -> bool {
+        true
+    }
     fn load_weights(
         &mut self,
         loader: &dyn crate::loader::WeightLoader,

@@ -26,11 +26,15 @@
 //!   - `position_ids` = the absolute logical position of the new token
 //!     (RoPE angle).
 //!
-//! v1 driver contract: `forward()` with `token_ids.len() > 1` starts a
-//! FRESH context (reset KV, positions from 0) and feeds the tokens one
-//! exec each; `forward(&[t])` continues. That is exactly the ppl eval's
+//! v1 driver contract (#52 serving): `forward()` starts a FRESH context
+//! iff the session sits at position 0 (the ppl eval's fresh-session-per-
+//! chunk protocol), and CONTINUES otherwise (serving's chunked prefill).
+//! The blob's generate form is one-token-per-exec either way. The
+//! carried KV window is swapped per session (park/restore keyed on the
+//! session's lazily-assigned `npu_sid`). That is exactly the ppl eval's
 //! chunk protocol (prefill `first+1`, then single-token decode steps) --
-//! the same `engine::eval::perplexity` scoring every other arm runs.
+//! the same `engine::eval::perplexity` scoring every other arm runs --
+//! and the serving path's chunked prefill + decode.
 
 use std::os::raw::c_void;
 use std::sync::{Arc, Mutex};
@@ -138,6 +142,16 @@ struct BlobRuntime {
     /// current logical position (0-based, context-relative)
     position: u64,
     steps: u64,
+    /// #52 serving: the session whose carried window is live in the
+    /// blob's past-KV buffers (sessions drive the runtime one at a
+    /// time; the engine task is single-threaded).
+    owner: Option<u64>,
+    /// Parked carried windows of switched-out sessions (FIFO; capped --
+    /// a long-lived server would otherwise retain one window's bytes
+    /// per session forever).
+    parked: Vec<(u64, Vec<u8>)>,
+    /// #52 serving: session-id counter (assigned lazily in forward).
+    next_sid: u64,
     /// one-shot latch for TEMPURA_NPU_DUMP_STATE (dump once per process)
     dump_tag: u32,
     /// input arg indices in blob order (the exec-graph in-DIR naming)
@@ -208,6 +222,52 @@ impl BlobRuntime {
             }
         }
         self.position = 0;
+    }
+
+    /// Save the live carried window (the past-KV input buffers, in
+    /// layer-major K-then-V order) as the parked state of session `sid`
+    /// -- a session switch-out. FIFO-capped.
+    fn park(&mut self, sid: u64) {
+        let mut state = Vec::new();
+        for &(k, v) in &self.past {
+            for i in [k, v] {
+                let a = &self.bufs[i];
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(a.ptr as *const u8, a.size) };
+                state.extend_from_slice(bytes);
+            }
+        }
+        if self.parked.len() >= 16 {
+            self.parked.remove(0);
+        }
+        self.parked.push((sid, state));
+    }
+
+    /// Restore a parked carried window into the past-KV input buffers
+    /// (a session switch-in). The size must match the live geometry --
+    /// a mismatch is a binding corruption class, fail loudly.
+    fn unpark(&mut self, state: &[u8]) {
+        let mut off = 0usize;
+        for &(k, v) in &self.past {
+            for i in [k, v] {
+                let a = &self.bufs[i];
+                let end = off + a.size;
+                assert!(
+                    end <= state.len(),
+                    "npu: parked state too short at arg[{i}] ({end} > {})",
+                    state.len()
+                );
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        state[off..end].as_ptr(),
+                        a.ptr as *mut u8,
+                        a.size,
+                    );
+                }
+                off = end;
+            }
+        }
+        assert_eq!(off, state.len(), "npu: parked state has trailing bytes");
     }
 
     /// `present -> past` shift: past[h] = present[h][1:] per KV head (the
@@ -334,6 +394,36 @@ impl BlobRuntime {
     }
 }
 
+/// TokenLogprob for a generated token: the sampled-probs log + the
+/// top-N alternates (mirrors model.rs's private extract_logprob).
+fn extract_logprob_blob(probs: &[f32], token_id: u32, top_n: usize) -> crate::model::TokenLogprob {
+    let logprob = if probs[token_id as usize] > 0.0 {
+        probs[token_id as usize].ln()
+    } else {
+        f32::NEG_INFINITY
+    };
+    let mut indexed: Vec<(u32, f32)> = probs
+        .iter()
+        .enumerate()
+        .filter(|(_, &p)| p > 0.0)
+        .map(|(i, &p)| (i as u32, p))
+        .collect();
+    indexed.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let top_logprobs: Vec<crate::model::TopLogprob> = indexed
+        .iter()
+        .take(top_n.min(20))
+        .map(|&(id, p)| crate::model::TopLogprob {
+            token_id: id,
+            logprob: p.ln(),
+        })
+        .collect();
+    crate::model::TokenLogprob {
+        token_id,
+        logprob,
+        top_logprobs,
+    }
+}
+
 /// VpuJob::wait_for_completion takes an absolute CLOCK_MONOTONIC deadline.
 fn monotonic_deadline_ns(timeout_ms: u64) -> i64 {
     let mut ts = libc::timespec {
@@ -349,6 +439,7 @@ pub struct ZeoliteBlobModel {
     rt: Mutex<Option<BlobRuntime>>,
     blob_path: String,
     blob_sha256: String,
+    sampler: tempura_kernels::sampling::CpuSampler,
 }
 
 impl ZeoliteBlobModel {
@@ -466,6 +557,9 @@ impl ZeoliteBlobModel {
             logits_len: roles.logits_len,
             position: 0,
             steps: 0,
+            owner: None,
+            parked: Vec::new(),
+            next_sid: 0,
             dump_tag: 0,
             input_indices,
         };
@@ -474,7 +568,20 @@ impl ZeoliteBlobModel {
             rt: Mutex::new(Some(rt)),
             blob_path: blob_path.to_string(),
             blob_sha256,
+            sampler: tempura_kernels::sampling::CpuSampler,
         })
+    }
+
+    /// The blob's static KV window (#52 serving: the context bound --
+    /// a session's prompt + generation beyond this would roll the
+    /// window into sliding semantics a server client does not expect;
+    /// the server clamps max_seq_len to it).
+    pub fn window(&self) -> usize {
+        self.rt
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.window))
+            .unwrap_or(0)
     }
 
     pub fn blob_path(&self) -> &str {
@@ -742,76 +849,238 @@ impl InferenceModel for ZeoliteBlobModel {
         true
     }
 
-    fn forward(&self, _session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
+    fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
         let mut guard = self.rt.lock().expect("npu runtime mutex");
         let rt = guard.as_mut().expect("npu runtime present");
-        // The ppl protocol: a multi-token forward is the chunk prefill = a
-        // fresh context (fresh zero past, positions from 0); single tokens
-        // continue the current one.
-        if token_ids.len() > 1 {
+        // #52 serving: the blob carries ONE session's KV window in its
+        // own IO buffers. Sessions are identified lazily; a switch parks
+        // the outgoing session's window and restores the incoming one
+        // (the engine task drives all sessions sequentially on one
+        // thread -- the swap is a serialize point, not a race). A
+        // session seen for the first time starts from a fresh zero past.
+        let sid = session.npu_sid.unwrap_or_else(|| {
+            rt.next_sid += 1;
+            session.npu_sid = Some(rt.next_sid);
+            rt.next_sid
+        });
+        if rt.owner != Some(sid) {
+            if let Some(prev) = rt.owner {
+                rt.park(prev);
+            }
+            match rt.parked.iter().position(|(s, _)| *s == sid) {
+                Some(idx) => {
+                    let (_, state) = rt.parked.remove(idx);
+                    rt.unpark(&state);
+                }
+                None => rt.reset_kv(),
+            }
+            rt.owner = Some(sid);
+        }
+        // Fresh context iff the session sits at position 0. This holds
+        // BOTH protocols: the ppl eval's fresh-session-per-chunk (each
+        // chunk starts a new session at 0) AND serving's chunked
+        // prefill (chunks 2+ of a long prompt CONTINUE at position
+        // > 0 -- the #26 v1 contract reset on every multi-token
+        // forward, which would have re-zeroed the carried state
+        // mid-prompt).
+        if session.position == 0 {
             rt.reset_kv();
         }
+        rt.position = session.position as u64;
         let mut logits = Vec::new();
         for &t in token_ids {
             logits = rt.step(t);
         }
+        session.position += token_ids.len();
         logits
-    }
-
-    fn generate(
-        &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
-    ) -> Vec<u32> {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
-    }
-
-    fn generate_with_logprobs(
-        &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
-        _top_n: usize,
-    ) -> (Vec<u32>, Vec<crate::model::TokenLogprob>) {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
-    }
-
-    fn generate_with_callback(
-        &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
-        _on_token: &mut dyn FnMut(u32) -> bool,
-    ) -> Vec<u32> {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
-    }
-
-    fn generate_guided(
-        &self,
-        _session: &mut InferenceSession,
-        _token_ids: &[u32],
-        _max_new_tokens: usize,
-        _params: &tempura_kernels::SamplingParams,
-        _eos_token: Option<u32>,
-        _decoder: &mut dyn tempura_kernels::GuidedDecoder,
-    ) -> Vec<u32> {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
     }
 
     fn sample_from_logits(
         &self,
-        _logits: &[f32],
-        _params: &tempura_kernels::SamplingParams,
-        _session: &mut InferenceSession,
+        logits: &[f32],
+        params: &tempura_kernels::SamplingParams,
+        session: &mut InferenceSession,
     ) -> u32 {
-        unimplemented!("the npu blob bridge is an eval-class forward (#26 v1)")
+        // The same sampler machinery the CPU model runs (the fused
+        // top-k-heap decode-path sampler, the exact full-path greedy
+        // semantics) -- the serving path's sample_and_emit calls this.
+        use tempura_kernels::Sampler as _;
+        let sampler = &self.sampler;
+        if params.temperature != 0.0 {
+            let rng = &mut session.rng;
+            if let Some(tok) = sampler.sample_from_logits(logits, params, Some(&mut *rng)) {
+                return tok;
+            }
+            let mut probs = vec![0.0f32; logits.len()];
+            sampler.apply(logits, &mut probs, params).unwrap();
+            return sampler.sample_token(&probs, Some(rng));
+        }
+        let mut probs = vec![0.0f32; logits.len()];
+        sampler.apply(logits, &mut probs, params).unwrap();
+        sampler.sample_token(&probs, None)
+    }
+
+    fn generate(
+        &self,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
+    ) -> Vec<u32> {
+        // The CpuModel::generate semantics on the blob's forward: greedy
+        // = argmax (penalties are zero by the greedy definition); the
+        // sampled arm applies penalties then samples (the fused path).
+        if max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let greedy = params.temperature == 0.0
+            && params.presence_penalty == 0.0
+            && params.frequency_penalty == 0.0;
+        let mut logits = self.forward(session, token_ids);
+        let first = if greedy {
+            crate::model::argmax(&logits)
+        } else {
+            self.sample_from_logits(&logits, params, session)
+        };
+        let mut generated = vec![first];
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            let tok = if greedy {
+                crate::model::argmax(&logits)
+            } else {
+                params.apply_penalties(&mut logits, &generated);
+                self.sample_from_logits(&logits, params, session)
+            };
+            generated.push(tok);
+        }
+        generated
+    }
+
+    fn generate_with_logprobs(
+        &self,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
+        top_n: usize,
+    ) -> (Vec<u32>, Vec<crate::model::TokenLogprob>) {
+        // Mirrors CpuModel::generate_with_logprobs: the greedy/sampled
+        // loop + a TokenLogprob per generated token (top-N alternates).
+        let mut generated = Vec::new();
+        let mut logprobs = Vec::new();
+        if max_new_tokens == 0 {
+            return (generated, logprobs);
+        }
+        use tempura_kernels::Sampler as _;
+        let mut logits = self.forward(session, token_ids);
+        let mut probs = vec![0.0f32; logits.len()];
+        self.sampler.apply(&logits, &mut probs, params).unwrap();
+        let rng_ref: Option<&mut dyn rand::RngCore> = if params.temperature == 0.0 {
+            None
+        } else {
+            Some(&mut session.rng)
+        };
+        let tok = self.sampler.sample_token(&probs, rng_ref);
+        logprobs.push(extract_logprob_blob(&probs, tok, top_n));
+        generated.push(tok);
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            params.apply_penalties(&mut logits, &generated);
+            self.sampler.apply(&logits, &mut probs, params).unwrap();
+            let rng_ref: Option<&mut dyn rand::RngCore> = if params.temperature == 0.0 {
+                None
+            } else {
+                Some(&mut session.rng)
+            };
+            let tok = self.sampler.sample_token(&probs, rng_ref);
+            logprobs.push(extract_logprob_blob(&probs, tok, top_n));
+            generated.push(tok);
+        }
+        (generated, logprobs)
+    }
+
+    fn generate_with_callback(
+        &self,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Vec<u32> {
+        // Mirrors CpuModel::generate_with_callback: on_token returns
+        // false to stop; the sampler runs WITHOUT the penalty pre-pass
+        // (the reference's own semantics).
+        if max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let mut logits = self.forward(session, token_ids);
+        let first = self.sample_from_logits(&logits, params, session);
+        let mut generated = vec![first];
+        if !on_token(first) {
+            return generated;
+        }
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            let tok = self.sample_from_logits(&logits, params, session);
+            generated.push(tok);
+            if !on_token(tok) {
+                break;
+            }
+        }
+        generated
+    }
+
+    fn generate_guided(
+        &self,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_kernels::SamplingParams,
+        eos_token: Option<u32>,
+        decoder: &mut dyn tempura_kernels::GuidedDecoder,
+    ) -> Vec<u32> {
+        // Mirrors CpuModel::generate_guided: the decoder masks the
+        // logits before each sample.
+        if max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let mut logits = self.forward(session, token_ids);
+        decoder.mask_logits(&[], &mut logits);
+        let first = self.sample_from_logits(&logits, params, session);
+        let mut generated = vec![first];
+        while generated.len() < max_new_tokens {
+            if eos_token == Some(*generated.last().unwrap()) {
+                break;
+            }
+            let last = *generated.last().unwrap();
+            logits = self.forward(session, &[last]);
+            decoder.mask_logits(&generated, &mut logits);
+            let tok = self.sample_from_logits(&logits, params, session);
+            generated.push(tok);
+        }
+        generated
+    }
+
+    fn prefix_cache_eligible(&self) -> bool {
+        // The session's context lives in the blob's own IO buffers, not
+        // the session's KvCache -- a prefix-cache probe would reseed
+        // garbage. Full re-prefill on every request.
+        false
     }
 
     fn load_weights(

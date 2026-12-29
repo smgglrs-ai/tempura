@@ -1,3 +1,93 @@
+---
+
+**STATUS 2026-12-29c (branch `npu-serve`, worktree `tempura-wt-npu-serve` —
+tempura issue #52: THE NPU SERVING PATH — RUNG 1 (THE f32-ACTIVATION
+EXPORT) + RUNG 2 (THE SERVING INTEGRATION) LANDED AND GATED.** Session:
+subagent of the org master (autonomy to 2026-12-30 08:00 CET; the laptop's
+Lunar Lake NPU the gate host, fishtank for the cross-arm records + the
+round Kani bill). The full record lives on #52 (the rung-1 comment
+`8190777569`, the rung-2 comment `8191059169`); this entry is the
+cross-index.)
+
+**Rung 1 — the compounding is closed, measured.** The export does NOT
+live on the zeolite side (OpenVINO tooling + an HF export swap:
+`OpenVINO/Qwen2.5-1.5B-Instruct-fp16-ov` through the standing stateless+
+static transform + the reference-compiler oracle path; frozen
+`qwen-f16-genai.blob`, 3,576,661,528 B, sha256 `cd3c6d75…d45ada3d`; no
+repo-zeolite claim). The int4-ov IR's i4 weights trigger the DPU's
+weight-only-quant activation quantization (the `!quant.uniform<u8:f16:2>`
+class — #26's 1.1720x compounding); the fp16-ov IR is f16 end-to-end with
+the SAME blob contract (116 args, window 1152, f32 KV/logits) — the #26
+bridge binds it unchanged. **The five-arm gate, fail-closed joined at
+`7c9cc71a` (all arms same model `1adf0b11…`/corpus `173c87a5…`, n_ctx 512,
+32 chunks): tempura/npu (f16-ov) ppl 8.7271 / tempura/cpu 9.1051 /
+tempura/cuda 9.0117 / llama 9.1111 — npu:cpu = 0.9585, npu:llama = 0.9579,
+BOTH INSIDE THE STANDING 1.10 BAND (the calibrated 1.45 retires for this
+blob class; the runbook documents the two-blob-class pairing model).**
+Before/after: the npu arm was 1.2952x the CPU arm (1.1051x weight-class ×
+1.1720x compounding); it is now 0.9585x — the compounding term GONE and
+the f16 weight class more than pays for it. Determinism: the f16 blob
+bit-identical across runs; the session-aware-forward refactor
+regression-pinned against the #26 int4 nll `1280.2781811151767` EXACTLY;
+the tempura/cpu + cuda arms reproduce the #26 standing values EXACTLY.
+The npu arm runs ~86 ms/step (3.1 GB f16 weights / ~52 GB/s LPDDR — the
+honest physics; decode stays weight-stream-bound). The OV-CPU
+same-weights decomposition (the probe now parameterized:
+`TEMPURA_OV_XML/BIN/NCTX/ONESHOT`): **ppl 8.7287, nll 17679.5681, 8160
+scored, 6609 s — the residual activation-class term is 0.99982x** (the
+NPU vs the same weights on CPU: 0.017% — essentially exact); the
+weight-class term 0.95866x (f16-ov vs the arms' Q4_K_M); the product
+0.95849 == the measured npu:cpu ratio EXACTLY. The #26 decomposition
+methodology closes rung 1 completely: 1.1051x × 1.1720x -> 0.95866x ×
+0.99982x.
+
+**Rung 2 — `tempura serve --device npu` serves end-to-end.** The
+InferenceModel seam: `--device npu` builds `ZeoliteBlobModel` from
+`TEMPURA_NPU_BLOB` (feature `npu-intel` wired server+cli); the GGUF stays
+the tokenizer+config source (its weights never load). The KV-window
+mechanics made session-correct: fresh context iff position 0 (the #26 v1
+reset-on-every-multi-token-forward would have re-zeroed mid-prompt on
+serving's chunked prefill); the carried window parks/restores per session
+switch (`session.npu_sid`, FIFO-capped); sampling + the FULL generate
+family implemented (the /v1/completions sync path calls `model.generate`
+directly — the smoke's arm 2 caught the #26-era `unimplemented!` stub
+LIVE: empty reply + the tokio panic; fixed mirroring the CpuModel
+semantics); prefix-cache excluded (the context lives in the blob's
+buffers); the context bound clamped to the blob's static window with a
+clean 400 beyond it. **The five-arm smoke (`scripts/npu-serve-smoke.sh`)
+GREEN on BOTH Qwen blobs** (chat greedy, completions greedy,
+stream-vs-nonstream parity EXACT, two concurrent sessions each answering
+ITS OWN prompt — the park/restore switch pin — and the clean 400).
+
+**Rung 3 — the multi-model surface, the honest boundary.** Both
+Qwen2.5-1.5B blobs serve. The LFM2.5-1.2B blob does NOT today: no tempura
+arch mapping (31 model_types, LFM none) AND no LFM2.5-1.2B GGUF exists on
+HF (the family's GGUF line is 350M/8B/24B) — the blob CONTRACT is
+bridge-compatible (25 args, same naming, same window, logits
+`[1,1,65536]` f32); the boundary is the model-source layer. Follow-ups:
+an LFM arch mapping, or a tokenizer-only model source for the npu device.
+
+**The battery**: workspace default battery green; the 25-harness
+verify-delta Kani bill on fishtank (capped, one our-CBMC at a time):
+**22 PASS + 3 recorded walls** — the batch.rs trio
+(admit/preempt/swap_tier) hit the RECORDED verif-debt wave-3 measured
+walls (the smallsort unwind-churn class, SKIP-table'd in kani.yml with
+the properties held by the TLA+ BatchScheduler specs + the batch unit
+gates; the model-hub v0.1.2 fix moved them from compile-FAIL to their
+recorded wall — they compile under Kani again). plan_compaction passes
+(the first bill run misspelled it — the corrected name verifies). The
+PR #54 CI kani run at the tip: Riders folded (org#10): R6a model-hub `v0.1.1`, V12 the
+AGENTS.md tp-ring pin, R8 the npu-qualcomm stub DELETED (the kernel-api
+NPU graph traits' implement-or-remove decision framed on #52: the blob
+bridge bypasses them — `engine/src/npu.rs` is the working contract;
+either they grow a consumer or they follow qualcomm; the owner decides).
+Also fixed forward: the verify-delta hazard lint's search paths joined
+server/src (the batch.rs trio from #35 lived outside them — any pull of
+those rows tripped SOURCE NOT FOUND).
+
+**The record protocol note for successors**: the bench reads
+`git rev-parse HEAD` at record-WRITE time — never move the worktree
+during a record run (this round paid one re-run for exactly that).
 
 ---
 

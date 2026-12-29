@@ -466,7 +466,10 @@ impl EngineTask {
         let prefix_eligible = cfg.num_deltanet_layers() == 0
             && cfg.qwen4.is_none()
             && cfg.mla.is_none()
-            && cfg.gemma4.is_none();
+            && cfg.gemma4.is_none()
+            // Blob-backed models (the npu bridge) carry the context in
+            // the blob's IO buffers, not the session's KvCache.
+            && model.prefix_cache_eligible();
         // Block-granular entries are the DEFAULT (#25); the full-prompt
         // scheme stays as the TEMPURA_NO_PREFIX_BLOCK_CACHE=1 bisect
         // arm.  Exactly one of the two tables is Some.
