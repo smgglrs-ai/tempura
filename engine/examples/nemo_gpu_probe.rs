@@ -318,8 +318,11 @@ fn main() {
                 let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
                     Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
                 });
+                eprintln!("verify: launching");
                 let out = gemm.rows_gemm(&x_v, &w_view, &ids_v, 2, 4096, 768).expect("verify rows_gemm");
+                eprintln!("verify: kernel done");
                 let got = out.clone().to_host_vec().sync_on(&stream).unwrap();
+                eprintln!("verify: d2h done");
                 // CPU reference from the SAME registered host bytes (host side)
                 use tempura_kernels::ggml::blocks::BlockMxfp4;
                 let blocks: &[BlockMxfp4] = unsafe {
