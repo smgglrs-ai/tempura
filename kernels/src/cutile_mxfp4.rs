@@ -209,6 +209,22 @@ pub mod kernels {
         }
         z.store(acc);
     }
+
+    /// The clamped squared-ReLU (llama.cpp build_relu_clamp), elementwise:
+    /// `out[i] = relu(tanh(x[i] / limit) * limit)^2` -- the rung-1 port
+    /// trap; device tanh (the SASS tanh.approx class) vs the CPU libm
+    /// class, band-absorbed by the ppl gate. Grid: len programs over a
+    /// [1]-partition; IN-PLACE safe (single stream ordering).
+    #[cutile::entry()]
+    pub fn relu_clamp_sq_inplace(x: &mut Tensor<f32, { [1] }>, limit: f32) {
+        let v: Tile<f32, { [1] }> = x.load();
+        let lim: Tile<f32, { [1] }> = broadcast_scalar(limit, shape![1]);
+        let t: Tile<f32, { [1] }> = tanh(v / lim);
+        let clamped: Tile<f32, { [1] }> = t * lim;
+        let zero: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+        let r: Tile<f32, { [1] }> = select(gt_tile(clamped, zero), clamped, zero);
+        x.store(r * r);
+    }
 }
 
 /// GPU-side grouped rows-GEMV dispatcher (the CutileQ2Gemv pattern).
@@ -231,6 +247,30 @@ impl CutileMxfp4Gemm {
     /// Blob byte length the kernel expects for `[E, N, K]` native MXFP4.
     pub fn blob_bytes(n_experts: usize, n: usize, k: usize) -> usize {
         n_experts * n * (k / 32) * MXFP4_BLOCK_BYTES
+    }
+
+    /// Elementwise `out[i] = relu(tanh(x[i]/limit)*limit)^2` IN-PLACE over
+    /// the first `len` elements (the rest of a pooled buffer is ignored).
+    pub fn relu_clamp_sq(&self, buf: &Tensor<f32>, limit: f32, len: usize) -> Result<()> {
+        if buf.size() < len {
+            return Err(KernelError::InvalidConfig(format!(
+                "relu_clamp_sq: buf.len()={} < {len}",
+                buf.size()
+            )));
+        }
+        let stream = &self.stream;
+        let view: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(
+                buf.device_pointer().cu_deviceptr(),
+                buf.context().clone(),
+                vec![len as i32],
+                vec![1],
+            )
+        };
+        let (_b,) = kernels::relu_clamp_sq_inplace(view.partition([1]), limit as f32)
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(())
     }
 
     /// `rows_gemm` allocating its output (see `rows_gemm_into` for the
