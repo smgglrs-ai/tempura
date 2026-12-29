@@ -251,6 +251,14 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      # 2026-12-29 (#52): false on the all-SKIPped path -- a zero-value
+      # matrix FAILS the whole run at the workflow level (GitHub creates
+      # no job instance and no check-run; the run's conclusion is failure
+      # with every visible check green -- hit on BOTH main's HEAD run
+      # 52522851285 and the #52 PR run 52562164438, whose plan-server
+      # emitted the empty matrix at 16:19:55). kani-server gates on this
+      # so the empty matrix is never evaluated: the job skips cleanly.
+      server-run: ${{ steps.plan.outputs.server-run }}
     steps:
       - uses: actions/checkout@v4
       - name: Enumerate and shard server harnesses
@@ -329,6 +337,7 @@ jobs:
               matrix = {"shard": []}
               with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
                   out.write(f"matrix={json.dumps(matrix)}\n")
+                  out.write("server-run=false\n")
               print(f"ALL {len(names)} harnesses SKIPPED (recorded, not verified) -- kani-server will emit zero shards")
               for n in skipped:
                   print(f"  SKIPPED: {n} -- {SKIP[n]}")
@@ -342,6 +351,7 @@ jobs:
           matrix = {"shard": [" ".join(s) for s in shards]}
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write(f"matrix={json.dumps(matrix)}\n")
+              out.write("server-run=true\n")
           print(f"{len(run)} harnesses in {len(shards)} shards ({len(skipped)} skipped-with-reason):")
           for s in shards:
               print("  " + " ".join(s))
@@ -499,7 +509,9 @@ jobs:
 
   kani-server:
     needs: [changes, plan-server]
-    if: needs.changes.outputs.tempura-server == 'true'
+    # server-run=false (the all-SKIPped path) MUST gate the matrix off:
+    # a zero-value matrix fails the whole run (see plan-server's note).
+    if: needs.changes.outputs.tempura-server == 'true' && needs.plan-server.outputs.server-run == 'true'
     runs-on: ubuntu-latest
     # Singleton shard, same reasoning as kani-engine: wall time is bounded
     # by the slowest single harness + compile (the server dep tree --
