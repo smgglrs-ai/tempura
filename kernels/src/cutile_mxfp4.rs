@@ -115,11 +115,11 @@ pub mod kernels {
             // word window base covering bytes [17*blk, 17*blk+17) of the row
             let base_w = row_w + (17 * blk) / 4;
             let w0: Tile<u32, { [1] }> = part_w.load([base_w]);
-            let c = (blk % 4) as u32; // byte position of the scale in word 0
+            let c: i32 = blk % 4; // byte position of the scale in word 0
 
             // scale: byte c of word 0 -> 2^(e-128); e == 0 -> the denormal
             let sc_bits: Tile<u32, { [1] }> = andi(
-                shri(w0, broadcast_scalar(c * 8, shape![1])),
+                shri(w0, broadcast_scalar((c * 8) as u32, shape![1])),
                 mask_ff,
             );
             let pow2_full: Tile<f32, { [1] }> =
@@ -134,8 +134,8 @@ pub mod kernels {
             // 16 data bytes at window bytes (c+1)..(c+17); byte j covers
             // elements (blk*32 + j) [lo] and (blk*32 + 16 + j) [hi].
             for j in 0i32..16 {
-                let wpos = (c as i32 + 1 + j) / 4; // 0..4
-                let bshift = ((c as i32 + 1 + j) % 4) * 8;
+                let wpos = (c + 1 + j) / 4; // 0..4
+                let bshift = ((c + 1 + j) % 4) * 8;
                 let word: Tile<u32, { [1] }> = part_w.load([base_w + wpos]);
                 let byte: Tile<u32, { [1] }> = andi(
                     shri(word, broadcast_scalar(bshift as u32, shape![1])),
