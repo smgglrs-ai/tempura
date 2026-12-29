@@ -261,9 +261,9 @@ fn main() {
         // (this arm ran before the staging copy existed; re-point the
         // weights view at a REGISTERED anon copy of the same blob bytes
         // to time the kernel as the bridge runs it)
-        // TWO experts staged (the e-stride test -- every prior probe read
-        // expert 0 only)
-        const E2: usize = 2;
+        // THREE experts staged (slack beyond the tested e=1 -- the
+        // boundary-crash discriminator)
+        const E2: usize = 3;
         let e2_bytes = E2 * 4096 * 24 * 17;
         let reg_bytes = e2_bytes + (64 * 1024);
         let reg_buf = unsafe {
@@ -281,10 +281,11 @@ fn main() {
             }
             // expert 0 + expert 1 slices copied back-to-back (the fused
             // tensor's expert-major layout)
-            let e0 = blob_base;
-            let e1 = blob_base.add(4096 * 24 * 17);
-            std::ptr::copy_nonoverlapping(e0, p as *mut u8, 4096 * 24 * 17);
-            std::ptr::copy_nonoverlapping(e1, (p as *mut u8).add(4096 * 24 * 17), 4096 * 24 * 17);
+            let part = 4096 * 24 * 17;
+            for e in 0..E2 {
+                let src = blob_base.add(e * part);
+                std::ptr::copy_nonoverlapping(src, (p as *mut u8).add(e * part), part);
+            }
             p as *mut u8
         };
         let blob_bytes = e2_bytes;
