@@ -410,13 +410,9 @@ fn main() {
                 }
                 println!("PASS: the registered-buffer read path is faithful");
 
-                // -- the mma-vs-scalar A/B (identical data, both paths) --
-                // quantize the SAME x on device, run the mma over the
-                // repacked-bytes view, gather, and compare against the
-                // scalar kernel's verified output.
+                // -- the repacked-kernel verify (the accurate tier's kernel
+                // over the repacked layout, vs the CPU dequant reference)
                 {
-                    // repack the registered 3-expert buffer's expert 0+1
-                    // into a second anon region (data-then-scales rows)
                     let row_b = 24 * 17;
                     let data_b = 24 * 16;
                     let rep_bytes = E2 * 4096 * row_b;
@@ -430,15 +426,15 @@ fn main() {
                             0,
                         );
                         if p == libc::MAP_FAILED {
-                            println!("mma AB: mmap failed");
+                            println!("repacked verify: mmap failed");
                             return;
                         }
                         p as *mut u8
                     };
-                    // register FIRST (the composite protocol), then write
+                    // register FIRST, write SECOND (the composite protocol)
                     let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
                     if rc_r != 0 {
-                        println!("mma AB: register rc={rc_r}");
+                        println!("repacked verify: register rc={rc_r}");
                         return;
                     }
                     for e in 0..E2 {
@@ -455,56 +451,82 @@ fn main() {
                             }
                         }
                     }
-                    // the strided views (f4 data + f8 scales)
-                    let d_view: Arc<Tensor<cuda_core::f4e2m1fnx2>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(
-                            rep as u64,
-                            ctx.clone(),
-                            vec![(E2 * 4096) as i32, data_b as i32],
-                            vec![row_b as i32, 1],
-                        )
+                    let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(rep as u64, ctx.clone(), vec![(rep_bytes / 4) as i32], vec![1])
                     });
-                    let s_view: Arc<Tensor<cuda_core::f8e8m0fnu>> = Arc::new(unsafe {
-                        Tensor::borrow_raw_parts(
-                            (rep as u64) + data_b as u64,
-                            ctx.clone(),
-                            vec![(E2 * 4096) as i32, 24],
-                            vec![row_b as i32, 1],
-                        )
+                    let mut xt = vec![0.0f32; 2 * 768];
+                    for k in 0..768 {
+                        xt[k] = (k as f32 * 0.21).sin() * 0.5;
+                        xt[768 + k] = (k as f32 * 0.13).cos();
+                    }
+                    let ids_t: Vec<i32> = vec![0, 1];
+                    let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
+                    let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 768) as i32], vec![1])
                     });
-                    // activations: quantize the SAME xt rows on device
-                    let xq_pool = cuda_core::DeviceBuffer::<u8>::from_host(
-                        &stream,
-                        &vec![0u8; 2 * 768 / 2],
-                    )
-                    .unwrap();
-                    let xs_pool = cuda_core::DeviceBuffer::<u8>::from_host(
-                        &stream,
-                        &vec![0u8; 2 * 768 / 32],
-                    )
-                    .unwrap();
-                    gemm.quantize_rows(&x_dev_buf_for(&stream, &xt), &Tensor_or_view(&xq_pool), &Tensor_or_view(&xs_pool), 2, 768)
-                        .expect("quantize");
-                    // hmm: quantize_rows takes &Tensor<u8> -- build views
+                    let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
+                    let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
+                    });
+                    let out_pool = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &vec![0.0f32; 2 * 4096]).unwrap();
+                    let out_v: Tensor<f32> = unsafe {
+                        Tensor::borrow_raw_parts(out_pool.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
+                    };
+                    eprintln!("repacked verify: launching");
+                    let out = gemm
+                        .rows_gemm_repacked_into(&out_v, &x_v, &flat, &ids_v, 2, 4096, 768)
+                        .expect("repacked rows_gemm");
+                    eprintln!("repacked verify: kernel done");
+                    let got = out.clone().to_host_vec().sync_on(&stream).unwrap();
+                    // CPU reference from the REPACKED bytes (the dequant of
+                    // data-then-scales rows)
+                    use tempura_kernels::ggml::blocks::BlockMxfp4;
+                    let mut deq = vec![0.0f32; 768];
+                    let mut expect = vec![0.0f32; 2 * 4096];
+                    for (r, &e) in ids_t.iter().enumerate() {
+                        let e = e as usize;
+                        for nn in 0..4096 {
+                            let row_base = (e * 4096 + nn) * row_b;
+                            // rebuild the 24 ggml blocks from the repacked row
+                            let mut blk_bytes = [0u8; 17];
+                            let row = unsafe {
+                                std::slice::from_raw_parts(rep.add(row_base), row_b)
+                            };
+                            for b in 0..24 {
+                                blk_bytes[0] = row[data_b + b];
+                                blk_bytes[1..17].copy_from_slice(&row[b * 16..b * 16 + 16]);
+                                let rb = std::slice::from_raw_parts(
+                                    &blk_bytes as *const u8 as *const BlockMxfp4,
+                                    1,
+                                );
+                                tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq);
+                                for k in 0..32 {
+                                    let acc = &mut expect[r * 4096 + nn];
+                                    *acc += deq[k] * xt[r * 768 + b * 32 + k];
+                                }
+                            }
+                        }
+                    }
+                    let mut max_rel = 0.0f32;
+                    let mut worst = 0usize;
+                    for i in 0..2 * 4096 {
+                        let d = (got[i] - expect[i]).abs();
+                        let rel = d / expect[i].abs().max(1e-2);
+                        if rel > max_rel {
+                            max_rel = rel;
+                            worst = i;
+                        }
+                    }
+                    println!(
+                        "repacked verify: max_rel={max_rel:.3e} worst={worst} (row {} nn {})",
+                        worst / 4096,
+                        worst % 4096
+                    );
+                    println!("  worst got={:.6e} expect={:.6e}", got[worst], expect[worst]);
+                    let a: Vec<String> = got[..4].iter().map(|v| format!("{v:.6}")).collect();
+                    let b: Vec<String> = expect[..4].iter().map(|v| format!("{v:.6}")).collect();
+                    println!("  got[0..4]=[{}] expect[0..4]=[{}]", a.join(","), b.join(","));
                 }
-            }
-            let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
-                Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
-            });
-            // up: R=10 N=4096 K=768 ; down: R=10 N=768 K=4096
-            let mut xt = vec![0.0f32; 10 * 4096];
-            for (i, v) in xt.iter_mut().enumerate() {
-                *v = (i as f32 * 0.11).sin();
-            }
-            let ids_t: Vec<i32> = vec![0; 10];
-            let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
-            let x_t: Arc<Tensor<f32>> = Arc::new(unsafe {
-                Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(10 * 4096) as i32], vec![1])
-            });
-            let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
-            let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
-                Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![10], vec![1])
-            });
             for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
                 // warmup (JIT)
                 let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
