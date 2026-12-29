@@ -861,7 +861,14 @@ fn latent_moe(
         if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
             if let Some(gpu_out) = gpu.moe_experts(
                 layer,
-                routed,
+                // THE EXPERTS READ THE LATENT (latent_down's 768-dim
+                // projection), NOT the raw routed stream -- passing
+                // `routed` here fed the experts the 3072-wide shortcut
+                // read and every gate/divergence hunt downstream was
+                // this one wrong buffer (the nuclear host-read bisection
+                // caught it: kernel == staged-bytes GEMV exactly, twin !=
+                // both).
+                &lat,
                 &experts_per_tok,
                 &weights_per_tok,
                 m,
