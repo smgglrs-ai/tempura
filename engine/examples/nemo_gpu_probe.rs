@@ -48,10 +48,18 @@ fn main() {
     }
 
     // -- the routed activations + expert ids ------------------------------
+    let onehot = std::env::var("NEMO_PROBE_ONEHOT").is_ok();
     let mut x_host = vec![0.0f32; R * K];
-    for v in x_host.iter_mut() {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        *v = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
+    if onehot {
+        // x = e_0: output row r exposes W[e_r][nn][0] directly
+        for r in 0..R {
+            x_host[r * K] = 1.0;
+        }
+    } else {
+        for v in x_host.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
+        }
     }
     let ids_host: Vec<i32> = vec![1, 3, 0, 2, 3, 1];
 
@@ -134,6 +142,18 @@ fn main() {
         "probe: R={R} N={N} K={K} E={E} max_abs={max_abs:.3e} max_rel={max_rel:.3e} (worst idx {worst}: got {:.6} want {:.6})",
         got[worst], expect[worst]
     );
+    if onehot {
+        // per-element weight comparison for row 0, neurons 0..4
+        for nn in 0..4.min(N) {
+            println!(
+                "  W[{}, {}]: got {:e} want {:e}",
+                nn,
+                "0",
+                got[nn],
+                expect[nn]
+            );
+        }
+    }
     if max_rel > 1e-4 || max_abs.is_nan() {
         println!("FAIL: mxfp4_rows_gemm diverges from the ggml-faithful reference");
         std::process::exit(1);
