@@ -140,10 +140,12 @@ struct NemoMoeBlobs {
     up_scales: Arc<Tensor<cuda_core::f8e8m0fnu>>,
     up_kb: usize,
     up_n: usize,
+    up_flat: Arc<Tensor<u32>>,
     down_data: Arc<Tensor<cuda_core::f4e2m1fnx2>>,
     down_scales: Arc<Tensor<cuda_core::f8e8m0fnu>>,
     down_kb: usize,
     down_n: usize,
+    down_flat: Arc<Tensor<u32>>,
 }
 
 /// The stage-1 nemochonk GPU bridge.
@@ -450,15 +452,34 @@ impl NemoGpuModel {
             };
             let (ud, us) = views(&chunk[0], &mut staging_off)?;
             let (dd, ds) = views(&chunk[1], &mut staging_off)?;
+            // the flat u32 views for the scalar kernel (the same repacked
+            // bytes, word-interpreted)
+            let flat = |off: &mut usize, len: usize| -> Arc<Tensor<u32>> {
+                let host_ptr = unsafe { staging_base.add(*off) };
+                *off += len;
+                Arc::new(unsafe {
+                    Tensor::<u32>::borrow_raw_parts(
+                        range.dev_ptr(host_ptr),
+                        ctx.clone(),
+                        vec![(len / 4) as i32],
+                        vec![1],
+                    )
+                })
+            };
+            let mut off2 = staging_off - chunk[0].1 - chunk[1].1;
+            let up_flat = flat(&mut off2, chunk[0].1);
+            let down_flat = flat(&mut off2, chunk[1].1);
             blobs.push(NemoMoeBlobs {
                 up_data: ud,
                 up_scales: us,
                 up_kb: chunk[0].2,
                 up_n: chunk[0].3,
+                up_flat,
                 down_data: dd,
                 down_scales: ds,
                 down_kb: chunk[1].2,
                 down_n: chunk[1].3,
+                down_flat,
             });
         }
 
@@ -565,6 +586,21 @@ impl NemoGpuModel {
             return None;
         }
         let stream = &self.stream;
+        let use_mma = std::env::var("TEMPURA_NEMO_MMA").as_deref() == Ok("1");
+        if !use_mma {
+            return self.moe_experts_scalar(
+                blob,
+                lat,
+                experts_per_tok,
+                weights_per_tok,
+                m,
+                topk,
+                r,
+                latent,
+                f,
+                relu_clamp,
+            );
+        }
 
         // -- group the slots by expert (stable, ascending expert id) ------
         let mut group_of: Vec<usize> = vec![usize::MAX; r];
@@ -722,8 +758,7 @@ impl NemoGpuModel {
         let act_packed_v = typed(&act_packed, f / 2);
         let act_scales_v = typed_s(&act_scales, f / 32);
 
-        let lad = std::env::var("NEMO_LADDER").is_ok();
-        let layer_ordinal_for_dump = ord;
+        let lad = std::env::var("NEMO_LADDER").is_ok() && ord == 0;
         if lad {
             let lat0: Vec<String> = lat[..8.min(lat.len())]
                 .iter()
@@ -882,6 +917,171 @@ impl NemoGpuModel {
             }
         }
         Some(out)
+    }
+
+    /// The scalar accurate tier (the default): slot-major pack -> the
+    /// repacked-layout scalar rows-GEMV per projection -> device clamp ->
+    /// pinned D2H -> the host fold. No grouping, no activation
+    /// quantization -- f32 activations, the ggml-faithful per-row scales,
+    /// the probe-verified numerics class.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_scalar(
+        &self,
+        blob: &NemoMoeBlobs,
+        lat: &[f32],
+        experts_per_tok: &[Vec<u32>],
+        weights_per_tok: &[Vec<f32>],
+        m: usize,
+        topk: usize,
+        r: usize,
+        latent: usize,
+        f: usize,
+        relu_clamp: f32,
+    ) -> Option<Vec<f32>> {
+        let stream = &self.stream;
+        self.ensure_mma_scratch(r.max(1) * 16, r, latent, f).ok()?;
+        let x_f32 = self.mma_x_f32.borrow().clone();
+        let act_pad = self.mma_act_pad.borrow().clone();
+        let routed = self.mma_routed.borrow().clone();
+        let ids_dev = self.mma_row_src.borrow().clone();
+
+        // pack + H2D (pinned)
+        {
+            let mut px = self.pinned_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < r * latent).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r * latent)
+                        .expect("nemo-gpu: pinned x staging"),
+                );
+            }
+            let buf = px.as_mut().expect("pinned x");
+            {
+                let slice = buf.as_mut_slice();
+                for t in 0..m {
+                    for s_i in 0..topk {
+                        let base = (t * topk + s_i) * latent;
+                        slice[base..base + latent]
+                            .copy_from_slice(&lat[t * latent..(t + 1) * latent]);
+                    }
+                }
+            }
+            let mut pi = self.pinned_ids.borrow_mut();
+            if pi.as_ref().map(|b| b.len() < r).unwrap_or(true) {
+                *pi = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r)
+                        .expect("nemo-gpu: pinned ids staging"),
+                );
+            }
+            let ibuf = pi.as_mut().expect("pinned ids");
+            {
+                let slice = ibuf.as_mut_slice();
+                for t in 0..m {
+                    for (s_i, &e) in experts_per_tok[t].iter().enumerate() {
+                        slice[t * topk + s_i] = e as i32;
+                    }
+                }
+            }
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_f32.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    r * latent,
+                    stream,
+                )
+                .expect("nemo-gpu: x H2D");
+                cuda_core::memcpy_htod_async::<i32>(
+                    ids_dev.device_pointer().cu_deviceptr(),
+                    ibuf.as_ptr(),
+                    r,
+                    stream,
+                )
+                .expect("nemo-gpu: ids H2D");
+            }
+        }
+        let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                x_f32.device_pointer().cu_deviceptr(),
+                self.ctx.clone(),
+                vec![(r * latent) as i32],
+                vec![1],
+            )
+        });
+        let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
+            Tensor::<i32>::borrow_raw_parts(
+                ids_dev.device_pointer().cu_deviceptr(),
+                self.ctx.clone(),
+                vec![r as i32],
+                vec![1],
+            )
+        });
+        // exact act/routed views
+        let act_v: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                act_pad.device_pointer().cu_deviceptr(),
+                self.ctx.clone(),
+                vec![(r * f) as i32],
+                vec![1],
+            )
+        };
+        let routed_v: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                routed.device_pointer().cu_deviceptr(),
+                self.ctx.clone(),
+                vec![(r * latent) as i32],
+                vec![1],
+            )
+        };
+        let up = self
+            .mxfp4
+            .rows_gemm_repacked_into(&act_v, &x_v, &blob.up_flat, &ids_v, r, f, latent)
+            .expect("nemo-gpu: scalar up");
+        self.mxfp4
+            .relu_clamp_sq(&up, relu_clamp, r * f)
+            .expect("nemo-gpu: scalar clamp");
+        let out = self
+            .mxfp4
+            .rows_gemm_repacked_into(&routed_v, &up, &blob.down_flat, &ids_v, r, latent, f)
+            .expect("nemo-gpu: scalar down");
+        // pinned D2H + fold
+        let routed_host: Vec<f32> = {
+            let mut pr = self.pinned_routed.borrow_mut();
+            if pr.as_ref().map(|b| b.len() < r * latent).unwrap_or(true) {
+                *pr = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, r * latent)
+                        .expect("nemo-gpu: pinned routed staging"),
+                );
+            }
+            let buf = pr.as_mut().expect("pinned routed");
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    out.device_pointer().cu_deviceptr(),
+                    r * latent,
+                    stream,
+                )
+                .expect("nemo-gpu: routed D2H");
+            }
+            stream.synchronize().expect("nemo-gpu: stream sync");
+            buf.as_slice()[..r * latent].to_vec()
+        };
+        let mut out_v = vec![0.0f32; m * latent];
+        for t in 0..m {
+            let dst = &mut out_v[t * latent..(t + 1) * latent];
+            for s_i in 0..topk {
+                let src = &routed_host[(t * topk + s_i) * latent..(t * topk + s_i + 1) * latent];
+                let wv = weights_per_tok[t][s_i];
+                if s_i == 0 {
+                    for (o, v) in dst.iter_mut().zip(src) {
+                        *o = wv * v;
+                    }
+                } else {
+                    for (o, v) in dst.iter_mut().zip(src) {
+                        *o += wv * v;
+                    }
+                }
+            }
+        }
+        Some(out_v)
     }
 
     fn ensure_mma_scratch(
