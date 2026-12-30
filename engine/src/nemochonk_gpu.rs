@@ -2156,7 +2156,7 @@ impl NemoGpuModel {
         }
         self.mxfp4
             .relu_clamp_sq_async(&s_up_dev, relu_clamp, f)
-            .ok()?;
+            .expect("moe shared clamp");
         {
             let out_v = unsafe {
                 Tensor::<f32>::borrow_raw_parts(
@@ -2424,7 +2424,7 @@ impl NemoGpuModel {
         }
         self.mxfp4
             .relu_clamp_sq_async(&s_up_dev, relu_clamp, f)
-            .ok()?;
+            .expect("dense clamp");
         let out_dev = self.dev_f32_cell(&self.dense_out, h, "dense out alloc");
         {
             let out_v = unsafe {
