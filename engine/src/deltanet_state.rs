@@ -151,6 +151,9 @@ impl DeltaNetState {
             num_heads: transfer.num_heads,
             head_dim: transfer.head_dim,
             conv_len: 0,
+            // a hydrated session is a NEW session (the wire-carried
+            // generation died with the sender's struct)
+            generation: DN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 }

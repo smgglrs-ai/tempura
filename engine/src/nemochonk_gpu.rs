@@ -1025,7 +1025,7 @@ impl NemoGpuModel {
         let hist_out = L.hist[1 - cur].clone();
         let parts = [(0usize, qd), (qd, kd), (qd + kd, vd)];
         for (pi, &(off, pc)) in parts.iter().enumerate() {
-            let src_v = slice(off, pc);
+            let src_v = Arc::new(slice(off, pc));
             let conv_out = match pi {
                 0 => gdg.conv_q(stream, m * pc).expect("conv_q"),
                 1 => gdg.conv_k(stream, m * pc).expect("conv_k"),
@@ -1034,7 +1034,7 @@ impl NemoGpuModel {
             gdg.conv_part(
                 stream,
                 conv_out,
-                &Arc::new(src_v),
+                &src_v,
                 &L.conv_w_t,
                 &hist_in,
                 m,
@@ -1059,7 +1059,7 @@ impl NemoGpuModel {
             gdg.hist_update_part(
                 stream,
                 hist_out_v,
-                &Arc::new(src_v),
+                &src_v,
                 &hist_in,
                 m,
                 pc,
