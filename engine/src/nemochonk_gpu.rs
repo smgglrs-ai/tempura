@@ -3027,9 +3027,34 @@ impl NemoGpuModel {
             );
         }
         // -- quantize + up mma + clamp --------------------------------------
-        self.mxfp4
-            .quantize_rows_wide_async(&x_f32, &x_packed, &x_scales, g16, latent)
-            .expect("nemo-gpu: x quantize");
+        // #50 rung 5 lever 2: the ROW-SELECTIVE quantizers — the g16
+        // padding (16-row mma groups at r real slots) made the
+        // full-buffer arms walk 16x the valid rows (the probe: quant_x
+        // 0.106 + quant_act 0.358 = 0.464 ms/layer-call, the bridge's
+        // dominant class after the mma). Only the r valid rows are
+        // quantized — bit-identical bytes for them by construction;
+        // the pad rows keep stale finite contents, never read past
+        // the gather. TEMPURA_NO_ROWSEL_QUANT bisects to the rung-2
+        // full-buffer pair.
+        let qtb: usize = std::env::var("TEMPURA_NEMO_QUANT_TB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8);
+        let rowsel = std::env::var("TEMPURA_NO_ROWSEL_QUANT").as_deref() != Ok("1")
+            && qtb >= 2
+            && (r * latent) % qtb == 0
+            && (r * f) % qtb == 0;
+        if rowsel {
+            self.mxfp4
+                .quantize_rows_sel_async(
+                    &x_f32, &x_packed, &x_scales, &row_src_dev, r, g16, latent, qtb,
+                )
+                .expect("nemo-gpu: x quantize sel");
+        } else {
+            self.mxfp4
+                .quantize_rows_wide_async(&x_f32, &x_packed, &x_scales, g16, latent)
+                .expect("nemo-gpu: x quantize");
+        }
         prof_step!(bx_qx);
         if lad {
             // the quantizer A/B: download slot 0's first 32 elements'
@@ -3141,14 +3166,26 @@ impl NemoGpuModel {
             up_bn,
         );
         prof_step!(bx_up);
-        self.mxfp4
-            .relu_clamp_sq_async(&act_pad, relu_clamp, g16 * f)
-            .expect("nemo-gpu: act clamp");
-        prof_step!(bx_clamp);
-        self.mxfp4
-            .quantize_rows_wide_async(&act_pad, &act_packed, &act_scales, g16, f)
-            .expect("nemo-gpu: act quantize");
-        prof_step!(bx_qa);
+        if rowsel {
+            // the FUSED row-selective clamp+quantize: the wide clamp's
+            // op sequence inline before the quantize math (bit-identical
+            // for the valid rows; the standalone clamp launch is gone)
+            self.mxfp4
+                .relu_clamp_sq_quantize_rows_sel_async(
+                    &act_pad, &act_packed, &act_scales, &row_src_dev, r, g16, f, relu_clamp, qtb,
+                )
+                .expect("nemo-gpu: fused clamp quantize sel");
+            prof_step!(bx_qa);
+        } else {
+            self.mxfp4
+                .relu_clamp_sq_async(&act_pad, relu_clamp, g16 * f)
+                .expect("nemo-gpu: act clamp");
+            prof_step!(bx_clamp);
+            self.mxfp4
+                .quantize_rows_wide_async(&act_pad, &act_packed, &act_scales, g16, f)
+                .expect("nemo-gpu: act quantize");
+            prof_step!(bx_qa);
+        }
         run_mma(
             &routed_pad,
             &act_packed_v,
