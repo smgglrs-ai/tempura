@@ -890,7 +890,7 @@ impl NemoGpuModel {
             pinned_dense_out: std::cell::RefCell::new(None),
             dense_micros: std::cell::Cell::new(0),
             dense_steps: std::cell::Cell::new(0),
-            attn: std::cell::RefCell::new(
+            attn: std::cell::RefCell::new(Some(
                 tempura_kernels::cutile_nemo_attn::NemoAttn::new(
                     &stream,
                     nx.mqa_heads,
@@ -902,7 +902,7 @@ impl NemoGpuModel {
                         .unwrap_or(8),
                 )
                 .map_err(|e| format!("nemo_gpu: attn wrapper: {e:?}"))?,
-            ),
+            )),
             attn_q: std::cell::RefCell::new(None),
             attn_out: std::cell::RefCell::new(None),
             pinned_attn_kv: std::cell::RefCell::new(None),
@@ -2491,10 +2491,10 @@ impl NemoGpuModel {
         let mut full = slot.cap < n_kv;
         if full {
             let new_cap = (n_kv.max(slot.cap.saturating_mul(2)) + 255) & !255;
-            let k_new = api::zeros::<f32>(&[(new_cap * hd) as i32])
+            let k_new = api::zeros::<f32>(&[new_cap * hd])
                 .sync_on(stream)
                 .ok()?;
-            let v_new = api::zeros::<f32>(&[(new_cap * hd) as i32])
+            let v_new = api::zeros::<f32>(&[new_cap * hd])
                 .sync_on(stream)
                 .ok()?;
             slot.k = Some(k_new.into());
