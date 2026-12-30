@@ -2708,7 +2708,7 @@ mod tests {
         }
         let hist_in: Vec<f32> = (0..hist_rows * channels).map(|_| rnd()).collect();
 
-        let gd = CutileGdp::new();
+        let mut gd = CutileGdp::new();
         let w_t_t = up(&stream, &w_t);
         let hist_t = up(&stream, &hist_in);
         // the hist ping-pong OUT buffer (owned; the roll writes it)
@@ -2854,7 +2854,7 @@ mod tests {
         let dt_b: Vec<f32> = (0..groups).map(|_| rnd()).collect();
         let a_log: Vec<f32> = (0..groups).map(|_| -0.5 - rnd()).collect();
 
-        let gd = CutileGdp::new();
+        let mut gd = CutileGdp::new();
         let state = up(&stream, &vec![0.0f32; groups * hd * hd]);
         let out_t = up(&stream, &vec![0.0f32; gd_dim * m_pad]);
         let view = |t: &Arc<Tensor<f32>>, n: usize| unsafe {
@@ -2923,7 +2923,7 @@ mod tests {
         let z: Vec<f32> = (0..m * groups * vpw).map(|_| rnd()).collect();
         let norm_w: Vec<f32> = (0..groups * vpw).map(|_| rnd()).collect();
 
-        let gd = CutileGdp::new();
+        let mut gd = CutileGdp::new();
         let out_v = gd.normed(&stream, m * groups * vpw).unwrap();
         gd.norm_z(
             &stream,
