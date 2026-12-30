@@ -792,7 +792,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                         .expect("launch");
                     }
                     let end = stream.record_event(timing()).expect("event");
-                    times.push(start.elapsed_ms(&end).expect("elapsed") / iters as f64);
+                    times.push(start.elapsed_ms(&end).expect("elapsed") as f64 / iters as f64);
                 }
                 times.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let best = times[0];
@@ -803,7 +803,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                 );
 
                 // numerics on sampled rows (every swept combo -- cheap)
-                let owner = gd.proj_out.take().unwrap();
+                let owner = gd.take_proj_out().unwrap();
                 let got = owner
                     .to_host_vec()
                     .sync_on(stream)
@@ -820,11 +820,12 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                         .map(|t| t.abs())
                         .sum();
                     let diff = (got[row] as f64 - want).abs();
+                    let got_row = got[row];
                     let rel = if terms > 0.0 { diff / terms } else { diff };
                     worst_rel = worst_rel.max(rel);
                     assert!(
                         diff <= 1e-4 * terms + 1e-6,
-                        "GDP numerics row={row} gpu={} cpu={want} diff={diff}"
+                        "GDP numerics row={row} gpu={got_row} cpu={want} diff={diff}"
                     );
                     checked += 1;
                 }

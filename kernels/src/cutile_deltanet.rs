@@ -2017,6 +2017,10 @@ impl CutileGdp {
         let owner = Self::ensure(&mut self.normed, stream, n)?;
         Ok(Self::view_of(&owner, n))
     }
+    /// Take the proj_out owner (probe/battery download path).
+    pub fn take_proj_out(&mut self) -> Option<Arc<Tensor<f32>>> {
+        self.proj_out.take()
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> KernelError {
