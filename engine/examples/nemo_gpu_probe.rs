@@ -686,6 +686,7 @@ fn main() {
 /// discipline -- and gates numerics on sampled rows against the CPU f64
 /// reference (the reassociation band, cancellation-aware).
 fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
+    use tempura_kernels::cutile_deltanet::kernels as gdpk;
     use tempura_kernels::cutile_deltanet::{gdp_proj_gemm_ref, CutileGdp};
 
     let getenv_num = |k: &str, d: usize| -> usize {
@@ -697,6 +698,209 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
     let iters = getenv_num("NEMO_PROBE_GDP_ITERS", 30);
     let runs = getenv_num("NEMO_PROBE_GDP_RUNS", 3);
     let warmup = 3usize;
+    let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+
+    // ---- part 0: the load-path ceilings (the v1 [1]-op diagnosis) ----
+    // ~61.6 MB per arm, P CTAs looping TILES [C]-tiles (pure streaming,
+    // zero cross-thread ops in the loop; bcast/reduce arms add one op
+    // per tile).
+    {
+        let p = 1158usize;
+        macro_rules! time_ceiling {
+            ($kern:ident, $src:expr, $tiles:expr, $c:expr, $total:expr, $label:expr) => {{
+                let out_buf: Arc<Tensor<f32>> =
+                    cutile::api::zeros::<f32>(&[p]).sync_on(stream).expect("out").into();
+                let mk_view = || unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        out_buf.device_pointer().cu_deviceptr(),
+                        out_buf.context().clone(),
+                        vec![p as i32],
+                        vec![1],
+                    )
+                };
+                for _ in 0..warmup {
+                    let r = unsafe {
+                        gdpk::$kern(mk_view().partition([1]), $src.clone(), $tiles as i32)
+                            .generics(vec![$c.to_string()])
+                            .async_on(stream)
+                            .expect("warmup")
+                    };
+                    drop(r);
+                }
+                let mut times = Vec::new();
+                for _ in 0..runs {
+                    let start = stream.record_event(timing()).expect("ev");
+                    for _ in 0..iters {
+                        let r = unsafe {
+                            gdpk::$kern(mk_view().partition([1]), $src.clone(), $tiles as i32)
+                                .generics(vec![$c.to_string()])
+                                .async_on(stream)
+                                .expect("launch")
+                        };
+                        drop(r);
+                    }
+                    let end = stream.record_event(timing()).expect("ev");
+                    times.push(start.elapsed_ms(&end).expect("el") as f64 / iters as f64);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best = times[0];
+                let gbps = $total as f64 / (best * 1e-3) / 1e9;
+                println!(
+                    "GDP|ceiling|{}|P={p} tiles={} C={}|best_ms={:.4}|GBps={:.1}",
+                    $label, $tiles, $c, best, gbps
+                );
+            }};
+        }
+        let arm_bytes = |elem_bytes: usize, c: usize, tiles: usize| {
+            p * tiles * c * elem_bytes
+        };
+        let mut mk_buf = |n_bytes: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; n_bytes];
+            let mut seed = 0xCE1C1u64;
+            for b in buf.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 33) as u8;
+            }
+            buf
+        };
+        // f32 [128]
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<f32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read, src, tiles, c, total, "f32_C128");
+        }
+        // i8 [128]
+        {
+            let (c, tiles) = (128usize, 416usize);
+            let total = arm_bytes(1, c, tiles);
+            let src: Arc<Tensor<i8>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total).into_iter().map(|b| b as i8).collect::<Vec<i8>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read, src, tiles, c, total, "i8_C128");
+        }
+        // u32 [32]
+        {
+            let (c, tiles) = (32usize, 416usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<u32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<u32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read, src, tiles, c, total, "u32_C32");
+        }
+        // f16 [128]
+        {
+            let (c, tiles) = (128usize, 208usize);
+            let total = arm_bytes(2, c, tiles);
+            let src: Arc<Tensor<half::f16>> =
+                cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                    mk_buf(total)
+                        .chunks(2)
+                        .map(|w| half::f16::from_bits(u16::from_ne_bytes([w[0], w[1]])))
+                        .collect::<Vec<half::f16>>(),
+                ))
+                .sync_on(stream)
+                .expect("up")
+                .into();
+            time_ceiling!(gdp_stream_read, src, tiles, c, total, "f16_C128");
+        }
+        // bcast arm (f32 [128], +1 broadcast_scalar-add per tile)
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<f32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_bcast, src, tiles, c, total, "bcast_f32_C128");
+        }
+        // reduce arm (f32 [128], +1 reduce_sum per tile)
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<f32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_reduce, src, tiles, c, total, "reduce_f32_C128");
+        }
+    }
+
+    // ---- part 0b: the in-tree kpar8_db Q6K GEMV at the concat shape ----
+    {
+        let n = 18528usize;
+        let kb = 24usize; // k=3072 / 128
+        let q6k = tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone());
+        match q6k {
+            Some(q6k) => {
+                let mut seed = 0x9696u64;
+                let packed: Vec<u32> = (0..n * kb * 53)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 32) as u32
+                    })
+                    .collect();
+                let packed_t: Arc<Tensor<u32>> =
+                    cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(packed))
+                        .sync_on(stream)
+                        .expect("packed up")
+                        .into();
+                let x: Vec<f32> = (0..3072).map(|i| i as f32 * 1e-3).collect();
+                let x_t: Arc<Tensor<f32>> =
+                    cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(x))
+                        .sync_on(stream)
+                        .expect("x up")
+                        .into();
+                for _ in 0..warmup {
+                    let _ = q6k.forward_ptx_db_d2d(&x_t, &packed_t, n, kb);
+                }
+                let bytes = (n * kb * 53 * 4 + 3072 * 4) as f64;
+                let mut times = Vec::new();
+                for _ in 0..runs {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        let _ = q6k.forward_ptx_db_d2d(&x_t, &packed_t, n, kb);
+                    }
+                    times.push(t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best = times[0];
+                let gbps = bytes / (best * 1e-3) / 1e9;
+                println!(
+                    "GDP|kpar8_db_q6k|n={n}|kb={kb}|best_ms={best:.4}|GBps={gbps:.1}|incl_alloc_sync_overhead=true"
+                );
+            }
+            None => println!("GDP|kpar8_db_q6k|NOT-LOADED"),
+        }
+    }
+
     let rows_sweep: Vec<usize> = std::env::var("NEMO_PROBE_GDP_ROWS")
         .unwrap_or_else(|_| "4,8,16,32".into())
         .split(',')
@@ -707,7 +911,6 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
-    let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
 
     let mut gd = CutileGdp::new();
     // (label, n, k, kb) at the recorded rung-3 decode shapes; the concat

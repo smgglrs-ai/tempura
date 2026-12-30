@@ -994,6 +994,73 @@ pub mod kernels {
         );
     }
 
+    /// #50 rung 3 rung 1 — the GB10 load-path ceiling probes. The v1
+    /// proj GEMV measured 3.5-19.9 GB/s with ~8 per-iteration [1]-tile
+    /// ops (scale loads + select broadcasts) — the suspected CTA
+    /// serializer. These kernels isolate the primitives: pure [C]-tile
+    /// streaming loads (zero cross-thread ops in the loop), the
+    /// broadcast_scalar cost, and the reduce_sum cost.
+    #[cutile::entry()]
+    pub fn gdp_stream_read<T: ElementType, const C: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        src: &Tensor<T, { [-1] }>,
+        tiles: i32,
+    ) {
+        let pid = program_id(0);
+        let base = pid * tiles;
+        let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let mut ti: i32 = 0;
+        while ti < tiles {
+            let t: Tile<T, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            let f: Tile<f32, { [C] }> = convert_tile(t);
+            acc = acc + f;
+            ti = ti + 1;
+        }
+        let s: Tile<f32, { [] }> = reduce_sum(acc, 0i32);
+        out.store(s.reshape(shape![1]));
+    }
+
+    /// + ONE broadcast_scalar per tile (the broadcast cost arm).
+    #[cutile::entry()]
+    pub fn gdp_stream_read_bcast<const C: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        src: &Tensor<f32, { [-1] }>,
+        tiles: i32,
+    ) {
+        let pid = program_id(0);
+        let base = pid * tiles;
+        let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let one: Tile<f32, { [C] }> = broadcast_scalar(1.0_f32, shape![C]);
+        let mut ti: i32 = 0;
+        while ti < tiles {
+            let t: Tile<f32, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            acc = acc + t + one;
+            ti = ti + 1;
+        }
+        let s: Tile<f32, { [] }> = reduce_sum(acc, 0i32);
+        out.store(s.reshape(shape![1]));
+    }
+
+    /// + ONE reduce_sum per tile (the cross-lane sync cost arm).
+    #[cutile::entry()]
+    pub fn gdp_stream_read_reduce<const C: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        src: &Tensor<f32, { [-1] }>,
+        tiles: i32,
+    ) {
+        let pid = program_id(0);
+        let base = pid * tiles;
+        let mut acc: Tile<f32, { [1] }> = constant(0.0_f32, shape![1]);
+        let mut ti: i32 = 0;
+        while ti < tiles {
+            let t: Tile<f32, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            let s: Tile<f32, { [] }> = reduce_sum(t, 0i32);
+            acc = acc + s.reshape(shape![1]);
+            ti = ti + 1;
+        }
+        out.store(acc);
+    }
+
     /// Qwen4 twin of [`gdn_norm_z`]: the z gate is a plain SIGMOID
     /// (qwen4's gdn_sigmoid_z; qwen35 multiplies by silu(z)). Same
     /// geometry/params otherwise.
