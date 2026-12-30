@@ -1399,7 +1399,7 @@ fn bw_ladder(
                         32,
                         n,
                         kb,
-                        bn,
+                        *bn,
                     )
                     .expect("sanity mma fat");
                     stream.synchronize().expect("sync");
