@@ -698,7 +698,8 @@ pub mod kernels {
                 let s3f: Tile<f32, { [1] }> = convert_tile(s3);
                 // per-element scale: block sub-range bpt==1 folds every
                 // select to s0 (the JIT const-folds the iota>>5 zeros)
-                let sub: Tile<i32, { [C] }> = shri(iota(shape![C]), 5);
+                let sub: Tile<i32, { [C] }> =
+                    shri(iota(shape![C]), broadcast_scalar(5, shape![C]));
                 let sel01: Tile<f32, { [C] }> = select(
                     eq_tile(sub, broadcast_scalar(0, shape![C])),
                     s0f.broadcast(shape![C]),
@@ -710,7 +711,10 @@ pub mod kernels {
                     s3f.broadcast(shape![C]),
                 );
                 let scale: Tile<f32, { [C] }> = select(
-                    eq_tile(shri(sub, 1), broadcast_scalar(0, shape![C])),
+                    eq_tile(
+                        shri(sub, broadcast_scalar(1, shape![C])),
+                        broadcast_scalar(0, shape![C]),
+                    ),
                     sel01,
                     sel23,
                 );
@@ -718,7 +722,8 @@ pub mod kernels {
                 acc = acc + wt * scale * xt;
                 ti = ti + 1;
             }
-            let dot: Tile<f32, { [1] }> = reduce_sum(acc, 0i32).reshape(shape![1]);
+            let dot0: Tile<f32, { [] }> = reduce_sum(acc, 0i32);
+            let dot: Tile<f32, { [1] }> = dot0.reshape(shape![1]);
             let mask: Tile<bool, { [ROWS] }> =
                 eq_tile(row_sel, broadcast_scalar(r, shape![ROWS]));
             assembled = select(mask, dot.broadcast(shape![ROWS]), assembled);
@@ -828,7 +833,8 @@ pub mod kernels {
             src
                 .partition(shape![HD])
                 .load([t * src_stride + j * src_step_stride + gi]);
-        let sq: Tile<f32, { [1] }> = reduce_sum(x * x, 0i32).reshape(shape![1]);
+        let sq0: Tile<f32, { [] }> = reduce_sum(x * x, 0i32);
+        let sq: Tile<f32, { [1] }> = sq0.reshape(shape![1]);
         let s: Tile<f32, { [1] }> = max_tile(
             sqrt(sq, rounding::NearestEven, ftz::Disabled),
             broadcast_scalar(eps, shape![1]),
@@ -1690,7 +1696,7 @@ impl CutileGdp {
         unsafe {
             Tensor::<f32>::borrow_raw_parts(
                 ptr,
-                owner.context(),
+                owner.context().clone(),
                 vec![n as i32],
                 vec![1],
             )
@@ -1721,7 +1727,7 @@ impl CutileGdp {
         debug_assert_eq!(n % rows, 0);
         let (out_part, _x, _w, _s) = unsafe {
             kernels::gdp_proj_gemm(
-                out_view.partition([rows as i32]),
+                out_view.partition([rows]),
                 x.clone(),
                 w_data.clone(),
                 w_scales.clone(),
@@ -1758,7 +1764,7 @@ impl CutileGdp {
         let cpc = part_cols / c;
         let (out_part, _x, _w, _h, _, _, _, _, _, _, _, _, _) = unsafe {
             kernels::gdp_conv(
-                out_view.partition([c as i32]),
+                out_view.partition([c]),
                 x.clone(),
                 w_t.clone(),
                 hist.clone(),
@@ -1800,7 +1806,7 @@ impl CutileGdp {
         let cpc = part_cols / c;
         let (out_part, _x, _h, _, _, _, _, _, _) = unsafe {
             kernels::gdp_hist_update(
-                out_view.partition([c as i32]),
+                out_view.partition([c]),
                 x.clone(),
                 hist_in.clone(),
                 m as i32,
@@ -1837,7 +1843,7 @@ impl CutileGdp {
         debug_assert_eq!(out_view.size(), m * steps * groups * hd);
         let (out_part, _s, _, _, _, _, _) = unsafe {
             kernels::gdp_l2norm(
-                out_view.partition([hd as i32]),
+                out_view.partition([hd]),
                 src.clone(),
                 eps,
                 groups as i32,
@@ -1885,8 +1891,8 @@ impl CutileGdp {
         let (state_part, out_part, _q, _k, _v, _a, _b, _d, _l, _, _, _, _, _, _, _, _, _, _) =
             unsafe {
                 kernels::gdp_recurrent(
-                    state_view.partition([hd as i32]),
-                    out_t_view.partition([m_pad as i32]),
+                    state_view.partition([hd]),
+                    out_t_view.partition([m_pad]),
                     q.clone(),
                     k.clone(),
                     v.clone(),
@@ -1939,7 +1945,7 @@ impl CutileGdp {
             .into();
         let (out_part, _dn, _z, _w, _, _, _, _, _) = unsafe {
             kernels::gdp_norm_z(
-                out_view.partition([vpw as i32]),
+                out_view.partition([vpw]),
                 dn_r2,
                 z.clone(),
                 norm_w.clone(),
