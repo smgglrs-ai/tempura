@@ -697,21 +697,21 @@ pub mod kernels {
                 // per-element scale: block sub-range bpt==1 folds every
                 // select to s0 (the JIT const-folds the iota>>5 zeros)
                 let sub: Tile<i32, { [C] }> =
-                    shri(iota(shape![C]), broadcast_scalar(5, shape![C]));
+                    shri(iota(shape![C]), broadcast_scalar(5_i32, shape![C]));
                 let sel01: Tile<f32, { [C] }> = select(
-                    eq_tile(sub, broadcast_scalar(0, shape![C])),
+                    eq_tile(sub, broadcast_scalar(0_i32, shape![C])),
                     s0f.broadcast(shape![C]),
                     s1f.broadcast(shape![C]),
                 );
                 let sel23: Tile<f32, { [C] }> = select(
-                    eq_tile(sub, broadcast_scalar(2, shape![C])),
+                    eq_tile(sub, broadcast_scalar(2_i32, shape![C])),
                     s2f.broadcast(shape![C]),
                     s3f.broadcast(shape![C]),
                 );
                 let scale: Tile<f32, { [C] }> = select(
                     eq_tile(
-                        shri(sub, broadcast_scalar(1, shape![C])),
-                        broadcast_scalar(0, shape![C]),
+                        shri(sub, broadcast_scalar(1_i32, shape![C])),
+                        broadcast_scalar(0_i32, shape![C]),
                     ),
                     sel01,
                     sel23,
@@ -883,7 +883,7 @@ pub mod kernels {
         let mut acc: Tile<f32, { [M] }> = constant(0.0_f32, shape![M]);
         let one: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
         let neg1: Tile<f32, { [1] }> = broadcast_scalar(-1.0_f32, shape![1]);
-        let zero_i: Tile<i32, { [1] }> = broadcast_scalar(0, shape![1]);
+        let zero_i: Tile<i32, { [1] }> = broadcast_scalar(0_i32, shape![1]);
         let rm1_i: Tile<i32, { [1] }> = broadcast_scalar(r - 1, shape![1]);
         let zero_f: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
         let mut t: i32 = 0;
