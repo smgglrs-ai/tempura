@@ -776,7 +776,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .sync_on(stream)
             .expect("up")
             .into();
-            time_ceiling!(gdp_stream_read, src, tiles, c, total, "f32_C128");
+            time_ceiling!(gdp_stream_read_f32, src, tiles, c, total, "f32_C128");
         }
         // i8 [128]
         {
@@ -788,7 +788,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .sync_on(stream)
             .expect("up")
             .into();
-            time_ceiling!(gdp_stream_read, src, tiles, c, total, "i8_C128");
+            time_ceiling!(gdp_stream_read_i8, src, tiles, c, total, "i8_C128");
         }
         // u32 [32]
         {
@@ -803,7 +803,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .sync_on(stream)
             .expect("up")
             .into();
-            time_ceiling!(gdp_stream_read, src, tiles, c, total, "u32_C32");
+            time_ceiling!(gdp_stream_read_u32, src, tiles, c, total, "u32_C32");
         }
         // f16 [128]
         {
@@ -819,7 +819,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                 .sync_on(stream)
                 .expect("up")
                 .into();
-            time_ceiling!(gdp_stream_read, src, tiles, c, total, "f16_C128");
+            time_ceiling!(gdp_stream_read_f16, src, tiles, c, total, "f16_C128");
         }
         // bcast arm (f32 [128], +1 broadcast_scalar-add per tile)
         {

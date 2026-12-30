@@ -999,11 +999,13 @@ pub mod kernels {
     /// ops (scale loads + select broadcasts) — the suspected CTA
     /// serializer. These kernels isolate the primitives: pure [C]-tile
     /// streaming loads (zero cross-thread ops in the loop), the
-    /// broadcast_scalar cost, and the reduce_sum cost.
+    /// broadcast_scalar cost, and the reduce_sum cost. (Four concrete
+    /// typed twins — the entry macro does not expose `.generics` for
+    /// type-generic kernels.)
     #[cutile::entry()]
-    pub fn gdp_stream_read<T: ElementType, const C: i32>(
+    pub fn gdp_stream_read_f32<const C: i32>(
         out: &mut Tensor<f32, { [1] }>,
-        src: &Tensor<T, { [-1] }>,
+        src: &Tensor<f32, { [-1] }>,
         tiles: i32,
     ) {
         let pid = program_id(0);
@@ -1011,7 +1013,66 @@ pub mod kernels {
         let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
         let mut ti: i32 = 0;
         while ti < tiles {
-            let t: Tile<T, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            let t: Tile<f32, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            acc = acc + t;
+            ti = ti + 1;
+        }
+        let s: Tile<f32, { [] }> = reduce_sum(acc, 0i32);
+        out.store(s.reshape(shape![1]));
+    }
+
+    #[cutile::entry()]
+    pub fn gdp_stream_read_i8<const C: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        src: &Tensor<i8, { [-1] }>,
+        tiles: i32,
+    ) {
+        let pid = program_id(0);
+        let base = pid * tiles;
+        let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let mut ti: i32 = 0;
+        while ti < tiles {
+            let t: Tile<i8, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            let f: Tile<f32, { [C] }> = convert_tile(t);
+            acc = acc + f;
+            ti = ti + 1;
+        }
+        let s: Tile<f32, { [] }> = reduce_sum(acc, 0i32);
+        out.store(s.reshape(shape![1]));
+    }
+
+    #[cutile::entry()]
+    pub fn gdp_stream_read_u32<const C: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        src: &Tensor<u32, { [-1] }>,
+        tiles: i32,
+    ) {
+        let pid = program_id(0);
+        let base = pid * tiles;
+        let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let mut ti: i32 = 0;
+        while ti < tiles {
+            let t: Tile<u32, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            let f: Tile<f32, { [C] }> = convert_tile(t);
+            acc = acc + f;
+            ti = ti + 1;
+        }
+        let s: Tile<f32, { [] }> = reduce_sum(acc, 0i32);
+        out.store(s.reshape(shape![1]));
+    }
+
+    #[cutile::entry()]
+    pub fn gdp_stream_read_f16<const C: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        src: &Tensor<half::f16, { [-1] }>,
+        tiles: i32,
+    ) {
+        let pid = program_id(0);
+        let base = pid * tiles;
+        let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let mut ti: i32 = 0;
+        while ti < tiles {
+            let t: Tile<half::f16, { [C] }> = src.partition(shape![C]).load([base + ti]);
             let f: Tile<f32, { [C] }> = convert_tile(t);
             acc = acc + f;
             ti = ti + 1;
