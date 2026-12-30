@@ -1888,7 +1888,7 @@ impl CutileGdp {
         let qd = groups * hd;
         let kd = groups * hd * r;
         let vd = groups * vpw * r;
-        let (state_part, out_part, _q, _k, _v, _a, _b, _d, _l, _, _, _, _, _, _, _, _, _, _) =
+        let (state_part, out_part, _q, _k, _v, _a, _b, _d, _l, _, _, _, _, _, _, _, _, _, _, _) =
             unsafe {
                 kernels::gdp_recurrent(
                     state_view.partition([hd]),
@@ -1940,7 +1940,7 @@ impl CutileGdp {
     ) -> Result<()> {
         debug_assert_eq!(out_view.size(), m * groups * vpw);
         let dn_r2: Arc<Tensor<f32>> = dn_out_t
-            .reshape(&[(groups * hd * m_pad) as i32, 1])
+            .reshape(&[groups * hd * m_pad, 1])
             .map_err(err)?
             .into();
         let (out_part, _dn, _z, _w, _, _, _, _, _) = unsafe {
