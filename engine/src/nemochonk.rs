@@ -172,7 +172,7 @@ fn bf16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
 }
 
 /// Read a small full-tensor weight as f32 (BF16/f32/f16/typed all covered).
-fn weight_f32(qw: &QuantizedWeights, name: &str) -> Vec<f32> {
+pub(crate) fn weight_f32(qw: &QuantizedWeights, name: &str) -> Vec<f32> {
     if let Some(v) = qw.get_f32(name) {
         return v.to_vec();
     }
@@ -337,6 +337,29 @@ fn gdp_sublayer(
     dn_state: &mut DeltaNetState,
     out: &mut [f32],
 ) {
+    // #50 rung 3 rung 1: the GPU arm (m==1 decode; the m-gate keeps
+    // prefill on this CPU path). The consult+fallback mirrors the MoE
+    // bridge pattern: absent/disabled/refused shapes run the code below
+    // unchanged (the ppl gate's CPU arm must stay BIT-IDENTICAL).
+    #[cfg(feature = "cutile")]
+    {
+        if m == 1 && crate::nemochonk_gpu::nemo_gpu_enabled() {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                if let Some(gpu_out) =
+                    gpu.gdp_sublayer_gpu(layer, dn_idx, x, m, nx, dn_state)
+                {
+                    out[..m * h].copy_from_slice(&gpu_out);
+                    return;
+                }
+            }
+        }
+        if m > 1 {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                gpu.gdp_sync_back(dn_state);
+            }
+        }
+    }
+
     let g = nx.gdp_groups; // 24
     let d = nx.gdp_state; // 128
     let vpw = nx.gdp_inner / g; // 64: per-group value width

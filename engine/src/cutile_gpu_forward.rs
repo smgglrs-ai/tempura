@@ -3148,7 +3148,7 @@ impl CutileGpuModel {
     /// [n_experts, n, k_blocks, 53-u32] concat built from the SAME
     /// per-expert encoding, so the blob bytes are identical to the
     /// per-expert uploads').
-    fn encode_q6k_padded(
+    pub(crate) fn encode_q6k_padded(
         weights: &[f32],
         n: usize,
         k: usize,

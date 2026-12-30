@@ -2170,6 +2170,34 @@ impl CutileGdp {
     pub fn take_proj_out(&mut self) -> Option<Arc<Tensor<f32>>> {
         self.proj_out.take()
     }
+
+    /// Arc accessors (the bridge's kpar/DSL interop: the kernels write
+    /// through views, the bridge hands the SAME owners to the next
+    /// kernel as inputs).
+    pub fn proj_out_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.proj_out, stream, n)
+    }
+    pub fn conv_q_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.conv_q, stream, n)
+    }
+    pub fn conv_k_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.conv_k, stream, n)
+    }
+    pub fn conv_v_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.conv_v, stream, n)
+    }
+    pub fn q_n_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.q_n, stream, n)
+    }
+    pub fn k_n_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.k_n, stream, n)
+    }
+    pub fn out_t_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.out_t, stream, n)
+    }
+    pub fn normed_arc(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Self::ensure(&mut self.normed, stream, n)
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> KernelError {
