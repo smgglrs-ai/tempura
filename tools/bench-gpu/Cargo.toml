@@ -127,8 +127,8 @@ npu-intel = ["tempura-engine/npu-intel"]
 [dependencies]
 tempura-kernels = { path = "../../kernels" }
 tempura-engine = { path = "../../engine" }
-cutile = { path = "../../../../NVLabs/cuda-oxide/cutile-rs/cutile", optional = true }
-cuda-core = { path = "../../../../NVLabs/cuda-oxide/cuda-core", optional = true }
+cutile = { workspace = true, optional = true }
+cuda-core = { workspace = true, optional = true }
 half = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

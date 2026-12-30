@@ -7,11 +7,11 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 # Unpublished application workspace (org #9): the members are never
-# published to crates.io (cuda-oxide sibling path deps make them
-# unpublishable), so cargo-deny's wildcard exemption for non-public
-# crates covers the versionless intra-workspace path deps — the shared
-# deny.toml's own convention note. Forcing version= onto every path dep
-# instead would add a version-sync obligation to every future re-pin.
+# published to crates.io (their git-dep sources are unpublished crates),
+# so cargo-deny's wildcard exemption for non-public crates covers the
+# versionless intra-workspace path deps — the shared deny.toml's own
+# convention note. Forcing version= onto every path dep instead would
+# add a version-sync obligation to every future re-pin.
 publish = false
 # `repository` dropped (org #7): tp-ring — its only `.workspace = true`
 # inheritor — left for its own repo; no member misses the field.
@@ -37,6 +37,28 @@ zeolite = { git = "https://github.com/smgglrs-ai/zeolite.git", rev = "2f9729e" }
 # in the same round. serde-only core (default-features = false); consumers:
 # tempura-server (rung A) + tools/bench (rung D).
 openai-wire = { git = "https://github.com/smgglrs-ai/openai-wire", tag = "v0.1.0", default-features = false }
+
+# The org's cuda-oxide FORK (org #10 R2, 2026-12-30): the GPU seam's
+# crates as git deps pinned to the tag — the tp-ring precedent's exact
+# shape, replacing the cross-repo path deps (the org #7 anti-pattern
+# class; a path dep resolves whatever branch happens to be checked out
+# beside the workspace, and CI could not reproduce the local build).
+# The audit counted 8 (engine/kernels/server); the true class was 32 —
+# bench-gpu (workspace member) carried 2 more that BROKE CI when the
+# sibling clone was absent, and the 7 standalone cargo-oxide tool
+# crates carried 22 (flipped in the same round; they resolve the same
+# tag inline).
+# The tag names the fork main with the capture-tolerance patches
+# (v2+v3: the process-wide capture gate + completion::quiesce — the
+# load-bearing fix for the deferred-free/capture races; repro +
+# upstream writeup in scripts/cuda-oxide-capture-race-upstream.md,
+# upstream submission pending). Cargo finds all four crates through
+# the fork's root workspace and its nested members; the pin is ONE
+# line per crate here, members use `xxx.workspace = true`.
+cuda-core = { git = "https://github.com/smgglrs-ai/cuda-oxide", tag = "v2026.12-capture" }
+cuda-device = { git = "https://github.com/smgglrs-ai/cuda-oxide", tag = "v2026.12-capture" }
+cuda-host = { git = "https://github.com/smgglrs-ai/cuda-oxide", tag = "v2026.12-capture" }
+cutile = { git = "https://github.com/smgglrs-ai/cuda-oxide", tag = "v2026.12-capture" }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }

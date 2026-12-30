@@ -1,5 +1,155 @@
 ---
 
+**STATUS 2026-12-30d (main, the org-wide toolchain-alignment round — the
+two 2026-12-30 owner rulings: "align on most recent stable across the org"
++ "adopt v0.1.3 across the org". Session: the alignment-round orchestrator,
+repo-tempura claimed post-R2; the full round record is on org #9 —
+issuecomment-8216880319 (tempura's staged state + evidence),
+issuecomment-8216847973 (the fishtank arms), issuecomment-8213832769 (the
+GB10 aarch64 arm).)**
+
+- **model-hub re-pin v0.1.2 -> v0.1.3** (`5cbf4832`): tempura is the org's
+  remaining model-hub consumer (noren's pins left the tree with the
+  S2-model-runtime disposition), so the one-line tag move completes the
+  consumer side of the ruling. Lock churn: +fs4 1.1.1 (v0.1.3's
+  resumable-pull locking) + its windows-sys 0.101.0 pair, two shared
+  windows-sys pointer moves inside the re-locked closure (windows-target
+  only, linux-inert). Battery: `cargo check/test -p tempura-model` 14/0
+  under rustc 1.101.0; the deny gate re-verifies licenses on push.
+- **The stable-floor verdict (recorded red, NOT forced)**: rustc 1.101.0 is
+  CERTIFIED for tempura's x86_64 surface (fishtank: workspace battery
+  1368/0/27 sweep-comparable + 1507/0/28 full, ppl gate ratios exactly the
+  standing classes with nll BIT-IDENTICAL to the 1.99.1-built baseline;
+  Kani 0.69 accepts the pin) but BREAKS aarch64 (d33b: E0554 at
+  kernels/src/lib.rs:5 — four aarch64-only nightly gates; under
+  RUSTC_BOOTSTRAP=1 the full workspace typechecks, so the eventual
+  alignment is a gate-conditioning round, not a porting project). The pin
+  strategy is the owner's next-decision (three costed options on org #9);
+  the 1.96-nightly pin vs model-hub's 1.98 floor friction stands until
+  then (deny.yml's RUSTUP_TOOLCHAIN override remains load-bearing).
+- **Kani stays 0.67.0 org-wide**: the server batch.rs trio re-probed under
+  0.69.0 (fishtank, 32G cap) still walls with zero VCCs (300s: iterations
+  1459/1467/1469; the 3600s long-cap: iteration 4349, never reaches solve)
+  — the wall is Kani-version-bound (0.69's bundled compiler), not
+  rustc-bound. The trio enters docs/status/verification-debt.md as a
+  first-class entry with the fresh numbers (was tracked only in kani.yml's
+  SKIP table + board records).
+
+**STATUS 2026-12-30c (branch `cuda-git-dep`, PR #55 — org #10 R2: the
+cuda-oxide path-dep -> git-dep conversion, the top-ranked refactor.
+Session: subagent of the org master; repo-tempura + repo-cuda-oxide +
+gb10-9b99 claimed with lab-touch heartbeats; window to 2026-12-30 20:00
+CET.)**
+
+**THE FORK**: `capture-tolerance` fast-forward-merged into the fork's
+main (`42786cc8a` -> `c47e0ce15` — the branch was the fork's own one
+signed commit, 0 behind) and tagged `v2026.12-capture` (annotated; tree
+`81ab23a5bdc63011d6129f8365148b886d6b7170` == the capture-tolerance
+tree — the binary-identity premise at the git level). The fork's main
+is the ONE home of the patched line. No upstream (NVLabs) writes.
+
+**THE FLIP — 32 path deps, not the audit's 8.** The audit counted 8
+(engine x2, kernels x4, server x2); the true class was 32: bench-gpu
+(a workspace MEMBER) carried 2 more — the first CI run red on every
+kani shard + the deny gate with "failed to read
+NVLabs/cuda-oxide/cuda-core/Cargo.toml" — and the 7 standalone
+cargo-oxide tool crates carried 22. **The first push's local validation
+had been VACUOUSLY green**: the laptop's sibling clone silently
+satisfied the 24 hidden path deps — the exact anti-pattern this round
+exists to kill, demonstrated on the round itself. All 32 flipped to
+`git = "https://github.com/smgglrs-ai/cuda-oxide", tag =
+"v2026.12-capture"` (workspace-level for the members; inline for the
+standalone tools, incl. mxf4-gemv's cutlass-primitives through the
+fork's nested cute-rs-preview workspace — cargo's git-dep discovery
+reaches it); 6 tracked tool locks re-seeded. The workspace lock: 20
+git-sourced packages at tag=v2026.12-capture#c47e0ce1, ZERO removals —
+the stale path-dep lock was missing 7 of the fork's transitive crates
+(path deps do not freeze; the lock had lagged the checkout by weeks).
+The NON-VACUOUS proof: `cargo metadata` + full `cargo deny
+--all-features` green with the whole NVLabs directory moved away.
+
+**kani.yml**: the three sibling-clone checkouts (which resolved
+UNPATCHED upstream NVLabs main, unpinned, fetch-depth 1 — the
+reproducibility hole) deleted; cargo fetches the tag; the layout
+comments rewritten with the history note. **The patch file**
+(scripts/cuda-oxide-capture-tolerance.patch, stale at v2 — one version
+behind the branch) DELETED: the tag IS the patch. AGENTS.md's
+DIVERGENCE-FREE POLICY paragraph (stale since 2026-12-07, when the
+capture patches became load-bearing) rewritten as the split policy —
+kernel CODEGEN stays upstream (divergence-free), the fork is the
+pinned dep source — and the two capture-race narrative refs + the
+upstream writeup now point at the tag. V12's tp-ring v0.2.0 -> v0.2.1
+refs fixed in passing.
+
+**THE DENY GATE**: in-tree form KEPT, the NEW constraint recorded
+verbatim in the workflow header. The R2-queued mount constraint (the
+EmbarkStudios container sees only the caller repo) DIED with the path
+deps — the sibling checkout is deleted — and the gate's scope WIDENED
+to `--all-features` (the GPU features' exclusion reason was the
+unfixable foreign versionless path-dep crates; the fork's git-sourced
+crates are versioned and clean; CI green, run 52718152929). The
+REMAINING blocker to the turnkey reusable call is the container's
+TOOLCHAIN AGE: the pinned action (v2.1.2 =
+EmbarkStudios/cargo-deny-action@70f81531, the SHA the shared workflow
+carries) ships rust:1.85.0-alpine while the workspace resolve carries
+model-hub (rust-version 1.98) — cargo metadata fails in the container
+regardless of mount. UNBLOCKING CONDITION: a shared-workflow revision
+whose action pin ships rust >= 1.98 (a .github-repo change touching
+all five consumers — its own round). deny.toml allow-gains the fork's
+git source.
+
+**THE GATES (the A/B — binary identity through the git dep, the
+round's whole point):** gx10-9b99 (sm_121, perf cores pinned,
+nightly-2026-04-03 aarch64 — the pin aarch64 currently uses; the
+stable-floor decision stays the owner's), identical staged oxide
+embeds (production `09d5c3f5` at the TOOL crate roots — build.rs's
+fallback path; the first staging attempt at the kernels/ crate roots
+hit the documented fresh-worktree PTX trap: 0-byte OUT_DIR files, the
+embed-probe test fail-closed AS DESIGNED, the fix per the recorded
+protocol). Arm A = main HEAD `af5e32c8` (cuda-oxide from the SIBLING
+path clone at c47e0ce15); arm B = the flip tree (cuda-oxide from the
+GIT TAG) — same tempura source, same cuda-oxide content, same box:
+
+| gate | arm A (path dep) | arm B (git tag) |
+|---|---|---|
+| probe-q4k-batch | **PASS — 653 OK / 0 MISMATCH** | **PASS — 653 OK / 0 MISMATCH** |
+| probe-q6k-batch | 372 OK / 0 MISMATCH-FAIL-SKIP (cut at the m=128 CPU-mirror marathons, the standing record's own recorded-partial scope) | 372 OK / 0 MISMATCH-FAIL-SKIP (same cut) |
+| quantize_window_repro | **PASS (full coverage)** | **PASS (full coverage)** |
+| kernels battery (cutile,oxide-gemv) | **763/0 + 4/0 + 5/0** | **763/0 + 4/0 + 5/0** |
+| embed load line | `md5 09d5c3f5 ... embed_probe=ok: full coverage (512/512 qs words, 64/64 ds words, 4 CTAs)` | identical |
+
+**The arm-line diff: BYTE-IDENTICAL** — all 653 q4k arms + all 372 q6k
+common-prefix arms byte-equal between the two dep mechanisms; the ONLY
+delta in either log is the embed probe's timing (0.12 vs 0.13 ms).
+653 == the standing G-record count (the 2026-12-28b embed-verify
+round) EXACTLY; the battery's 763 = the standing 755 + 8 tests from
+the rounds landed since (nemochonk-class tree drift, both arms equal).
+**NO ppl-gate spot arm**: probe identity (exact-or-fail vs CPU
+mirrors) + tag-tree identity + zero tempura source changes make the
+ppl unchanged by construction; the ppl arm becomes required only if
+the A/B fingerprints drift (they did not).
+
+**Laptop feature-off workspace battery: 1367/0 across 27 suites**
+(kernels 713/0 == the standing nemochonk-r2 record exactly; engine
+428/0; the first run was killed mid-compile by the /tmp-quota incident
+below and resumed from cache to completion).
+
+**Kani CI on the PR: GREEN** (run 52718152998 — the kernels suite + the engine shard matrix through the git-dep tree; the kernels job ran 2h24m, longer than the stale "90-105 min" note in the workflow header — the suite has grown since November; the sibling-clone deletion cost nothing: cargo fetched the tag on the runner).
+
+**THE NINTH DEP** (dashi-exp -> tempura/engine): untouched — dashi is
+held by the serving-rungs round. Its conversion is now UNBLOCKED (the
+tempura tag prerequisite is live): dashi-exp flips to the tempura git
+dep under its own round, and dashi's deny gate sheds its tempura +
+cuda-oxide sibling checkouts in the same stroke.
+
+**Incident (laptop, harmless, recorded):** hiding the sibling for the
+non-vacuity test via `mv` into /tmp (tmpfs = quota'd RAM) blew the
+quota mid-copy and briefly split the fork checkout across two
+locations; it recovered intact (HEAD + tree verified, fsck clean, all
+round artifacts pushed anyway) and the re-test used a same-fs rename.
+The org's "never stage multi-GB files in /tmp" rule gains a second
+violation class: MOVING repo trees there, not just staging models.
+
 **STATUS 2026-12-30b (branch `nemochonk-r3` @ `2846c163`, the #50 rung-3
 opening round — the L2-hot mma_grouped discriminator + the rung-3 design
 frame; cites issuecomment-8215350937. Session: subagent of the org master,

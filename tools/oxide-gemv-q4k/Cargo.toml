@@ -13,6 +13,6 @@ name = "oxide-gemv-q4k"
 path = "src/main.rs"
 
 [dependencies]
-cuda-device = { path = "../../../../NVLabs/cuda-oxide/cuda-oxide/crates/cuda-device" }
-cuda-host   = { path = "../../../../NVLabs/cuda-oxide/cuda-oxide/crates/cuda-host" }
-cuda-core   = { path = "../../../../NVLabs/cuda-oxide/cuda-core" }
+cuda-device = { git = "https://github.com/smgglrs-ai/cuda-oxide", tag = "v2026.12-capture" }
+cuda-host   = { git = "https://github.com/smgglrs-ai/cuda-oxide", tag = "v2026.12-capture" }
+cuda-core   = { git = "https://github.com/smgglrs-ai/cuda-oxide", tag = "v2026.12-capture" }

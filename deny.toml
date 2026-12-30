@@ -55,11 +55,16 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # - zeolite: the Intel-NPU stack (engine npu-intel feature, rev pin)
 # - openai-wire: the org's shared OpenAI wire layer (server, tag pin;
 #   org #4 rung A)
+# - cuda-oxide: the org's FORK of NVLabs/cuda-oxide (workspace deps,
+#   tag pin; org #10 R2, 2026-12-30) — upstream main is UNPATCHED; the
+#   tag carries the capture-tolerance patches the CUDA-graph serving
+#   paths load-bearing depend on
 allow-git = [
     "https://github.com/smgglrs-ai/collectives",
     "https://github.com/smgglrs-ai/model-hub",
     "https://github.com/smgglrs-ai/zeolite.git",
     "https://github.com/smgglrs-ai/openai-wire",
+    "https://github.com/smgglrs-ai/cuda-oxide",
 ]
 
 [advisories]

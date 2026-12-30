@@ -368,22 +368,16 @@ jobs:
       run:
         working-directory: smgglrs-ai/tempura
     steps:
-      # Layout: the tempura crates reference cuda-oxide via RELATIVE sibling
-      # paths (../../NVLabs/cuda-oxide from the workspace root). Cargo resolves
-      # optional path-dep manifests even when the features are off, so the
-      # sibling clone MUST exist for any cargo invocation to succeed -- the
-      # absolute /home/... paths used before made every CI run since the
-      # cuda-oxide deps landed fail in 0s ("failed to load manifest for
-      # dependency cuda-core"); kani.yml was 0/210 green (2026-11-10).
+      # The cuda-oxide crates are git deps (org #10 R2): cargo fetches
+      # the pinned tag from the fork remote during resolution — no
+      # sibling checkout. (Historical: they were relative sibling PATH
+      # deps until 2026-12-30, which forced the sibling-clone layout —
+      # cargo resolves optional path-dep manifests even when the
+      # features are off, so kani.yml was 0/210 green before the
+      # 2026-11-10 fix.)
       - uses: actions/checkout@v4
         with:
           path: smgglrs-ai/tempura
-
-      - uses: actions/checkout@v4
-        with:
-          repository: NVLabs/cuda-oxide
-          path: NVLabs/cuda-oxide
-          fetch-depth: 1
 
       - name: Install Kani
         run: cargo install --version ${{ env.KANI_VERSION }} --locked kani-verifier && cargo kani setup
@@ -482,12 +476,6 @@ jobs:
         with:
           path: smgglrs-ai/tempura
 
-      - uses: actions/checkout@v4
-        with:
-          repository: NVLabs/cuda-oxide
-          path: NVLabs/cuda-oxide
-          fetch-depth: 1
-
       - name: Install Kani
         run: cargo install --version ${{ env.KANI_VERSION }} --locked kani-verifier && cargo kani setup
 
@@ -525,19 +513,12 @@ jobs:
       run:
         working-directory: smgglrs-ai/tempura
     steps:
-      # Layout: same as kani-engine/kani-kernels -- the server crate's
-      # manifest references cuda-oxide via RELATIVE sibling paths and
-      # cargo resolves optional path-dep manifests even when the
-      # features are off.
+      # Same as kani-kernels: the cuda-oxide crates are git deps now
+      # (org #10 R2) — cargo resolves them from the fork remote during
+      # fetch; no sibling clone.
       - uses: actions/checkout@v4
         with:
           path: smgglrs-ai/tempura
-
-      - uses: actions/checkout@v4
-        with:
-          repository: NVLabs/cuda-oxide
-          path: NVLabs/cuda-oxide
-          fetch-depth: 1
 
       - name: Install Kani
         run: cargo install --version ${{ env.KANI_VERSION }} --locked kani-verifier && cargo kani setup
