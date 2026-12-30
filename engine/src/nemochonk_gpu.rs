@@ -2531,6 +2531,14 @@ impl NemoGpuModel {
         }
         let k_dev = slot.k.as_ref()?.clone();
         let v_dev = slot.v.as_ref()?.clone();
+        // the delta path's host-cache Cows must OUTLIVE the consult's
+        // final stream sync: on f16-storage caches k_data MATERIALIZES
+        // a dequant Vec (an Owned Cow) whose bytes the async H2D reads
+        // — dropping it at the else-block's end would free them
+        // mid-copy (the aarch64 F32 cache only borrows the slab, but
+        // the contract cannot depend on the storage class)
+        let mut kv_win_hold: Option<(std::borrow::Cow<'_, [f32]>, std::borrow::Cow<'_, [f32]>)> =
+            None;
 
         if slot.len == n_past && !full {
             // the append path: stage the current row through pinned
@@ -2597,6 +2605,7 @@ impl NemoGpuModel {
                 )
                 .expect("nemo attn v delta H2D");
             }
+            kv_win_hold = Some((k_win, v_win));
         }
         slot.len = n_kv;
 
@@ -2652,6 +2661,10 @@ impl NemoGpuModel {
             }
             buf.as_slice()[..n_heads * hd].to_vec()
         };
+        // the stream sync above ordered the delta H2D; the holds may
+        // now die (kept alive to here explicitly — the borrow checker
+        // alone would not tie their lifetime to the sync)
+        drop(kv_win_hold);
         self.attn_micros
             .set(self.attn_micros.get() + t0.elapsed().as_micros() as u64);
         self.attn_steps.set(self.attn_steps.get() + 1);
