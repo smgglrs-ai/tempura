@@ -1090,6 +1090,13 @@ fn bw_ladder(
     let g = getenv_num("NEMO_PROBE_BW_G", 10); // top-10 distinct experts per token at decode m=1
     let g16 = g * 16;
     let warmup = 3usize;
+    // the FAT-kernel BN sweep (rung 2): "none" skips the fat arms entirely
+    let fat_bns: Vec<usize> = std::env::var("NEMO_PROBE_BW_FAT")
+        .unwrap_or_else(|_| "16,32,64,128".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .filter(|&bn| bn >= 8 && bn <= 128)
+        .collect();
 
     // L0: the sm_121 memory-system facts (dlsym; stable CUdevice_attribute values)
     let getattr: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 =
@@ -1361,6 +1368,60 @@ fn bw_ladder(
                     println!("FAIL: bw sanity gate ({label}/{tag}) — timings on garbage are void");
                     std::process::exit(1);
                 }
+                // -- the FAT-kernel bitwise A/B (fail-closed): same inputs,
+                //    the BN-fatted kernel vs the 8-wide one, every output
+                //    bit identical (the restructure's constructional
+                //    neutrality check) ------------------------------------
+                for bn in fat_bns.iter() {
+                    if n % bn != 0 {
+                        continue;
+                    }
+                    let outf = DeviceBuffer::<f32>::from_host(
+                        stream,
+                        &vec![0.0f32; 32 * n],
+                    )
+                    .expect("outf alloc");
+                    let outf_v = Arc::new(unsafe {
+                        Tensor::<f32>::borrow_raw_parts(
+                            outf.cu_deviceptr(),
+                            ctx.clone(),
+                            vec![(32 * n) as i32],
+                            vec![1],
+                        )
+                    });
+                    gemm.mma_grouped_fat(
+                        &outf_v,
+                        &lp2,
+                        &ls2,
+                        &data,
+                        &scales,
+                        &ids2a,
+                        32,
+                        n,
+                        kb,
+                        bn,
+                    )
+                    .expect("sanity mma fat");
+                    stream.synchronize().expect("sync");
+                    let gotf = outf_v.clone().to_host_vec().sync_on(stream).expect("d2h");
+                    let got8 = out2_v.clone().to_host_vec().sync_on(stream).expect("d2h8");
+                    let mut mism = 0u64;
+                    for (a, b) in gotf.iter().zip(got8.iter()) {
+                        if a.to_bits() != b.to_bits() {
+                            mism += 1;
+                        }
+                    }
+                    println!(
+                        "BWLADDER|{label}|{tag}|fat_ab|bn={bn}|mismatch_bits={mism}/{}",
+                        gotf.len()
+                    );
+                    if mism != 0 {
+                        println!(
+                            "FAIL: fat A/B ({label}/{tag}/bn={bn}) — the restructure must be bit-neutral"
+                        );
+                        std::process::exit(1);
+                    }
+                }
             }
         }
 
@@ -1440,6 +1501,60 @@ fn bw_ladder(
                     t.push(start.elapsed_ms(&end).expect("elapsed"));
                 }
                 bw_report("hot", tag, run, &t);
+
+                // -- the FAT-kernel arms (rung 2 restructure): same cold/
+                //    hot protocol per BN in the sweep ---------------------
+                for bn in fat_bns.iter() {
+                    if n % bn != 0 {
+                        continue;
+                    }
+                    let launch_fat = |data: &Arc<Tensor<f4e2m1fnx2>>,
+                                      scales: &Arc<Tensor<f8e8m0fnu>>,
+                                      ids: &Arc<Tensor<i32>>| {
+                        gemm.mma_grouped_fat_async(
+                            &out_v,
+                            &lhs_packed,
+                            &lhs_scales,
+                            data,
+                            scales,
+                            ids,
+                            g16,
+                            n,
+                            kb,
+                            *bn,
+                        )
+                        .expect("bw mma fat");
+                    };
+                    // cold: fresh experts every launch (ids rotate the pool)
+                    for j in 0..warmup {
+                        launch_fat(data, scales, &ids_view(&cold_dev, (base_idx + j) * g));
+                    }
+                    stream.synchronize().expect("sync");
+                    let mut t = Vec::with_capacity(iters);
+                    for j in 0..iters {
+                        let ids = ids_view(&cold_dev, (base_idx + warmup + j) * g);
+                        let start = stream.record_event(timing()).expect("event");
+                        launch_fat(data, scales, &ids);
+                        let end = stream.record_event(timing()).expect("event");
+                        t.push(start.elapsed_ms(&end).expect("elapsed"));
+                    }
+                    bw_report("cold", &format!("{tag}_fat{bn}"), run, &t);
+
+                    // hot: the same 3 experts every launch
+                    for _ in 0..warmup {
+                        launch_fat(data, scales, &ids_view(&hot_dev, 0));
+                    }
+                    stream.synchronize().expect("sync");
+                    let mut t = Vec::with_capacity(iters);
+                    for _ in 0..iters {
+                        let ids = ids_view(&hot_dev, 0);
+                        let start = stream.record_event(timing()).expect("event");
+                        launch_fat(data, scales, &ids);
+                        let end = stream.record_event(timing()).expect("event");
+                        t.push(start.elapsed_ms(&end).expect("elapsed"));
+                    }
+                    bw_report("hot", &format!("{tag}_fat{bn}"), run, &t);
+                }
             }
         }
 

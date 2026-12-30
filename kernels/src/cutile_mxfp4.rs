@@ -573,6 +573,63 @@ pub mod kernels {
         out.store(acc);
     }
 
+    /// The FAT grouped tensor-core GEMM (the rung-3 rung-2 restructure,
+    /// the 8215350937 discriminator's fix class): same math as
+    /// [`mxfp4_mma_grouped`] -- same `mmaf_scaled` op sequence per output
+    /// element, same k64-ascending accumulation -- but BN n-columns per
+    /// program instead of 8: the grid drops (G, N/8) -> (G, N/BN), the
+    /// rhs loads fatten [8,32] -> [BN,32], and the per-program fixed
+    /// cost (setup, expert-id load, launch) amortizes over BN/8x more
+    /// work. BIT-IDENTICAL to the 8-wide kernel by construction: BN
+    /// only changes which n-columns a program owns, never the
+    /// per-element op order.
+    ///
+    /// Requires `BN | n` and `BN | 8` (BN a multiple of 8; the nemochonk
+    /// projections satisfy both at BN in {16,32,64,128}).
+    #[cutile::entry()]
+    pub unsafe fn mxfp4_mma_grouped_fat<const KB: i32, const BN: i32>(
+        out: &mut Tensor<f32, { [16, BN] }>,
+        lhs_packed: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        lhs_scales: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        rhs_data: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        rhs_scales: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        group_expert: &Tensor<i32, { [-1] }>,
+        n: i32,
+    ) {
+        let g = program_id(0);
+        let n_tile = program_id(1);
+        let es = group_expert.partition(shape![1]);
+        let e_t: Tile<i32, { [1] }> = es.load([g]);
+        let e: i32 = tile_to_scalar(e_t.reshape(shape![]));
+        let n0 = n_tile * BN;
+        let lhs_row0 = g * 16;
+        let row = e * n + n0; // the rhs view's row base (BN n-rows)
+        let mut acc: Tile<f32, { [16, BN] }> = constant(0.0_f32, shape![16, BN]);
+        let k64_tiles = KB / 2;
+        let part_l = lhs_packed.partition(shape![16, 32]);
+        let part_ls = lhs_scales.partition(shape![16, 2]);
+        let part_r = rhs_data.partition(shape![BN, 32]);
+        let part_rs = rhs_scales.partition(shape![BN, 2]);
+        // tile-block index of this program's BN rhs rows: rows
+        // [row, row+BN) of the [E*N, KB*16] view -- n0 is BN-aligned and
+        // BN | n, so the block base is (e*n + n0)/BN exactly.
+        let row_tile = row / BN;
+        let mut kt: i32 = 0;
+        while kt < k64_tiles {
+            let lp: Tile<f4e2m1fnx2, { [16, 32] }> = part_l.load([g, kt]);
+            let lf: Tile<f4e2m1fn, { [16, 64] }> = lp.unpack(shape![16, 64]);
+            let rp: Tile<f4e2m1fnx2, { [BN, 32] }> = part_r.load([row_tile, kt]);
+            let rf0: Tile<f4e2m1fn, { [BN, 64] }> = rp.unpack(shape![BN, 64]);
+            let rf: Tile<f4e2m1fn, { [64, BN] }> = rf0.transpose();
+            let ls: Tile<f8e8m0fnu, { [16, 2] }> = part_ls.load([g, kt]);
+            let rs0: Tile<f8e8m0fnu, { [BN, 2] }> = part_rs.load([row_tile, kt]);
+            let rs: Tile<f8e8m0fnu, { [2, BN] }> = rs0.transpose();
+            acc = mmaf_scaled(lf, rf, acc, ls, rs);
+            kt = kt + 1;
+        }
+        out.store(acc);
+    }
+
     /// The padded-to-compact row gather (stage 2b): one program per
     /// output element; `row_src[r]` is the padded row index for slot r.
     #[cutile::entry()]
@@ -980,6 +1037,94 @@ impl CutileMxfp4Gemm {
             .async_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
         };
+        Ok(())
+    }
+
+    /// The FAT grouped tensor-core GEMM (the rung-2 restructure): same
+    /// contract as [`Self::mma_grouped`] with BN n-columns per program
+    /// (see `mxfp4_mma_grouped_fat`). Requires `bn` a multiple of 8 with
+    /// `bn | n` -- the dispatcher falls back to the CALLER (which routes
+    /// the 8-wide kernel) on any violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_grouped_fat(
+        &self,
+        out: &Tensor<f32>,
+        lhs_packed: &Arc<Tensor<f4e2m1fnx2>>,
+        lhs_scales: &Arc<Tensor<f8e8m0fnu>>,
+        rhs_data: &Arc<Tensor<f4e2m1fnx2>>,
+        rhs_scales: &Arc<Tensor<f8e8m0fnu>>,
+        group_expert: &Arc<Tensor<i32>>,
+        g16: usize,
+        n: usize,
+        k_blocks: usize,
+        bn: usize,
+    ) -> Result<()> {
+        self.mma_grouped_fat_async(
+            out,
+            lhs_packed,
+            lhs_scales,
+            rhs_data,
+            rhs_scales,
+            group_expert,
+            g16,
+            n,
+            k_blocks,
+            bn,
+        )?;
+        self.stream
+            .synchronize()
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(())
+    }
+
+    /// [`Self::mma_grouped_fat`] WITHOUT the trailing sync (the pipelined
+    /// bridge chain).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_grouped_fat_async(
+        &self,
+        out: &Tensor<f32>,
+        lhs_packed: &Arc<Tensor<f4e2m1fnx2>>,
+        lhs_scales: &Arc<Tensor<f8e8m0fnu>>,
+        rhs_data: &Arc<Tensor<f4e2m1fnx2>>,
+        rhs_scales: &Arc<Tensor<f8e8m0fnu>>,
+        group_expert: &Arc<Tensor<i32>>,
+        g16: usize,
+        n: usize,
+        k_blocks: usize,
+        bn: usize,
+    ) -> Result<()> {
+        if n % bn != 0 || bn % 8 != 0 || g16 % 16 != 0 {
+            return Err(KernelError::InvalidConfig(
+                "mma_grouped_fat: n%bn / bn%8 / g16%16".into(),
+            ));
+        }
+        if out.size() < g16 * n {
+            return Err(KernelError::InvalidConfig("mma_grouped_fat: out size".into()));
+        }
+        let stream = &self.stream;
+        let ctx = out.context().clone();
+        let out_v: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(
+                out.device_pointer().cu_deviceptr(),
+                ctx,
+                vec![g16 as i32, n as i32],
+                vec![n as i32, 1],
+            )
+        };
+        let (_o, _l, _ls, _r, _rs, _ge, _n) = unsafe {
+            kernels::mxfp4_mma_grouped_fat(
+                out_v.partition([16, bn]),
+                Arc::clone(lhs_packed),
+                Arc::clone(lhs_scales),
+                Arc::clone(rhs_data),
+                Arc::clone(rhs_scales),
+                Arc::clone(group_expert),
+                n as i32,
+            )
+        }
+        .generics(vec![k_blocks.to_string(), bn.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         Ok(())
     }
 
