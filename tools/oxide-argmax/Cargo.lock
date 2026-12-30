@@ -135,6 +135,7 @@ dependencies = [
 [[package]]
 name = "cuda-artifact-finalizer"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "libnvvm-sys",
  "nvjitlink-sys",
@@ -147,6 +148,7 @@ dependencies = [
 [[package]]
 name = "cuda-bindings"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "bindgen",
  "libloading",
@@ -159,6 +161,7 @@ dependencies = [
 [[package]]
 name = "cuda-core"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -172,6 +175,7 @@ dependencies = [
 [[package]]
 name = "cuda-core-derive"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -181,6 +185,7 @@ dependencies = [
 [[package]]
 name = "cuda-device"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "bytemuck",
  "cuda-macros",
@@ -190,6 +195,7 @@ dependencies = [
 [[package]]
 name = "cuda-host"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "cuda-artifact-finalizer",
  "cuda-core",
@@ -206,6 +212,7 @@ dependencies = [
 [[package]]
 name = "cuda-macros"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "oxide-tile-export",
  "proc-macro2",
@@ -217,14 +224,17 @@ dependencies = [
 [[package]]
 name = "cuda-repr"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 
 [[package]]
 name = "cuda-target-spec"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 
 [[package]]
 name = "cuda-toolkit-discovery"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 
 [[package]]
 name = "digest"
@@ -341,6 +351,7 @@ dependencies = [
 [[package]]
 name = "libnvvm-sys"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "cuda-target-spec",
  "cuda-toolkit-discovery",
@@ -379,6 +390,7 @@ dependencies = [
 [[package]]
 name = "nvjitlink-sys"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "cuda-toolkit-discovery",
  "libloading",
@@ -418,6 +430,7 @@ dependencies = [
 [[package]]
 name = "oxide-tile-export"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "serde",
  "serde_json",
@@ -446,6 +459,7 @@ dependencies = [
 [[package]]
 name = "ptx-parse"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 
 [[package]]
 name = "quote"
@@ -488,6 +502,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "reserved-oxide-symbols"
 version = "0.5.0"
+source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 
 [[package]]
 name = "rustc-hash"

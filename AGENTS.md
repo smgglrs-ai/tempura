@@ -1080,9 +1080,12 @@ locally.
      CUDA-graph path and exist ONLY on the fork (upstream submission
      pending), so tempura git-deps `smgglrs-ai/cuda-oxide` @ tag
      `v2026.12-capture` (fork main + the patches; the tp-ring pin
-     pattern). The eight sibling path deps that preceded it were the
-     org #7 anti-pattern: CI resolved UNPATCHED upstream, local
-     builds resolved whatever branch happened to be checked out.
+     pattern). The sibling path deps that preceded it were the org #7
+     anti-pattern (CI resolved UNPATCHED upstream; local builds
+     resolved whatever branch happened to be checked out): 32 of them,
+     not the audit's 8 — engine/kernels/server carried 8, bench-gpu
+     (a workspace member) 2 more, and the 7 standalone cargo-oxide
+     tool crates 22 — all flipped to the tag in the same round.
    Both coexist: oxide kernels auto-loaded from PTX when present, cuTile
    fallback. A third path: hand-written **sm_120a PTX** modules for Blackwell
    (dp4a/mma.sync/cp.async mbar kernels, stream-K batch GEMM).

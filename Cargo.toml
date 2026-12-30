@@ -40,9 +40,14 @@ openai-wire = { git = "https://github.com/smgglrs-ai/openai-wire", tag = "v0.1.0
 
 # The org's cuda-oxide FORK (org #10 R2, 2026-12-30): the GPU seam's
 # crates as git deps pinned to the tag — the tp-ring precedent's exact
-# shape, replacing the eight sibling path deps (the org #7 anti-pattern
+# shape, replacing the cross-repo path deps (the org #7 anti-pattern
 # class; a path dep resolves whatever branch happens to be checked out
 # beside the workspace, and CI could not reproduce the local build).
+# The audit counted 8 (engine/kernels/server); the true class was 32 —
+# bench-gpu (workspace member) carried 2 more that BROKE CI when the
+# sibling clone was absent, and the 7 standalone cargo-oxide tool
+# crates carried 22 (flipped in the same round; they resolve the same
+# tag inline).
 # The tag names the fork main with the capture-tolerance patches
 # (v2+v3: the process-wide capture gate + completion::quiesce — the
 # load-bearing fix for the deferred-free/capture races; repro +

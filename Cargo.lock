@@ -759,44 +759,17 @@ dependencies = [
 [[package]]
 name = "cuda-async"
 version = "0.5.0"
-dependencies = [
- "anyhow",
- "cuda-bindings 0.5.0",
- "cuda-core 0.5.0",
- "dashmap",
- "futures",
- "half",
- "once_cell",
- "rustc-hash",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "cuda-async"
-version = "0.5.0"
 source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "anyhow",
- "cuda-bindings 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cuda-core 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-bindings",
+ "cuda-core",
  "dashmap",
  "futures",
  "half",
  "once_cell",
  "rustc-hash",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "cuda-bindings"
-version = "0.5.0"
-dependencies = [
- "bindgen 0.72.1",
- "libloading",
- "prettyplease",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -815,37 +788,15 @@ dependencies = [
 [[package]]
 name = "cuda-core"
 version = "0.5.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "cuda-bindings 0.5.0",
- "cuda-core-derive 0.5.0",
- "cuda-repr 0.5.0",
- "half",
- "oxide-artifacts",
-]
-
-[[package]]
-name = "cuda-core"
-version = "0.5.0"
 source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "anyhow",
  "bytemuck",
- "cuda-bindings 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cuda-core-derive 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cuda-repr 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-bindings",
+ "cuda-core-derive",
+ "cuda-repr",
  "half",
  "oxide-artifacts",
-]
-
-[[package]]
-name = "cuda-core-derive"
-version = "0.5.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -865,7 +816,7 @@ source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e
 dependencies = [
  "bytemuck",
  "cuda-macros",
- "cuda-repr 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-repr",
 ]
 
 [[package]]
@@ -874,7 +825,7 @@ version = "0.5.0"
 source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "cuda-artifact-finalizer",
- "cuda-core 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-core",
  "cuda-device",
  "cuda-macros",
  "half",
@@ -900,10 +851,6 @@ dependencies = [
 [[package]]
 name = "cuda-repr"
 version = "0.5.0"
-
-[[package]]
-name = "cuda-repr"
-version = "0.5.0"
 source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 
 [[package]]
@@ -919,36 +866,14 @@ source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e
 [[package]]
 name = "cutile"
 version = "0.6.0"
-dependencies = [
- "anyhow",
- "cuda-async 0.5.0",
- "cuda-core 0.5.0",
- "cutile-compiler 0.6.0",
- "cutile-ir 0.6.0",
- "cutile-macro 0.6.0",
- "dashmap",
- "half",
- "linkme",
- "num-traits",
- "once_cell",
- "proc-macro2",
- "quote",
- "serde",
- "serde_json",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "cutile"
-version = "0.6.0"
 source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "anyhow",
- "cuda-async 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cuda-core 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cutile-compiler 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cutile-ir 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cutile-macro 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-async",
+ "cuda-core",
+ "cutile-compiler",
+ "cutile-ir",
+ "cutile-macro",
  "dashmap",
  "half",
  "linkme",
@@ -964,32 +889,12 @@ dependencies = [
 [[package]]
 name = "cutile-compiler"
 version = "0.6.0"
-dependencies = [
- "anyhow",
- "cuda-async 0.5.0",
- "cuda-core 0.5.0",
- "cutile-ir 0.6.0",
- "half",
- "linkme",
- "prettyplease",
- "proc-macro2",
- "quote",
- "regex",
- "sha2",
- "stacker",
- "syn 2.0.119",
- "uuid",
-]
-
-[[package]]
-name = "cutile-compiler"
-version = "0.6.0"
 source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "anyhow",
- "cuda-async 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cuda-core 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cutile-ir 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-async",
+ "cuda-core",
+ "cutile-ir",
  "half",
  "linkme",
  "prettyplease",
@@ -999,16 +904,6 @@ dependencies = [
  "sha2",
  "stacker",
  "syn 2.0.119",
- "uuid",
-]
-
-[[package]]
-name = "cutile-ir"
-version = "0.6.0"
-dependencies = [
- "half",
- "indexmap 2.14.2",
- "thiserror 1.0.69",
  "uuid",
 ]
 
@@ -1026,23 +921,10 @@ dependencies = [
 [[package]]
 name = "cutile-macro"
 version = "0.6.0"
-dependencies = [
- "convert_case 0.8.0",
- "cutile-compiler 0.6.0",
- "itertools 0.14.0",
- "proc-macro2",
- "quote",
- "sha2",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "cutile-macro"
-version = "0.6.0"
 source = "git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture#c47e0ce153cce777c2f787cfd4b9a6b711a7868e"
 dependencies = [
  "convert_case 0.8.0",
- "cutile-compiler 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cutile-compiler",
  "itertools 0.14.0",
  "proc-macro2",
  "quote",
@@ -4195,8 +4077,8 @@ dependencies = [
 name = "tempura-bench-gpu"
 version = "0.1.0"
 dependencies = [
- "cuda-core 0.5.0",
- "cutile 0.6.0",
+ "cuda-core",
+ "cutile",
  "half",
  "serde",
  "serde_json",
@@ -4221,8 +4103,8 @@ name = "tempura-engine"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "cuda-core 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cutile 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-core",
+ "cutile",
  "half",
  "hf-chat-template",
  "libc",
@@ -4298,10 +4180,10 @@ dependencies = [
  "approx",
  "bitflags",
  "cc",
- "cuda-core 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-core",
  "cuda-device",
  "cuda-host",
- "cutile 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cutile",
  "gemm",
  "half",
  "libm",
@@ -4337,8 +4219,8 @@ dependencies = [
  "axum 0.8.9",
  "clap",
  "core_affinity",
- "cuda-core 0.5.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
- "cutile 0.6.0 (git+https://github.com/smgglrs-ai/cuda-oxide?tag=v2026.12-capture)",
+ "cuda-core",
+ "cutile",
  "metrics",
  "metrics-exporter-prometheus",
  "openai-wire",
