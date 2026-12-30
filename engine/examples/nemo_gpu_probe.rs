@@ -1152,6 +1152,26 @@ fn bw_ladder(
                 }
             }
         }
+        // NEMO_PROBE_BW_SCMIN: lift the synthetic scale bytes off the
+        // UE8M0 denormal floor (real convert output lives near e=128;
+        // the A/B at scmin=127 isolates the denormal-handling class)
+        let scmin: u8 = std::env::var("NEMO_PROBE_BW_SCMIN")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0);
+        if scmin > 0 {
+            for e in 0..e_pool {
+                for r in 0..n {
+                    let row = (e * n + r) * row_bytes;
+                    for s in 0..kb {
+                        let v = pool[row + kb * 16 + s];
+                        if v < scmin {
+                            pool[row + kb * 16 + s] = v % (201 - scmin as usize) as u8 + scmin;
+                        }
+                    }
+                }
+            }
+        }
 
         // -- layout reg: anon mmap + DEVICEMAP (register FIRST, write
         //    SECOND; base rounded into 64-KB alignment — the M1 finding:
