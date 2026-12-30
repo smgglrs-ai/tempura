@@ -13,7 +13,7 @@
 //! arch -- sm_120a on fishtank, sm_121 on the GB10s).
 
 use cuda_core::CudaContext;
-use cutile::prelude::{DeviceOp, ToHostVec};
+use cutile::prelude::{DeviceOp, IntoPartition, TileKernel, ToHostVec};
 use std::ffi::CString;
 use cutile::tensor::Tensor;
 use std::sync::Arc;
@@ -50,6 +50,24 @@ fn main() {
     let ctx = device.primary_context().expect("primary ctx");
     let stream = ctx.new_stream().expect("stream");
     let gemm = CutileMxfp4Gemm::from_stream(stream.clone());
+
+    // #50 rung 3 — the L2-hot mma_grouped discriminator (NEMO_PROBE_BW=1):
+    // the SAME kernel against expert weights laid out anon+DEVICEMAP vs
+    // cudaMalloc'd, cold and L2-hot, at the recorded decode shapes.
+    if std::env::var("NEMO_PROBE_BW").is_ok() {
+        bw_ladder(&gemm, &stream, &ctx);
+        return;
+    }
+
+    // #50 rung 3 rung 1 — the GDP projection-GEMV bandwidth + numerics
+    // probe (NEMO_PROBE_GDP=1): gdp_proj_gemm over Q8_0-repacked rows at
+    // the recorded decode shapes (concat n=18528 k=3072; o_proj n=3072
+    // k=1536), ROWS x C sweep, event-timed per launch; numerics vs the
+    // CPU f64 reference on sampled rows (the cancellation-aware band).
+    if std::env::var("NEMO_PROBE_GDP").is_ok() {
+        gdp_probe(&stream);
+        return;
+    }
 
     // -- synthetic blob: random bytes (valid MXFP4 by construction) -------
     let blob_bytes = E * N * K_BLOCKS * tempura_kernels::ggml::blocks::BLOCK_MXFP4_SIZE;
@@ -655,6 +673,821 @@ fn main() {
 
         }
     }
+}
+
+/// #50 rung 3 rung 1 — the GDP proj-GEMV probe (NEMO_PROBE_GDP=1).
+///
+/// The GDP sublayer's exit (<= ~20 ms/step from 90.6) is bounded below by
+/// the projection weight read: 32 GDP layers x 61.6M params at Q8_0
+/// density = ~2.09 GB/step. This probe measures the DSL kernel's
+/// achievable GB/s at the two recorded decode shapes (the concat
+/// q|k|v|z|beta|alpha GEMV and the o_proj), sweeping ROWS (rows per
+/// program) x C (k-tile width) -- the discriminator's fatter-programs
+/// discipline -- and gates numerics on sampled rows against the CPU f64
+/// reference (the reassociation band, cancellation-aware).
+fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
+    use tempura_kernels::cutile_deltanet::kernels as gdpk;
+    use tempura_kernels::cutile_deltanet::{gdp_proj_gemm_ref, CutileGdp};
+
+    let getenv_num = |k: &str, d: usize| -> usize {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(d)
+    };
+    let iters = getenv_num("NEMO_PROBE_GDP_ITERS", 30);
+    let runs = getenv_num("NEMO_PROBE_GDP_RUNS", 3);
+    let warmup = 3usize;
+    let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+
+    // ---- part 0: the load-path ceilings (the v1 [1]-op diagnosis) ----
+    // ~61.6 MB per arm, P CTAs looping TILES [C]-tiles (pure streaming,
+    // zero cross-thread ops in the loop; bcast/reduce arms add one op
+    // per tile).
+    {
+        let p = 1158usize;
+        macro_rules! time_ceiling {
+            ($kern:ident, $src:expr, $tiles:expr, $c:expr, $total:expr, $label:expr) => {{
+                let out_buf: Arc<Tensor<f32>> =
+                    cutile::api::zeros::<f32>(&[p]).sync_on(stream).expect("out").into();
+                let mk_view = || unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        out_buf.device_pointer().cu_deviceptr(),
+                        out_buf.context().clone(),
+                        vec![p as i32],
+                        vec![1],
+                    )
+                };
+                for _ in 0..warmup {
+                    let r = unsafe {
+                        gdpk::$kern(mk_view().partition([1]), $src.clone(), $tiles as i32)
+                            .generics(vec![$c.to_string()])
+                            .async_on(stream)
+                            .expect("warmup")
+                    };
+                    drop(r);
+                }
+                let mut times = Vec::new();
+                for _ in 0..runs {
+                    let start = stream.record_event(timing()).expect("ev");
+                    for _ in 0..iters {
+                        let r = unsafe {
+                            gdpk::$kern(mk_view().partition([1]), $src.clone(), $tiles as i32)
+                                .generics(vec![$c.to_string()])
+                                .async_on(stream)
+                                .expect("launch")
+                        };
+                        drop(r);
+                    }
+                    let end = stream.record_event(timing()).expect("ev");
+                    times.push(start.elapsed_ms(&end).expect("el") as f64 / iters as f64);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best = times[0];
+                let gbps = $total as f64 / (best * 1e-3) / 1e9;
+                println!(
+                    "GDP|ceiling|{}|P={p} tiles={} C={}|best_ms={:.4}|GBps={:.1}",
+                    $label, $tiles, $c, best, gbps
+                );
+            }};
+        }
+        let arm_bytes = |elem_bytes: usize, c: usize, tiles: usize| {
+            p * tiles * c * elem_bytes
+        };
+        let mut mk_buf = |n_bytes: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; n_bytes];
+            let mut seed = 0xCE1C1u64;
+            for b in buf.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 33) as u8;
+            }
+            buf
+        };
+        // f32 [128]
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<f32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_f32, src, tiles, c, total, "f32_C128");
+        }
+        // i8 [128]
+        {
+            let (c, tiles) = (128usize, 416usize);
+            let total = arm_bytes(1, c, tiles);
+            let src: Arc<Tensor<i8>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total).into_iter().map(|b| b as i8).collect::<Vec<i8>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_i8, src, tiles, c, total, "i8_C128");
+        }
+        // u32 [32]
+        {
+            let (c, tiles) = (32usize, 416usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<u32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<u32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_u32, src, tiles, c, total, "u32_C32");
+        }
+        // u32 [32] WITHOUT convert_tile (integer acc)
+        {
+            let (c, tiles) = (32usize, 416usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<u32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<u32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_u32_int, src, tiles, c, total, "u32_int_C32");
+        }
+        // u32 [128] WITHOUT convert_tile (wider tiles)
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<u32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<u32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_u32_int, src, tiles, c, total, "u32_int_C128");
+        }
+        // f16 [128]: SKIPPED -- the f16 tile load is outside this DSL
+        // build's grammar (the load_view_tko typeck rejection, same class
+        // as the [1]-f16 scale load the v1 kernel hit).
+        // bcast arm (f32 [128], +1 broadcast_scalar-add per tile)
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<f32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_bcast, src, tiles, c, total, "bcast_f32_C128");
+        }
+        // reduce arm (f32 [128], +1 reduce_sum per tile)
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<f32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_reduce, src, tiles, c, total, "reduce_f32_C128");
+        }
+    }
+
+    // ---- part 0b: the in-tree kpar8_db Q6K GEMV at the concat shape ----
+    {
+        let n = 18528usize;
+        let kb = 24usize; // k=3072 / 128
+        let q6k = tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone());
+        match q6k {
+            Some(q6k) => {
+                let mut seed = 0x9696u64;
+                let packed: Vec<u32> = (0..n * kb * 53)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 32) as u32
+                    })
+                    .collect();
+                let packed_t: Arc<Tensor<u32>> =
+                    cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(packed))
+                        .sync_on(stream)
+                        .expect("packed up")
+                        .into();
+                let x: Vec<f32> = (0..3072).map(|i| i as f32 * 1e-3).collect();
+                let x_t: Arc<Tensor<f32>> =
+                    cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(x))
+                        .sync_on(stream)
+                        .expect("x up")
+                        .into();
+                for _ in 0..warmup {
+                    let _ = q6k.forward_ptx_db_d2d(&x_t, &packed_t, n, kb);
+                }
+                let bytes = (n * kb * 53 * 4 + 3072 * 4) as f64;
+                let mut times = Vec::new();
+                for _ in 0..runs {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        let _ = q6k.forward_ptx_db_d2d(&x_t, &packed_t, n, kb);
+                    }
+                    times.push(t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best = times[0];
+                let gbps = bytes / (best * 1e-3) / 1e9;
+                println!(
+                    "GDP|kpar8_db_q6k|n={n}|kb={kb}|best_ms={best:.4}|GBps={gbps:.1}|incl_alloc_sync_overhead=true"
+                );
+            }
+            None => println!("GDP|kpar8_db_q6k|NOT-LOADED"),
+        }
+    }
+
+    let rows_sweep: Vec<usize> = std::env::var("NEMO_PROBE_GDP_ROWS")
+        .unwrap_or_else(|_| "4,8,16,32".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let c_sweep: Vec<usize> = std::env::var("NEMO_PROBE_GDP_C")
+        .unwrap_or_else(|_| "32,128".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+
+    let mut gd = CutileGdp::new();
+    // (label, n, k, kb) at the recorded rung-3 decode shapes; the concat
+    // n=18528 = 3072 q + 9216 k + 4608 v + 1536 z + 72 beta + 24 alpha.
+    let shapes: &[(&str, usize, usize, usize, usize)] = &[
+        ("concat", 18528, 3072, 96, 32),
+        ("o_proj", 3072, 1536, 48, 32),
+    ];
+
+    for &(label, n, k, kb, layers) in shapes {
+        // synthetic repacked blob: random s8 data + f16-representable
+        // scales (any s8 is valid Q8_0 payload)
+        let mut seed = 0x64D064D0u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        let data: Vec<i8> = (0..n * kb * 32).map(|_| (rnd() % 256 - 128) as i8).collect();
+        let scales: Vec<f32> = (0..n * kb)
+            .map(|_| {
+                let e = rnd() % 12 - 6;
+                let m = 1 + (rnd() % 16);
+                (m as f32 / 16.0) * (2.0f32).powi(e)
+            })
+            .chain(std::iter::repeat(0.0).take(4))
+            .collect();
+        let x: Vec<f32> = (0..k).map(|_| rnd() as f32 / 1e6).collect();
+
+        let data_t: Arc<Tensor<i8>> = cutile::api::copy_host_vec_to_device(
+            &std::sync::Arc::new(data.clone()),
+        )
+        .sync_on(stream)
+        .expect("data upload")
+        .into();
+        let scales_t: Arc<Tensor<f32>> =
+            cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(scales.clone()))
+                .sync_on(stream)
+                .expect("scales upload")
+                .into();
+        let x_t: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+            x.clone(),
+        ))
+        .sync_on(stream)
+        .expect("x upload")
+        .into();
+
+        let bytes = n * kb * 32 + n * kb * 4 + k * 4;
+        for &rows in &rows_sweep {
+            if n % rows != 0 {
+                continue;
+            }
+            for &c in &c_sweep {
+                if c > 128 || kb % (c / 32) != 0 {
+                    continue;
+                }
+                // warmup (JIT on first call)
+                for _ in 0..warmup {
+                    let out_view = gd.proj_out_view(stream, n).expect("out buf");
+                    gd.proj_gemm(stream, out_view, &x_t, &data_t, &scales_t, n, kb, rows, c)
+                        .expect("warmup launch");
+                }
+                let mut times = Vec::new();
+                for _ in 0..runs {
+                    let start = stream.record_event(timing()).expect("event");
+                    for _ in 0..iters {
+                        let out_view = gd.proj_out_view(stream, n).expect("out buf");
+                        gd.proj_gemm(
+                            stream,
+                            out_view,
+                            &x_t,
+                            &data_t,
+                            &scales_t,
+                            n,
+                            kb,
+                            rows,
+                            c,
+                        )
+                        .expect("launch");
+                    }
+                    let end = stream.record_event(timing()).expect("event");
+                    times.push(start.elapsed_ms(&end).expect("elapsed") as f64 / iters as f64);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best = times[0];
+                let gbps = bytes as f64 / (best * 1e-3) / 1e9;
+                let per_step_ms = best * layers as f64;
+                println!(
+                    "GDP|{label}|n={n}|k={k}|rows={rows}|C={c}|best_ms={best:.4}|GBps={gbps:.1}|x{layers}_layers={per_step_ms:.2}ms/step"
+                );
+
+                // numerics on sampled rows (every swept combo -- cheap)
+                let owner = gd.take_proj_out().unwrap();
+                let got = owner
+                    .to_host_vec()
+                    .sync_on(stream)
+                    .expect("out download");
+                let mut checked = 0usize;
+                let mut worst_rel = 0.0f64;
+                for row in (0..n).step_by((n / 32).max(1)) {
+                    let want = gdp_proj_gemm_ref(&x, &data, &scales, row, k);
+                    let terms: f64 = (0..k)
+                        .map(|i| {
+                            let d = scales[row * kb + i / 32] as f64;
+                            (data[row * kb * 32 + i] as f64) * d * x[i] as f64
+                        })
+                        .map(|t| t.abs())
+                        .sum();
+                    let diff = (got[row] as f64 - want).abs();
+                    let got_row = got[row];
+                    let rel = if terms > 0.0 { diff / terms } else { diff };
+                    worst_rel = worst_rel.max(rel);
+                    assert!(
+                        diff <= 1e-4 * terms + 1e-6,
+                        "GDP numerics row={row} gpu={got_row} cpu={want} diff={diff}"
+                    );
+                    checked += 1;
+                }
+                println!("GDP|{label}|rows={rows}|C={c}|checked={checked} rows|worst_rel={worst_rel:.2e}|PASS");
+            }
+        }
+    }
+}
+
+/// #50 rung 3 — the L2-hot mma_grouped discriminator (NEMO_PROBE_BW=1).
+///
+/// The rung-2 baseline measured the engine's expert reads at 10.6 GB/s
+/// (mma tier, 16.7 MB/launch) and left the attribution open: is the wall
+/// the DEVICEMAP read path itself or the mma kernel's read machinery?
+/// This ladder runs the SAME kernel at the recorded decode shapes
+/// (up: N=4096 K=768 KB=24, down: N=768 K=4096 KB=128, G=10 groups of
+/// one slot, g16=160) against two expert-weight layouts:
+///   reg — anon mmap + cuMemHostRegister(DEVICEMAP), register first,
+///         write second (the engine's staging-copy path verbatim),
+///   dev — cudaMalloc'd (DeviceBuffer), the same bytes;
+/// each cold (fresh experts every launch; the ids sequence wraps only
+/// after a full pool, keeping the reuse distance ~pool size >> L2) and
+/// L2-hot (ids cycling within 3 experts ~= the M1-era hot buffer).
+/// Per-launch device time via timing events; a read-dominated ceiling
+/// arm re-uses quantize_rows as an elementwise reader over each layout.
+/// A 2-expert sanity block gates every (shape, layout) against the CPU
+/// dequant reference so a view-arithmetic bug cannot produce plausible
+/// timings on garbage (fail closed).
+fn bw_ladder(
+    gemm: &CutileMxfp4Gemm,
+    stream: &Arc<cuda_core::Stream>,
+    ctx: &Arc<cuda_core::Context>,
+) {
+    use cuda_core::{f4e2m1fnx2, f8e8m0fnu, DeviceBuffer};
+    use tempura_kernels::ggml::{blocks::BlockMxfp4, dequantize::dequantize_row_mxfp4};
+
+    let getenv_num = |k: &str, d: usize| -> usize {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(d)
+    };
+    let iters = getenv_num("NEMO_PROBE_BW_ITERS", 20);
+    let runs = getenv_num("NEMO_PROBE_BW_RUNS", 3);
+    let e_pool = getenv_num("NEMO_PROBE_BW_EPOOL", 256);
+    let g = getenv_num("NEMO_PROBE_BW_G", 10); // top-10 distinct experts per token at decode m=1
+    let g16 = g * 16;
+    let warmup = 3usize;
+
+    // L0: the sm_121 memory-system facts (dlsym; stable CUdevice_attribute values)
+    let getattr: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 =
+        sym2!(unsafe extern "C" fn(*mut i32, i32, i32) -> i32, ["cuDeviceGetAttribute"]);
+    let attr = |id: i32| -> i64 {
+        let mut v = 0i32;
+        unsafe { getattr(&mut v as *mut i32, id, 0) };
+        v as i64
+    };
+    println!(
+        "BWLADDER|attrs|sm_count={}|l2_bytes={}|max_thr_per_sm={}|mem_clock_kHz={}|core_clock_kHz={}|bus_width_b={}|pageable_access={}|uva={}",
+        attr(16), attr(38), attr(39), attr(36), attr(13), attr(90), attr(21), attr(37)
+    );
+    let l2_bytes = attr(38) as usize;
+
+    let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
+        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+              ["cuMemHostRegister_v2", "cuMemHostRegister"]);
+    let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+
+    // (label, n, k, kb) at the recorded rung-2 decode shapes
+    let shapes: &[(&str, usize, usize, usize)] =
+        &[("up", 4096, 768, 24), ("down", 768, 4096, 128)];
+    let want: Vec<String> = std::env::var("NEMO_PROBE_BW_SHAPES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for &(label, n, k, kb) in shapes {
+        if !want.is_empty() && !want.iter().any(|s| s == label) {
+            continue;
+        }
+        let row_bytes = kb * 17;
+        let per_expert = n * row_bytes;
+        let pool_bytes = e_pool * per_expert;
+        let bytes_per_launch = g * per_expert;
+
+        // -- synthetic repacked pool (random bytes; the UE8M0 scale bytes
+        //    clamped <= 200 so the mma output stays finite) -------------
+        let mut pool = vec![0u8; pool_bytes];
+        let mut seed = 0xBEEF_C0DEu64;
+        for b in pool.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (seed >> 33) as u8;
+        }
+        for e in 0..e_pool {
+            for r in 0..n {
+                let row = (e * n + r) * row_bytes;
+                for s in 0..kb {
+                    pool[row + kb * 16 + s] %= 201;
+                }
+            }
+        }
+
+        // -- layout reg: anon mmap + DEVICEMAP (register FIRST, write
+        //    SECOND; base rounded into 64-KB alignment — the M1 finding:
+        //    cuMemHostRegister needs the SYSTEM page size) --------------
+        let reg_len = pool_bytes.div_ceil(65536) * 65536;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reg_len + 131072,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                -1,
+                0,
+            )
+        };
+        assert!(raw != libc::MAP_FAILED, "bw: anon mmap failed");
+        let base = ((raw as usize) + 65535) & !65535;
+        let rc = unsafe { sym_reg(base as *mut std::ffi::c_void, reg_len, 0x2) };
+        println!(
+            "BWLADDER|{label}|register|rc={rc}|base={base:#x}|len={reg_len}|pool={pool_bytes}"
+        );
+        if rc != 0 {
+            panic!("bw: cuMemHostRegister rc={rc} (fail closed)");
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(pool.as_ptr(), base as *const u8 as *mut u8, pool_bytes);
+        }
+
+        // -- layout dev: cudaMalloc'd, the same bytes --------------------
+        let dev = DeviceBuffer::<u8>::from_host(stream, &pool).expect("bw: dev pool alloc");
+        stream.synchronize().expect("sync");
+
+        // -- strided operand views per layout (the engine's blob views:
+        //    data [E*N, KB*16] / scales [E*N, KB], row stride KB*17) ----
+        let mk_views = |p: u64,
+                        ctx: &Arc<cuda_core::Context>|
+         -> (Arc<Tensor<f4e2m1fnx2>>, Arc<Tensor<f8e8m0fnu>>) {
+            let data = unsafe {
+                Tensor::<f4e2m1fnx2>::borrow_raw_parts(
+                    p,
+                    ctx.clone(),
+                    vec![(e_pool * n) as i32, (kb * 16) as i32],
+                    vec![row_bytes as i32, 1],
+                )
+            };
+            let scales = unsafe {
+                Tensor::<f8e8m0fnu>::borrow_raw_parts(
+                    p + (kb * 16) as u64,
+                    ctx.clone(),
+                    vec![(e_pool * n) as i32, kb as i32],
+                    vec![row_bytes as i32, 1],
+                )
+            };
+            (Arc::new(data), Arc::new(scales))
+        };
+        let (reg_data, reg_scales) = mk_views(base as u64, ctx);
+        let (dev_data, dev_scales) = mk_views(dev.cu_deviceptr(), ctx);
+
+        // -- activations: 160 rows, valid at group-first rows 0,16,..,144 -
+        let mut xh = vec![0.0f32; g16 * k];
+        for gi in 0..g {
+            for kk in 0..k {
+                xh[gi * 16 * k + kk] = ((gi as f32 * 7.3 + kk as f32 * 0.11).sin()) * 0.9;
+            }
+        }
+        let x_dev = DeviceBuffer::<f32>::from_host(stream, &xh).expect("bw: x alloc");
+        let packed_dev =
+            DeviceBuffer::<u8>::from_host(stream, &vec![0u8; g16 * k / 2]).expect("bw: p alloc");
+        let xs_dev =
+            DeviceBuffer::<u8>::from_host(stream, &vec![0u8; g16 * k / 32]).expect("bw: s alloc");
+        let flat_u8 = |b: &DeviceBuffer<u8>, len: usize| -> Tensor<u8> {
+            unsafe { Tensor::borrow_raw_parts(b.cu_deviceptr(), ctx.clone(), vec![len as i32], vec![1]) }
+        };
+        let x_v = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                x_dev.cu_deviceptr(),
+                ctx.clone(),
+                vec![(g16 * k) as i32],
+                vec![1],
+            )
+        };
+        gemm
+            .quantize_rows(
+                &x_v,
+                &flat_u8(&packed_dev, g16 * k / 2),
+                &flat_u8(&xs_dev, g16 * k / 32),
+                g16,
+                k,
+            )
+            .expect("bw: quantize");
+        let typed = |b: &DeviceBuffer<u8>, rows: usize, cols: usize| -> Arc<Tensor<f4e2m1fnx2>> {
+            Arc::new(unsafe {
+                Tensor::<f4e2m1fnx2>::borrow_raw_parts(
+                    b.cu_deviceptr(),
+                    ctx.clone(),
+                    vec![rows as i32, cols as i32],
+                    vec![cols as i32, 1],
+                )
+            })
+        };
+        let typed_s = |b: &DeviceBuffer<u8>, rows: usize, cols: usize| -> Arc<Tensor<f8e8m0fnu>> {
+            Arc::new(unsafe {
+                Tensor::<f8e8m0fnu>::borrow_raw_parts(
+                    b.cu_deviceptr(),
+                    ctx.clone(),
+                    vec![rows as i32, cols as i32],
+                    vec![cols as i32, 1],
+                )
+            })
+        };
+        let lhs_packed = typed(&packed_dev, g16, k / 2);
+        let lhs_scales = typed_s(&xs_dev, g16, k / 32);
+        let out_dev =
+            DeviceBuffer::<f32>::from_host(stream, &vec![0.0f32; g16 * n]).expect("bw: out alloc");
+        let out_v = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                out_dev.cu_deviceptr(),
+                ctx.clone(),
+                vec![(g16 * n) as i32],
+                vec![1],
+            )
+        };
+
+        // -- sanity: 2-expert mma vs the CPU dequant reference, both
+        //    layouts (gate 1.0 in cancellation-aware form; the act-quant
+        //    class is ~1e-2, garbage is >> 1) -----------------------------
+        {
+            let ids2 = [7i32, 123i32];
+            let mut x2h = vec![0.0f32; 32 * k];
+            for gi in 0..2 {
+                let e = ids2[gi] as usize;
+                for kk in 0..k {
+                    x2h[gi * 16 * k + kk] = ((e as f32 * 3.7 + kk as f32 * 0.13).sin()) * 0.7;
+                }
+            }
+            let x2 = DeviceBuffer::<f32>::from_host(stream, &x2h).expect("x2 alloc");
+            let p2 = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; 32 * k / 2]).expect("p2 alloc");
+            let s2 = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; 32 * k / 32]).expect("s2 alloc");
+            let x2_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    x2.cu_deviceptr(),
+                    ctx.clone(),
+                    vec![(32 * k) as i32],
+                    vec![1],
+                )
+            };
+            gemm
+                .quantize_rows(
+                    &x2_v,
+                    &flat_u8(&p2, 32 * k / 2),
+                    &flat_u8(&s2, 32 * k / 32),
+                    32,
+                    k,
+                )
+                .expect("quantize2");
+            let lp2 = typed(&p2, 32, k / 2);
+            let ls2 = typed_s(&s2, 32, k / 32);
+            let ids2d = DeviceBuffer::<i32>::from_host(stream, &ids2).expect("ids2 alloc");
+            let ids2a = Arc::new(unsafe {
+                Tensor::<i32>::borrow_raw_parts(ids2d.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
+            });
+            let out2 = DeviceBuffer::<f32>::from_host(stream, &vec![0.0f32; 32 * n]).expect("out2 alloc");
+            let out2_v = Arc::new(unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out2.cu_deviceptr(),
+                    ctx.clone(),
+                    vec![(32 * n) as i32],
+                    vec![1],
+                )
+            });
+            for (tag, data, scales) in [
+                ("reg", reg_data.clone(), reg_scales.clone()),
+                ("dev", dev_data.clone(), dev_scales.clone()),
+            ] {
+                gemm
+                    .mma_grouped(&out2_v, &lp2, &ls2, &data, &scales, &ids2a, 32, n, kb)
+                    .expect("sanity mma");
+                stream.synchronize().expect("sync");
+                let got = out2_v.clone().to_host_vec().sync_on(stream).expect("d2h");
+                let mut deq = vec![0.0f32; 32];
+                let mut worst = 0.0f64;
+                let mut nan = false;
+                for gi in 0..2 {
+                    let e = ids2[gi] as usize;
+                    let xr = &x2h[gi * 16 * k..gi * 16 * k + k];
+                    for nn in 0..n {
+                        let row = (e * n + nn) * row_bytes;
+                        let mut acc = 0.0f64;
+                        let mut abs_acc = 0.0f64;
+                        for b in 0..kb {
+                            let mut blk = [0u8; 17];
+                            blk[0] = pool[row + kb * 16 + b];
+                            blk[1..17].copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
+                            let rb: &[BlockMxfp4] = unsafe {
+                                std::slice::from_raw_parts(&blk as *const u8 as *const BlockMxfp4, 1)
+                            };
+                            dequantize_row_mxfp4(rb, &mut deq);
+                            for kk in 0..32 {
+                                let term = deq[kk] as f64 * xr[b * 32 + kk] as f64;
+                                acc += term;
+                                abs_acc += term.abs();
+                            }
+                        }
+                        let gv = got[gi * 16 * n + nn] as f64;
+                        if !gv.is_finite() {
+                            nan = true;
+                        }
+                        let rel = (gv - acc).abs() / (abs_acc * 0.1 + 1e-3);
+                        worst = worst.max(rel);
+                    }
+                }
+                println!("BWLADDER|{label}|{tag}|sanity|worst_rel={worst:.3e}|nan={nan}|gate=1.0");
+                if nan || !(worst.is_finite()) || worst > 1.0 {
+                    println!("FAIL: bw sanity gate ({label}/{tag}) — timings on garbage are void");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // -- ids tables: cold rotates the pool (reuse distance = pool
+        //    size >> L2); hot cycles 3 experts (the M1-era hot buffer) --
+        let n_cold = runs * (warmup + iters);
+        let cold_ids: Vec<i32> = (0..n_cold * g)
+            .map(|i| ((i * 7 + 3) % e_pool) as i32)
+            .collect();
+        let cold_dev = DeviceBuffer::<i32>::from_host(stream, &cold_ids).expect("cold ids alloc");
+        let hot_ids: Vec<i32> = (0..g).map(|j| ((j % 10) / 4) as i32).collect();
+        let hot_dev = DeviceBuffer::<i32>::from_host(stream, &hot_ids).expect("hot ids alloc");
+        stream.synchronize().expect("sync");
+
+        let ids_view = |b: &DeviceBuffer<i32>, idx: usize| -> Arc<Tensor<i32>> {
+            Arc::new(unsafe {
+                Tensor::<i32>::borrow_raw_parts(
+                    b.cu_deviceptr() + (idx as u64) * 4,
+                    ctx.clone(),
+                    vec![g as i32],
+                    vec![1],
+                )
+            })
+        };
+
+        // -- the arms ------------------------------------------------------
+        let bw_report = |temp: &str, tag: &str, run: usize, times: &[f32]| {
+            let mut s: Vec<f32> = times.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mean = s.iter().sum::<f32>() / s.len() as f32;
+            let gbps = bytes_per_launch as f64 / (mean as f64 * 1e-3) / 1e9;
+            println!(
+                "BWLADDER|{label}|{tag}|{temp}|run{run}|mean_ms={mean:.4}|min_ms={:.4}|med_ms={:.4}|max_ms={:.4}|gbps={gbps:.2}|bytes={bytes_per_launch}",
+                s[0], s[s.len() / 2], *s.last().unwrap()
+            );
+        };
+
+        let launch = |data: &Arc<Tensor<f4e2m1fnx2>>,
+                      scales: &Arc<Tensor<f8e8m0fnu>>,
+                      ids: &Arc<Tensor<i32>>| {
+            gemm.mma_grouped_async(&out_v, &lhs_packed, &lhs_scales, data, scales, ids, g16, n, kb)
+                .expect("bw mma");
+        };
+
+        for run in 0..runs {
+            let base_idx = run * (warmup + iters);
+            for (tag, data, scales) in [
+                ("reg", &reg_data, &reg_scales),
+                ("dev", &dev_data, &dev_scales),
+            ] {
+                // cold: fresh experts every launch (ids rotate through the pool)
+                for j in 0..warmup {
+                    launch(data, scales, &ids_view(&cold_dev, (base_idx + j) * g));
+                }
+                stream.synchronize().expect("sync");
+                let mut t = Vec::with_capacity(iters);
+                for j in 0..iters {
+                    let ids = ids_view(&cold_dev, (base_idx + warmup + j) * g);
+                    let start = stream.record_event(timing()).expect("event");
+                    launch(data, scales, &ids);
+                    let end = stream.record_event(timing()).expect("event");
+                    t.push(start.elapsed_ms(&end).expect("elapsed"));
+                }
+                bw_report("cold", tag, run, &t);
+
+                // hot: the same 3 experts every launch (~5 MB unique, << L2)
+                for _ in 0..warmup {
+                    launch(data, scales, &ids_view(&hot_dev, 0));
+                }
+                stream.synchronize().expect("sync");
+                let mut t = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let ids = ids_view(&hot_dev, 0);
+                    let start = stream.record_event(timing()).expect("event");
+                    launch(data, scales, &ids);
+                    let end = stream.record_event(timing()).expect("event");
+                    t.push(start.elapsed_ms(&end).expect("elapsed"));
+                }
+                bw_report("hot", tag, run, &t);
+            }
+        }
+
+        // -- the read-path ceiling: quantize_rows as a read-dominated
+        //    elementwise reader (16.6 MB read, 2.2 MB write) per layout ---
+        {
+            let rows_q = 130_500usize; // * 32 * 4 B = 16.64 MB read
+            let qp = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; rows_q * 16]).expect("qp alloc");
+            let qs = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; rows_q]).expect("qs alloc");
+            let read_bytes = rows_q * 32 * 4;
+            for (tag, pool_ptr) in [("reg", base as u64), ("dev", dev.cu_deviceptr())] {
+                let xv = unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        pool_ptr,
+                        ctx.clone(),
+                        vec![(rows_q * 32) as i32],
+                        vec![1],
+                    )
+                };
+                let pv = flat_u8(&qp, rows_q * 16);
+                let sv = flat_u8(&qs, rows_q);
+                for _ in 0..warmup {
+                    gemm.quantize_rows(&xv, &pv, &sv, rows_q, 32).expect("quantize warm");
+                }
+                stream.synchronize().expect("sync");
+                let mut t = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let start = stream.record_event(timing()).expect("event");
+                    gemm.quantize_rows_async(&xv, &pv, &sv, rows_q, 32).expect("quantize timed");
+                    let end = stream.record_event(timing()).expect("event");
+                    t.push(start.elapsed_ms(&end).expect("elapsed"));
+                }
+                let mut s = t.clone();
+                s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let mean = s.iter().sum::<f32>() / s.len() as f32;
+                let gbps = read_bytes as f64 / (mean as f64 * 1e-3) / 1e9;
+                println!(
+                    "BWLADDER|{label}|{tag}|quantize-ceiling|mean_ms={mean:.4}|med_ms={:.4}|read_gbps={gbps:.2}|read_bytes={read_bytes}",
+                    s[s.len() / 2]
+                );
+            }
+        }
+        println!(
+            "BWLADDER|{label}|grid|programs={}|(G=10,g16={g16},L2={l2_bytes}B,pool={pool_bytes}B)",
+            g * (n / 8)
+        );
+    }
+    println!("BWLADDER|done");
 }
 
 fn get_dev_ptr_of(out: &mut u64, p: *mut std::ffi::c_void) -> i32 {

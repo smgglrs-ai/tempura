@@ -188,6 +188,21 @@ fn main() {
         let r = perplexity(&model, &config, &tokens, &opts)
             .expect("corpus too short for one chunk");
         report("mono", &r);
+        // #50 rung 3 rung 1: the GDP arm's accumulated per-step timing
+        // (the exit measurement -- the ppl is ~99.6% m=1 decode, so
+        // gdp_steps counts the decode-step GDP sublayer invocations).
+        #[cfg(feature = "cutile")]
+        if let Some(gpu) = tempura_engine::nemochonk_gpu::nemo_gpu() {
+            let (micros, steps) = gpu.gdp_stats();
+            if steps > 0 {
+                println!(
+                    "NEMO-GDP {} steps, total {:.3}s, {:.3} ms/step (all GDP sublayers)",
+                    steps,
+                    micros as f64 / 1e6,
+                    micros as f64 / 1e3 / steps as f64
+                );
+            }
+        }
         if mode == "digest" || mode == "all" {
             // per-position logprob ladder (the TD-ladder class): prints the
             // first 32 positions' target-logprobs at 17 digits

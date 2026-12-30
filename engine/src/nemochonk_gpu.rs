@@ -28,6 +28,7 @@
 use crate::config::{ModelConfig, NemoChonkExtras};
 use crate::weights::QuantizedWeights;
 use cuda_core::{Device, Stream};
+use cutile::api;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
 use std::ffi::CString;
@@ -148,6 +149,37 @@ struct NemoMoeBlobs {
     down_flat: Arc<Tensor<u32>>,
 }
 
+/// One GDP layer's device-side state (#50 rung 3 rung 1: the frame's
+/// issuecomment-8215350937 rung 1 — the Householder sublayer on the
+/// cutile_deltanet chain). Projections ride the Q6K-requant + kpar8_db
+/// path (the probe-measured 203 GB/s class vs the DSL tile path's
+/// 45 GB/s ceiling — the ONLY class that closes the <=20 ms exit at
+/// Q6K's 3.23 GB/step); conv/norms/recurrence ride the DSL kernels.
+struct NemoGdpLayer {
+    /// The concat Q6K blob [18528, 24, 53 u32]: q|k|v|z|beta|alpha rows.
+    blob: Arc<Tensor<u32>>,
+    /// The o_proj Q6K blob [3072, 12, 53 u32].
+    o_proj: Arc<Tensor<u32>>,
+    /// transposed conv weights [ks, channels] (the GGUF's [channels, ks]
+    /// transposed at init -- the gdp_conv w_t layout).
+    conv_w_t: Arc<Tensor<f32>>,
+    ssm_norm: Arc<Tensor<f32>>,
+    dt_b: Arc<Tensor<f32>>,
+    a_log: Arc<Tensor<f32>>,
+    /// the recurrence state [24*128*128] (the session's, device-resident
+    /// between decode steps of one host-dirty epoch).
+    state: Arc<Tensor<f32>>,
+    /// the per-part conv-history ping-pong pairs [3*part_cols] each side
+    /// (a strided store is inexpressible in the partition grammar, so
+    /// the ONE [3, channels] conv_state splits into three part-local
+    /// buffers at the epoch boundary).
+    hist_q: [[Arc<Tensor<f32>>; 2]; 1],
+    hist_k: [[Arc<Tensor<f32>>; 2]; 1],
+    hist_v: [[Arc<Tensor<f32>>; 2]; 1],
+    /// which ping-pong side holds the current window.
+    hist_cur: std::cell::Cell<usize>,
+}
+
 /// The stage-1 nemochonk GPU bridge.
 ///
 /// MEMORY ARCHITECTURE (the d33b probe ladder's verdict): the GGUF's
@@ -190,6 +222,20 @@ pub struct NemoGpuModel {
     pinned_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
     pinned_ids: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<i32>>>,
     pinned_routed: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    /// #50 rung 3 rung 1 — the GDP arm (TEMPURA_NO_GDP_GPU=1 bisects to
+    /// the CPU path; TEMPURA_NEMO_GDP_MAX_M gates m, default 1).
+    gdp_layers: Vec<NemoGdpLayer>,
+    q6k: Option<tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv>,
+    gdp: std::cell::RefCell<tempura_kernels::cutile_deltanet::CutileGdp>,
+    x_dev: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    o_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_gdp_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_gdp_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    gdp_host_dirty: std::cell::Cell<bool>,
+    gdp_dev_dirty: std::cell::Cell<bool>,
+    gdp_session: std::cell::Cell<usize>,
+    gdp_micros: std::cell::Cell<u64>,
+    gdp_steps: std::cell::Cell<u64>,
 }
 
 unsafe impl Send for NemoGpuModel {}
@@ -585,6 +631,23 @@ impl NemoGpuModel {
         // pre-build the cells BEFORE the struct literal moves `stream`
         let c_xf = mk_f32(scratch_len);
         let c_xp = mk_u8(scratch_len / 2);
+        // -- #50 rung 3 rung 1: the GDP layers (the Q6K-requant blob path
+        //    -- the probe-measured 203 GB/s kpar8_db class; TEMPURA_NO_GDP_GPU
+        //    opts the whole arm out and the CPU path runs unchanged) ----
+        let gdp_layers = if std::env::var("TEMPURA_NO_GDP_GPU").is_ok() {
+            Vec::new()
+        } else {
+            Self::build_gdp_layers(qw, cfg, nx, &stream)?
+        };
+        let q6k = if gdp_layers.is_empty() {
+            None
+        } else {
+            match tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone()) {
+                Some(q) => Some(q),
+                None => return Err("nemo_gpu: GDP arm armed but no q6k kpar module loaded".into()),
+            }
+        };
+
         let c_xs = mk_u8(scratch_len / 32 + 1);
         let c_ap = mk_f32(scratch_len);
         let c_app = mk_u8(scratch_len / 2);
@@ -615,11 +678,680 @@ impl NemoGpuModel {
             pinned_x: std::cell::RefCell::new(None),
             pinned_ids: std::cell::RefCell::new(None),
             pinned_routed: std::cell::RefCell::new(None),
+            gdp_layers,
+            q6k,
+            gdp: std::cell::RefCell::new(tempura_kernels::cutile_deltanet::CutileGdp::new()),
+            x_dev: std::cell::RefCell::new(None),
+            o_out: std::cell::RefCell::new(None),
+            pinned_gdp_x: std::cell::RefCell::new(None),
+            pinned_gdp_out: std::cell::RefCell::new(None),
+            gdp_host_dirty: std::cell::Cell::new(true),
+            gdp_dev_dirty: std::cell::Cell::new(false),
+            gdp_session: std::cell::Cell::new(0),
+            gdp_micros: std::cell::Cell::new(0),
+            gdp_steps: std::cell::Cell::new(0),
         })
+    }
+
+    /// The GDP per-layer device build: dequant the Q8_0 projections to
+    /// f32, CONCAT them into one [18528, h] row-major matrix
+    /// (q|k|v|z|beta|alpha), requant to the packed Q6K format (the
+    /// qwen4 stage-1 double-quantization precedent, 0.6% ppl at 32
+    /// chunks), upload, and lay out the aux tensors + the state/hist
+    /// buffers. Fail-closed layout probes on every layer (the r2
+    /// discipline: 8 sampled elements reconstructed from the packed
+    /// bytes must match the f32 source within the Q6K step).
+    fn build_gdp_layers(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        nx: &NemoChonkExtras,
+        stream: &Arc<Stream>,
+    ) -> Result<Vec<NemoGdpLayer>, String> {
+        use crate::nemochonk::weight_f32;
+        let h = cfg.hidden_size;
+        let g = nx.gdp_groups;
+        let d = nx.gdp_state;
+        let r = nx.gdp_householder;
+        let vpw = nx.gdp_inner / g;
+        let ks = nx.gdp_conv;
+        let qd = g * d;
+        let kd = g * d * r;
+        let vd = g * vpw * r;
+        let channels = g * (d + r * (d + vpw));
+        let n_concat = qd + kd + vd + nx.gdp_inner + g * r + g;
+        let mut out = Vec::new();
+        for layer in 0..cfg.num_layers {
+            let is_gdp = cfg
+                .layer_kinds
+                .as_ref()
+                .map(|k| k[layer] == crate::config::LayerKind::DeltaNet)
+                .unwrap_or(true);
+            if !is_gdp {
+                continue;
+            }
+            let prefix = format!("model.layers.{layer}");
+            // concat rows: q | k | v | z | beta | alpha (each [rows, h])
+            let mut concat: Vec<f32> = Vec::with_capacity(n_concat * h);
+            for (name, rows) in [
+                (format!("{prefix}.self_attn.q_proj.weight"), qd),
+                (format!("{prefix}.self_attn.k_proj.weight"), kd),
+                (format!("{prefix}.self_attn.v_proj.weight"), vd),
+                (format!("{prefix}.ssm.gate_proj.weight"), nx.gdp_inner),
+                (format!("{prefix}.ssm.beta.weight"), g * r),
+                (format!("{prefix}.ssm.alpha.weight"), g),
+            ] {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * h {
+                    return Err(format!(
+                        "gdp {name}: len {} != {}x{}",
+                        w.len(),
+                        rows,
+                        h
+                    ));
+                }
+                concat.extend_from_slice(&w);
+            }
+            let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                &concat, n_concat, h, h,
+            )
+            .map_err(|e| format!("gdp layer {layer} encode: {e:?}"))?;
+            // fail-closed layout probes: reconstruct 8 sampled elements
+            // straight from the packed bytes (a nibble/byte-layout bug
+            // blows far past the step bound). Q6K_QK = 256: element
+            // (blk=6, within=100) -> half=0, sub=3, l=4, group=6 -> scale
+            // word 2 byte 2; ql byte 36 = word 14 byte 0 HIGH nibble; qh
+            // byte 4 = word 38 byte 0 bits 6-7 (the ggml layout this
+            // repo's dequantizer reads).
+            let kb = h / 256;
+            for probe in [0usize, 7, 123, 4567, 9021, 12345, 17000, n_concat - 1] {
+                let base = probe * kb * 53 + 6 * 53;
+                let d_f32 = f32::from_bits(packed[base]);
+                let sc = (((packed[base + 2] >> 16) & 0xFF) as i32 - 128) as f32;
+                let q_lo = ((packed[base + 14] >> 4) & 0xF) as i32;
+                let q_hi = ((packed[base + 38] >> 6) & 0x3) as i32;
+                let q = q_lo | (q_hi << 4);
+                let w_recon = (q - 32) as f32 * d_f32 * sc;
+                let w_src = concat[probe * h + 6 * 256 + 100];
+                let step = d_f32 * sc;
+                if (w_recon - w_src).abs() > step + 1e-9 {
+                    return Err(format!(
+                        "gdp layer {layer} row {probe} layout probe: recon {w_recon} vs src {w_src} (step {step})"
+                    ));
+                }
+            }
+            let blob: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(packed))
+                .sync_on(stream)
+                .map_err(|e| format!("gdp blob upload: {e}"))?
+                .into();
+            // o_proj [h, gdp_inner]
+            let o_w = weight_f32(qw, &format!("{prefix}.self_attn.o_proj.weight"));
+            if o_w.len() != h * nx.gdp_inner {
+                return Err(format!("gdp o_proj: len {}", o_w.len()));
+            }
+            let o_packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                &o_w, h, nx.gdp_inner, nx.gdp_inner,
+            )
+            .map_err(|e| format!("gdp layer {layer} o encode: {e:?}"))?;
+            let o_proj: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(o_packed))
+                .sync_on(stream)
+                .map_err(|e| format!("gdp o upload: {e}"))?
+                .into();
+            // conv weights: the GGUF's [ks, channels] buffer is
+            // channels-major with ks contiguous (the CPU reads
+            // conv_w[ch*ks + ki]); gdp_conv wants [ks, channels]
+            // row-major -- transpose at init.
+            let cw = weight_f32(qw, &format!("{prefix}.ssm.conv1d.weight"));
+            if cw.len() != ks * channels {
+                return Err(format!("gdp conv1d: len {}", cw.len()));
+            }
+            let mut w_t = vec![0.0f32; ks * channels];
+            for ki in 0..ks {
+                for ch in 0..channels {
+                    w_t[ki * channels + ch] = cw[ch * ks + ki];
+                }
+            }
+            let conv_w_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(w_t))
+                .sync_on(stream)
+                .map_err(|e| format!("gdp conv upload: {e}"))?
+                .into();
+            let up = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>, String> {
+                api::copy_host_vec_to_device(&Arc::new(v))
+                    .sync_on(stream)
+                    .map_err(|e| format!("gdp aux upload: {e}"))
+                    .map(|t| t.into())
+            };
+            let ssm_norm = up(weight_f32(qw, &format!("{prefix}.ssm.norm.weight")))?;
+            let dt_b = up(weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias")))?;
+            let a_log = up(weight_f32(qw, &format!("{prefix}.ssm.A_log.weight")))?;
+            let state: Arc<Tensor<f32>> = api::zeros::<f32>(&[g * d * d])
+                .sync_on(stream)
+                .map_err(|e| format!("gdp state alloc: {e}"))?
+                .into();
+            let mk_pair = |cols: usize| -> Result<[[Arc<Tensor<f32>>; 2]; 1], String> {
+                let a: Arc<Tensor<f32>> = api::zeros::<f32>(&[(ks - 1) * cols])
+                    .sync_on(stream)
+                    .map_err(|e| format!("gdp hist alloc: {e}"))?
+                    .into();
+                let b: Arc<Tensor<f32>> = api::zeros::<f32>(&[(ks - 1) * cols])
+                    .sync_on(stream)
+                    .map_err(|e| format!("gdp hist alloc: {e}"))?
+                    .into();
+                Ok([[a, b]])
+            };
+            let hist_q = mk_pair(qd)?;
+            let hist_k = mk_pair(kd)?;
+            let hist_v = mk_pair(vd)?;
+            drop(concat);
+            out.push(NemoGdpLayer {
+                blob,
+                o_proj,
+                conv_w_t,
+                ssm_norm,
+                dt_b,
+                a_log,
+                state,
+                hist_q,
+                hist_k,
+                hist_v,
+                hist_cur: std::cell::Cell::new(0),
+            });
+        }
+        Ok(out)
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
         &self.stream
+    }
+
+    /// The GDP decode sublayer on device (#50 rung 3 rung 1). m==1 only
+    /// (TEMPURA_NEMO_GDP_MAX_M, default 1); m>1 falls back to the CPU
+    /// path (the m-gate keeps prefill on the rung-1 forward). The state
+    /// epoch: the first decode after a CPU forward uploads the state +
+    /// conv history; the CPU prefill consults [`Self::gdp_sync_back`]
+    /// first. Returns None when the arm is off/refuses the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_sublayer_gpu(
+        &self,
+        layer: usize,
+        dn_idx: usize,
+        x: &[f32],
+        m: usize,
+        nx: &NemoChonkExtras,
+        dn_state: &mut crate::deltanet_state::DeltaNetState,
+    ) -> Option<Vec<f32>> {
+        if self.gdp_layers.is_empty() || self.q6k.is_none() {
+            return None;
+        }
+        let max_m = std::env::var("TEMPURA_NEMO_GDP_MAX_M")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1);
+        if m > max_m || m == 0 {
+            return None;
+        }
+        let h = nx.gdp_groups * nx.gdp_state; // concat k == hidden (checked at build)
+        debug_assert_eq!(h, x.len() / m);
+        let t0 = std::time::Instant::now();
+        let g = nx.gdp_groups;
+        let d = nx.gdp_state;
+        let r = nx.gdp_householder;
+        let vpw = nx.gdp_inner / g;
+        let ks = nx.gdp_conv;
+        let qd = g * d;
+        let kd = g * d * r;
+        let vd = g * vpw * r;
+        let channels = g * (d + r * (d + vpw));
+
+        // -- the state epoch: session token + host_dirty upload --------
+        // (ptr, generation): the generation kills the ABA case where a
+        // fresh session's dn_state lands at a freed session's address
+        let token = (dn_state as *const _ as usize) ^ (dn_state.generation as usize).wrapping_mul(0x9E3779B97F4A7C15);
+        if token != self.gdp_session.get() {
+            // a new session's dn_state: the old device state is abandoned
+            // (single-session v1 -- the eval drops per-chunk sessions)
+            self.gdp_session.set(token);
+            self.gdp_host_dirty.set(true);
+            self.gdp_dev_dirty.set(false);
+            for L in &self.gdp_layers {
+                L.hist_cur.set(0);
+            }
+        }
+        if self.gdp_host_dirty.get() {
+            let hist_rows = 3usize;
+            for (li, L) in self.gdp_layers.iter().enumerate() {
+                let st = dn_state.state(li);
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        L.state.device_pointer().cu_deviceptr(),
+                        st.as_ptr(),
+                        st.len(),
+                        &self.stream,
+                    )
+                    .expect("gdp state H2D");
+                }
+                let cs = dn_state.conv_state(li);
+                if cs.len() == hist_rows * channels {
+                    // stage the strided host rows into per-part contiguous vecs
+                    let cur = L.hist_cur.get();
+                    for (hist_pair, cols, off) in [
+                        (&L.hist_q, qd, 0usize),
+                        (&L.hist_k, kd, qd),
+                        (&L.hist_v, vd, qd + kd),
+                    ] {
+                        let mut staged = vec![0.0f32; hist_rows * cols];
+                        for r in 0..hist_rows {
+                            staged[r * cols..(r + 1) * cols]
+                                .copy_from_slice(&cs[r * channels + off..r * channels + off + cols]);
+                        }
+                        unsafe {
+                            cuda_core::memcpy_htod_async::<f32>(
+                                hist_pair[0][cur].device_pointer().cu_deviceptr(),
+                                staged.as_ptr(),
+                                staged.len(),
+                                &self.stream,
+                            )
+                            .expect("gdp hist H2D");
+                        }
+                    }
+                } else {
+                    // a fresh session's conv_state is short/empty: the
+                    // buffers stay zeroed (the conv history re-warms)
+                }
+            }
+            // pageable sources: sync before the host state may be touched
+            unsafe { self.stream.synchronize().expect("gdp upload sync") };
+            self.gdp_host_dirty.set(false);
+        }
+
+        let n_concat = qd + kd + vd + nx.gdp_inner + g * r + g;
+        let hist_rows = ks - 1;
+        let m_pad = 1usize; // m==1 (the max_m gate is 1; larger m is a follow-up)
+        let C = 128usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let stream = &self.stream;
+
+        // -- pinned x crossing + the persistent x_dev ------------------
+        let x_dev = {
+            let mut slot = self.x_dev.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < h).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[h])
+                        .sync_on(stream)
+                        .expect("gdp x_dev alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let mut px = self.pinned_gdp_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("gdp pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..h].copy_from_slice(&x[..h]);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    h,
+                    stream,
+                )
+                .expect("gdp x H2D");
+            }
+        }
+
+        let gd = self.gdp.borrow_mut();
+        let mut gdg = gd;
+        let L = &self.gdp_layers[dn_idx];
+        debug_assert!(dn_idx < self.gdp_layers.len());
+
+        // -- 1. the concat GEMV (kpar8_db: the 203 GB/s class) ----------
+        let k_blocks = h / 256; // Q6K_QK
+        let proj_out_arc = gdg.proj_out_arc(stream, n_concat).expect("proj_out");
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    proj_out_arc.device_pointer().cu_deviceptr(),
+                    proj_out_arc.context().clone(),
+                    vec![n_concat as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                self.q6k
+                    .as_ref()
+                    .unwrap()
+                    .submit_kpar_d2d_into_on(
+                        &x_dev,
+                        &L.blob,
+                        out_v,
+                        n_concat,
+                        k_blocks,
+                        stream.cu_stream(),
+                    )
+                    .expect("gdp concat kpar");
+            }
+        }
+
+        // -- the proj_out slice views (q/k/v/z/beta/alpha) -------------
+        let slice = |off: usize, len: usize| -> Tensor<f32> {
+            unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    proj_out_arc.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                    proj_out_arc.context().clone(),
+                    vec![len as i32],
+                    vec![1],
+                )
+            }
+        };
+        let q_src = slice(0, qd);
+        let k_src = slice(qd, kd);
+        let v_src = slice(qd + kd, vd);
+        let z_src = slice(qd + kd + vd, nx.gdp_inner);
+        let beta_src = slice(qd + kd + vd + nx.gdp_inner, g * r);
+        let alpha_src = slice(qd + kd + vd + nx.gdp_inner + g * r, g);
+
+        // -- 2-3. conv (silu at store) + the hist roll (ping-pong) -----
+        let cur = L.hist_cur.get();
+        let parts: [(usize, usize, &[[Arc<Tensor<f32>>; 2]; 1]); 3] = [
+            (0usize, qd, &L.hist_q),
+            (qd, kd, &L.hist_k),
+            (qd + kd, vd, &L.hist_v),
+        ];
+        for (pi, &(off, pc, hist_pair)) in parts.iter().enumerate() {
+            let src_v = Arc::new(slice(off, pc));
+            let hist_in = hist_pair[0][cur].clone();
+            let hist_out = hist_pair[0][1 - cur].clone();
+            let conv_out = match pi {
+                0 => gdg.conv_q(stream, m * pc).expect("conv_q"),
+                1 => gdg.conv_k(stream, m * pc).expect("conv_k"),
+                _ => gdg.conv_v(stream, m * pc).expect("conv_v"),
+            };
+            gdg.conv_part(
+                stream,
+                conv_out,
+                &src_v,
+                &L.conv_w_t,
+                &hist_in,
+                m,
+                pc,
+                C,
+                channels,
+                off,
+                hist_rows,
+                ks,
+            )
+            .expect("gdp conv");
+            let hist_out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    hist_out.device_pointer().cu_deviceptr(),
+                    hist_out.context().clone(),
+                    vec![(hist_rows * pc) as i32],
+                    vec![1],
+                )
+            };
+            gdg.hist_update_part(
+                stream,
+                hist_out_v,
+                &src_v,
+                &hist_in,
+                m,
+                pc,
+                C,
+                hist_rows,
+            )
+            .expect("gdp hist");
+        }
+        L.hist_cur.set(1 - cur);
+
+        // -- 4. the L2 norms (q: steps=1, k: steps=r) ------------------
+        {
+            let conv_q_arc = gdg.conv_q_arc(stream, m * qd).expect("conv_q arc");
+            let q_n = gdg.q_n(stream, m * qd).expect("q_n");
+            gdg.l2norm(
+                stream,
+                q_n,
+                &conv_q_arc,
+                1e-6,
+                m,
+                g,
+                1,
+                qd,
+                0,
+                d,
+            )
+            .expect("gdp l2norm q");
+        }
+        {
+            let conv_k_arc = gdg.conv_k_arc(stream, m * kd).expect("conv_k arc");
+            let k_n = gdg.k_n(stream, m * kd).expect("k_n");
+            gdg.l2norm(
+                stream,
+                k_n,
+                &conv_k_arc,
+                1e-6,
+                m,
+                g,
+                r,
+                kd,
+                qd,
+                d,
+            )
+            .expect("gdp l2norm k");
+        }
+
+        // -- 5. the Householder recurrence -----------------------------
+        let conv_v_arc = gdg.conv_v_arc(stream, m * vd).expect("conv_v arc");
+        let q_n_arc = gdg.q_n_arc(stream, m * qd).expect("q_n arc");
+        let k_n_arc = gdg.k_n_arc(stream, m * kd).expect("k_n arc");
+        let out_t = gdg.out_t(stream, g * d * m_pad).expect("out_t");
+        {
+            let state_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    L.state.device_pointer().cu_deviceptr(),
+                    L.state.context().clone(),
+                    vec![(g * d * d) as i32],
+                    vec![1],
+                )
+            };
+            gdg.recurrent(
+                stream,
+                state_v,
+                out_t,
+                &q_n_arc,
+                &k_n_arc,
+                &conv_v_arc,
+                &Arc::new(alpha_src),
+                &Arc::new(beta_src),
+                &L.dt_b,
+                &L.a_log,
+                m,
+                g,
+                r,
+                d,
+                vpw,
+                m_pad,
+                scale,
+            )
+            .expect("gdp recurrent");
+        }
+
+        // -- 6. the z-gate + per-group RMSNorm -------------------------
+        let out_t_arc = gdg.out_t_arc(stream, g * d * m_pad).expect("out_t arc");
+        let normed_arc = gdg.normed_arc(stream, nx.gdp_inner).expect("normed");
+        {
+            let normed_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    normed_arc.device_pointer().cu_deviceptr(),
+                    normed_arc.context().clone(),
+                    vec![nx.gdp_inner as i32],
+                    vec![1],
+                )
+            };
+            gdg.norm_z(
+                stream,
+                normed_v,
+                &out_t_arc,
+                &Arc::new(z_src),
+                &L.ssm_norm,
+                nx.rms_eps,
+                m,
+                g,
+                d,
+                vpw,
+                m_pad,
+            )
+            .expect("gdp norm_z");
+        }
+
+        // -- 7. the o_proj GEMV ----------------------------------------
+        let o_out = {
+            let mut slot = self.o_out.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < h).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[h])
+                        .sync_on(stream)
+                        .expect("gdp o_out alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    o_out.device_pointer().cu_deviceptr(),
+                    o_out.context().clone(),
+                    vec![h as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                self.q6k
+                    .as_ref()
+                    .unwrap()
+                    .submit_kpar_d2d_into_on(
+                        &normed_arc,
+                        &L.o_proj,
+                        out_v,
+                        h,
+                        nx.gdp_inner / 256, // Q6K_QK
+                        stream.cu_stream(),
+                    )
+                    .expect("gdp o_proj kpar");
+            }
+        }
+
+        // -- 8. the D2H crossing (one sync per GDP block) --------------
+        let out_vec = {
+            let mut po = self.pinned_gdp_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("gdp pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    o_out.device_pointer().cu_deviceptr(),
+                    h,
+                    stream,
+                )
+                .expect("gdp out D2H");
+                stream.synchronize().expect("gdp out sync");
+            }
+            buf.as_slice()[..h].to_vec()
+        };
+        self.gdp_dev_dirty.set(true);
+        self.gdp_micros
+            .set(self.gdp_micros.get() + t0.elapsed().as_micros() as u64);
+        self.gdp_steps.set(self.gdp_steps.get() + 1);
+        Some(out_vec)
+    }
+
+    /// The GDP state sync-back: before a CPU forward (m>1) runs on a
+    /// session whose device state is authoritative, D2H the state +
+    /// conv history into `dn_state`. The CPU gdp_sublayer calls this on
+    /// its fallback path.
+    pub fn gdp_sync_back(
+        &self,
+        dn_state: &mut crate::deltanet_state::DeltaNetState,
+        nx: &NemoChonkExtras,
+    ) {
+        if self.gdp_layers.is_empty() || !self.gdp_dev_dirty.get() {
+            return;
+        }
+        let g = nx.gdp_groups;
+        let d = nx.gdp_state;
+        let r = nx.gdp_householder;
+        let vpw = nx.gdp_inner / g;
+        let qd = g * d;
+        let kd = g * d * r;
+        let vd = g * vpw * r;
+        let channels = g * (d + r * (d + vpw));
+        let token = (dn_state as *const _ as usize) ^ (dn_state.generation as usize).wrapping_mul(0x9E3779B97F4A7C15);
+        if token != self.gdp_session.get() {
+            // a different session owns the device state; nothing to sync
+            // back (the old session was abandoned at the token change)
+            return;
+        }
+        unsafe { self.stream.synchronize().expect("gdp sync-back stream") };
+        let hist_rows = 3usize;
+        for (li, L) in self.gdp_layers.iter().enumerate() {
+            let st = dn_state.state_mut(li);
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    st.as_mut_ptr(),
+                    L.state.device_pointer().cu_deviceptr(),
+                    st.len(),
+                    &self.stream,
+                )
+                .expect("gdp state D2H");
+            }
+            let cs_len = {
+                let cs = dn_state.conv_state_mut(li);
+                cs.len()
+            };
+            if cs_len == hist_rows * channels {
+                let cur = L.hist_cur.get();
+                for (hist_pair, cols, off) in [
+                    (&L.hist_q, qd, 0usize),
+                    (&L.hist_k, kd, qd),
+                    (&L.hist_v, vd, qd + kd),
+                ] {
+                    let mut staged = vec![0.0f32; hist_rows * cols];
+                    unsafe {
+                        cuda_core::memcpy_dtoh_async::<f32>(
+                            staged.as_mut_ptr(),
+                            hist_pair[0][cur].device_pointer().cu_deviceptr(),
+                            staged.len(),
+                            &self.stream,
+                        )
+                        .expect("gdp hist D2H");
+                    }
+                    let cs = dn_state.conv_state_mut(li);
+                    for r in 0..hist_rows {
+                        cs[r * channels + off..r * channels + off + cols]
+                            .copy_from_slice(&staged[r * cols..(r + 1) * cols]);
+                    }
+                }
+            }
+        }
+        unsafe { self.stream.synchronize().expect("gdp sync-back drain") };
+        self.gdp_dev_dirty.set(false);
+        self.gdp_host_dirty.set(true);
+    }
+
+    /// The GDP arm's accumulated timing (the rung's exit measurement):
+    /// (total micros, steps).
+    pub fn gdp_stats(&self) -> (u64, u64) {
+        (self.gdp_micros.get(), self.gdp_steps.get())
     }
 
     /// The grouped routed-expert MoE (stage 2b, the tensor-core path):

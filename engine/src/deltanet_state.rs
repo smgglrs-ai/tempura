@@ -7,7 +7,14 @@ pub struct DeltaNetState {
     num_heads: usize,
     head_dim: usize,
     conv_len: usize,
+    /// Session-identity generation (the #50 rung-3 GPU bridge's
+    /// state-epoch key: pointer identity alone is ABA-fragile when the
+    /// eval drops and re-allocates a session's state at the same
+    /// address).
+    pub generation: u64,
 }
+
+static DN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl DeltaNetState {
     pub fn new(config: &ModelConfig) -> Self {
@@ -37,6 +44,7 @@ impl DeltaNetState {
             num_heads,
             head_dim,
             conv_len: 0,
+            generation: DN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -143,6 +151,9 @@ impl DeltaNetState {
             num_heads: transfer.num_heads,
             head_dim: transfer.head_dim,
             conv_len: 0,
+            // a hydrated session is a NEW session (the wire-carried
+            // generation died with the sender's struct)
+            generation: DN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 }

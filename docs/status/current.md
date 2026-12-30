@@ -1,5 +1,110 @@
 ---
 
+**STATUS 2026-12-30e (branch `nemochonk-r3`, worktree `tempura-nemor3` —
+#50 rung 3 RUNG 1: THE GDP ON THE cutile_deltanet CHAIN — the
+Householder sublayer on GPU at decode, ppl-gated vs the tempura CPU
+arm. Session: subagent of the org master (window to 2026-12-31 16:00
+CET; repo-tempura + gb10-9b99 claimed with touch heartbeats, the
+fishtank read-only for weights + GGUF staging, d33b untouched).)**
+
+**THE MEASURED KERNEL-CLASS VERDICT (the round's first finding — the
+probe before the build):** the GB10's DSL tile-load path CEILINGS AT
+45.3 GB/s (f32 [128]-tiles, pure streaming + one reduce; the
+broadcast_scalar and per-tile reduce_sum arms measure FREE — 45.3/45.2;
+narrow [32]-tiles or any convert_tile in the loop drop it to 12.1-12.2;
+the f16 tile load is OUTSIDE the grammar — the same load_view_tko
+typeck rejection that killed the v1 kernel's [1]-f16 scale loads; the
+v1 Q8_0-repacked DSL GEMV with per-iteration [1]-ops measured 3.5-19.9
+GB/s — ~3.6 ms/CTA of [1]-op serialization). The hand-written PTX
+`q6k_gemv_sm120_kpar8_db` at the concat shape (n=18528, kb=24) measures
+**203.2 GB/s — 74% of LPDDR peak, 4.5x the DSL ceiling**. THE FRAME'S
+LITERAL PRESCRIPTION (Q8_0→Q6K requant + the standard kpar dispatch)
+IS THE MEASUREMENT-BACKED WINNER: at Q6K's real density (Q6K_QK=256,
+212 B per 256 elems = 0.83 B/elem) the concat blob is 47.1 MB/layer →
+**1.51 GB/step → ~7.4 ms at 203 GB/s** (the naive QK=128 reading
+double-counts; the probe's own timing arm ran the real shape).
+
+**What landed (~35 commits):**
+- `kernels/src/cutile_deltanet.rs`: the GDP kernel set — the Q8_0-
+  repacked proj GEMV (kept for the probe + the record), the per-part
+  conv1d (silu at store) + hist ping-pong (a strided STORE is
+  inexpressible in the partition grammar — the 719 root cause; the
+  conv_state splits into three part-local buffer pairs at the epoch
+  boundary), the q/k L2-norm split, the r=3 Householder recurrence
+  (decay-on-first via eq_tile select, read-on-last via the acc-select,
+  beta/alpha gates folded in-kernel, v read straight off the conv
+  output with the scalar-if v_pad), the nemochonk-order norm_z
+  (silu(z) gate FIRST then RMSNorm — the REVERSE of gdn_norm_z) + CPU
+  twins + the `CutileGdp` launcher (persistent owners, non-owning
+  views per call).
+- `engine/src/nemochonk_gpu.rs`: the GDP bridge arm — per-layer ONE
+  concat Q6K blob (q|k|v|z|beta|alpha rows, 18528×3072 → encode_q6k_
+  padded — the qwen4 stage-1 double-quantization precedent) + ONE
+  o_proj blob, driven by `OxideQ6kGemv::submit_kpar_d2d_into_on`
+  (no-sync, persistent buffers); the DSL chain between the two GEMVs;
+  the state epoch ((ptr, generation)-keyed — the ABA kill for the
+  eval's per-chunk session churn; host_dirty upload on the first
+  decode after a CPU forward, dev_dirty sync-back before the next CPU
+  prefill); fail-closed layout probes at init (8 packed-byte
+  reconstructions per layer vs the f32 source, inside the Q6K step);
+  TEMPURA_NO_GDP_GPU bisects, TEMPURA_NEMO_GDP_MAX_M gates m (default
+  1 — the m-gate keeps prefill on the CPU forward, the ppl is ~99.6%
+  decode).
+- `engine/src/nemochonk.rs`: the consult+fallback (the moe_experts
+  pattern — absent/disabled/refused shapes run the CPU path unchanged)
+  + `DeltaNetState.generation` (deltanet_state.rs).
+- `nemo_gate`: the NEMO-GDP timing line (the exit measurement);
+  `nemo_gpu_probe`: NEMO_PROBE_GDP=1 (the ceiling arms + the kpar8
+  A/B + the v1 sweep + numerics).
+
+**THE GATES:**
+
+| arm | nll | bits | wall | ratio |
+|---|---|---|---|---|
+| CPU (the rung-1 forward; the laptop workspace battery 1367/0 = the standing alignment count) | 1688.415428 | 409a61a966144dac | 370.8 s | 1.0 |
+| **GPU (the GDP arm on)** | **1684.726732** | **409a52e82c806977** | 555.8 s | **0.99782 PASS** |
+
+- The kernel unit battery: **4/4 on 9b99** (proj 1e-4 cancellation
+  band, conv+hist 1e-5, recurrent 2e-4, norm_z 1e-5 — the gdn test
+  patterns).
+- **The NEMO-GDP line (the exit): 32,512 sublayer calls over 1,016
+  decode steps, 19.655 s total = 0.605 ms per sublayer call = 19.3 ms
+  per decode step across all 32 GDP layers — FROM 87.6-93.0, the 4.7x
+  cut, UNDER the ~20 ms bar.** (0.27 ms kpar8 GEMVs + ~0.2 DSL chain +
+  ~0.15 crossings per call.) The composed step stays expert-bound (the
+  r2 scalar tier) — the end-to-end 290-545 ms/step is the rung-2
+  expert-read item, unchanged by this rung.
+- The ctx=2560 indexer arm (the DSA lightning-indexer + sparse
+  top-2048 path): CPU nll 2244.063614 (EXACTLY the rung-1 record's
+  absolute nll, count 1279) / GPU 2248.139321 = **1.00182 PASS**, 0
+  NaN; the GDP sublayer 18.7 ms/step at the longer context.
+- The CPU-arm fingerprint: 1688.415428 / 409a61a966144dac. The
+  rung-2 record's 1907.837347 / 409dcf59719f257b does NOT reproduce
+  on wiki.test.raw — the af5e32c8 (pre-merge) baseline re-run on 9b99
+  reproduces MY CPU arm BIT-IDENTICALLY (1688.415428 /
+  409a61a966144dac): the tree is innocent across the merge boundary,
+  chunk 1 is EXACTLY the rung-1 record's 379.133, and the ctx=2560
+  arm reproduces rung-1's absolute nll EXACTLY (2244.0636) — the
+  rung-2 4-chunk number is a conditions artifact of that session
+  (its corpus file is unrecorded; the wiki.test.raw 4-chunk set is
+  1688.415428 at every tree since rung 1). The ppl gate's reference
+  is the SAME-NODE SAME-TREE CPU arm — integrity holds.
+
+**Batteries:** laptop feature-off workspace 1367/0 (27 suites — the
+standing alignment count); 9b99 kernels cutile 765+4+5/0; 9b99 engine
+cutile 456/0.
+
+**Follow-ups:** the multi-session GDP state (per-session device state,
+the qwen4 Qwen4SessionGdn pattern — the bridge is single-session v1,
+fail-soft on token churn), m>1 GDP on GPU (the recurrent kernel
+already loops t), the DSL streaming path's 45 GB/s ceiling as a
+kernels-owner question (every GB10 kernel measured before this round
+ran 2.6-13 GB/s; the kpar8 class shows the hardware is NOT the
+limit), the GDP-arm greedy-chain parity vs the CPU arm.
+
+
+---
+
 **STATUS 2026-12-30d (main, the org-wide toolchain-alignment round — the
 two 2026-12-30 owner rulings: "align on most recent stable across the org"
 + "adopt v0.1.3 across the org". Session: the alignment-round orchestrator,
@@ -149,6 +254,50 @@ locations; it recovered intact (HEAD + tree verified, fsck clean, all
 round artifacts pushed anyway) and the re-test used a same-fs rename.
 The org's "never stage multi-GB files in /tmp" rule gains a second
 violation class: MOVING repo trees there, not just staging models.
+
+**STATUS 2026-12-30b (branch `nemochonk-r3` @ `2846c163`, the #50 rung-3
+opening round — the L2-hot mma_grouped discriminator + the rung-3 design
+frame; cites issuecomment-8215350937. Session: subagent of the org master,
+gx10-9b99 claimed 09:30-10:00 CET, repo-tempura held, fishtank x86
+compile-check + read-only weights access.)**
+
+- **THE DISCRIMINATOR IS ANSWERED: the expert-read wall (88.6 ms/step at
+  10.6 GB/s) is the mma kernel's own machinery class — NOT the DEVICEMAP
+  path, NOT L2 capacity/policy, NOT DRAM bandwidth.** Host-registered
+  (reg_mr+DEVICEMAP composite) vs cudaMalloc'd expert pools read at
+  ±3-5% of each other at true cold (no consistent winner); L2-hot
+  (3-expert window, 5 MB ≪ the 24 MiB L2 this round measured for the
+  first time) gains only 9-24%; ncu counters (sudo; ERR_NVGPUCTRPERM as
+  a user) show an 88%-hit vs 66%-hit regime moving kernel time ~6%
+  (1.90 → 2.02 ms). The isolated per-shape means average to 1.57 ms ≈
+  the engine's nsys 1.581 — total reproduction. Fix class: fewer/fatter
+  programs + pipelined k-loops (the down shape — 960 programs × 64
+  k64-tiles — beats the up's 5120 × 12 by 30% on identical bytes/tiles).
+  External bar: llama.cpp's ~34 GB/s on this exact hardware class.
+- **The fabric tension resolves free: experts stay host-registered** —
+  fabric-reachable AND SM-readable at the current class; no SM-side
+  staging copy is structural. Re-measure at the post-fix class before
+  the TP freeze (the probe is the regression harness).
+- **The activation kernels confirmed the same machinery class** (the
+  quantize kernel reads 16.6 MB at 4-5 GB/s — slower than the mma);
+  one kernel-class discipline covers both walls.
+- **The rung-3 design frame** (GDP-first 90.6 → expert-read restructure →
+  activation kernels → trunk/MoE-host → bridge chain → TP=2/3 pairing,
+  each with exit criteria) posted on #50; the TP rung cites #53's
+  staging-time split + complete pair-map. No rung-3 implementation
+  started (the plan is the deliverable).
+- **Probe-class findings for the kernels owner:** (a) the 24 MiB L2
+  swallows a launch's whole 16.7 MB working set — adjacent-window
+  probes measure L2-warm, not cold (my v1 cold arm did; the v2 fix
+  makes windows disjoint); (b) a host-side infinite spin (100% CPU,
+  zero GPU activity, zero syscalls, zero cache writes) in the launch
+  path at a novel g16 (G=40 → g16=640, cache-miss shape) — the G-sweep
+  batch-amortization follow-up is blocked on its root-cause.
+- Probe: `NEMO_PROBE_BW=1` mode of `nemo_gpu_probe` (ITERS/RUNS/EPOOL/
+  G/SHAPES env), sanity-gated fail-closed against the CPU dequant
+  reference on every (shape, layout). Raw + ncu CSV:
+  `/tmp/opencode/nemo-r3-discriminator/` (laptop archive). The 9b99
+  claim released; the worktree drained.
 
 **STATUS 2026-12-30a (main, the org #9 sweep round + the org #4 OpenAI wiring
 — one sequenced round; cites org #9 issuecomment-8202456981 + the org #4 rung

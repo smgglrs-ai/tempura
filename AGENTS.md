@@ -1153,6 +1153,31 @@ locally.
    pool, persistent-thread BitNet decode, fused kernels) with DualPipeline
    proofs covering the divergence.
 
+## NemoChonk support (Mistral 5 Nano)
+
+GGUF arch `nemochonk` (NemoChonk-Nano-95B-A7B-Preview, issue #50): the
+CPU reference forward (`engine/src/nemochonk.rs`, llama.cpp
+nemochonk.cpp @ e87e6459 op-for-op — the rung-1 record) + the composed
+GPU bridge (`engine/src/nemochonk_gpu.rs`). The three mechanisms beyond
+the qwen4 machinery: **Householder GDP** (r=3 gated-delta-rule steps
+per token, decay-on-first/read-on-last, the [24,128,128] transposed
+state), the **latent shortcut MoE** (sigmoid routing in SCORE space,
+experts act in the 768-dim LATENT — `lat`, never the routed stream),
+and **NoPE sparse MQA** + the DSA lightning indexer (top-2048 cells,
+dense below). 40 blocks: 32 GDP + 8 sparse-MQA mixers, ≤1 FFN-family
+sublayer each. **The GDP sublayer runs on GPU at decode** (rung 3
+rung 1): the concat q|k|v|z|beta|alpha projection (ONE Q6K-requant
+GEMV — the qwen4 stage-1 double-quantization precedent) + the o_proj
+ride the kpar8_db Q6K kernels (203 GB/s measured on the GB10 — the
+DSL tile path ceilinged at 45 GB/s, see docs/status 2026-12-30e);
+conv1d/norms/the r-step recurrence ride the `cutile_deltanet` DSL
+kernels; the state is device-resident across decode steps (the
+(ptr, generation)-keyed epoch syncs around CPU prefills — single-
+session v1). TEMPURA_NO_GDP_GPU bisects; the m-gate
+TEMPURA_NEMO_GDP_MAX_M (default 1) keeps prefill on the CPU path.
+The MoE experts: the GGUF's own MXFP4 bytes, host-registered
+(DEVICEMAP) — r2's scalar/mma tiers.
+
 ## PrismML Bonsai support
 
 PrismML (https://prismml.com) publishes Bonsai ternary models — 27B-class
