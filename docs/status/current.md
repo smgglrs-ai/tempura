@@ -1,5 +1,130 @@
 ---
 
+**STATUS 2026-12-31a (branch `nemochonk-r3c` — #50 rung 3 RUNG 4: THE
+TRUNK PROJECTIONS + MoE HOST, ppl-gated end to end. Session: subagent
+of the org master (window to 2026-12-31 16:00 CET; repo-tempura +
+gb10-9b99 claimed with touch heartbeats, fishtank compile-checks only,
+d33b untouched). The tip CI first: `40abcdf8`'s cargo-deny + Deploy
+Docs legs green; the docs leg's first attempt was a GitHub Pages INFRA
+error (HttpError: Server Error at deployment creation — the zola build
+itself succeeded), re-run green per the mandate's fix-forward record;
+the Kani leg green (2h1m7s).)**
+
+**THE RE-DECOMPOSITION (recorded before designing —
+issuecomment-8233143238):** span-instrumented greedy decode at the
+rung-2 tip (scratch probe, never lands; warmup-skip 16 — the first m=1
+forward pays ~5.7 s of cutile JIT every fresh process), 273 counted
+steps, buckets sum EXACTLY: moe_experts 20.60 (the rung-2 components
+mma 9.1 + quantize/clamp 11.5 serialized on device), moe_pre 17.17,
+moe_post 16.86, gdp 15.85, lm_head 14.16, mqa 19.01 (proj 4.62 +
+nonproj 14.39 — the CPU attention+softmax, CONTEXT-GROWING, ≈22 at the
+gate ctx), dense 6.53, hc 5.06, misc 0.64; total 115.9 at mean ctx 165
+(102-104 at the record's 32-step class ✓). TWO corrections to the
+rung-2 close's arithmetic: the bridge is 20.6 ms/step of wall (not
+~10); the MQA bucket is context-growing and splits 4.6/14.4.
+
+**THE CLASSES (per-class commits on `nemochonk-r3c`, the rung-1
+Q6K-requant + kpar8_db language, each with fail-closed init layout
+probes, per-class env bisects, m==1 gates, fail-soft CPU fallback):**
+
+1. `5170c402` — **lm_head**: chunked encode+upload of the
+   [262144, 3072] Q6K blob (3 probes per 16384-row chunk), the
+   always-last-row GEMV, NEMO-LM line. `TEMPURA_NO_LM_HEAD_GPU`.
+2. `9bbb4d37` — **the MoE host**: the [gate 512 | latent_down 768]
+   concat pre GEMV (ONE launch; the CPU sigmoid/top-10 sort keeps
+   operating on the returned logits) + the post chain — latent_up,
+   shared_up → wide-clamp (the rung-2 kernel, bit-identical) →
+   shared_down — folded into ONE 2h device buffer so the final add
+   crosses once. NEMO-MOEHOST lines. `TEMPURA_NO_MOE_HOST`.
+3. `869ce758` — **the MQA projections**: the [q 4096 | k 256 | v 256 |
+   indexer_attn_k 128] concat GEMV, the o_proj GEMV on the attention
+   output, the engaged-only indexer_attn_q_b GEMV (indexer_proj reads
+   the RAW x — not concat-able — and stays CPU at 4 rows). The
+   attention/indexer MATH stays CPU (the context-growing nonproj wall
+   is the next rung's lever). NEMO-MQA line. `TEMPURA_NO_MQA_GPU`.
+4. `af5638fb` — **the dense FFN** (4 blocks, f=12288): up → clamp →
+   down in one device round-trip. NEMO-DENSE line.
+   `TEMPURA_NO_DENSE_GPU`.
+5. `175797cc` — the trunk clamp calls fail LOUD (`expect`, the bridge
+   discipline). `f629c857` — **the probe's own catch**: the Q6K layout
+   probe sampled block 6 unconditionally; latent_up's k=768 carries
+   only 3 blocks → the index past the packed buffer panicked at INIT
+   (fail-closed, the mechanism working as designed); the probe now
+   samples block min(6, kb-1).
+
+**THE GATES (gx10-9b99, the same GGUF (md5 ddfe8a6c…) + wiki.test.raw,
+the ppl protocol, arms serial under the claim):**
+
+| arm | nll | bits | ratio | wall |
+|---|---|---|---|---|
+| CPU (the rung-1 forward) | 1688.415428 | 409a61a966144dac | 1.0 | 368.3 s |
+| **GPU full rung 4** | 1708.208605 | 409ab0d59c71cfb4 | **1.01172 PASS** | 240.9 s |
+| bisect −lm_head (at the class-1 tree) | 1708.970491 | 409ab3e1c8520db0 | 1.01217 | 289.5 s |
+| GPU class-1 only | 1708.546019 | 409ab22f1fa55554 | 1.01192 | 278.4 s |
+| bisect −lm_head @ tip | 1708.193501 | 409ab0c62524d201 | 1.01171 | 252.7 s |
+| bisect −MoE host @ tip | 1697.488424 | 409a85f42551ecdb | 1.00537 | 270.2 s |
+| bisect −MQA @ tip | 1714.436176 | 409ac9bea4fb3a56 | 1.01541 | 246.8 s |
+| bisect −dense @ tip | 1710.094492 | 409ab860c2a0be3d | 1.01284 | 246.2 s |
+
+0 NaN every arm. The CPU arm is **BIT-IDENTICAL to the rung-2 record**
+(1688.415428 / 409a61a966144dac) at the four-class tip — the consults
+are provably inert on the CPU path. The class-1 bisect at its own tree
+reproduces the rung-2 GPU arm **EXACTLY** (1708.970491 /
+409ab3e1c8520db0) — tree innocence across the whole round.
+
+**The per-arm exit numbers (the ppl protocol, 1020 decode steps):**
+lm_head **14.16 → 3.47 ms/step** (class-1's own gate: 3.468), MoE host
+pre+post **34.03 → 5.57 ms/step**, MQA projections **4.62 →
+1.26 ms/step**, dense **6.53 → 1.48 ms/step**; GDP unchanged
+(0.587 ms/step). The composed greedy step: **102.9 → 56 ms/step**
+at the 32-step class (the frame's exit band arithmetic: trunk
+32.9 at the probe protocol (~19 at the 32-step class) vs the 35-40 target, MoE host 5.57 vs the ≤10 target).
+
+**The ctx=2560 indexer arm:** GPU 2292.618937 (count 1279) vs the
+rung-1 CPU reference 2244.063614 → ratio 1.02164, 0 NaN — improves the rung-2 record's 1.0228; the engaged indexer path (n_kv > 2048) runs the iq consult end to end.
+
+**Batteries:** laptop feature-off workspace **1367/0 across 27 suites**
+(the standing alignment count); fishtank x86 compile-check green at
+every landing; 9b99 kernels cutile **777**/0; 9b99 engine cutile **456**/0;
+the merged-tip CI legs (deny/docs green, the docs infra-error rerun
+recorded, Kani green (2h1m7s)).
+
+**The battery protocol note (recorded for every future GB10 round):** the
+9b99 batteries must run with `--test-threads=1` — the PARALLEL run spun
+two cutile-DSL tests at 103% CPU with ZERO GPU activity for 30+ min
+(the discriminator round's recorded spin-wait class: concurrent JIT
+compiles of novel shapes lose their completion); serial, both suspect
+tests pass in minutes and the full batteries reproduce the standing
+counts exactly (777/0 kernels, 456/0 engine).
+
+**The recorded follow-ups:** (a) the MQA nonproj wall — the CPU
+attention+softmax over the growing window (≈22 ms/step at gate ctx) —
+is the dominant remaining CPU lever after this round (the
+decode-attention/flash kernel class); (b) the activation tail
+(quantize/clamp 11.5 ms — the frame's rung 3) + the mma 9.1 own the
+bridge; (c) the reg-vs-dev re-measure + the TP design freeze (rung 6);
+(d) the parallel-test spin-wait root-cause (the concurrent-JIT class — the serial protocol is the recorded workaround); (e) the trunk GEMV round-trip helpers could unify the four classes'
+crossing code (a cleanup round); (e) the ppl protocol's first-step JIT
+warmup (~5.7 s/process) could be pre-warmed at bridge init.
+
+**The step, after rung 4 (the honest physics):** trunk 32.9 at the probe protocol (~19 at the 32-step class) +
+GDP 15.9 + bridge 20.6 ≈ 55-56 ms/step at the 32-step class ≈
+17.9 tok/s single-node decode — the frame's 45-55 band assumed the
+bridge at ~10 (it measures 20.6; the activation tail is rung 3's) and
+the MQA-attention wall is context-growing. The next levers, measured:
+the MQA attention GPU port, the activation tail, then TP.
+
+— the rung-4 session, closing the round
+
+
+**The post-round span table** (the exit probe, matched protocol, mean ctx ≈ 165):
+total 115.87 → **68.62**; hc 5.04; gdp 15.22; mqa 15.57 (nonproj-dominated);
+dense 1.31; moe_pre 2.21 (consult 0.92 + routing ~1.3); moe_experts 20.55
+(the rung-2 bridge, unchanged ✓); moe_post 4.69; misc 4.04 (incl. lm_head
+3.47 via NEMO-LM). **Trunk-after 32.85 — under the 35-40 exit.**
+
+---
+
 **STATUS 2026-12-30f (branch `nemochonk-r3b` — #50 rung 3 RUNG 2: THE
 EXPERT-READ KERNEL RESTRUCTURE, ppl-gated end to end. Session: subagent
 of the org master (window to 2026-12-31 17:00 CET; repo-tempura +
