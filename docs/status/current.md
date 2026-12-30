@@ -1,5 +1,49 @@
 ---
 
+**STATUS 2026-12-30b (branch `nemochonk-r3` @ `2846c163`, the #50 rung-3
+opening round — the L2-hot mma_grouped discriminator + the rung-3 design
+frame; cites issuecomment-8215350937. Session: subagent of the org master,
+gx10-9b99 claimed 09:30-10:00 CET, repo-tempura held, fishtank x86
+compile-check + read-only weights access.)**
+
+- **THE DISCRIMINATOR IS ANSWERED: the expert-read wall (88.6 ms/step at
+  10.6 GB/s) is the mma kernel's own machinery class — NOT the DEVICEMAP
+  path, NOT L2 capacity/policy, NOT DRAM bandwidth.** Host-registered
+  (reg_mr+DEVICEMAP composite) vs cudaMalloc'd expert pools read at
+  ±3-5% of each other at true cold (no consistent winner); L2-hot
+  (3-expert window, 5 MB ≪ the 24 MiB L2 this round measured for the
+  first time) gains only 9-24%; ncu counters (sudo; ERR_NVGPUCTRPERM as
+  a user) show an 88%-hit vs 66%-hit regime moving kernel time ~6%
+  (1.90 → 2.02 ms). The isolated per-shape means average to 1.57 ms ≈
+  the engine's nsys 1.581 — total reproduction. Fix class: fewer/fatter
+  programs + pipelined k-loops (the down shape — 960 programs × 64
+  k64-tiles — beats the up's 5120 × 12 by 30% on identical bytes/tiles).
+  External bar: llama.cpp's ~34 GB/s on this exact hardware class.
+- **The fabric tension resolves free: experts stay host-registered** —
+  fabric-reachable AND SM-readable at the current class; no SM-side
+  staging copy is structural. Re-measure at the post-fix class before
+  the TP freeze (the probe is the regression harness).
+- **The activation kernels confirmed the same machinery class** (the
+  quantize kernel reads 16.6 MB at 4-5 GB/s — slower than the mma);
+  one kernel-class discipline covers both walls.
+- **The rung-3 design frame** (GDP-first 90.6 → expert-read restructure →
+  activation kernels → trunk/MoE-host → bridge chain → TP=2/3 pairing,
+  each with exit criteria) posted on #50; the TP rung cites #53's
+  staging-time split + complete pair-map. No rung-3 implementation
+  started (the plan is the deliverable).
+- **Probe-class findings for the kernels owner:** (a) the 24 MiB L2
+  swallows a launch's whole 16.7 MB working set — adjacent-window
+  probes measure L2-warm, not cold (my v1 cold arm did; the v2 fix
+  makes windows disjoint); (b) a host-side infinite spin (100% CPU,
+  zero GPU activity, zero syscalls, zero cache writes) in the launch
+  path at a novel g16 (G=40 → g16=640, cache-miss shape) — the G-sweep
+  batch-amortization follow-up is blocked on its root-cause.
+- Probe: `NEMO_PROBE_BW=1` mode of `nemo_gpu_probe` (ITERS/RUNS/EPOOL/
+  G/SHAPES env), sanity-gated fail-closed against the CPU dequant
+  reference on every (shape, layout). Raw + ncu CSV:
+  `/tmp/opencode/nemo-r3-discriminator/` (laptop archive). The 9b99
+  claim released; the worktree drained.
+
 **STATUS 2026-12-30a (main, the org #9 sweep round + the org #4 OpenAI wiring
 — one sequenced round; cites org #9 issuecomment-8202456981 + the org #4 rung
 comments). Session: subagent of the org master (window to >= 2026-12-30 07:00
