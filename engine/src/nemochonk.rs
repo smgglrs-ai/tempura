@@ -608,12 +608,42 @@ fn mqa_sublayer(
     let pos0 = session.position;
 
     // q [m][n_heads*hd], k/v [m][hd] (ONE kv head)
+    // #50 rung 4 class 3: ONE concat [q | k | v | indexer_attn_k] GEMV
+    // from the block input (m==1 decode; fails soft to the CPU qmms;
+    // TEMPURA_NO_MQA_GPU bisects)
+    let idx_dim = nx.idx_head_dim; // 128
     let mut q = vec![0.0f32; m * n_heads * hd];
-    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
     let mut k_cur = vec![0.0f32; m * hd];
-    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
     let mut v_cur = vec![0.0f32; m * hd];
-    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
+    let mut idx_k_cur = vec![0.0f32; m * idx_dim];
+    #[allow(unused_mut)]
+    let mut qkv_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(concat) =
+                gpu.mqa_qkv_gpu(layer, x, m, n_heads * hd + 2 * hd + idx_dim, h)
+            {
+                let mut off = 0;
+                for (dst, len) in [
+                    (&mut q, n_heads * hd),
+                    (&mut k_cur, hd),
+                    (&mut v_cur, hd),
+                    (&mut idx_k_cur, idx_dim),
+                ] {
+                    dst.copy_from_slice(&concat[off..off + len]);
+                    off += len;
+                }
+                qkv_done = true;
+            }
+        }
+    }
+    if !qkv_done {
+        qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
+    }
     // llama.cpp caches K/V in the cache's type_k (F16 default); tempura's
     // aarch64 KvCache stores F32 (no F16C), so the round trip is applied
     // HERE — the stored values are then bit-identical to what llama's
@@ -627,9 +657,6 @@ fn mqa_sublayer(
 
     // indexer keys: k = LN(attn_k @ x, k_norm_w, k_norm_b) per token,
     // f16-round-tripped into the per-layer cache.
-    let idx_dim = nx.idx_head_dim; // 128
-    let mut idx_k_cur = vec![0.0f32; m * idx_dim];
-    qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
     let k_norm_w = weight_f32(qw, &format!("{prefix}.self_attn.indexer_k_norm.weight"));
     let k_norm_b = weight_f32(qw, &format!("{prefix}.self_attn.indexer_k_norm.bias"));
     for t in 0..m {
@@ -679,7 +706,22 @@ fn mqa_sublayer(
             );
         }
         let mut iq = vec![0.0f32; m * n_h * idx_dim];
-        qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+        // #50 rung 4 class 3: the indexer_attn_q_b consult on the LN'd
+        // read (indexer_proj reads the raw x and stays CPU — 4 rows)
+        #[allow(unused_mut)]
+        let mut iq_done = false;
+        #[cfg(feature = "cutile")]
+        if crate::nemochonk_gpu::nemo_gpu_enabled() {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                if let Some(iqv) = gpu.mqa_iq_gpu(layer, &qn, m, n_h * idx_dim, h) {
+                    iq.copy_from_slice(&iqv);
+                    iq_done = true;
+                }
+            }
+        }
+        if !iq_done {
+            qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+        }
         // weights = (indexer_proj @ x) * 1/sqrt(dim*heads)
         let mut w_raw = vec![0.0f32; m * n_h];
         qmm(qw, x, &format!("{prefix}.self_attn.indexer_proj.weight"), &mut w_raw, m, n_h, h);
@@ -786,7 +828,21 @@ fn mqa_sublayer(
             eprintln!("NEMO-LADDER kq-3 cell{cell}: {dot:.4}");
         }
     }
-    qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, n_heads * hd);
+    // #50 rung 4 class 3: the o_proj consult on the attention output
+    #[allow(unused_mut)]
+    let mut o_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.mqa_o_gpu(layer, &attn_out, m, h, n_heads * hd) {
+                out[..m * h].copy_from_slice(&o);
+                o_done = true;
+            }
+        }
+    }
+    if !o_done {
+        qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, n_heads * hd);
+    }
 }
 
 /// The latent shortcut MoE (llama.cpp build_moe): `routed` (shortcut

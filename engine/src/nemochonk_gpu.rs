@@ -161,6 +161,16 @@ struct NemoMoeHostLayer {
     latent_up: Arc<Tensor<u32>>,
 }
 
+/// One MQA layer's projection blobs (#50 rung 4 class 3): the concat
+/// [q | k | v | indexer_attn_k] (all read the block input), the o_proj
+/// (reads the attention output), and the engaged-only concat
+/// [indexer_attn_q_b | indexer_proj] (reads the LN'd input).
+struct NemoMqaLayer {
+    qkv: Arc<Tensor<u32>>,
+    o: Arc<Tensor<u32>>,
+    iq: Arc<Tensor<u32>>,
+}
+
 /// One GDP layer's device-side state (#50 rung 3 rung 1: the frame's
 /// issuecomment-8215350937 rung 1 — the Householder sublayer on the
 /// cutile_deltanet chain). Projections ride the Q6K-requant + kpar8_db
@@ -277,6 +287,20 @@ pub struct NemoGpuModel {
     moe_pre_steps: std::cell::Cell<u64>,
     moe_post_micros: std::cell::Cell<u64>,
     moe_post_steps: std::cell::Cell<u64>,
+    /// #50 rung 4 class 3 — the MQA projection arm: ONE concat
+    /// [q | k | v | indexer_attn_k] GEMV from the block input, the
+    /// o_proj GEMV on the attention output, and the (engaged-only)
+    /// [indexer_attn_q_b | indexer_proj] concat on the normed read.
+    /// The attention/indexer MATH stays CPU (the measured nonproj wall
+    /// is its own next-rung lever). TEMPURA_NO_MQA_GPU bisects; m==1.
+    mqa_layers: Vec<NemoMqaLayer>,
+    mqa_layer_ids: Vec<usize>,
+    mqa_x: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    mqa_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_mqa_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_mqa_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    mqa_micros: std::cell::Cell<u64>,
+    mqa_steps: std::cell::Cell<u64>,
 }
 
 unsafe impl Send for NemoGpuModel {}
@@ -693,7 +717,16 @@ impl NemoGpuModel {
         } else {
             Self::build_moe_host_layers(qw, cfg, nx, &stream)?
         };
-        let q6k = if gdp_layers.is_empty() && lm_head_blob.is_none() && moe_host_layers.is_empty()
+        // -- #50 rung 4 class 3: the MQA projection blobs --------------
+        let (mqa_layers, mqa_layer_ids) = if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::build_mqa_layers(qw, cfg, nx, &stream)?
+        };
+        let q6k = if gdp_layers.is_empty()
+            && lm_head_blob.is_none()
+            && moe_host_layers.is_empty()
+            && mqa_layers.is_empty()
         {
             None
         } else {
@@ -764,6 +797,14 @@ impl NemoGpuModel {
             moe_pre_steps: std::cell::Cell::new(0),
             moe_post_micros: std::cell::Cell::new(0),
             moe_post_steps: std::cell::Cell::new(0),
+            mqa_layers,
+            mqa_layer_ids,
+            mqa_x: std::cell::RefCell::new(None),
+            mqa_out: std::cell::RefCell::new(None),
+            pinned_mqa_x: std::cell::RefCell::new(None),
+            pinned_mqa_out: std::cell::RefCell::new(None),
+            mqa_micros: std::cell::Cell::new(0),
+            mqa_steps: std::cell::Cell::new(0),
         })
     }
 
@@ -1108,6 +1149,98 @@ impl NemoGpuModel {
             ));
         }
         Ok(())
+    }
+
+    /// #50 rung 4 class 3: the MQA projection blobs per attention
+    /// layer — the [q | k | v | indexer_attn_k] concat (one GEMV from
+    /// the block input), o_proj, and the engaged-only
+    /// [indexer_attn_q_b | indexer_proj] concat. Fail-closed probes on
+    /// every blob.
+    fn build_mqa_layers(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        nx: &NemoChonkExtras,
+        stream: &Arc<Stream>,
+    ) -> Result<(Vec<NemoMqaLayer>, Vec<usize>), String> {
+        use crate::nemochonk::weight_f32;
+        let h = cfg.hidden_size;
+        let qd = nx.mqa_heads * nx.mqa_head_dim;
+        let hd = nx.mqa_head_dim;
+        let idx_dim = nx.idx_head_dim;
+        let mut out = Vec::new();
+        let mut ids = Vec::new();
+        for layer in 0..cfg.num_layers {
+            let is_mqa = cfg
+                .layer_kinds
+                .as_ref()
+                .map(|k| k[layer] != crate::config::LayerKind::DeltaNet)
+                .unwrap_or(false);
+            if !is_mqa {
+                continue;
+            }
+            let prefix = format!("model.layers.{layer}");
+            let mut concat: Vec<f32> = Vec::with_capacity((qd + 2 * hd + idx_dim) * h);
+            for (name, rows) in [
+                (format!("{prefix}.self_attn.q_proj.weight"), qd),
+                (format!("{prefix}.self_attn.k_proj.weight"), hd),
+                (format!("{prefix}.self_attn.v_proj.weight"), hd),
+                (
+                    format!("{prefix}.self_attn.indexer_attn_k.weight"),
+                    idx_dim,
+                ),
+            ] {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * h {
+                    return Err(format!("mqa {name}: len {} != {rows}x{h}", w.len()));
+                }
+                concat.extend_from_slice(&w);
+            }
+            let kb = h / 256;
+            let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                &concat,
+                qd + 2 * hd + idx_dim,
+                h,
+                h,
+            )
+            .map_err(|err| format!("mqa layer {layer} qkv encode: {err:?}"))?;
+            let rows_total = qd + 2 * hd + idx_dim;
+            for row in [0usize, qd, qd + hd, rows_total - 1] {
+                Self::q6k_layout_probe(&packed, &concat, kb, row, &format!("mqa {layer} qkv"))?;
+            }
+            let upload = |packed: Vec<u32>| -> Result<Arc<Tensor<u32>>, String> {
+                api::copy_host_vec_to_device(&Arc::new(packed))
+                    .sync_on(stream)
+                    .map_err(|err| format!("mqa upload: {err}"))
+                    .map(|t| t.into())
+            };
+            let qkv = upload(packed)?;
+            let mut build = |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * k {
+                    return Err(format!("mqa {name}: len {} != {rows}x{k}", w.len()));
+                }
+                let packed =
+                    crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&w, rows, k, k)
+                        .map_err(|err| format!("mqa {name} encode: {err:?}"))?;
+                let kb = k / 256;
+                for row in [0usize, rows / 2, rows - 1] {
+                    Self::q6k_layout_probe(&packed, &w, kb, row, &format!("mqa {name}"))?;
+                }
+                upload(packed)
+            };
+            let o = build(format!("{prefix}.self_attn.o_proj.weight"), h, qd)?;
+            // the engaged-only indexer_attn_q_b (reads the LN'd input —
+            // NOT concat-able with indexer_proj, which reads the raw x
+            // and stays CPU at 4 rows: engaged-only, µs-scale)
+            let iq = build(
+                format!("{prefix}.self_attn.indexer_attn_q_b.weight"),
+                nx.idx_heads * idx_dim,
+                h,
+            )?;
+            out.push(NemoMqaLayer { qkv, o, iq });
+            ids.push(layer);
+        }
+        Ok((out, ids))
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -2005,6 +2138,151 @@ impl NemoGpuModel {
             (self.moe_pre_micros.get(), self.moe_pre_steps.get()),
             (self.moe_post_micros.get(), self.moe_post_steps.get()),
         )
+    }
+
+    /// The MQA GEMV round-trip over the class's shared scratch cells
+    /// (sequential sublayers — no overlap with the MoE cells).
+    fn mqa_gemv_rt(
+        &self,
+        blob: &Arc<Tensor<u32>>,
+        xin: &[f32],
+        n_out: usize,
+        k: usize,
+        label: &str,
+    ) -> Option<Vec<f32>> {
+        let q6k = self.q6k.as_ref()?;
+        if k % 256 != 0 || n_out == 0 || xin.is_empty() {
+            return None;
+        }
+        let stream = &self.stream;
+        let x_dev = self.dev_f32_cell(&self.mqa_x, xin.len(), label);
+        {
+            let mut px = self.pinned_mqa_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < xin.len()).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, xin.len())
+                        .expect("mqa pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..xin.len()].copy_from_slice(xin);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    xin.len(),
+                    stream,
+                )
+                .expect("mqa x H2D");
+            }
+        }
+        let out_dev = self.dev_f32_cell(&self.mqa_out, n_out, label);
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr(),
+                    out_dev.context().clone(),
+                    vec![n_out as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_dev, blob, out_v, n_out, k / 256, stream.cu_stream())
+                    .expect("mqa kpar")
+            };
+        }
+        let mut po = self.pinned_mqa_out.borrow_mut();
+        if po.as_ref().map(|b| b.len() < n_out).unwrap_or(true) {
+            *po = Some(
+                cuda_core::PinnedHostBuffer::zeroed(&self.ctx, n_out)
+                    .expect("mqa pinned out"),
+            );
+        }
+        let buf = po.as_mut().unwrap();
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<f32>(
+                buf.as_mut_ptr(),
+                out_dev.device_pointer().cu_deviceptr(),
+                n_out,
+                stream,
+            )
+            .expect("mqa D2H");
+            stream.synchronize().expect("mqa sync");
+        }
+        Some(buf.as_slice()[..n_out].to_vec())
+    }
+
+    /// #50 rung 4 class 3: the [q | k | v | indexer_attn_k] concat GEMV
+    /// (ONE launch from the block input). m==1 decode only.
+    pub fn mqa_qkv_gpu(
+        &self,
+        layer: usize,
+        x: &[f32],
+        m: usize,
+        qkv_rows: usize,
+        h: usize,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
+        let l = self.mqa_layers.get(ord)?;
+        let t0 = std::time::Instant::now();
+        let v = self.mqa_gemv_rt(&l.qkv, x, qkv_rows, h, "mqa qkv")?;
+        self.mqa_micros
+            .set(self.mqa_micros.get() + t0.elapsed().as_micros() as u64);
+        self.mqa_steps.set(self.mqa_steps.get() + 1);
+        Some(v)
+    }
+
+    /// #50 rung 4 class 3: the o_proj GEMV on the attention output.
+    pub fn mqa_o_gpu(
+        &self,
+        layer: usize,
+        attn_out: &[f32],
+        m: usize,
+        h: usize,
+        k: usize,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
+        let l = self.mqa_layers.get(ord)?;
+        let t0 = std::time::Instant::now();
+        let v = self.mqa_gemv_rt(&l.o, attn_out, h, k, "mqa o")?;
+        self.mqa_micros
+            .set(self.mqa_micros.get() + t0.elapsed().as_micros() as u64);
+        self.mqa_steps.set(self.mqa_steps.get() + 1);
+        Some(v)
+    }
+
+    /// #50 rung 4 class 3: the engaged-only indexer_attn_q_b GEMV on
+    /// the LN'd read (indexer_proj reads the raw x and stays CPU).
+    pub fn mqa_iq_gpu(
+        &self,
+        layer: usize,
+        qn: &[f32],
+        m: usize,
+        iq_rows: usize,
+        h: usize,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
+        let l = self.mqa_layers.get(ord)?;
+        let t0 = std::time::Instant::now();
+        let v = self.mqa_gemv_rt(&l.iq, qn, iq_rows, h, "mqa iq")?;
+        self.mqa_micros
+            .set(self.mqa_micros.get() + t0.elapsed().as_micros() as u64);
+        self.mqa_steps.set(self.mqa_steps.get() + 1);
+        Some(v)
+    }
+
+    /// The MQA arm's accumulated timing (the NEMO-MQA line).
+    pub fn mqa_stats(&self) -> (u64, u64) {
+        (self.mqa_micros.get(), self.mqa_steps.get())
     }
 
     pub fn moe_experts(

@@ -222,6 +222,15 @@ fn main() {
                     post_us as f64 / 1e3 / post_steps as f64
                 );
             }
+            // #50 rung 4 class 3: the MQA arm's timing line
+            let (mqa_us, mqa_steps) = gpu.mqa_stats();
+            if mqa_steps > 0 {
+                println!(
+                    "NEMO-MQA {} steps, {:.3} ms/step (projections)",
+                    mqa_steps,
+                    mqa_us as f64 / 1e3 / mqa_steps as f64
+                );
+            }
         }
         if mode == "digest" || mode == "all" {
             // per-position logprob ladder (the TD-ladder class): prints the
