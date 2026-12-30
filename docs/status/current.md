@@ -91,7 +91,9 @@ honestly mixed after a staging slip; the split was blocked by the session's
 git guards) -> 0fe4efae (rungs D + bench-default-OpenAI). The round-close CI
 Kani run: **52632127582 on the code tip 0fe4efae — full matrix SUCCESS
 (62 jobs green + the all-SKIPped kani-server shard); 09be1bab adds only
-this status entry, docs-only**.
+this status entry, docs-only** — and the FINAL tip e510f768 (the lock
+line + the fmt residue + this citation) carries its own green full
+matrix, run 52658207983 (62 green + skip, 05:39 CET).
 
 ---
 
