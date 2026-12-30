@@ -1061,6 +1061,28 @@ pub mod kernels {
         out.store(s.reshape(shape![1]));
     }
 
+    /// u32 WITHOUT convert_tile (integer acc): isolates whether the
+    /// convert op is the i8/u32 arms' 4x penalty.
+    #[cutile::entry()]
+    pub fn gdp_stream_read_u32_int<const C: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        src: &Tensor<u32, { [-1] }>,
+        tiles: i32,
+    ) {
+        let pid = program_id(0);
+        let base = pid * tiles;
+        let mut acc: Tile<u32, { [C] }> = constant(0_u32, shape![C]);
+        let mut ti: i32 = 0;
+        while ti < tiles {
+            let t: Tile<u32, { [C] }> = src.partition(shape![C]).load([base + ti]);
+            acc = acc + t;
+            ti = ti + 1;
+        }
+        let f: Tile<f32, { [C] }> = convert_tile(acc);
+        let s: Tile<f32, { [] }> = reduce_sum(f, 0i32);
+        out.store(s.reshape(shape![1]));
+    }
+
     #[cutile::entry()]
     pub fn gdp_stream_read_f16<const C: i32>(
         out: &mut Tensor<f32, { [1] }>,

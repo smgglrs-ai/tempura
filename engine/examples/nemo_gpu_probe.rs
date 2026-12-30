@@ -805,22 +805,39 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .into();
             time_ceiling!(gdp_stream_read_u32, src, tiles, c, total, "u32_C32");
         }
-        // f16 [128]
+        // u32 [32] WITHOUT convert_tile (integer acc)
         {
-            let (c, tiles) = (128usize, 208usize);
-            let total = arm_bytes(2, c, tiles);
-            let src: Arc<Tensor<half::f16>> =
-                cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
-                    mk_buf(total)
-                        .chunks(2)
-                        .map(|w| half::f16::from_bits(u16::from_ne_bytes([w[0], w[1]])))
-                        .collect::<Vec<half::f16>>(),
-                ))
-                .sync_on(stream)
-                .expect("up")
-                .into();
-            time_ceiling!(gdp_stream_read_f16, src, tiles, c, total, "f16_C128");
+            let (c, tiles) = (32usize, 416usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<u32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<u32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_u32_int, src, tiles, c, total, "u32_int_C32");
         }
+        // u32 [128] WITHOUT convert_tile (wider tiles)
+        {
+            let (c, tiles) = (128usize, 104usize);
+            let total = arm_bytes(4, c, tiles);
+            let src: Arc<Tensor<u32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+                mk_buf(total)
+                    .chunks(4)
+                    .map(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<u32>>(),
+            ))
+            .sync_on(stream)
+            .expect("up")
+            .into();
+            time_ceiling!(gdp_stream_read_u32_int, src, tiles, c, total, "u32_int_C128");
+        }
+        // f16 [128]: SKIPPED -- the f16 tile load is outside this DSL
+        // build's grammar (the load_view_tko typeck rejection, same class
+        // as the [1]-f16 scale load the v1 kernel hit).
         // bcast arm (f32 [128], +1 broadcast_scalar-add per tile)
         {
             let (c, tiles) = (128usize, 104usize);
