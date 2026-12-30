@@ -1,5 +1,124 @@
 ---
 
+**STATUS 2026-12-30f (branch `nemochonk-r3b` — #50 rung 3 RUNG 2: THE
+EXPERT-READ KERNEL RESTRUCTURE, ppl-gated end to end. Session: subagent
+of the org master (window to 2026-12-31 17:00 CET; repo-tempura +
+gb10-9b99 claimed with touch heartbeats, fishtank compile-check only,
+d33b untouched). The rung-1 merge first: `nemochonk-r3` (`07328426`) →
+main at `f59b7f05` per the r2 precedent — marker-swept, laptop battery
+1367/0, pushed, recorded on #50 (issuecomment-8228756127).)**
+
+**THE RESTRUCTURE (the 8215350937 discriminator's fix class, applied
+verbatim): `mxfp4_mma_grouped_fat` — BN n-columns per program instead
+of 8** (the grid (G, N/8) → (G, N/BN); the rhs loads fatten
+[8,32] → [BN,32]; the per-program fixed cost the discriminator
+isolated amortizes over BN/8× more work). Same `mmaf_scaled` op
+sequence per output element, same k64-ascending accumulation, same
+blob bytes, same views — NOTHING but the program shape changed. The
+BN sweep is a runtime generic (TEMPURA_NEMO_MMA_BN pins; 0 = auto =
+the widest of 128/64/32/16 dividing n; TEMPURA_NO_MMA_FAT bisects to
+the 8-wide kernel). The quantize/clamp arms ride along: the wide
+clamp ([128]-tiles, 655K → 5120 programs) + the fat quantizer (TB
+blocks/program, the `grid_hint` dummy-arg design — a full-mut
+re-partition of a grid-setting arg is PROGRAM-TILE-SCOPED, the
+partition grammar's 719 class, the conv-history precedent);
+TEMPURA_NO_WIDE_CLAMP / TEMPURA_NO_FAT_QUANT / TEMPURA_NEMO_QUANT_TB
+bisect/tune them.
+
+**THE ACHIEVED-BANDWIDTH TABLE (the probe's cold-reg arm — the engine
+path, worst-of-3 run means; the exit bar 34 GB/s = the llama.cpp class
+on this hardware):**
+
+| shape (the recorded decode shapes) | 8-wide | fat16 | fat64 | fat128 (ship) |
+|---|---|---|---|---|
+| up (N=4096 K=768 KB=24) | 9.0 | 16.5 | 89.1 | **112.2** |
+| down (N=768 K=4096 KB=128) | 13.0 | 18.2 | 96.6 | **95.6** |
+
+(Geomean per-launch: up 1.858 → 0.149 ms, down 1.287 → 0.175 ms; the
+per-step mma at 56 launches: **88.6 → ~9.1 ms/step** — 3× UNDER the
+28 ms exit; the 100 GB/s stretch is reached on up.)
+
+**THE NUMERICS CLASSES (the fail-closed probe gates, now the
+regression gate):** bn=16 is BIT-IDENTICAL to the 8-wide kernel
+(0/131072 bits) — constructional neutrality. bn≥32 takes the
+backend's WIDE-TILING path: NOT bit-identical, but the
+cancellation-aware band is **2.5e-7 (up) / 3.3e-7 (down) × abs_acc**
+— 2-3 f32 ulps of reassociation, CPU-dequant-anchored at every BN
+(worst_rel 0.94/0.82, the act-quant class unchanged). METRIC LESSON
+(recorded for the next kernel round): my first A/B band used a NAIVE
+rel-to-result denominator and "found" 77× errors — pure
+cancellation-amplification artifact on the synthetic pool's crushed
+sums (|result| ≪ |largest term|), the exact false-positive class the
+q6k probe's gate design documents; the equal-pairs and scmin
+experiments that "confirmed scale misassignment" were the same
+artifact. The cancellation-aware band (|diff| ≤ tol × abs_acc) is the
+only honest metric for reassociation deltas. The backend's bn≥32
+wide-tiling class itself is a kernels-owner follow-up (not
+bit-identical to the canonical nvfp4-example lowering at bn≤16).
+
+**THE PPL ARMS (gx10-9b99, the same GGUF + wiki.test.raw, same tree,
+ctx=512 × 4 chunks):**
+
+| arm | nll | bits | ratio vs CPU | wall |
+|---|---|---|---|---|
+| CPU (rung-1 forward) | 1688.415428 | 409a61a966144dac | 1.0 | 370.2 s |
+| **GPU full rung (fat mma + wide clamp + fat quantize)** | **1708.970491** | **409ab3e1c8520db0** | **1.01217 PASS** | **289.5 s** |
+| GPU bisect (8-wide mma) | 1710.862452 | 409abb7326a37185 | 1.01329 | 402.2 s |
+
+0 NaN every arm. The gate (≤1.10) holds at 8.2× margin; the mma
+tier's act-quant class (the r2-recorded 1.0129) is UNCHANGED — the
+fat kernel moves nll by −1.89 (−1.1e-3 relative, the wide-tiling
+reassociation class softmax-amplified; the 8-wide arm sits at 1.01329,
+the fat arm BELOW it). The wide clamp + fat quantize are
+BIT-IDENTICAL end to end: the full-rung arm's nll+bits are EXACTLY
+the fat-mma-only arm's (1708.970491 / 409ab3e1c8520db0 both) — the
+constructional-neutrality proof at the engine level, unit-pinned by
+the two new kernels tests. The ctx=2560 indexer arms: GPU full rung
+nll 2295.136248 (0 NaN, 629.6 s) vs the 8-wide bisect 2297.099683
+(770.7 s) — the fat delta −1.96 nll, the SAME −1e-3-relative
+reassociation class as ctx-512's −1.89; the mma tier's 2560 ratio
+1.0228 (vs the CPU reference 2244.063614) is the FIRST mma-tier
+measurement at long ctx (the rung-1 1.00182 was the SCALAR tier —
+a different class; the act-quant class bites harder at 2560), gate
+≤1.10 holds at 4.3×; wall −110 ms/step at BOTH contexts (the
+restructure is context-independent, as the expert path should be).
+
+**THE COMPOSED-STEP DECOMPOSITION (the mandate's exit measure):** the
+greedy mma-tier step on 9b99: **284.6-292.2 → 102-104 ms/step**
+(baseline round vs this branch; spans rung 1's GDP −71 + rung 2's
+−110). Rung 2 alone, wall-derived over 1020 ppl steps: the bisect
+arm 402.2 s vs the full-rung 289.5 s = **−110.4 ms/step** — the mma
+−90 (probe-consistent: 88.6 → ~9.1) + the quantize/clamp −20.4
+(31.9 → ~11.5). The bridge is no longer the wall; the step is now
+trunk-bound (~75 ms trunk + 19 GDP + ~10 bridge ≈ 104 ✓ — the
+frame's rungs 4-5 own the next lever).
+
+**Gates:** laptop feature-off workspace **1367/0** (27 suites, the
+standing count); 9b99 kernels cutile **777/0** (the GDP round's 774 +
+the 3 new unit tests: the fat-mma A/B+CPU anchor at both kb classes,
+the wide-clamp bit-identity, the fat-quantizer bit-identity at
+TB∈{2,8}); 9b99 engine cutile **456/0** (the standing count); the
+probe's fat_gate arms green at every BN × both layouts × both shapes
+(the final fail-closed record: bn=16 mismatch 0, bn≥32 band
+2.483e-7/3.327e-7, CPU-anchored 0.94/0.82); the merged-tip CI green
+(docs + cargo-deny + the engine kani shards; the kani-kernels leg
+still running at session close — the rung-1 merge's leg, recorded
+in-flight at issuecomment-8228756127). The ctx-2560 CPU arm
+reproduces the rung-1 record EXACTLY (2244.063614). Bisects:
+TEMPURA_NO_MMA_FAT / TEMPURA_NO_WIDE_CLAMP / TEMPURA_NO_FAT_QUANT /
+TEMPURA_NEMO_MMA_BN / TEMPURA_NEMO_QUANT_TB.
+
+**Recorded follow-ups:** (a) the backend's bn≥32 wide-tiling class
+(band-gated, not bit-identical — worth the cutile owner's eyes; bn=16
+stays the bit-neutral escape); (b) the quantize TB sweep (default 8 —
+the residual ~10 ms/step of quantize/clamp has headroom); (c) the
+reg-vs-dev re-measure at the new class (the discriminator's caveat —
+re-run before the TP design freeze); (d) the 24 MiB L2
+swallows-one-launch caution now bites HARDER per launch (16.7 MB at
+0.15 ms — probe arms must keep the disjoint-window cold discipline).
+
+---
+
 **STATUS 2026-12-30e (branch `nemochonk-r3`, worktree `tempura-nemor3` —
 #50 rung 3 RUNG 1: THE GDP ON THE cutile_deltanet CHAIN — the
 Householder sublayer on GPU at decode, ppl-gated vs the tempura CPU

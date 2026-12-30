@@ -1176,7 +1176,16 @@ kernels; the state is device-resident across decode steps (the
 session v1). TEMPURA_NO_GDP_GPU bisects; the m-gate
 TEMPURA_NEMO_GDP_MAX_M (default 1) keeps prefill on the CPU path.
 The MoE experts: the GGUF's own MXFP4 bytes, host-registered
-(DEVICEMAP) — r2's scalar/mma tiers.
+(DEVICEMAP) — r2's scalar/mma tiers; since rung 3 rung 2 the mma
+tier routes the FAT-TILE kernel (`mxfp4_mma_grouped_fat`, BN=128
+n-columns/program at the recorded shapes, 9-13 → 95-112 GB/s cold;
+the 8-wide kernel is the TEMPURA_NO_MMA_FAT bisect; bn=16 is
+bit-neutral, bn>=32 is the backend's wide-tiling class — band-gated
+2-3 ulp x abs_acc in the probe's fail-closed fat_gate) + the wide
+clamp ([128]-tiles, TEMPURA_NO_WIDE_CLAMP) + the fat quantizer (TB
+blocks/program via the grid_hint dummy arg, TEMPURA_NO_FAT_QUANT /
+TEMPURA_NEMO_QUANT_TB) — both bit-identical to their [1]/[16]
+predecessors (engine-level nll+bits EXACTLY equal).
 
 ## PrismML Bonsai support
 

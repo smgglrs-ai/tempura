@@ -1578,7 +1578,7 @@ impl NemoGpuModel {
         }
         // -- quantize + up mma + clamp --------------------------------------
         self.mxfp4
-            .quantize_rows_async(&x_f32, &x_packed, &x_scales, g16, latent)
+            .quantize_rows_wide_async(&x_f32, &x_packed, &x_scales, g16, latent)
             .expect("nemo-gpu: x quantize");
         if lad {
             // the quantizer A/B: download slot 0's first 32 elements'
@@ -1631,38 +1631,81 @@ impl NemoGpuModel {
             );
             let _ = &mut packed_ref;
         }
-        self.mxfp4
-            .mma_grouped_async(
-                &act_pad,
-                &x_packed_v,
-                &x_scales_v,
-                &blob.up_data,
-                &blob.up_scales,
-                &group_expert_dev,
-                g16,
-                f,
-                blob.up_kb,
-            )
-            .expect("nemo-gpu: up mma");
+        // -- the fat-tile mma (rung 2): BN n-columns per program. The BN
+        //    heuristic: the widest fat tile the shape supports (the probe
+        //    measured monotone-faster up to 128 at both recorded shapes);
+        //    TEMPURA_NEMO_MMA_BN pins it (0 = auto, 8 = the rung-2
+        //    8-wide kernel), TEMPURA_NO_MMA_FAT=1 bisects to the 8-wide
+        //    kernel entirely --------------------------------------------
+        let mma_bn = |n: usize| -> usize {
+            let pinned = std::env::var("TEMPURA_NEMO_MMA_BN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok());
+            if let Some(bn) = pinned {
+                return if bn == 0 {
+                    [128, 64, 32, 16]
+                        .into_iter()
+                        .find(|&b| n % b == 0)
+                        .unwrap_or(8)
+                } else {
+                    bn
+                };
+            }
+            [128, 64, 32, 16]
+                .into_iter()
+                .find(|&b| n % b == 0)
+                .unwrap_or(8)
+        };
+        let fat_ok = std::env::var("TEMPURA_NO_MMA_FAT").as_deref() != Ok("1");
+        let up_bn = if fat_ok { mma_bn(f) } else { 8 };
+        let down_bn = if fat_ok { mma_bn(latent) } else { 8 };
+        let run_mma = |out: &Arc<Tensor<f32>>,
+                       lhs: &Arc<Tensor<cuda_core::f4e2m1fnx2>>,
+                       ls: &Arc<Tensor<cuda_core::f8e8m0fnu>>,
+                       rhs: &Arc<Tensor<cuda_core::f4e2m1fnx2>>,
+                       rs: &Arc<Tensor<cuda_core::f8e8m0fnu>>,
+                       g16: usize,
+                       n: usize,
+                       kb: usize,
+                       bn: usize| {
+            if bn == 8 {
+                self.mxfp4
+                    .mma_grouped_async(out, lhs, ls, rhs, rs, &group_expert_dev, g16, n, kb)
+                    .expect("nemo-gpu: mma");
+            } else {
+                self.mxfp4
+                    .mma_grouped_fat_async(out, lhs, ls, rhs, rs, &group_expert_dev, g16, n, kb, bn)
+                    .expect("nemo-gpu: fat mma");
+            }
+        };
+        run_mma(
+            &act_pad,
+            &x_packed_v,
+            &x_scales_v,
+            &blob.up_data,
+            &blob.up_scales,
+            g16,
+            f,
+            blob.up_kb,
+            up_bn,
+        );
         self.mxfp4
             .relu_clamp_sq_async(&act_pad, relu_clamp, g16 * f)
             .expect("nemo-gpu: act clamp");
         self.mxfp4
-            .quantize_rows_async(&act_pad, &act_packed, &act_scales, g16, f)
+            .quantize_rows_wide_async(&act_pad, &act_packed, &act_scales, g16, f)
             .expect("nemo-gpu: act quantize");
-        self.mxfp4
-            .mma_grouped_async(
-                &routed_pad,
-                &act_packed_v,
-                &act_scales_v,
-                &blob.down_data,
-                &blob.down_scales,
-                &group_expert_dev,
-                g16,
-                latent,
-                blob.down_kb,
-            )
-            .expect("nemo-gpu: down mma");
+        run_mma(
+            &routed_pad,
+            &act_packed_v,
+            &act_scales_v,
+            &blob.down_data,
+            &blob.down_scales,
+            g16,
+            latent,
+            blob.down_kb,
+            down_bn,
+        );
         self.mxfp4
             .gather_rows_async(&routed, &routed_pad, &row_src_dev, r, latent, g16 * latent)
             .expect("nemo-gpu: gather");

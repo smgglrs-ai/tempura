@@ -1090,6 +1090,13 @@ fn bw_ladder(
     let g = getenv_num("NEMO_PROBE_BW_G", 10); // top-10 distinct experts per token at decode m=1
     let g16 = g * 16;
     let warmup = 3usize;
+    // the FAT-kernel BN sweep (rung 2): "none" skips the fat arms entirely
+    let fat_bns: Vec<usize> = std::env::var("NEMO_PROBE_BW_FAT")
+        .unwrap_or_else(|_| "16,32,64,128".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .filter(|&bn| bn >= 8 && bn <= 128)
+        .collect();
 
     // L0: the sm_121 memory-system facts (dlsym; stable CUdevice_attribute values)
     let getattr: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 =
@@ -1142,6 +1149,43 @@ fn bw_ladder(
                 let row = (e * n + r) * row_bytes;
                 for s in 0..kb {
                     pool[row + kb * 16 + s] %= 201;
+                }
+            }
+        }
+        // NEMO_PROBE_BW_SCPAIR=1: force each row's scale PAIRS equal (the
+        // two k32 halves of every k64 tile share one scale) -- if the
+        // fat BN>=32 A/B failure vanishes, the backend's wide path
+        // swaps/misassigns the per-half scale bytes; if it persists, the
+        // failure is elsewhere
+        if std::env::var("NEMO_PROBE_BW_SCPAIR").as_deref() == Ok("1") {
+            for e in 0..e_pool {
+                for r in 0..n {
+                    let row = (e * n + r) * row_bytes;
+                    let mut s = 0;
+                    while s < kb {
+                        pool[row + kb * 16 + s + 1] = pool[row + kb * 16 + s];
+                        s += 2;
+                    }
+                }
+            }
+        }
+        // NEMO_PROBE_BW_SCMIN: lift the synthetic scale bytes off the
+        // UE8M0 denormal floor (real convert output lives near e=128;
+        // the A/B at scmin=127 isolates the denormal-handling class)
+        let scmin: u8 = std::env::var("NEMO_PROBE_BW_SCMIN")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0);
+        if scmin > 0 {
+            for e in 0..e_pool {
+                for r in 0..n {
+                    let row = (e * n + r) * row_bytes;
+                    for s in 0..kb {
+                        let v = pool[row + kb * 16 + s];
+                        if v < scmin {
+                            pool[row + kb * 16 + s] = v % (201 - scmin as usize) as u8 + scmin;
+                        }
+                    }
                 }
             }
         }
@@ -1361,6 +1405,115 @@ fn bw_ladder(
                     println!("FAIL: bw sanity gate ({label}/{tag}) — timings on garbage are void");
                     std::process::exit(1);
                 }
+                // -- the FAT-kernel CPU-reference gate (external truth,
+                //    cancellation-aware -- the same gate the 8-wide
+                //    sanity runs; the A/B above only compares against
+                //    the 8-wide kernel, this anchors to the ggml
+                //    dequant reference) ---------------------------------
+                for bn in fat_bns.iter() {
+                    if n % bn != 0 {
+                        continue;
+                    }
+                    let outf = DeviceBuffer::<f32>::from_host(
+                        stream,
+                        &vec![0.0f32; 32 * n],
+                    )
+                    .expect("outf alloc");
+                    let outf_v = Arc::new(unsafe {
+                        Tensor::<f32>::borrow_raw_parts(
+                            outf.cu_deviceptr(),
+                            ctx.clone(),
+                            vec![(32 * n) as i32],
+                            vec![1],
+                        )
+                    });
+                    gemm.mma_grouped_fat(
+                        &outf_v,
+                        &lp2,
+                        &ls2,
+                        &data,
+                        &scales,
+                        &ids2a,
+                        32,
+                        n,
+                        kb,
+                        *bn,
+                    )
+                    .expect("sanity mma fat");
+                    stream.synchronize().expect("sync");
+                    let got = outf_v.clone().to_host_vec().sync_on(stream).expect("d2h");
+                    let got8 = out2_v.clone().to_host_vec().sync_on(stream).expect("d2h8");
+                    let mut deq = vec![0.0f32; 32];
+                    let mut worst = 0.0f64;
+                    let mut nan = false;
+                    // the A/B class band: |fat - 8wide| / abs_acc (the
+                    // cancellation-aware form -- a naive rel-to-result
+                    // false-alarms on crushed synthetic sums, the q6k
+                    // probe lesson; the band measures reassociation
+                    // distance in units of the sum's own magnitude)
+                    let mut ab_mism = 0u64;
+                    let mut ab_worst = 0.0f64;
+                    for gi in 0..2 {
+                        let e = ids2[gi] as usize;
+                        let xr = &x2h[gi * 16 * k..gi * 16 * k + k];
+                        for nn in 0..n {
+                            let row = (e * n + nn) * row_bytes;
+                            let mut acc = 0.0f64;
+                            let mut abs_acc = 0.0f64;
+                            for b in 0..kb {
+                                let mut blk = [0u8; 17];
+                                blk[0] = pool[row + kb * 16 + b];
+                                blk[1..17].copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
+                                let rb: &[BlockMxfp4] = unsafe {
+                                    std::slice::from_raw_parts(&blk as *const u8 as *const BlockMxfp4, 1)
+                                };
+                                dequantize_row_mxfp4(rb, &mut deq);
+                                for kk in 0..32 {
+                                    let term = deq[kk] as f64 * xr[b * 32 + kk] as f64;
+                                    acc += term;
+                                    abs_acc += term.abs();
+                                }
+                            }
+                            let gv = got[gi * 16 * n + nn] as f64;
+                            if !gv.is_finite() {
+                                nan = true;
+                            }
+                            let rel = (gv - acc).abs() / (abs_acc * 0.1 + 1e-3);
+                            worst = worst.max(rel);
+                            let idx = gi * 16 * n + nn;
+                            if got[idx].to_bits() != got8[idx].to_bits() {
+                                ab_mism += 1;
+                                ab_worst = ab_worst.max((got[idx] - got8[idx]).abs() as f64 / (abs_acc + 1e-9));
+                            }
+                        }
+                    }
+                    println!(
+                        "BWLADDER|{label}|{tag}|fat_gate|bn={bn}|cpu_worst_rel={worst:.3e}|ab_mismatch={ab_mism}|ab_band={ab_worst:.3e}|nan={nan}",
+                    );
+                    let class_gate: f64 = std::env::var("NEMO_PROBE_BW_AB_BAND")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1.0e-5);
+                    if nan || !(worst.is_finite()) || worst > 1.0 {
+                        println!(
+                            "FAIL: fat CPU-reference gate ({label}/{tag}/bn={bn}) — external truth, fail closed"
+                        );
+                        std::process::exit(1);
+                    }
+                    // strictness: bn=16 MUST be bit-identical (0 mismatches,
+                    // constructional neutrality); bn>=32 is the backend's
+                    // wide-tiling class -- gated at the measured
+                    // cancellation-aware band, ppl-arbitrated
+                    if ab_mism != 0 && (*bn == 16 || ab_worst > class_gate) {
+                        println!(
+                            "FAIL: fat A/B band ({label}/{tag}/bn={bn}) — ab_band={ab_worst:.3e} > {class_gate:.1e} (or bn=16 not bit-neutral)"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                // (the earlier standalone bitwise A/B block was superseded
+                // by the fat_gate loop above -- the naive rel-to-result
+                // metric it used false-alarms on cancellative sums)
             }
         }
 
@@ -1440,6 +1593,60 @@ fn bw_ladder(
                     t.push(start.elapsed_ms(&end).expect("elapsed"));
                 }
                 bw_report("hot", tag, run, &t);
+
+                // -- the FAT-kernel arms (rung 2 restructure): same cold/
+                //    hot protocol per BN in the sweep ---------------------
+                for bn in fat_bns.iter() {
+                    if n % bn != 0 {
+                        continue;
+                    }
+                    let launch_fat = |data: &Arc<Tensor<f4e2m1fnx2>>,
+                                      scales: &Arc<Tensor<f8e8m0fnu>>,
+                                      ids: &Arc<Tensor<i32>>| {
+                        gemm.mma_grouped_fat_async(
+                            &out_v,
+                            &lhs_packed,
+                            &lhs_scales,
+                            data,
+                            scales,
+                            ids,
+                            g16,
+                            n,
+                            kb,
+                            *bn,
+                        )
+                        .expect("bw mma fat");
+                    };
+                    // cold: fresh experts every launch (ids rotate the pool)
+                    for j in 0..warmup {
+                        launch_fat(data, scales, &ids_view(&cold_dev, (base_idx + j) * g));
+                    }
+                    stream.synchronize().expect("sync");
+                    let mut t = Vec::with_capacity(iters);
+                    for j in 0..iters {
+                        let ids = ids_view(&cold_dev, (base_idx + warmup + j) * g);
+                        let start = stream.record_event(timing()).expect("event");
+                        launch_fat(data, scales, &ids);
+                        let end = stream.record_event(timing()).expect("event");
+                        t.push(start.elapsed_ms(&end).expect("elapsed"));
+                    }
+                    bw_report("cold", &format!("{tag}_fat{bn}"), run, &t);
+
+                    // hot: the same 3 experts every launch
+                    for _ in 0..warmup {
+                        launch_fat(data, scales, &ids_view(&hot_dev, 0));
+                    }
+                    stream.synchronize().expect("sync");
+                    let mut t = Vec::with_capacity(iters);
+                    for _ in 0..iters {
+                        let ids = ids_view(&hot_dev, 0);
+                        let start = stream.record_event(timing()).expect("event");
+                        launch_fat(data, scales, &ids);
+                        let end = stream.record_event(timing()).expect("event");
+                        t.push(start.elapsed_ms(&end).expect("elapsed"));
+                    }
+                    bw_report("hot", &format!("{tag}_fat{bn}"), run, &t);
+                }
             }
         }
 
