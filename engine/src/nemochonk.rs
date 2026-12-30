@@ -1161,6 +1161,23 @@ pub fn forward_nemochonk(
     // forward's "project last token to vocab" is the template).
     let last = &cur[(m - 1) * h..m * h];
     let mut logits = vec![0.0f32; cfg.vocab_size];
+    // #50 rung 4: the lm_head consult — always the last row (a
+    // single-row GEMV at every m); the GPU arm (Q6K-requant kpar8_db)
+    // fails soft to the CPU qmm. TEMPURA_NO_LM_HEAD_GPU bisects.
+    #[cfg(feature = "cutile")]
+    let lm_gpu = if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        crate::nemochonk_gpu::nemo_gpu()
+            .and_then(|g| g.lm_head_gpu(last, cfg.vocab_size, h))
+    } else {
+        None
+    };
+    #[cfg(feature = "cutile")]
+    if let Some(gl) = lm_gpu {
+        logits.copy_from_slice(&gl);
+    } else {
+        qmm(qw, last, "lm_head.weight", &mut logits, 1, cfg.vocab_size, h);
+    }
+    #[cfg(not(feature = "cutile"))]
     qmm(qw, last, "lm_head.weight", &mut logits, 1, cfg.vocab_size, h);
     if ladder() {
         dump_row("logits_last", &logits, 1, cfg.vocab_size);

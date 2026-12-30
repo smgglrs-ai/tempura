@@ -236,6 +236,18 @@ pub struct NemoGpuModel {
     gdp_session: std::cell::Cell<usize>,
     gdp_micros: std::cell::Cell<u64>,
     gdp_steps: std::cell::Cell<u64>,
+    /// #50 rung 4 — the trunk-projection arm (the rung-1 Q6K-requant +
+    /// kpar8_db language). lm_head first (always one row -- the last
+    /// token); the MoE-host / MQA / dense classes follow per-class.
+    /// Per-class env bisects; m==1 gates keep prefill on the CPU forward
+    /// (lm_head needs none -- it is a single-row GEMV at every m).
+    lm_head_blob: Option<Arc<Tensor<u32>>>,
+    lm_x: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    lm_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_lm_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_lm_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    lm_micros: std::cell::Cell<u64>,
+    lm_steps: std::cell::Cell<u64>,
 }
 
 unsafe impl Send for NemoGpuModel {}
@@ -639,7 +651,14 @@ impl NemoGpuModel {
         } else {
             Self::build_gdp_layers(qw, cfg, nx, &stream)?
         };
-        let q6k = if gdp_layers.is_empty() {
+        // -- #50 rung 4: the trunk blobs (lm_head first; the q6k module
+        //    serves every kpar arm, so its load condition widens) ------
+        let lm_head_blob = if std::env::var("TEMPURA_NO_LM_HEAD_GPU").is_ok() {
+            None
+        } else {
+            Some(Self::build_lm_head_blob(qw, cfg, &stream)?)
+        };
+        let q6k = if gdp_layers.is_empty() && lm_head_blob.is_none() {
             None
         } else {
             match tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone()) {
@@ -690,6 +709,13 @@ impl NemoGpuModel {
             gdp_session: std::cell::Cell::new(0),
             gdp_micros: std::cell::Cell::new(0),
             gdp_steps: std::cell::Cell::new(0),
+            lm_head_blob,
+            lm_x: std::cell::RefCell::new(None),
+            lm_out: std::cell::RefCell::new(None),
+            pinned_lm_x: std::cell::RefCell::new(None),
+            pinned_lm_out: std::cell::RefCell::new(None),
+            lm_micros: std::cell::Cell::new(0),
+            lm_steps: std::cell::Cell::new(0),
         })
     }
 
@@ -857,6 +883,76 @@ impl NemoGpuModel {
             });
         }
         Ok(out)
+    }
+
+    /// #50 rung 4: the lm_head blob — Q8_0 → Q6K requant of the
+    /// [vocab, h] matrix (the qwen4 stage-1 double-quantization
+    /// precedent; the ppl gate carries the quant class). CHUNK-rows at
+    /// a time keeps the host transient ~200 MB. Fail-closed layout
+    /// probes on every chunk (the gdp discipline: 3 sampled elements
+    /// reconstructed straight from the packed bytes must match the f32
+    /// source within the Q6K step — a nibble/byte-layout bug blows far
+    /// past the bound).
+    fn build_lm_head_blob(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        stream: &Arc<Stream>,
+    ) -> Result<Arc<Tensor<u32>>, String> {
+        use crate::nemochonk::weight_f32;
+        let h = cfg.hidden_size;
+        let n = cfg.vocab_size;
+        let w = weight_f32(qw, "lm_head.weight");
+        if w.len() != n * h {
+            return Err(format!("lm_head: len {} != {n}x{h}", w.len()));
+        }
+        let kb = h / 256; // Q6K_QK
+        let total = n * kb * 53; // Q6K_PACKED_U32S
+        let blob: Arc<Tensor<u32>> = api::zeros::<u32>(&[total])
+            .sync_on(stream)
+            .map_err(|e| format!("lm_head blob alloc: {e}"))?
+            .into();
+        const CHUNK: usize = 16384;
+        for off in (0..n).step_by(CHUNK) {
+            let rows = CHUNK.min(n - off);
+            let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                &w[off * h..(off + rows) * h],
+                rows,
+                h,
+                h,
+            )
+            .map_err(|e| format!("lm_head encode rows {off}: {e:?}"))?;
+            for probe in [0usize, rows / 2, rows - 1] {
+                let base = probe * kb * 53 + 6 * 53;
+                let d_f32 = f32::from_bits(packed[base]);
+                let sc = (((packed[base + 2] >> 16) & 0xFF) as i32 - 128) as f32;
+                let q_lo = ((packed[base + 14] >> 4) & 0xF) as i32;
+                let q_hi = ((packed[base + 38] >> 6) & 0x3) as i32;
+                let q = q_lo | (q_hi << 4);
+                let w_recon = (q - 32) as f32 * d_f32 * sc;
+                let w_src = w[(off + probe) * h + 6 * 256 + 100];
+                let step = d_f32 * sc;
+                if (w_recon - w_src).abs() > step + 1e-9 {
+                    return Err(format!(
+                        "lm_head row {} layout probe: recon {w_recon} vs src {w_src} (step {step})",
+                        off + probe
+                    ));
+                }
+            }
+            unsafe {
+                cuda_core::memcpy_htod_async::<u32>(
+                    blob.device_pointer().cu_deviceptr() + ((off * kb * 53 * 4) as u64),
+                    packed.as_ptr(),
+                    packed.len(),
+                    stream,
+                )
+                .map_err(|e| format!("lm_head chunk upload: {e}"))?;
+            }
+        }
+        // the async chunk chain completes before any consult reads it
+        stream
+            .synchronize()
+            .map_err(|e| format!("lm_head upload sync: {e}"))?;
+        Ok(blob)
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -1366,6 +1462,111 @@ impl NemoGpuModel {
     /// the ppl gate vacuous). The m-gate (prefill stays CPU) is the ONE
     /// intentional fallback.
     #[allow(clippy::too_many_arguments)]
+    /// #50 rung 4: the lm_head GEMV (always one row — the last token).
+    /// Q6K-requant weights through the kpar8_db kernel; pinned
+    /// crossings; fail-soft to the CPU qmm on any decline.
+    /// TEMPURA_NO_LM_HEAD_GPU bisects.
+    pub fn lm_head_gpu(&self, last: &[f32], vocab: usize, h: usize) -> Option<Vec<f32>> {
+        let blob = self.lm_head_blob.as_ref()?;
+        let q6k = self.q6k.as_ref()?;
+        if std::env::var("TEMPURA_NO_LM_HEAD_GPU").is_ok() {
+            return None;
+        }
+        if last.len() != h || vocab == 0 || h % 256 != 0 {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let stream = &self.stream;
+        let x_dev = {
+            let mut slot = self.lm_x.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < h).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[h])
+                        .sync_on(stream)
+                        .expect("lm_head x alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let mut px = self.pinned_lm_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("lm_head pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..h].copy_from_slice(last);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    h,
+                    stream,
+                )
+                .expect("lm_head x H2D");
+            }
+        }
+        let out_dev = {
+            let mut slot = self.lm_out.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < vocab).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[vocab])
+                        .sync_on(stream)
+                        .expect("lm_head out alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr(),
+                    out_dev.context().clone(),
+                    vec![vocab as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_dev, blob, out_v, vocab, h / 256, stream.cu_stream())
+                    .expect("lm_head kpar")
+            };
+        }
+        let out_vec = {
+            let mut po = self.pinned_lm_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < vocab).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, vocab)
+                        .expect("lm_head pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    out_dev.device_pointer().cu_deviceptr(),
+                    vocab,
+                    stream,
+                )
+                .expect("lm_head out D2H");
+                stream.synchronize().expect("lm_head out sync");
+            }
+            buf.as_slice()[..vocab].to_vec()
+        };
+        self.lm_micros
+            .set(self.lm_micros.get() + t0.elapsed().as_micros() as u64);
+        self.lm_steps.set(self.lm_steps.get() + 1);
+        Some(out_vec)
+    }
+
+    /// The lm_head arm's accumulated per-step timing (the NEMO-LM line).
+    pub fn lm_stats(&self) -> (u64, u64) {
+        (self.lm_micros.get(), self.lm_steps.get())
+    }
+
     pub fn moe_experts(
         &self,
         layer: usize,

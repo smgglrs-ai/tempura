@@ -202,6 +202,15 @@ fn main() {
                     micros as f64 / 1e3 / steps as f64
                 );
             }
+            // #50 rung 4: the lm_head arm's timing line
+            let (lm_us, lm_steps) = gpu.lm_stats();
+            if lm_steps > 0 {
+                println!(
+                    "NEMO-LM {} steps, {:.3} ms/step (lm_head)",
+                    lm_steps,
+                    lm_us as f64 / 1e3 / lm_steps as f64
+                );
+            }
         }
         if mode == "digest" || mode == "all" {
             // per-position logprob ladder (the TD-ladder class): prints the
