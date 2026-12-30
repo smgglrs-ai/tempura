@@ -1209,6 +1209,13 @@ mod tests {
         (device, stream)
     }
 
+    fn down_f32(stream: &Arc<Stream>, t: &Arc<Tensor<f32>>) -> Vec<f32> {
+        t.to_host_vec()
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+    }
+
     /// The rung-2 fat-tile A/B + the CPU-dequant anchor, at both recorded
     /// nemochonk projection shapes' kb classes: bn=16 must be BIT-IDENTICAL
     /// to the 8-wide kernel; bn>=32 is the backend's wide-tiling class,
@@ -1218,7 +1225,7 @@ mod tests {
     fn mma_grouped_fat_matches_8wide_and_cpu() {
         let (_d, stream) = dev_stream();
         let gemm = CutileMxfp4Gemm::from_stream(stream.clone());
-        let ctx = stream.context().expect("ctx").clone();
+        let ctx = stream.context().clone();
         for (label, n, k, kb) in [
             ("up", 128usize, 768usize, 24usize),
             ("down", 128usize, 4096usize, 128usize),
@@ -1247,11 +1254,11 @@ mod tests {
                 }
             }
             let mk_dev = |v: &[f32]| -> Arc<Tensor<f32>> {
-                Arc::new(
-                    api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
-                        .sync_on(&stream)
-                        .expect("up"),
-                )
+                api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+                    .sync_on(&stream)
+                    .map_err(|e| e.to_string())
+                    .unwrap()
+                    .into()
             };
             let x = mk_dev(&xh);
             let x_v = unsafe {
@@ -1262,12 +1269,15 @@ mod tests {
                     vec![1],
                 )
             };
-            let packed_dev = api::copy_host_vec_to_device(&Arc::new(vec![0u8; 32 * k / 2]))
-                .sync_on(&stream)
-                .expect("p");
-            let scales_dev = api::copy_host_vec_to_device(&Arc::new(vec![0u8; 32 * k / 32]))
-                .sync_on(&stream)
-                .expect("s");
+            let mk_dev_u8 = |len: usize| -> Arc<Tensor<u8>> {
+                api::copy_host_vec_to_device(&Arc::new(vec![0u8; len]))
+                    .sync_on(&stream)
+                    .map_err(|e| e.to_string())
+                    .unwrap()
+                    .into()
+            };
+            let packed_dev = mk_dev_u8(32 * k / 2);
+            let scales_dev = mk_dev_u8(32 * k / 32);
             let flat = |b: &Arc<Tensor<u8>>, len: usize| -> Tensor<u8> {
                 unsafe {
                     Tensor::<u8>::borrow_raw_parts(
@@ -1311,9 +1321,11 @@ mod tests {
             let lhs_scales = typed_s(&scales_dev, k / 32);
             // rhs views over the pool bytes: data [E*N, KB*16], scales
             // [E*N, KB], row stride KB*17 (the engine's blob layout)
-            let pool_dev = api::copy_host_vec_to_device(&Arc::new(pool.clone()))
+            let pool_dev: Arc<Tensor<u8>> = api::copy_host_vec_to_device(&Arc::new(pool.clone()))
                 .sync_on(&stream)
-                .expect("pool");
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .into();
             let p = pool_dev.device_pointer().cu_deviceptr();
             let rhs_data = Arc::new(unsafe {
                 Tensor::<f4e2m1fnx2>::borrow_raw_parts(
@@ -1331,9 +1343,11 @@ mod tests {
                     vec![row_bytes as i32, 1],
                 )
             });
-            let ids_dev = api::copy_host_vec_to_device(&Arc::new(ids.to_vec()))
+            let ids_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(ids.to_vec()))
                 .sync_on(&stream)
-                .expect("ids");
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .into();
             let ids_a = Arc::new(unsafe {
                 Tensor::<i32>::borrow_raw_parts(
                     ids_dev.device_pointer().cu_deviceptr(),
@@ -1343,17 +1357,20 @@ mod tests {
                 )
             });
             let run = |bn: usize| -> Vec<f32> {
-                let out = api::copy_host_vec_to_device(&Arc::new(vec![0.0f32; 32 * n]))
-                    .sync_on(&stream)
-                    .expect("out");
-                let out_v = unsafe {
+                let out: Arc<Tensor<f32>> =
+                    api::copy_host_vec_to_device(&Arc::new(vec![0.0f32; 32 * n]))
+                        .sync_on(&stream)
+                        .map_err(|e| e.to_string())
+                        .unwrap()
+                        .into();
+                let out_v: Arc<Tensor<f32>> = Arc::new(unsafe {
                     Tensor::<f32>::borrow_raw_parts(
                         out.device_pointer().cu_deviceptr(),
                         ctx.clone(),
                         vec![(32 * n) as i32],
                         vec![1],
                     )
-                };
+                });
                 if bn == 8 {
                     gemm.mma_grouped(
                         &out_v,
@@ -1382,7 +1399,7 @@ mod tests {
                     )
                     .expect("mma fat");
                 }
-                out_v.to_host_vec().sync_on(&stream).expect("d2h")
+                down_f32(&stream, &out_v)
             };
             let got8 = run(8);
             for bn in [16usize, 32, 64, 128] {
