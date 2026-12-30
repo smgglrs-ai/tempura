@@ -1198,6 +1198,7 @@ impl CutileMxfp4Gemm {
 mod tests {
     use super::*;
     use crate::ggml::{blocks::BlockMxfp4, dequantize::dequantize_row_mxfp4};
+    use cutile::prelude::ToHostVec;
 
     fn dev_stream() -> (Arc<cuda_core::Device>, Arc<cuda_core::Stream>) {
         let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
