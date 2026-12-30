@@ -1121,10 +1121,10 @@ impl CutileMxfp4Gemm {
                 Arc::clone(group_expert),
                 n as i32,
             )
-        }
-        .generics(vec![k_blocks.to_string(), bn.to_string()])
-        .async_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+            .generics(vec![k_blocks.to_string(), bn.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
         Ok(())
     }
 
