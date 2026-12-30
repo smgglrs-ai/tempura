@@ -2613,10 +2613,7 @@ mod tests {
         }
     }
 
-    fn up_generic<T: cutile::core::ElementType + Clone>(
-        stream: &Arc<Stream>,
-        v: Vec<T>,
-    ) -> Arc<Tensor<T>> {
+    fn up_i8(stream: &Arc<Stream>, v: Vec<i8>) -> Arc<Tensor<i8>> {
         api::copy_host_vec_to_device(&Arc::new(v))
             .sync_on(stream)
             .map_err(|e| e.to_string())
@@ -2655,7 +2652,7 @@ mod tests {
             &stream,
             out,
             &up(&stream, &x),
-            &up_generic::<i8>(stream.clone(), w_data.clone()),
+            &up_i8(&stream, w_data.clone()),
             &up(&stream, &w_scales),
             n,
             kb,
@@ -2666,6 +2663,7 @@ mod tests {
         let got = down(&stream, &Arc::new(Arc::try_unwrap(gd.proj_out.take().unwrap()).unwrap()));
         for row in 0..n {
             let want = gdp_proj_gemm_ref(&x, &w_data, &w_scales, row, k);
+            let got_row = got[row];
             // cancellation-aware: |got-ref| <= 1e-4 * sum|terms| + 1e-6
             let terms: f64 = (0..k)
                 .map(|i| {
@@ -2677,7 +2675,7 @@ mod tests {
             let diff = (got[row] as f64 - want).abs();
             assert!(
                 diff <= 1e-4 * terms + 1e-6,
-                "proj row={row} gpu={} cpu={want} diff={diff} terms={terms}"
+                "proj row={row} gpu={got_row} cpu={want} diff={diff} terms={terms}"
             );
         }
     }
