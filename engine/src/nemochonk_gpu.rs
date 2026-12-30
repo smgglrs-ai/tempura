@@ -757,19 +757,21 @@ impl NemoGpuModel {
             .map_err(|e| format!("gdp layer {layer} encode: {e:?}"))?;
             // fail-closed layout probes: reconstruct 8 sampled elements
             // straight from the packed bytes (a nibble/byte-layout bug
-            // blows far past the step bound). Element (blk=13, within=100):
-            // half=0, sub=3, l=4, group=6 -> scale word 2 byte 2; ql byte
-            // 36 = word 14 byte 0 HIGH nibble; qh byte 4 = word 38 byte 0
-            // bits 6-7 (the ggml layout this repo's dequantizer reads).
+            // blows far past the step bound). Q6K_QK = 256: element
+            // (blk=6, within=100) -> half=0, sub=3, l=4, group=6 -> scale
+            // word 2 byte 2; ql byte 36 = word 14 byte 0 HIGH nibble; qh
+            // byte 4 = word 38 byte 0 bits 6-7 (the ggml layout this
+            // repo's dequantizer reads).
+            let kb = h / 256;
             for probe in [0usize, 7, 123, 4567, 9021, 12345, 17000, n_concat - 1] {
-                let base = probe * (h / 128) * 53 + 13 * 53;
+                let base = probe * kb * 53 + 6 * 53;
                 let d_f32 = f32::from_bits(packed[base]);
                 let sc = (((packed[base + 2] >> 16) & 0xFF) as i32 - 128) as f32;
                 let q_lo = ((packed[base + 14] >> 4) & 0xF) as i32;
                 let q_hi = ((packed[base + 38] >> 6) & 0x3) as i32;
                 let q = q_lo | (q_hi << 4);
                 let w_recon = (q - 32) as f32 * d_f32 * sc;
-                let w_src = concat[probe * h + 13 * 128 + 100];
+                let w_src = concat[probe * h + 6 * 256 + 100];
                 let step = d_f32 * sc;
                 if (w_recon - w_src).abs() > step + 1e-9 {
                     return Err(format!(
@@ -1008,7 +1010,7 @@ impl NemoGpuModel {
         debug_assert!(dn_idx < self.gdp_layers.len());
 
         // -- 1. the concat GEMV (kpar8_db: the 203 GB/s class) ----------
-        let k_blocks = h / 128;
+        let k_blocks = h / 256; // Q6K_QK
         let proj_out_arc = gdg.proj_out_arc(stream, n_concat).expect("proj_out");
         {
             let out_v = unsafe {
@@ -1237,7 +1239,7 @@ impl NemoGpuModel {
                         &L.o_proj,
                         out_v,
                         h,
-                        nx.gdp_inner / 128,
+                        nx.gdp_inner / 256, // Q6K_QK
                         stream.cu_stream(),
                     )
                     .expect("gdp o_proj kpar");
