@@ -242,24 +242,26 @@ pub mod kernels {
         x.store(r * r);
     }
 
-    /// The rung-2 WIDE quantizer (the same restructure class): TB blocks
-    /// per program with computed tile stores -- identical per-block op
-    /// sequence (bit-identical by construction; each block's max/scale/
-    /// ladder/pack is independent). `TB` blocks per program, grid
-    /// blocks/TB.
+    /// The rung-2 WIDE quantizer (the same restructure class): TILE/16
+    /// blocks per program with computed tile stores -- identical
+    /// per-block op sequence (bit-identical by construction; each
+    /// block's max/scale/ladder/pack is independent). `TILE` is the
+    /// packed-bytes tile length (16 x blocks-per-program); the host
+    /// passes TILE = 16*TBL so the grid is blocks/TBL.
     #[cutile::entry()]
-    pub unsafe fn mxfp4_quantize_blocks<const TB: i32>(
-        packed: &mut Tensor<u8, { [16 * TB] }>,
+    pub unsafe fn mxfp4_quantize_blocks<const TILE: i32>(
+        packed: &mut Tensor<u8, { [TILE] }>,
         scales: &Tensor<u8, { [-1] }>,
         x: &Tensor<f32, { [-1] }>,
     ) {
         let pid = program_id(0);
+        let tbl = TILE / 16;
         let part_x = x.partition(shape![16]);
         let mut part_p = packed.partition_full_mut(shape![16]);
         let mut part_s = scales.partition_full_mut(shape![1]);
         let mut tb: i32 = 0;
-        while tb < TB {
-            let blk_id = pid * TB + tb;
+        while tb < tbl {
+            let blk_id = pid * tbl + tb;
             let a: Tile<f32, { [16] }> = part_x.load([blk_id * 2]);
             let b: Tile<f32, { [16] }> = part_x.load([blk_id * 2 + 1]);
             let zero_f: Tile<f32, { [16] }> = broadcast_scalar(0.0_f32, shape![16]);
@@ -1008,11 +1010,11 @@ impl CutileMxfp4Gemm {
         if fat {
             let (_p, _s, _x) = unsafe {
                 kernels::mxfp4_quantize_blocks(
-                    p_v.partition([(16 * tb) as i32]),
+                    p_v.partition([16 * tb]),
                     &s_v,
                     &x_v,
                 )
-                .generics(vec![tb.to_string()])
+                .generics(vec![(16 * tb).to_string()])
                 .async_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             };
@@ -1591,8 +1593,8 @@ mod tests {
             };
             if fat {
                 let (_p, _s, _x) = unsafe {
-                    kernels::mxfp4_quantize_blocks(p_v.partition([(16 * tb) as i32]), &s_v, &x_v)
-                        .generics(vec![tb.to_string()])
+                    kernels::mxfp4_quantize_blocks(p_v.partition([16 * tb]), &s_v, &x_v)
+                        .generics(vec![(16 * tb).to_string()])
                         .sync_on(&stream)
                         .map_err(|e| e.to_string())
                         .unwrap()
