@@ -94,13 +94,19 @@ trunk-bound (~75 ms trunk + 19 GDP + ~10 bridge ≈ 104 ✓ — the
 frame's rungs 4-5 own the next lever).
 
 **Gates:** laptop feature-off workspace **1367/0** (27 suites, the
-standing count); 9b99 kernels cutile — the 3 new unit tests
-(mma_grouped_fat A/B+CPU anchor, the wide-clamp bit-identity, the fat
-quantizer bit-identity at TB∈{2,8}) + the full battery; the probe's
-fat_gate arms fail-closed at every BN; the merged-tip CI green (the
-merge battery + the kani legs). Bisects: TEMPURA_NO_MMA_FAT /
-TEMPURA_NO_WIDE_CLAMP / TEMPURA_NO_FAT_QUANT / TEMPURA_NEMO_MMA_BN /
-TEMPURA_NEMO_QUANT_TB.
+standing count); 9b99 kernels cutile **777/0** (the GDP round's 774 +
+the 3 new unit tests: the fat-mma A/B+CPU anchor at both kb classes,
+the wide-clamp bit-identity, the fat-quantizer bit-identity at
+TB∈{2,8}); 9b99 engine cutile **456/0** (the standing count); the
+probe's fat_gate arms green at every BN × both layouts × both shapes
+(the final fail-closed record: bn=16 mismatch 0, bn≥32 band
+2.483e-7/3.327e-7, CPU-anchored 0.94/0.82); the merged-tip CI green
+(docs + cargo-deny + the engine kani shards; the kani-kernels leg
+still running at session close — the rung-1 merge's leg, recorded
+in-flight at issuecomment-8228756127). The ctx-2560 CPU arm
+reproduces the rung-1 record EXACTLY (2244.063614). Bisects:
+TEMPURA_NO_MMA_FAT / TEMPURA_NO_WIDE_CLAMP / TEMPURA_NO_FAT_QUANT /
+TEMPURA_NEMO_MMA_BN / TEMPURA_NEMO_QUANT_TB.
 
 **Recorded follow-ups:** (a) the backend's bn≥32 wide-tiling class
 (band-gated, not bit-identical — worth the cutile owner's eyes; bn=16
