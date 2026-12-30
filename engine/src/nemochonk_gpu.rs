@@ -169,9 +169,14 @@ struct NemoGdpLayer {
     /// the recurrence state [24*128*128] (the session's, device-resident
     /// between decode steps of one host-dirty epoch).
     state: Arc<Tensor<f32>>,
-    /// the conv-history ping-pong pair [3*16896] each.
-    hist: [Arc<Tensor<f32>>; 2],
-    /// which hist buffer holds the current window (the ping-pong state).
+    /// the per-part conv-history ping-pong pairs [3*part_cols] each side
+    /// (a strided store is inexpressible in the partition grammar, so
+    /// the ONE [3, channels] conv_state splits into three part-local
+    /// buffers at the epoch boundary).
+    hist_q: [[Arc<Tensor<f32>>; 2]; 1],
+    hist_k: [[Arc<Tensor<f32>>; 2]; 1],
+    hist_v: [[Arc<Tensor<f32>>; 2]; 1],
+    /// which ping-pong side holds the current window.
     hist_cur: std::cell::Cell<usize>,
 }
 
@@ -820,14 +825,20 @@ impl NemoGpuModel {
                 .sync_on(stream)
                 .map_err(|e| format!("gdp state alloc: {e}"))?
                 .into();
-            let hist0: Arc<Tensor<f32>> = api::zeros::<f32>(&[(ks - 1) * channels])
-                .sync_on(stream)
-                .map_err(|e| format!("gdp hist alloc: {e}"))?
-                .into();
-            let hist1: Arc<Tensor<f32>> = api::zeros::<f32>(&[(ks - 1) * channels])
-                .sync_on(stream)
-                .map_err(|e| format!("gdp hist alloc: {e}"))?
-                .into();
+            let mk_pair = |cols: usize| -> Result<[[Arc<Tensor<f32>>; 2]; 1], String> {
+                let a: Arc<Tensor<f32>> = api::zeros::<f32>(&[(ks - 1) * cols])
+                    .sync_on(stream)
+                    .map_err(|e| format!("gdp hist alloc: {e}"))?
+                    .into();
+                let b: Arc<Tensor<f32>> = api::zeros::<f32>(&[(ks - 1) * cols])
+                    .sync_on(stream)
+                    .map_err(|e| format!("gdp hist alloc: {e}"))?
+                    .into();
+                Ok([[a, b]])
+            };
+            let hist_q = mk_pair(qd)?;
+            let hist_k = mk_pair(kd)?;
+            let hist_v = mk_pair(vd)?;
             drop(concat);
             out.push(NemoGdpLayer {
                 blob,
@@ -837,7 +848,9 @@ impl NemoGpuModel {
                 dt_b,
                 a_log,
                 state,
-                hist: [hist0, hist1],
+                hist_q,
+                hist_k,
+                hist_v,
                 hist_cur: std::cell::Cell::new(0),
             });
         }
@@ -877,6 +890,15 @@ impl NemoGpuModel {
         let h = nx.gdp_groups * nx.gdp_state; // concat k == hidden (checked at build)
         debug_assert_eq!(h, x.len() / m);
         let t0 = std::time::Instant::now();
+        let g = nx.gdp_groups;
+        let d = nx.gdp_state;
+        let r = nx.gdp_householder;
+        let vpw = nx.gdp_inner / g;
+        let ks = nx.gdp_conv;
+        let qd = g * d;
+        let kd = g * d * r;
+        let vd = g * vpw * r;
+        let channels = g * (d + r * (d + vpw));
 
         // -- the state epoch: session token + host_dirty upload --------
         // (ptr, generation): the generation kills the ABA case where a
@@ -893,6 +915,7 @@ impl NemoGpuModel {
             }
         }
         if self.gdp_host_dirty.get() {
+            let hist_rows = 3usize;
             for (li, L) in self.gdp_layers.iter().enumerate() {
                 let st = dn_state.state(li);
                 unsafe {
@@ -903,14 +926,34 @@ impl NemoGpuModel {
                         &self.stream,
                     )
                     .expect("gdp state H2D");
-                    let cs = dn_state.conv_state(li);
-                    cuda_core::memcpy_htod_async::<f32>(
-                        L.hist[L.hist_cur.get()].device_pointer().cu_deviceptr(),
-                        cs.as_ptr(),
-                        cs.len(),
-                        &self.stream,
-                    )
-                    .expect("gdp hist H2D");
+                }
+                let cs = dn_state.conv_state(li);
+                if cs.len() == hist_rows * channels {
+                    // stage the strided host rows into per-part contiguous vecs
+                    let cur = L.hist_cur.get();
+                    for (hist_pair, cols, off) in [
+                        (&L.hist_q, qd, 0usize),
+                        (&L.hist_k, kd, qd),
+                        (&L.hist_v, vd, qd + kd),
+                    ] {
+                        let mut staged = vec![0.0f32; hist_rows * cols];
+                        for r in 0..hist_rows {
+                            staged[r * cols..(r + 1) * cols]
+                                .copy_from_slice(&cs[r * channels + off..r * channels + off + cols]);
+                        }
+                        unsafe {
+                            cuda_core::memcpy_htod_async::<f32>(
+                                hist_pair[0][cur].device_pointer().cu_deviceptr(),
+                                staged.as_ptr(),
+                                staged.len(),
+                                &self.stream,
+                            )
+                            .expect("gdp hist H2D");
+                        }
+                    }
+                } else {
+                    // a fresh session's conv_state is short/empty: the
+                    // buffers stay zeroed (the conv history re-warms)
                 }
             }
             // pageable sources: sync before the host state may be touched
@@ -918,15 +961,6 @@ impl NemoGpuModel {
             self.gdp_host_dirty.set(false);
         }
 
-        let g = nx.gdp_groups;
-        let d = nx.gdp_state;
-        let r = nx.gdp_householder;
-        let vpw = nx.gdp_inner / g;
-        let ks = nx.gdp_conv;
-        let qd = g * d;
-        let kd = g * d * r;
-        let vd = g * vpw * r;
-        let channels = g * (d + r * (d + vpw));
         let n_concat = qd + kd + vd + nx.gdp_inner + g * r + g;
         let hist_rows = ks - 1;
         let m_pad = 1usize; // m==1 (the max_m gate is 1; larger m is a follow-up)
@@ -1021,11 +1055,15 @@ impl NemoGpuModel {
 
         // -- 2-3. conv (silu at store) + the hist roll (ping-pong) -----
         let cur = L.hist_cur.get();
-        let hist_in = L.hist[cur].clone();
-        let hist_out = L.hist[1 - cur].clone();
-        let parts = [(0usize, qd), (qd, kd), (qd + kd, vd)];
-        for (pi, &(off, pc)) in parts.iter().enumerate() {
+        let parts: [(usize, usize, &[[Arc<Tensor<f32>>; 2]; 1]); 3] = [
+            (0usize, qd, &L.hist_q),
+            (qd, kd, &L.hist_k),
+            (qd + kd, vd, &L.hist_v),
+        ];
+        for (pi, &(off, pc, hist_pair)) in parts.iter().enumerate() {
             let src_v = Arc::new(slice(off, pc));
+            let hist_in = hist_pair[0][cur].clone();
+            let hist_out = hist_pair[0][1 - cur].clone();
             let conv_out = match pi {
                 0 => gdg.conv_q(stream, m * pc).expect("conv_q"),
                 1 => gdg.conv_k(stream, m * pc).expect("conv_k"),
@@ -1046,13 +1084,11 @@ impl NemoGpuModel {
                 ks,
             )
             .expect("gdp conv");
-            // the hist roll writes the FULL [hist, channels] buffer via
-            // the strided part slice
             let hist_out_v = unsafe {
                 Tensor::<f32>::borrow_raw_parts(
                     hist_out.device_pointer().cu_deviceptr(),
                     hist_out.context().clone(),
-                    vec![(hist_rows * channels) as i32],
+                    vec![(hist_rows * pc) as i32],
                     vec![1],
                 )
             };
@@ -1064,8 +1100,6 @@ impl NemoGpuModel {
                 m,
                 pc,
                 C,
-                channels,
-                off,
                 hist_rows,
             )
             .expect("gdp hist");
@@ -1243,10 +1277,22 @@ impl NemoGpuModel {
     /// session whose device state is authoritative, D2H the state +
     /// conv history into `dn_state`. The CPU gdp_sublayer calls this on
     /// its fallback path.
-    pub fn gdp_sync_back(&self, dn_state: &mut crate::deltanet_state::DeltaNetState) {
+    pub fn gdp_sync_back(
+        &self,
+        dn_state: &mut crate::deltanet_state::DeltaNetState,
+        nx: &NemoChonkExtras,
+    ) {
         if self.gdp_layers.is_empty() || !self.gdp_dev_dirty.get() {
             return;
         }
+        let g = nx.gdp_groups;
+        let d = nx.gdp_state;
+        let r = nx.gdp_householder;
+        let vpw = nx.gdp_inner / g;
+        let qd = g * d;
+        let kd = g * d * r;
+        let vd = g * vpw * r;
+        let channels = g * (d + r * (d + vpw));
         let token = (dn_state as *const _ as usize) ^ (dn_state.generation as usize).wrapping_mul(0x9E3779B97F4A7C15);
         if token != self.gdp_session.get() {
             // a different session owns the device state; nothing to sync
@@ -1254,6 +1300,7 @@ impl NemoGpuModel {
             return;
         }
         unsafe { self.stream.synchronize().expect("gdp sync-back stream") };
+        let hist_rows = 3usize;
         for (li, L) in self.gdp_layers.iter().enumerate() {
             let st = dn_state.state_mut(li);
             unsafe {
@@ -1264,14 +1311,34 @@ impl NemoGpuModel {
                     &self.stream,
                 )
                 .expect("gdp state D2H");
+            }
+            let cs_len = {
                 let cs = dn_state.conv_state_mut(li);
-                cuda_core::memcpy_dtoh_async::<f32>(
-                    cs.as_mut_ptr(),
-                    L.hist[L.hist_cur.get()].device_pointer().cu_deviceptr(),
-                    cs.len(),
-                    &self.stream,
-                )
-                .expect("gdp hist D2H");
+                cs.len()
+            };
+            if cs_len == hist_rows * channels {
+                let cur = L.hist_cur.get();
+                for (hist_pair, cols, off) in [
+                    (&L.hist_q, qd, 0usize),
+                    (&L.hist_k, kd, qd),
+                    (&L.hist_v, vd, qd + kd),
+                ] {
+                    let mut staged = vec![0.0f32; hist_rows * cols];
+                    unsafe {
+                        cuda_core::memcpy_dtoh_async::<f32>(
+                            staged.as_mut_ptr(),
+                            hist_pair[0][cur].device_pointer().cu_deviceptr(),
+                            staged.len(),
+                            &self.stream,
+                        )
+                        .expect("gdp hist D2H");
+                    }
+                    let cs = dn_state.conv_state_mut(li);
+                    for r in 0..hist_rows {
+                        cs[r * channels + off..r * channels + off + cols]
+                            .copy_from_slice(&staged[r * cols..(r + 1) * cols]);
+                    }
+                }
             }
         }
         unsafe { self.stream.synchronize().expect("gdp sync-back drain") };

@@ -355,7 +355,7 @@ fn gdp_sublayer(
         }
         if m > 1 {
             if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
-                gpu.gdp_sync_back(dn_state);
+                gpu.gdp_sync_back(dn_state, nx);
             }
         }
     }

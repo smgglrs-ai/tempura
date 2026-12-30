@@ -730,12 +730,12 @@ pub mod kernels {
         out.store(assembled);
     }
 
-    /// GDP conv1d (no bias, SiLU at store) over ONE projection part of
-    /// the interleaved conv row `[q | k_0..k_{r-1} | v_0..v_{r-1}]`, with
-    /// the history read as a strided slice of the `[hist, channels]`
-    /// conv_state (tile-unit strides -- hist_cpc/hist_off pre-divided by
-    /// C; the nemochonk conv_state is ONE buffer across all three parts).
-    /// Grid: m*cpc programs over [C]-tiles.
+    /// GDP conv1d (no bias, SiLU at store) over ONE projection part.
+    /// The history is the PART'S OWN [hist_rows, part_cols] buffer
+    /// (per-part ping-pong -- a strided store is inexpressible: the
+    /// partition store is position-fixed); the conv WEIGHTS stay one
+    /// [ks, channels] buffer read through strided tile indices
+    /// (w_cpc/w_off in tile units). Grid: m*cpc programs over [C]-tiles.
     #[cutile::entry()]
     pub fn gdp_conv<const C: i32>(
         out: &mut Tensor<f32, { [C] }>,
@@ -747,8 +747,6 @@ pub mod kernels {
         cpc: i32,
         w_cpc: i32,
         w_off: i32,
-        hist_cpc: i32,
-        hist_off: i32,
         hist_rows: i32,
         ks: i32,
     ) {
@@ -765,7 +763,7 @@ pub mod kernels {
             } else {
                 hist
                     .partition(shape![C])
-                    .load([(hist_rows + src_t) * hist_cpc + hist_off + c])
+                    .load([(hist_rows + src_t) * cpc + c])
             };
             let wt: Tile<f32, { [C] }> = w_t
                 .partition(shape![C])
@@ -778,8 +776,8 @@ pub mod kernels {
         out.store(acc * (one / (one + exp(acc * neg1))));
     }
 
-    /// GDP history roll into the ping-pong pair (see [`gdp_conv`] for
-    /// the strided-slice params). Grid: hist_rows*cpc programs.
+    /// GDP history roll into the PART'S OWN ping-pong buffer
+    /// ([hist_rows, part_cols] both sides). Grid: hist_rows*cpc.
     #[cutile::entry()]
     pub fn gdp_hist_update<const C: i32>(
         out: &mut Tensor<f32, { [C] }>,
@@ -788,8 +786,6 @@ pub mod kernels {
         m: i32,
         x_cpc: i32,
         cpc: i32,
-        hist_cpc: i32,
-        hist_off: i32,
         hist_rows: i32,
     ) {
         let pid = program_id(0);
@@ -799,9 +795,7 @@ pub mod kernels {
         let tile: Tile<f32, { [C] }> = if src >= hist_rows {
             x.partition(shape![C]).load([(src - hist_rows) * x_cpc + c])
         } else {
-            hist_in
-                .partition(shape![C])
-                .load([src * hist_cpc + hist_off + c])
+            hist_in.partition(shape![C]).load([src * cpc + c])
         };
         out.store(tile);
     }
@@ -1889,10 +1883,9 @@ impl CutileGdp {
         Ok(())
     }
 
-    /// One conv part (silu folded at store). `hist` is the FULL
-    /// `[hist_rows, channels]` conv_state; the strided-slice params are
-    /// pre-divided by `c` (tile units). `out_view`/`x` are the part's
-    /// own buffers ([m*part_cols] / [m*part_cols]).
+    /// One conv part (silu folded at store). `hist` is the PART'S OWN
+    /// [hist_rows, part_cols] buffer; the conv weights stay one [ks,
+    /// channels] buffer read through strided tile indices.
     #[allow(clippy::too_many_arguments)]
     pub fn conv_part(
         &self,
@@ -1910,8 +1903,9 @@ impl CutileGdp {
         ks: usize,
     ) -> Result<()> {
         debug_assert_eq!(out_view.size(), m * part_cols);
+        debug_assert_eq!(hist.size(), hist_rows * part_cols);
         let cpc = part_cols / c;
-        let (out_part, _x, _w, _h, _, _, _, _, _, _, _, _, _) = unsafe {
+        let (out_part, _x, _w, _h, _, _, _, _, _, _, _, _) = unsafe {
             kernels::gdp_conv(
                 out_view.partition([c]),
                 x.clone(),
@@ -1920,8 +1914,6 @@ impl CutileGdp {
                 m as i32,
                 cpc as i32,
                 cpc as i32,
-                (channels / c) as i32,
-                (part_off / c) as i32,
                 (channels / c) as i32,
                 (part_off / c) as i32,
                 hist_rows as i32,
@@ -1935,8 +1927,8 @@ impl CutileGdp {
         Ok(())
     }
 
-    /// One conv part's history roll (into the ping-pong pair's FULL
-    /// [hist_rows*channels] buffer; the part slice via tile offsets).
+    /// One conv part's history roll (both sides part-local
+    /// [hist_rows, part_cols]).
     #[allow(clippy::too_many_arguments)]
     pub fn hist_update_part(
         &self,
@@ -1947,13 +1939,12 @@ impl CutileGdp {
         m: usize,
         part_cols: usize,
         c: usize,
-        channels: usize,
-        part_off: usize,
         hist_rows: usize,
     ) -> Result<()> {
-        debug_assert_eq!(out_view.size(), hist_rows * channels);
+        debug_assert_eq!(out_view.size(), hist_rows * part_cols);
+        debug_assert_eq!(hist_in.size(), hist_rows * part_cols);
         let cpc = part_cols / c;
-        let (out_part, _x, _h, _, _, _, _, _, _) = unsafe {
+        let (out_part, _x, _h, _, _, _, _, _) = unsafe {
             kernels::gdp_hist_update(
                 out_view.partition([c]),
                 x.clone(),
@@ -1961,8 +1952,6 @@ impl CutileGdp {
                 m as i32,
                 cpc as i32,
                 cpc as i32,
-                (channels / c) as i32,
-                (part_off / c) as i32,
                 hist_rows as i32,
             )
             .generics(vec![c.to_string()])
@@ -2680,7 +2669,7 @@ mod tests {
         }
     }
 
-    /// The GDP conv1d (3 strided parts, silu at store) + hist roll vs
+    /// The GDP conv1d (per-part hist, silu at store) + hist roll vs
     /// scalar CPU twins.
     #[test]
     fn gdp_conv_hist_match_cpu() {
@@ -2706,27 +2695,33 @@ mod tests {
                 w_t[ki * channels + ch] = conv_w[ch * ks + ki];
             }
         }
-        let hist_in: Vec<f32> = (0..hist_rows * channels).map(|_| rnd()).collect();
-
-        let mut gd = CutileGdp::new();
-        let w_t_t = up(&stream, &w_t);
-        let hist_t = up(&stream, &hist_in);
-        // the hist ping-pong OUT buffer (owned; the roll writes it)
-        let hist_out = up(&stream, &vec![0.0f32; hist_rows * channels]);
-        let hist_out_view = unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                hist_out.device_pointer().cu_deviceptr(),
-                hist_out.context().clone(),
-                vec![(hist_rows * channels) as i32],
-                vec![1],
-            )
+        // the per-part hist ins (the strided conv_state slices staged)
+        let hist_in_full: Vec<f32> = (0..hist_rows * channels).map(|_| rnd()).collect();
+        let stage = |off: usize, cols: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; hist_rows * cols];
+            for r in 0..hist_rows {
+                v[r * cols..(r + 1) * cols]
+                    .copy_from_slice(&hist_in_full[r * channels + off..r * channels + off + cols]);
+            }
+            v
         };
+        let hist_in_q = stage(0, pq);
+        let hist_in_k = stage(pq, pk);
+        let hist_in_v = stage(pq + pk, pv);
+
+        let gd = CutileGdp::new();
+        let w_t_t = up(&stream, &w_t);
         let x_all = [&xq, &xk, &xv];
         let parts = [pq, pk, pv];
         let offs = [0usize, pq, pq + pk];
+        let hist_ins = [&hist_in_q, &hist_in_k, &hist_in_v];
         let mut conv_outs = Vec::new();
+        let mut hist_gots = Vec::new();
         for (pi, &pc) in parts.iter().enumerate() {
             let x_p = up(&stream, x_all[pi]);
+            let hist_in_t = up(&stream, hist_ins[pi]);
+            // the hist out (the ping-pong side, [hist_rows, part_cols])
+            let hist_out = up(&stream, &vec![0.0f32; hist_rows * pc]);
             let conv_v = match pi {
                 0 => gd.conv_q(&stream, m * pc).unwrap(),
                 1 => gd.conv_k(&stream, m * pc).unwrap(),
@@ -2737,7 +2732,7 @@ mod tests {
                 conv_v,
                 &x_p,
                 &w_t_t,
-                &hist_t,
+                &hist_in_t,
                 m,
                 pc,
                 c,
@@ -2753,28 +2748,27 @@ mod tests {
                 _ => gd.conv_v.take().unwrap(),
             };
             conv_outs.push(down(&stream, &conv_owner));
+            let hist_out_view = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    hist_out.device_pointer().cu_deviceptr(),
+                    hist_out.context().clone(),
+                    vec![(hist_rows * pc) as i32],
+                    vec![1],
+                )
+            };
             gd.hist_update_part(
                 &stream,
-                unsafe {
-                    Tensor::<f32>::borrow_raw_parts(
-                        hist_out_view.device_pointer().cu_deviceptr(),
-                        hist_out_view.context().clone(),
-                        vec![(hist_rows * channels) as i32],
-                        vec![1],
-                    )
-                },
+                hist_out_view,
                 &x_p,
-                &hist_t,
+                &hist_in_t,
                 m,
                 pc,
                 c,
-                channels,
-                offs[pi],
                 hist_rows,
             )
             .unwrap();
+            hist_gots.push(down(&stream, &hist_out));
         }
-        drop(hist_out_view);
 
         // CPU twins
         let silu = |v: f32| v / (1.0 + (-v).exp());
@@ -2788,9 +2782,7 @@ mod tests {
                         let val = if src_t >= 0 {
                             x_p[src_t as usize * pc + ch]
                         } else {
-                            hist_in[(hist_rows as isize + src_t) as usize * channels
-                                + offs[pi]
-                                + ch]
+                            hist_ins[pi][(hist_rows as isize + src_t) as usize * pc + ch]
                         };
                         acc += val * conv_w[(offs[pi] + ch) * ks + ki];
                     }
@@ -2804,27 +2796,22 @@ mod tests {
             }
         }
         // hist roll: new hist = rows [m, m+hist_rows) of [hist || x]
-        let hist_got = down(&stream, &hist_out);
-        for hi in 0..hist_rows {
-            for ch in 0..channels {
-                let src = m + hi;
-                let want = if src >= hist_rows {
-                    let (pi, lch) = if ch < pq {
-                        (0, ch)
-                    } else if ch < pq + pk {
-                        (1, ch - pq)
+        for (pi, &pc) in parts.iter().enumerate() {
+            let x_p = x_all[pi];
+            for hi in 0..hist_rows {
+                for ch in 0..pc {
+                    let src = m + hi;
+                    let want = if src >= hist_rows {
+                        x_p[(src - hist_rows) * pc + ch]
                     } else {
-                        (2, ch - pq - pk)
+                        hist_ins[pi][src * pc + ch]
                     };
-                    x_all[pi][(src - hist_rows) * parts[pi] + lch]
-                } else {
-                    hist_in[src * channels + ch]
-                };
-                let got = hist_got[hi * channels + ch];
-                assert!(
-                    (got - want).abs() < 1e-6,
-                    "hist r={hi} ch={ch} gpu={got} cpu={want}"
-                );
+                    let got = hist_gots[pi][hi * pc + ch];
+                    assert!(
+                        (got - want).abs() < 1e-6,
+                        "hist part={pi} r={hi} ch={ch} gpu={got} cpu={want}"
+                    );
+                }
             }
         }
     }
