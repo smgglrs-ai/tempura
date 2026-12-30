@@ -231,6 +231,15 @@ fn main() {
                     mqa_us as f64 / 1e3 / mqa_steps as f64
                 );
             }
+            // #50 rung 4 class 4: the dense arm's timing line
+            let (dense_us, dense_steps) = gpu.dense_stats();
+            if dense_steps > 0 {
+                println!(
+                    "NEMO-DENSE {} steps, {:.3} ms/step",
+                    dense_steps,
+                    dense_us as f64 / 1e3 / dense_steps as f64
+                );
+            }
         }
         if mode == "digest" || mode == "all" {
             // per-position logprob ladder (the TD-ladder class): prints the

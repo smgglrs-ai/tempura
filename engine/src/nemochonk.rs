@@ -1128,18 +1128,34 @@ fn dense_ffn(
     let f = *nx.ffn_len.get(layer).unwrap_or(&0);
     let prefix = format!("model.layers.{layer}");
     let mut up = vec![0.0f32; m * f];
-    qmm(qw, x, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, f, h);
-    for a in up.iter_mut() {
-        *a = relu_clamp_sq(*a, nx.relu_clamp);
+    // #50 rung 4 class 4: the dense consult — up GEMV + relu² clamp +
+    // down GEMV in one device round-trip (m==1 decode; fails soft to
+    // the CPU qmms; TEMPURA_NO_DENSE_GPU bisects)
+    #[allow(unused_mut)]
+    let mut dense_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.dense_ffn_gpu(layer, x, m, h, f, nx.relu_clamp) {
+                out[..m * h].copy_from_slice(&o);
+                dense_done = true;
+            }
+        }
     }
-    if ladder() && layer == 1 {
-        dump_row("ffn_relu-1", &up, m, f);
+    if !dense_done {
+        qmm(qw, x, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, f, h);
+        for a in up.iter_mut() {
+            *a = relu_clamp_sq(*a, nx.relu_clamp);
+        }
+        if ladder() && layer == 1 {
+            dump_row("ffn_relu-1", &up, m, f);
+        }
+        if ladder() && layer == 0 {
+            dump_row("ffn_in-0", x, m, h);
+            dump_row("ffn_relu-0", &up, m, f);
+        }
+        qmm(qw, &up, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, f);
     }
-    if ladder() && layer == 0 {
-        dump_row("ffn_in-0", x, m, h);
-        dump_row("ffn_relu-0", &up, m, f);
-    }
-    qmm(qw, &up, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, f);
 }
 
 /// The nemochonk CPU-reference forward (single sequence).
