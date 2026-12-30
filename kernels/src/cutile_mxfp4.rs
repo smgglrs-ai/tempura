@@ -2172,12 +2172,12 @@ mod tests {
         // arm A: the pair (clamp IN PLACE on a device copy, then quantize)
         let (pair_p, pair_s) = {
             let act_dev = up_f32(&stream, &act);
-            let p_dev: Arc<Tensor<u8>> = api::zeros::<u8>(&[(rows * f / 2) as i32])
+            let p_dev: Arc<Tensor<u8>> = api::zeros::<u8>(&[rows * f / 2])
                 .sync_on(&stream)
                 .map_err(|e| e.to_string())
                 .unwrap()
                 .into();
-            let s_dev: Arc<Tensor<u8>> = api::zeros::<u8>(&[(rows * f / 32) as i32])
+            let s_dev: Arc<Tensor<u8>> = api::zeros::<u8>(&[rows * f / 32])
                 .sync_on(&stream)
                 .map_err(|e| e.to_string())
                 .unwrap()

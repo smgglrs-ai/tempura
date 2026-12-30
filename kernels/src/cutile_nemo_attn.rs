@@ -339,7 +339,7 @@ mod tests {
                 .unwrap()
                 .into();
             let out_dev: Arc<Tensor<f32>> =
-                api::zeros::<f32>(&[(n_heads * hd) as i32]).sync_on(&stream).unwrap().into();
+                api::zeros::<f32>(&[n_heads * hd]).sync_on(&stream).unwrap().into();
             attn.attn_into_async(&out_dev, &q_dev, &k_dev, &v_dev, n_kv, scale, &stream)
                 .unwrap();
             use cutile::prelude::ToHostVec;
@@ -358,7 +358,7 @@ mod tests {
                 let diff = (gpu[i] - cpu[i]).abs();
                 assert!(
                     diff <= TOL * abs_acc[i] + 1e-7,
-                    "n_kv {n_kv} elem {i}: |{:.9_e} - {:.9_e}| = {diff:e} > {TOL:e} * {:e}",
+                    "n_kv {n_kv} elem {i}: |{:e} - {:e}| = {diff:e} > {TOL:e} * {:e}",
                     gpu[i],
                     cpu[i],
                     abs_acc[i]
