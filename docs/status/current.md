@@ -1,5 +1,40 @@
 ---
 
+**STATUS 2026-12-30d (main, the org-wide toolchain-alignment round — the
+two 2026-12-30 owner rulings: "align on most recent stable across the org"
++ "adopt v0.1.3 across the org". Session: the alignment-round orchestrator,
+repo-tempura claimed post-R2; the full round record is on org #9 —
+issuecomment-8216880319 (tempura's staged state + evidence),
+issuecomment-8216847973 (the fishtank arms), issuecomment-8213832769 (the
+GB10 aarch64 arm).)**
+
+- **model-hub re-pin v0.1.2 -> v0.1.3** (`5cbf4832`): tempura is the org's
+  remaining model-hub consumer (noren's pins left the tree with the
+  S2-model-runtime disposition), so the one-line tag move completes the
+  consumer side of the ruling. Lock churn: +fs4 1.1.1 (v0.1.3's
+  resumable-pull locking) + its windows-sys 0.101.0 pair, two shared
+  windows-sys pointer moves inside the re-locked closure (windows-target
+  only, linux-inert). Battery: `cargo check/test -p tempura-model` 14/0
+  under rustc 1.101.0; the deny gate re-verifies licenses on push.
+- **The stable-floor verdict (recorded red, NOT forced)**: rustc 1.101.0 is
+  CERTIFIED for tempura's x86_64 surface (fishtank: workspace battery
+  1368/0/27 sweep-comparable + 1507/0/28 full, ppl gate ratios exactly the
+  standing classes with nll BIT-IDENTICAL to the 1.99.1-built baseline;
+  Kani 0.69 accepts the pin) but BREAKS aarch64 (d33b: E0554 at
+  kernels/src/lib.rs:5 — four aarch64-only nightly gates; under
+  RUSTC_BOOTSTRAP=1 the full workspace typechecks, so the eventual
+  alignment is a gate-conditioning round, not a porting project). The pin
+  strategy is the owner's next-decision (three costed options on org #9);
+  the 1.96-nightly pin vs model-hub's 1.98 floor friction stands until
+  then (deny.yml's RUSTUP_TOOLCHAIN override remains load-bearing).
+- **Kani stays 0.67.0 org-wide**: the server batch.rs trio re-probed under
+  0.69.0 (fishtank, 32G cap) still walls with zero VCCs (300s: iterations
+  1459/1467/1469; the 3600s long-cap: iteration 4349, never reaches solve)
+  — the wall is Kani-version-bound (0.69's bundled compiler), not
+  rustc-bound. The trio enters docs/status/verification-debt.md as a
+  first-class entry with the fresh numbers (was tracked only in kani.yml's
+  SKIP table + board records).
+
 **STATUS 2026-12-30c (branch `cuda-git-dep`, PR #55 — org #10 R2: the
 cuda-oxide path-dep -> git-dep conversion, the top-ranked refactor.
 Session: subagent of the org master; repo-tempura + repo-cuda-oxide +

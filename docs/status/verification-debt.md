@@ -37,6 +37,31 @@ memory cap + timeout) burn this file down.
   next batch proof round.
 - **ADDED** 2026-12-26, #25 prefix-block.
 
+- **WHAT** the server batch.rs Kani trio (`admit_complete_slot_conservation_fixed_dims`,
+  `preempt_conserves_requests_fixed_dims`, `swap_tier_accounting_fixed_dims`) —
+  CI-SKIPped with recorded reasons in kani.yml's plan-server table (all three
+  harnesses of the server suite; the empty-matrix shape is deliberate).
+- **WHY deferred** the smallsort unwind-churn class: symex aborts paths on
+  `same_allocation` inside `core::slice::sort` smallsort, reached through
+  production `BatchScheduler::admit_new_requests`' `sort_by_key` over
+  `InferenceRequest` (server/src/batch.rs:142). The harnesses are genuinely
+  fixed-dims; the wall is in the production path they call.
+- **HOLDING GATE** the TLA+ BatchScheduler conservation spec +
+  NoDoubleSchedule + NoDoubleResident (tlc.yml, CI-gated) + the 13 `batch::`
+  unit tests + `server/tests/moe_preempt_requeue.rs`.
+- **TRIGGER** re-probed 2026-12-30 under Kani 0.69.0 (fishtank, 32G cap,
+  the exact kani.yml flags): all three wall at the 300s cap mid-unwind with
+  ZERO VCCs (iterations 1459/1467/1469), and a 3600s long-cap on the admit
+  harness reached iteration 4349 (4372 same_allocation aborts) without
+  reaching solve. The wall is Kani-version-bound (0.69's bundled
+  beta-2026-12-22-class compiler; identical under rustc 1.99.1 and 1.101.0),
+  NOT rustc-bound. Upgrades: a Kani release changing smallsort symex
+  behavior, a cfg(kani) sort shim (the round-4/5 pattern), or a
+  `#[kani::unwind]` cap over the smallsort.
+- **ADDED** 2026-12-30, the org toolchain-alignment round (re-probe
+  evidence: org #9 issuecomment-8216847973; prior measurement: verif-debt
+  wave-3 fishtank arm 2026-12-25, tree 34694cbe, 240s cap / iteration 1092).
+
 ## Closed
 
 (migrate entries here with the closing round/date)
