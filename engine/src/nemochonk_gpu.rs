@@ -1162,7 +1162,10 @@ impl NemoGpuModel {
 
     /// The fail-closed Q6K layout probe (the gdp round's discipline):
     /// reconstruct one sampled element straight from the packed bytes —
-    /// a nibble/byte-layout bug blows far past the step bound.
+    /// a nibble/byte-layout bug blows far past the step bound. The
+    /// sampled block is min(6, kb-1): latent_up's k=768 carries only
+    /// THREE blocks (the gdp original sampled block 6 of 12 — the
+    /// probe's own first catch, fail-closed at init).
     fn q6k_layout_probe(
         packed: &[u32],
         src: &[f32],
@@ -1170,14 +1173,15 @@ impl NemoGpuModel {
         row: usize,
         label: &str,
     ) -> Result<(), String> {
-        let base = row * kb * 53 + 6 * 53;
+        let blk = 6.min(kb - 1);
+        let base = row * kb * 53 + blk * 53;
         let d_f32 = f32::from_bits(packed[base]);
         let sc = (((packed[base + 2] >> 16) & 0xFF) as i32 - 128) as f32;
         let q_lo = ((packed[base + 14] >> 4) & 0xF) as i32;
         let q_hi = ((packed[base + 38] >> 6) & 0x3) as i32;
         let q = q_lo | (q_hi << 4);
         let w_recon = (q - 32) as f32 * d_f32 * sc;
-        let w_src = src[row * kb * 256 + 6 * 256 + 100];
+        let w_src = src[row * kb * 256 + blk * 256 + 100];
         let step = d_f32 * sc;
         if (w_recon - w_src).abs() > step + 1e-9 {
             return Err(format!(
