@@ -2646,7 +2646,7 @@ mod tests {
             .collect();
         let x: Vec<f32> = (0..k).map(|_| rnd() as f32 / 1e6).collect();
 
-        let gd = CutileGdp::new();
+        let mut gd = CutileGdp::new();
         let out = gd.proj_out_view(&stream, n).unwrap();
         gd.proj_gemm(
             &stream,
