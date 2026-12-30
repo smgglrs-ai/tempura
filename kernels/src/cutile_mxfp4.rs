@@ -249,19 +249,25 @@ pub mod kernels {
     /// packed-bytes tile length (16 x blocks-per-program); the host
     /// passes TILE = 16*TBL so the grid is blocks/TBL.
     #[cutile::entry()]
-    pub unsafe fn mxfp4_quantize_blocks<const TILE: i32>(
-        packed: &mut Tensor<u8, { [TILE] }>,
+    pub unsafe fn mxfp4_quantize_blocks<const TBL: i32>(
+        grid_hint: &mut Tensor<u8, { [TBL] }>,
+        packed: &Tensor<u8, { [-1] }>,
         scales: &Tensor<u8, { [-1] }>,
         x: &Tensor<f32, { [-1] }>,
     ) {
+        // the grid comes from grid_hint's [TBL] partition (blocks/TBL
+        // programs); grid_hint is never read or stored -- a full-mut
+        // re-partition of the grid-setting arg is scoped to the
+        // PROGRAM'S OWN TILE (the partition grammar's constraint, the
+        // conv-history CUDA-719 class), so packed/scales/x stay RAW
+        // here and take computed-index access.
         let pid = program_id(0);
-        let tbl = TILE / 16;
         let part_x = x.partition(shape![16]);
         let mut part_p = packed.partition_full_mut(shape![16]);
         let mut part_s = scales.partition_full_mut(shape![1]);
         let mut tb: i32 = 0;
-        while tb < tbl {
-            let blk_id = pid * tbl + tb;
+        while tb < TBL {
+            let blk_id = pid * TBL + tb;
             let a: Tile<f32, { [16] }> = part_x.load([blk_id * 2]);
             let b: Tile<f32, { [16] }> = part_x.load([blk_id * 2 + 1]);
             let zero_f: Tile<f32, { [16] }> = broadcast_scalar(0.0_f32, shape![16]);
@@ -1008,13 +1014,24 @@ impl CutileMxfp4Gemm {
             && tb >= 2
             && std::env::var("TEMPURA_NO_FAT_QUANT").as_deref() != Ok("1");
         if fat {
-            let (_p, _s, _x) = unsafe {
+            // the grid hint: a throwaway [blocks]-wide u8 view of the
+            // packed storage (never accessed by the kernel)
+            let g_v: Tensor<u8> = unsafe {
+                Tensor::borrow_raw_parts(
+                    packed.device_pointer().cu_deviceptr(),
+                    ctx.clone(),
+                    vec![blocks as i32],
+                    vec![1],
+                )
+            };
+            let (_g, _p, _s, _x) = unsafe {
                 kernels::mxfp4_quantize_blocks(
-                    p_v.partition([16 * tb]),
+                    g_v.partition([tb]),
+                    &p_v,
                     &s_v,
                     &x_v,
                 )
-                .generics(vec![(16 * tb).to_string()])
+                .generics(vec![tb.to_string()])
                 .async_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             };
@@ -1592,9 +1609,17 @@ mod tests {
                 )
             };
             if fat {
-                let (_p, _s, _x) = unsafe {
-                    kernels::mxfp4_quantize_blocks(p_v.partition([16 * tb]), &s_v, &x_v)
-                        .generics(vec![(16 * tb).to_string()])
+                let g_v: Tensor<u8> = unsafe {
+                    Tensor::borrow_raw_parts(
+                        p.device_pointer().cu_deviceptr(),
+                        ctx.clone(),
+                        vec![blocks as i32],
+                        vec![1],
+                    )
+                };
+                let (_g, _p, _s, _x) = unsafe {
+                    kernels::mxfp4_quantize_blocks(g_v.partition([tb]), &p_v, &s_v, &x_v)
+                        .generics(vec![tb.to_string()])
                         .sync_on(&stream)
                         .map_err(|e| e.to_string())
                         .unwrap()
