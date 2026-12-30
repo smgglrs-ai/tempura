@@ -608,12 +608,42 @@ fn mqa_sublayer(
     let pos0 = session.position;
 
     // q [m][n_heads*hd], k/v [m][hd] (ONE kv head)
+    // #50 rung 4 class 3: ONE concat [q | k | v | indexer_attn_k] GEMV
+    // from the block input (m==1 decode; fails soft to the CPU qmms;
+    // TEMPURA_NO_MQA_GPU bisects)
+    let idx_dim = nx.idx_head_dim; // 128
     let mut q = vec![0.0f32; m * n_heads * hd];
-    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
     let mut k_cur = vec![0.0f32; m * hd];
-    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
     let mut v_cur = vec![0.0f32; m * hd];
-    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
+    let mut idx_k_cur = vec![0.0f32; m * idx_dim];
+    #[allow(unused_mut)]
+    let mut qkv_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(concat) =
+                gpu.mqa_qkv_gpu(layer, x, m, n_heads * hd + 2 * hd + idx_dim, h)
+            {
+                let mut off = 0;
+                for (dst, len) in [
+                    (&mut q, n_heads * hd),
+                    (&mut k_cur, hd),
+                    (&mut v_cur, hd),
+                    (&mut idx_k_cur, idx_dim),
+                ] {
+                    dst.copy_from_slice(&concat[off..off + len]);
+                    off += len;
+                }
+                qkv_done = true;
+            }
+        }
+    }
+    if !qkv_done {
+        qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
+    }
     // llama.cpp caches K/V in the cache's type_k (F16 default); tempura's
     // aarch64 KvCache stores F32 (no F16C), so the round trip is applied
     // HERE — the stored values are then bit-identical to what llama's
@@ -627,9 +657,6 @@ fn mqa_sublayer(
 
     // indexer keys: k = LN(attn_k @ x, k_norm_w, k_norm_b) per token,
     // f16-round-tripped into the per-layer cache.
-    let idx_dim = nx.idx_head_dim; // 128
-    let mut idx_k_cur = vec![0.0f32; m * idx_dim];
-    qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
     let k_norm_w = weight_f32(qw, &format!("{prefix}.self_attn.indexer_k_norm.weight"));
     let k_norm_b = weight_f32(qw, &format!("{prefix}.self_attn.indexer_k_norm.bias"));
     for t in 0..m {
@@ -679,7 +706,22 @@ fn mqa_sublayer(
             );
         }
         let mut iq = vec![0.0f32; m * n_h * idx_dim];
-        qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+        // #50 rung 4 class 3: the indexer_attn_q_b consult on the LN'd
+        // read (indexer_proj reads the raw x and stays CPU — 4 rows)
+        #[allow(unused_mut)]
+        let mut iq_done = false;
+        #[cfg(feature = "cutile")]
+        if crate::nemochonk_gpu::nemo_gpu_enabled() {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                if let Some(iqv) = gpu.mqa_iq_gpu(layer, &qn, m, n_h * idx_dim, h) {
+                    iq.copy_from_slice(&iqv);
+                    iq_done = true;
+                }
+            }
+        }
+        if !iq_done {
+            qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+        }
         // weights = (indexer_proj @ x) * 1/sqrt(dim*heads)
         let mut w_raw = vec![0.0f32; m * n_h];
         qmm(qw, x, &format!("{prefix}.self_attn.indexer_proj.weight"), &mut w_raw, m, n_h, h);
@@ -786,7 +828,21 @@ fn mqa_sublayer(
             eprintln!("NEMO-LADDER kq-3 cell{cell}: {dot:.4}");
         }
     }
-    qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, n_heads * hd);
+    // #50 rung 4 class 3: the o_proj consult on the attention output
+    #[allow(unused_mut)]
+    let mut o_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.mqa_o_gpu(layer, &attn_out, m, h, n_heads * hd) {
+                out[..m * h].copy_from_slice(&o);
+                o_done = true;
+            }
+        }
+    }
+    if !o_done {
+        qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, n_heads * hd);
+    }
 }
 
 /// The latent shortcut MoE (llama.cpp build_moe): `routed` (shortcut
@@ -811,10 +867,27 @@ fn latent_moe(
 
     // router logits + latent down, both from the shortcut read
     let mut logits = vec![0.0f32; m * e];
-    qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
     let probs_b = weight_f32(qw, &format!("{prefix}.mlp.exp_probs_bias.weight"));
     let mut lat = vec![0.0f32; m * latent];
-    qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+    // #50 rung 4 class 2: the pre consult — ONE concat [gate |
+    // latent_down] kpar GEMV (m==1 decode; fails soft to the CPU qmms;
+    // TEMPURA_NO_MOE_HOST bisects)
+    #[allow(unused_mut)]
+    let mut pre_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some((gl, la)) = gpu.moe_host_pre(layer, routed, m, e, latent, h) {
+                logits.copy_from_slice(&gl);
+                lat.copy_from_slice(&la);
+                pre_done = true;
+            }
+        }
+    }
+    if !pre_done {
+        qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
+        qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+    }
 
     // per-token top-k routing: sigmoid scores, score-space bias, unbiased
     // weights normalized (the F16-min clamp branch — expert_weights_norm_eps
@@ -1001,18 +1074,44 @@ fn latent_moe(
     }
 
     // shared expert OUTSIDE the latent, from x
-    let mut shared = vec![0.0f32; m * h];
-    let mut s_up = vec![0.0f32; m * f];
-    qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
-    for a in s_up.iter_mut() {
-        *a = relu_clamp_sq(*a, nx.relu_clamp);
+    // #50 rung 4 class 2: the post consult — latent_up + the shared
+    // chain + the final add in ONE device round-trip (the relu² clamp
+    // rides the rung-2 wide-clamp kernel); fails soft to the CPU path
+    // below (TEMPURA_NO_MOE_HOST bisects).
+    #[allow(unused_mut)]
+    let mut post_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.moe_host_post(
+                layer,
+                &moe,
+                x,
+                m,
+                h,
+                latent,
+                f,
+                nx.relu_clamp,
+            ) {
+                out[..m * h].copy_from_slice(&o);
+                post_done = true;
+            }
+        }
     }
-    qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
+    if !post_done {
+        let mut shared = vec![0.0f32; m * h];
+        let mut s_up = vec![0.0f32; m * f];
+        qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
+        for a in s_up.iter_mut() {
+            *a = relu_clamp_sq(*a, nx.relu_clamp);
+        }
+        qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
 
-    // out = shared + latent_up @ routed (ggml: add(shared, mm(latent_up)))
-    qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
-    for (o, s) in out.iter_mut().zip(&shared) {
-        *o += s;
+        // out = shared + latent_up @ routed (ggml: add(shared, mm(latent_up)))
+        qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
+        for (o, s) in out.iter_mut().zip(&shared) {
+            *o += s;
+        }
     }
 }
 
@@ -1029,18 +1128,34 @@ fn dense_ffn(
     let f = *nx.ffn_len.get(layer).unwrap_or(&0);
     let prefix = format!("model.layers.{layer}");
     let mut up = vec![0.0f32; m * f];
-    qmm(qw, x, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, f, h);
-    for a in up.iter_mut() {
-        *a = relu_clamp_sq(*a, nx.relu_clamp);
+    // #50 rung 4 class 4: the dense consult — up GEMV + relu² clamp +
+    // down GEMV in one device round-trip (m==1 decode; fails soft to
+    // the CPU qmms; TEMPURA_NO_DENSE_GPU bisects)
+    #[allow(unused_mut)]
+    let mut dense_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.dense_ffn_gpu(layer, x, m, h, f, nx.relu_clamp) {
+                out[..m * h].copy_from_slice(&o);
+                dense_done = true;
+            }
+        }
     }
-    if ladder() && layer == 1 {
-        dump_row("ffn_relu-1", &up, m, f);
+    if !dense_done {
+        qmm(qw, x, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, f, h);
+        for a in up.iter_mut() {
+            *a = relu_clamp_sq(*a, nx.relu_clamp);
+        }
+        if ladder() && layer == 1 {
+            dump_row("ffn_relu-1", &up, m, f);
+        }
+        if ladder() && layer == 0 {
+            dump_row("ffn_in-0", x, m, h);
+            dump_row("ffn_relu-0", &up, m, f);
+        }
+        qmm(qw, &up, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, f);
     }
-    if ladder() && layer == 0 {
-        dump_row("ffn_in-0", x, m, h);
-        dump_row("ffn_relu-0", &up, m, f);
-    }
-    qmm(qw, &up, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, f);
 }
 
 /// The nemochonk CPU-reference forward (single sequence).
@@ -1161,6 +1276,23 @@ pub fn forward_nemochonk(
     // forward's "project last token to vocab" is the template).
     let last = &cur[(m - 1) * h..m * h];
     let mut logits = vec![0.0f32; cfg.vocab_size];
+    // #50 rung 4: the lm_head consult — always the last row (a
+    // single-row GEMV at every m); the GPU arm (Q6K-requant kpar8_db)
+    // fails soft to the CPU qmm. TEMPURA_NO_LM_HEAD_GPU bisects.
+    #[cfg(feature = "cutile")]
+    let lm_gpu = if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        crate::nemochonk_gpu::nemo_gpu()
+            .and_then(|g| g.lm_head_gpu(last, cfg.vocab_size, h))
+    } else {
+        None
+    };
+    #[cfg(feature = "cutile")]
+    if let Some(gl) = lm_gpu {
+        logits.copy_from_slice(&gl);
+    } else {
+        qmm(qw, last, "lm_head.weight", &mut logits, 1, cfg.vocab_size, h);
+    }
+    #[cfg(not(feature = "cutile"))]
     qmm(qw, last, "lm_head.weight", &mut logits, 1, cfg.vocab_size, h);
     if ladder() {
         dump_row("logits_last", &logits, 1, cfg.vocab_size);

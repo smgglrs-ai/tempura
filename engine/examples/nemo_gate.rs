@@ -202,6 +202,44 @@ fn main() {
                     micros as f64 / 1e3 / steps as f64
                 );
             }
+            // #50 rung 4: the lm_head arm's timing line
+            let (lm_us, lm_steps) = gpu.lm_stats();
+            if lm_steps > 0 {
+                println!(
+                    "NEMO-LM {} steps, {:.3} ms/step (lm_head)",
+                    lm_steps,
+                    lm_us as f64 / 1e3 / lm_steps as f64
+                );
+            }
+            // #50 rung 4 class 2: the MoE-host arm's timing lines
+            let ((pre_us, pre_steps), (post_us, post_steps)) = gpu.moe_host_stats();
+            if pre_steps > 0 {
+                println!(
+                    "NEMO-MOEHOST pre {} steps, {:.3} ms/step; post {} steps, {:.3} ms/step",
+                    pre_steps,
+                    pre_us as f64 / 1e3 / pre_steps as f64,
+                    post_steps,
+                    post_us as f64 / 1e3 / post_steps as f64
+                );
+            }
+            // #50 rung 4 class 3: the MQA arm's timing line
+            let (mqa_us, mqa_steps) = gpu.mqa_stats();
+            if mqa_steps > 0 {
+                println!(
+                    "NEMO-MQA {} steps, {:.3} ms/step (projections)",
+                    mqa_steps,
+                    mqa_us as f64 / 1e3 / mqa_steps as f64
+                );
+            }
+            // #50 rung 4 class 4: the dense arm's timing line
+            let (dense_us, dense_steps) = gpu.dense_stats();
+            if dense_steps > 0 {
+                println!(
+                    "NEMO-DENSE {} steps, {:.3} ms/step",
+                    dense_steps,
+                    dense_us as f64 / 1e3 / dense_steps as f64
+                );
+            }
         }
         if mode == "digest" || mode == "all" {
             // per-position logprob ladder (the TD-ladder class): prints the

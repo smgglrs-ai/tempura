@@ -149,6 +149,35 @@ struct NemoMoeBlobs {
     down_flat: Arc<Tensor<u32>>,
 }
 
+/// One MoE layer's trunk blobs (#50 rung 4 class 2 — the MoE host on
+/// the kpar8_db path, the rung-1 language). `pre` is the concat
+/// [gate | latent_down] GEMV source; the post chain is
+/// shared_up -> clamp -> shared_down plus latent_up, folded into one
+/// 2h device buffer so the final add crosses once.
+struct NemoMoeHostLayer {
+    pre: Arc<Tensor<u32>>,
+    shared_up: Arc<Tensor<u32>>,
+    shared_down: Arc<Tensor<u32>>,
+    latent_up: Arc<Tensor<u32>>,
+}
+
+/// One MQA layer's projection blobs (#50 rung 4 class 3): the concat
+/// [q | k | v | indexer_attn_k] (all read the block input), the o_proj
+/// (reads the attention output), and the engaged-only indexer_attn_q_b
+/// (reads the LN'd input; indexer_proj reads the raw x and stays CPU).
+struct NemoMqaLayer {
+    qkv: Arc<Tensor<u32>>,
+    o: Arc<Tensor<u32>>,
+    iq: Arc<Tensor<u32>>,
+}
+
+/// One dense-FFN layer's blobs (#50 rung 4 class 4): up [f, h] and
+/// down [h, f] — the relu² clamp stays between them on device.
+struct NemoDenseLayer {
+    up: Arc<Tensor<u32>>,
+    down: Arc<Tensor<u32>>,
+}
+
 /// One GDP layer's device-side state (#50 rung 3 rung 1: the frame's
 /// issuecomment-8215350937 rung 1 — the Householder sublayer on the
 /// cutile_deltanet chain). Projections ride the Q6K-requant + kpar8_db
@@ -236,6 +265,62 @@ pub struct NemoGpuModel {
     gdp_session: std::cell::Cell<usize>,
     gdp_micros: std::cell::Cell<u64>,
     gdp_steps: std::cell::Cell<u64>,
+    /// #50 rung 4 — the trunk-projection arm (the rung-1 Q6K-requant +
+    /// kpar8_db language). lm_head first (always one row -- the last
+    /// token); the MoE-host / MQA / dense classes follow per-class.
+    /// Per-class env bisects; m==1 gates keep prefill on the CPU forward
+    /// (lm_head needs none -- it is a single-row GEMV at every m).
+    lm_head_blob: Option<Arc<Tensor<u32>>>,
+    lm_x: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    lm_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_lm_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_lm_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    lm_micros: std::cell::Cell<u64>,
+    lm_steps: std::cell::Cell<u64>,
+    /// #50 rung 4 class 2 — the MoE-host arm: the [gate | latent_down]
+    /// concat GEMV (pre) + the shared-expert chain / latent_up / final
+    /// add in ONE device round-trip (post; the relu² clamp rides the
+    /// rung-2 wide-clamp kernel, bit-identical). TEMPURA_NO_MOE_HOST
+    /// bisects; m==1 gates keep prefill on the CPU forward.
+    moe_host_layers: Vec<NemoMoeHostLayer>,
+    moe_x: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    moe_lat: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    moe_s_up: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    moe_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_moe_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_moe_lat: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_moe_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    moe_pre_micros: std::cell::Cell<u64>,
+    moe_pre_steps: std::cell::Cell<u64>,
+    moe_post_micros: std::cell::Cell<u64>,
+    moe_post_steps: std::cell::Cell<u64>,
+    /// #50 rung 4 class 3 — the MQA projection arm: ONE concat
+    /// [q | k | v | indexer_attn_k] GEMV from the block input, the
+    /// o_proj GEMV on the attention output, and the (engaged-only)
+    /// [indexer_attn_q_b | indexer_proj] concat on the normed read.
+    /// The attention/indexer MATH stays CPU (the measured nonproj wall
+    /// is its own next-rung lever). TEMPURA_NO_MQA_GPU bisects; m==1.
+    mqa_layers: Vec<NemoMqaLayer>,
+    mqa_layer_ids: Vec<usize>,
+    mqa_x: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    mqa_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_mqa_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_mqa_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    mqa_micros: std::cell::Cell<u64>,
+    mqa_steps: std::cell::Cell<u64>,
+    /// #50 rung 4 class 4 — the dense-FFN arm: up -> relu² clamp (the
+    /// rung-2 wide-clamp kernel, bit-identical) -> down, all on device
+    /// with ONE h-float crossing out. TEMPURA_NO_DENSE_GPU bisects;
+    /// m==1 gate keeps prefill on the CPU forward.
+    dense_layers: Vec<NemoDenseLayer>,
+    dense_layer_ids: Vec<usize>,
+    dense_x: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    dense_s_up: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    dense_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_dense_x: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_dense_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    dense_micros: std::cell::Cell<u64>,
+    dense_steps: std::cell::Cell<u64>,
 }
 
 unsafe impl Send for NemoGpuModel {}
@@ -639,7 +724,37 @@ impl NemoGpuModel {
         } else {
             Self::build_gdp_layers(qw, cfg, nx, &stream)?
         };
-        let q6k = if gdp_layers.is_empty() {
+        // -- #50 rung 4: the trunk blobs (lm_head first; the q6k module
+        //    serves every kpar arm, so its load condition widens) ------
+        let lm_head_blob = if std::env::var("TEMPURA_NO_LM_HEAD_GPU").is_ok() {
+            None
+        } else {
+            Some(Self::build_lm_head_blob(qw, cfg, &stream)?)
+        };
+        // -- #50 rung 4 class 2: the MoE-host blobs --------------------
+        let moe_host_layers = if std::env::var("TEMPURA_NO_MOE_HOST").is_ok() {
+            Vec::new()
+        } else {
+            Self::build_moe_host_layers(qw, cfg, nx, &stream)?
+        };
+        // -- #50 rung 4 class 3: the MQA projection blobs --------------
+        let (mqa_layers, mqa_layer_ids) = if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::build_mqa_layers(qw, cfg, nx, &stream)?
+        };
+        // -- #50 rung 4 class 4: the dense-FFN blobs -------------------
+        let (dense_layers, dense_layer_ids) = if std::env::var("TEMPURA_NO_DENSE_GPU").is_ok() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::build_dense_layers(qw, cfg, nx, &stream)?
+        };
+        let q6k = if gdp_layers.is_empty()
+            && lm_head_blob.is_none()
+            && moe_host_layers.is_empty()
+            && mqa_layers.is_empty()
+            && dense_layers.is_empty()
+        {
             None
         } else {
             match tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone()) {
@@ -690,6 +805,42 @@ impl NemoGpuModel {
             gdp_session: std::cell::Cell::new(0),
             gdp_micros: std::cell::Cell::new(0),
             gdp_steps: std::cell::Cell::new(0),
+            lm_head_blob,
+            lm_x: std::cell::RefCell::new(None),
+            lm_out: std::cell::RefCell::new(None),
+            pinned_lm_x: std::cell::RefCell::new(None),
+            pinned_lm_out: std::cell::RefCell::new(None),
+            lm_micros: std::cell::Cell::new(0),
+            lm_steps: std::cell::Cell::new(0),
+            moe_host_layers,
+            moe_x: std::cell::RefCell::new(None),
+            moe_lat: std::cell::RefCell::new(None),
+            moe_s_up: std::cell::RefCell::new(None),
+            moe_out: std::cell::RefCell::new(None),
+            pinned_moe_x: std::cell::RefCell::new(None),
+            pinned_moe_lat: std::cell::RefCell::new(None),
+            pinned_moe_out: std::cell::RefCell::new(None),
+            moe_pre_micros: std::cell::Cell::new(0),
+            moe_pre_steps: std::cell::Cell::new(0),
+            moe_post_micros: std::cell::Cell::new(0),
+            moe_post_steps: std::cell::Cell::new(0),
+            mqa_layers,
+            mqa_layer_ids,
+            mqa_x: std::cell::RefCell::new(None),
+            mqa_out: std::cell::RefCell::new(None),
+            pinned_mqa_x: std::cell::RefCell::new(None),
+            pinned_mqa_out: std::cell::RefCell::new(None),
+            mqa_micros: std::cell::Cell::new(0),
+            mqa_steps: std::cell::Cell::new(0),
+            dense_layers,
+            dense_layer_ids,
+            dense_x: std::cell::RefCell::new(None),
+            dense_s_up: std::cell::RefCell::new(None),
+            dense_out: std::cell::RefCell::new(None),
+            pinned_dense_x: std::cell::RefCell::new(None),
+            pinned_dense_out: std::cell::RefCell::new(None),
+            dense_micros: std::cell::Cell::new(0),
+            dense_steps: std::cell::Cell::new(0),
         })
     }
 
@@ -857,6 +1008,322 @@ impl NemoGpuModel {
             });
         }
         Ok(out)
+    }
+
+    /// #50 rung 4: the lm_head blob — Q8_0 → Q6K requant of the
+    /// [vocab, h] matrix (the qwen4 stage-1 double-quantization
+    /// precedent; the ppl gate carries the quant class). CHUNK-rows at
+    /// a time keeps the host transient ~200 MB. Fail-closed layout
+    /// probes on every chunk (the gdp discipline: 3 sampled elements
+    /// reconstructed straight from the packed bytes must match the f32
+    /// source within the Q6K step — a nibble/byte-layout bug blows far
+    /// past the bound).
+    fn build_lm_head_blob(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        stream: &Arc<Stream>,
+    ) -> Result<Arc<Tensor<u32>>, String> {
+        use crate::nemochonk::weight_f32;
+        let h = cfg.hidden_size;
+        let n = cfg.vocab_size;
+        let w = weight_f32(qw, "lm_head.weight");
+        if w.len() != n * h {
+            return Err(format!("lm_head: len {} != {n}x{h}", w.len()));
+        }
+        let kb = h / 256; // Q6K_QK
+        let total = n * kb * 53; // Q6K_PACKED_U32S
+        let blob: Arc<Tensor<u32>> = api::zeros::<u32>(&[total])
+            .sync_on(stream)
+            .map_err(|e| format!("lm_head blob alloc: {e}"))?
+            .into();
+        const CHUNK: usize = 16384;
+        for off in (0..n).step_by(CHUNK) {
+            let rows = CHUNK.min(n - off);
+            let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                &w[off * h..(off + rows) * h],
+                rows,
+                h,
+                h,
+            )
+            .map_err(|e| format!("lm_head encode rows {off}: {e:?}"))?;
+            for probe in [0usize, rows / 2, rows - 1] {
+                let base = probe * kb * 53 + 6 * 53;
+                let d_f32 = f32::from_bits(packed[base]);
+                let sc = (((packed[base + 2] >> 16) & 0xFF) as i32 - 128) as f32;
+                let q_lo = ((packed[base + 14] >> 4) & 0xF) as i32;
+                let q_hi = ((packed[base + 38] >> 6) & 0x3) as i32;
+                let q = q_lo | (q_hi << 4);
+                let w_recon = (q - 32) as f32 * d_f32 * sc;
+                let w_src = w[(off + probe) * h + 6 * 256 + 100];
+                let step = d_f32 * sc;
+                if (w_recon - w_src).abs() > step + 1e-9 {
+                    return Err(format!(
+                        "lm_head row {} layout probe: recon {w_recon} vs src {w_src} (step {step})",
+                        off + probe
+                    ));
+                }
+            }
+            unsafe {
+                cuda_core::memcpy_htod_async::<u32>(
+                    blob.device_pointer().cu_deviceptr() + ((off * kb * 53 * 4) as u64),
+                    packed.as_ptr(),
+                    packed.len(),
+                    stream,
+                )
+                .map_err(|e| format!("lm_head chunk upload: {e}"))?;
+            }
+        }
+        // the async chunk chain completes before any consult reads it
+        stream
+            .synchronize()
+            .map_err(|e| format!("lm_head upload sync: {e}"))?;
+        Ok(blob)
+    }
+
+    /// #50 rung 4 class 2: the MoE-host blobs per MoE layer. The pre
+    /// concat [gate | latent_down] is ONE encode (both read the shortcut
+    /// stream); the post chain is shared_up / shared_down / latent_up.
+    /// Fail-closed layout probes on every blob (the gdp discipline).
+    fn build_moe_host_layers(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        nx: &NemoChonkExtras,
+        stream: &Arc<Stream>,
+    ) -> Result<Vec<NemoMoeHostLayer>, String> {
+        use crate::nemochonk::weight_f32;
+        let h = cfg.hidden_size;
+        let e = nx.n_experts;
+        let latent = nx.moe_latent;
+        let mut out = Vec::new();
+        for layer in 0..cfg.num_layers {
+            let f = *nx.ffn_exp_len.get(layer).unwrap_or(&0);
+            if f == 0 {
+                continue;
+            }
+            let prefix = format!("model.layers.{layer}");
+            // pre concat: gate [e, h] | latent_down [latent, h]
+            let mut concat: Vec<f32> = Vec::with_capacity((e + latent) * h);
+            for (name, rows) in [
+                (format!("{prefix}.mlp.gate.weight"), e),
+                (format!("{prefix}.mlp.latent_down.weight"), latent),
+            ] {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * h {
+                    return Err(format!("moe-host {name}: len {} != {rows}x{h}", w.len()));
+                }
+                concat.extend_from_slice(&w);
+            }
+            let kb_pre = h / 256;
+            let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                &concat,
+                e + latent,
+                h,
+                h,
+            )
+            .map_err(|err| format!("moe-host layer {layer} pre encode: {err:?}"))?;
+            for row in [0usize, 1, 511, 512, 900, (e + latent) - 1] {
+                Self::q6k_layout_probe(&packed, &concat, kb_pre, row, &format!("moe {layer} pre"))?;
+            }
+            let upload = |packed: Vec<u32>| -> Result<Arc<Tensor<u32>>, String> {
+                api::copy_host_vec_to_device(&Arc::new(packed))
+                    .sync_on(stream)
+                    .map_err(|err| format!("moe-host upload: {err}"))
+                    .map(|t| t.into())
+            };
+            let pre = upload(packed)?;
+            // shared_up [f, h] / shared_down [h, f] / latent_up [h, latent]
+            let mut build = |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * k {
+                    return Err(format!("moe-host {name}: len {} != {rows}x{k}", w.len()));
+                }
+                let packed =
+                    crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&w, rows, k, k)
+                        .map_err(|err| format!("moe-host {name} encode: {err:?}"))?;
+                let kb = k / 256;
+                for row in [0usize, rows / 2, rows - 1] {
+                    Self::q6k_layout_probe(&packed, &w, kb, row, &format!("moe {name}"))?;
+                }
+                upload(packed)
+            };
+            let shared_up = build(format!("{prefix}.mlp.shared_experts.up_proj.weight"), f, h)?;
+            let shared_down =
+                build(format!("{prefix}.mlp.shared_experts.down_proj.weight"), h, f)?;
+            let latent_up = build(format!("{prefix}.mlp.latent_up.weight"), h, latent)?;
+            out.push(NemoMoeHostLayer {
+                pre,
+                shared_up,
+                shared_down,
+                latent_up,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The fail-closed Q6K layout probe (the gdp round's discipline):
+    /// reconstruct one sampled element straight from the packed bytes —
+    /// a nibble/byte-layout bug blows far past the step bound. The
+    /// sampled block is min(6, kb-1): latent_up's k=768 carries only
+    /// THREE blocks (the gdp original sampled block 6 of 12 — the
+    /// probe's own first catch, fail-closed at init).
+    fn q6k_layout_probe(
+        packed: &[u32],
+        src: &[f32],
+        kb: usize,
+        row: usize,
+        label: &str,
+    ) -> Result<(), String> {
+        let blk = 6.min(kb - 1);
+        let base = row * kb * 53 + blk * 53;
+        let d_f32 = f32::from_bits(packed[base]);
+        let sc = (((packed[base + 2] >> 16) & 0xFF) as i32 - 128) as f32;
+        let q_lo = ((packed[base + 14] >> 4) & 0xF) as i32;
+        let q_hi = ((packed[base + 38] >> 6) & 0x3) as i32;
+        let q = q_lo | (q_hi << 4);
+        let w_recon = (q - 32) as f32 * d_f32 * sc;
+        let w_src = src[row * kb * 256 + blk * 256 + 100];
+        let step = d_f32 * sc;
+        if (w_recon - w_src).abs() > step + 1e-9 {
+            return Err(format!(
+                "{label} row {row}: recon {w_recon} vs src {w_src} (step {step})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// #50 rung 4 class 3: the MQA projection blobs per attention
+    /// layer — the [q | k | v | indexer_attn_k] concat (one GEMV from
+    /// the block input), o_proj, and the engaged-only
+    /// [indexer_attn_q_b | indexer_proj] concat. Fail-closed probes on
+    /// every blob.
+    fn build_mqa_layers(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        nx: &NemoChonkExtras,
+        stream: &Arc<Stream>,
+    ) -> Result<(Vec<NemoMqaLayer>, Vec<usize>), String> {
+        use crate::nemochonk::weight_f32;
+        let h = cfg.hidden_size;
+        let qd = nx.mqa_heads * nx.mqa_head_dim;
+        let hd = nx.mqa_head_dim;
+        let idx_dim = nx.idx_head_dim;
+        let mut out = Vec::new();
+        let mut ids = Vec::new();
+        for layer in 0..cfg.num_layers {
+            let is_mqa = cfg
+                .layer_kinds
+                .as_ref()
+                .map(|k| k[layer] != crate::config::LayerKind::DeltaNet)
+                .unwrap_or(false);
+            if !is_mqa {
+                continue;
+            }
+            let prefix = format!("model.layers.{layer}");
+            let mut concat: Vec<f32> = Vec::with_capacity((qd + 2 * hd + idx_dim) * h);
+            for (name, rows) in [
+                (format!("{prefix}.self_attn.q_proj.weight"), qd),
+                (format!("{prefix}.self_attn.k_proj.weight"), hd),
+                (format!("{prefix}.self_attn.v_proj.weight"), hd),
+                (
+                    format!("{prefix}.self_attn.indexer_attn_k.weight"),
+                    idx_dim,
+                ),
+            ] {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * h {
+                    return Err(format!("mqa {name}: len {} != {rows}x{h}", w.len()));
+                }
+                concat.extend_from_slice(&w);
+            }
+            let kb = h / 256;
+            let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                &concat,
+                qd + 2 * hd + idx_dim,
+                h,
+                h,
+            )
+            .map_err(|err| format!("mqa layer {layer} qkv encode: {err:?}"))?;
+            let rows_total = qd + 2 * hd + idx_dim;
+            for row in [0usize, qd, qd + hd, rows_total - 1] {
+                Self::q6k_layout_probe(&packed, &concat, kb, row, &format!("mqa {layer} qkv"))?;
+            }
+            let upload = |packed: Vec<u32>| -> Result<Arc<Tensor<u32>>, String> {
+                api::copy_host_vec_to_device(&Arc::new(packed))
+                    .sync_on(stream)
+                    .map_err(|err| format!("mqa upload: {err}"))
+                    .map(|t| t.into())
+            };
+            let qkv = upload(packed)?;
+            let mut build = |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * k {
+                    return Err(format!("mqa {name}: len {} != {rows}x{k}", w.len()));
+                }
+                let packed =
+                    crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&w, rows, k, k)
+                        .map_err(|err| format!("mqa {name} encode: {err:?}"))?;
+                let kb = k / 256;
+                for row in [0usize, rows / 2, rows - 1] {
+                    Self::q6k_layout_probe(&packed, &w, kb, row, &format!("mqa {name}"))?;
+                }
+                upload(packed)
+            };
+            let o = build(format!("{prefix}.self_attn.o_proj.weight"), h, qd)?;
+            // the engaged-only indexer_attn_q_b (reads the LN'd input —
+            // NOT concat-able with indexer_proj, which reads the raw x
+            // and stays CPU at 4 rows: engaged-only, µs-scale)
+            let iq = build(
+                format!("{prefix}.self_attn.indexer_attn_q_b.weight"),
+                nx.idx_heads * idx_dim,
+                h,
+            )?;
+            out.push(NemoMqaLayer { qkv, o, iq });
+            ids.push(layer);
+        }
+        Ok((out, ids))
+    }
+
+    /// #50 rung 4 class 4: the dense-FFN blobs per dense block —
+    /// up [f, h] and down [h, f]. Fail-closed probes on every blob.
+    fn build_dense_layers(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        nx: &NemoChonkExtras,
+        stream: &Arc<Stream>,
+    ) -> Result<(Vec<NemoDenseLayer>, Vec<usize>), String> {
+        use crate::nemochonk::weight_f32;
+        let h = cfg.hidden_size;
+        let mut out = Vec::new();
+        let mut ids = Vec::new();
+        for layer in 0..cfg.num_layers {
+            let f = *nx.ffn_len.get(layer).unwrap_or(&0);
+            if f == 0 {
+                continue;
+            }
+            let prefix = format!("model.layers.{layer}");
+            let mut build = |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
+                let w = weight_f32(qw, &name);
+                if w.len() != rows * k {
+                    return Err(format!("dense {name}: len {} != {rows}x{k}", w.len()));
+                }
+                let packed =
+                    crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&w, rows, k, k)
+                        .map_err(|err| format!("dense {name} encode: {err:?}"))?;
+                let kb = k / 256;
+                for row in [0usize, rows / 2, rows - 1] {
+                    Self::q6k_layout_probe(&packed, &w, kb, row, &format!("dense {name}"))?;
+                }
+                api::copy_host_vec_to_device(&Arc::new(packed))
+                    .sync_on(stream)
+                    .map_err(|err| format!("dense upload: {err}"))
+                    .map(|t| t.into())
+            };
+            let up = build(format!("{prefix}.mlp.up_proj.weight"), f, h)?;
+            let down = build(format!("{prefix}.mlp.down_proj.weight"), h, f)?;
+            out.push(NemoDenseLayer { up, down });
+            ids.push(layer);
+        }
+        Ok((out, ids))
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -1366,6 +1833,649 @@ impl NemoGpuModel {
     /// the ppl gate vacuous). The m-gate (prefill stays CPU) is the ONE
     /// intentional fallback.
     #[allow(clippy::too_many_arguments)]
+    /// #50 rung 4: the lm_head GEMV (always one row — the last token).
+    /// Q6K-requant weights through the kpar8_db kernel; pinned
+    /// crossings; fail-soft to the CPU qmm on any decline.
+    /// TEMPURA_NO_LM_HEAD_GPU bisects.
+    pub fn lm_head_gpu(&self, last: &[f32], vocab: usize, h: usize) -> Option<Vec<f32>> {
+        let blob = self.lm_head_blob.as_ref()?;
+        let q6k = self.q6k.as_ref()?;
+        if std::env::var("TEMPURA_NO_LM_HEAD_GPU").is_ok() {
+            return None;
+        }
+        if last.len() != h || vocab == 0 || h % 256 != 0 {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let stream = &self.stream;
+        let x_dev = {
+            let mut slot = self.lm_x.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < h).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[h])
+                        .sync_on(stream)
+                        .expect("lm_head x alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let mut px = self.pinned_lm_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("lm_head pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..h].copy_from_slice(last);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    h,
+                    stream,
+                )
+                .expect("lm_head x H2D");
+            }
+        }
+        let out_dev = {
+            let mut slot = self.lm_out.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < vocab).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[vocab])
+                        .sync_on(stream)
+                        .expect("lm_head out alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr(),
+                    out_dev.context().clone(),
+                    vec![vocab as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_dev, blob, out_v, vocab, h / 256, stream.cu_stream())
+                    .expect("lm_head kpar")
+            };
+        }
+        let out_vec = {
+            let mut po = self.pinned_lm_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < vocab).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, vocab)
+                        .expect("lm_head pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    out_dev.device_pointer().cu_deviceptr(),
+                    vocab,
+                    stream,
+                )
+                .expect("lm_head out D2H");
+                stream.synchronize().expect("lm_head out sync");
+            }
+            buf.as_slice()[..vocab].to_vec()
+        };
+        self.lm_micros
+            .set(self.lm_micros.get() + t0.elapsed().as_micros() as u64);
+        self.lm_steps.set(self.lm_steps.get() + 1);
+        Some(out_vec)
+    }
+
+    /// The lm_head arm's accumulated per-step timing (the NEMO-LM line).
+    pub fn lm_stats(&self) -> (u64, u64) {
+        (self.lm_micros.get(), self.lm_steps.get())
+    }
+
+    fn dev_f32_cell(
+        &self,
+        cell: &std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+        n: usize,
+        label: &str,
+    ) -> Arc<Tensor<f32>> {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().map(|t| t.size() < n).unwrap_or(true) {
+            *slot = Some(
+                api::zeros::<f32>(&[n])
+                    .sync_on(&self.stream)
+                    .expect(label)
+                    .into(),
+            );
+        }
+        slot.as_ref().unwrap().clone()
+    }
+
+    /// #50 rung 4 class 2: the MoE-host pre GEMV — ONE concat
+    /// [gate | latent_down] kpar launch from the shortcut read; the
+    /// CPU routing (sigmoid, bias, top-k sort) keeps operating on the
+    /// returned host logits unchanged. m==1 decode only.
+    pub fn moe_host_pre(
+        &self,
+        layer: usize,
+        routed: &[f32],
+        m: usize,
+        e: usize,
+        latent: usize,
+        h: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        if std::env::var("TEMPURA_NO_MOE_HOST").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.moe_layers.iter().position(|&l| l == layer)?;
+        let l = self.moe_host_layers.get(ord)?;
+        let q6k = self.q6k.as_ref()?;
+        if routed.len() != h || h % 256 != 0 || e == 0 || latent == 0 {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let stream = &self.stream;
+        let n_out = e + latent;
+        let x_dev = self.dev_f32_cell(&self.moe_x, h, "moe x alloc");
+        {
+            let mut px = self.pinned_moe_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("moe pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..h].copy_from_slice(routed);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    h,
+                    stream,
+                )
+                .expect("moe x H2D");
+            }
+        }
+        let out_dev = self.dev_f32_cell(&self.moe_out, n_out, "moe pre out alloc");
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr(),
+                    out_dev.context().clone(),
+                    vec![n_out as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_dev, &l.pre, out_v, n_out, h / 256, stream.cu_stream())
+                    .expect("moe pre kpar")
+            };
+        }
+        let (logits, lat) = {
+            let mut po = self.pinned_moe_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < n_out).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, n_out)
+                        .expect("moe pinned pre out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    out_dev.device_pointer().cu_deviceptr(),
+                    n_out,
+                    stream,
+                )
+                .expect("moe pre D2H");
+                stream.synchronize().expect("moe pre sync");
+            }
+            let all = buf.as_slice();
+            (
+                all[..e].to_vec(),
+                all[e..e + latent].to_vec(),
+            )
+        };
+        self.moe_pre_micros.set(
+            self.moe_pre_micros.get() + t0.elapsed().as_micros() as u64,
+        );
+        self.moe_pre_steps.set(self.moe_pre_steps.get() + 1);
+        Some((logits, lat))
+    }
+
+    /// #50 rung 4 class 2: the MoE-host post chain —
+    /// out = latent_up(moe_normed) + shared_down(relu²(shared_up(x)))
+    /// with the clamp on device (the rung-2 wide-clamp kernel,
+    /// bit-identical) and the final add after ONE 2h D2H. m==1 only.
+    pub fn moe_host_post(
+        &self,
+        layer: usize,
+        moe_normed: &[f32],
+        x: &[f32],
+        m: usize,
+        h: usize,
+        latent: usize,
+        f: usize,
+        relu_clamp: f32,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MOE_HOST").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.moe_layers.iter().position(|&l| l == layer)?;
+        let l = self.moe_host_layers.get(ord)?;
+        let q6k = self.q6k.as_ref()?;
+        if moe_normed.len() != latent || x.len() != h || f == 0 || latent % 256 != 0 || h % 256 != 0
+        {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let stream = &self.stream;
+        // in-crossings: moe_normed + x (two pinned pushes, one stream)
+        let lat_dev = self.dev_f32_cell(&self.moe_lat, latent, "moe lat alloc");
+        {
+            let mut pl = self.pinned_moe_lat.borrow_mut();
+            if pl.as_ref().map(|b| b.len() < latent).unwrap_or(true) {
+                *pl = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, latent)
+                        .expect("moe pinned lat"),
+                );
+            }
+            let buf = pl.as_mut().unwrap();
+            buf.as_mut_slice()[..latent].copy_from_slice(moe_normed);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    lat_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    latent,
+                    stream,
+                )
+                .expect("moe lat H2D");
+            }
+        }
+        let x_dev = self.dev_f32_cell(&self.moe_x, h, "moe x alloc");
+        {
+            let mut px = self.pinned_moe_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("moe pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..h].copy_from_slice(x);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    h,
+                    stream,
+                )
+                .expect("moe x H2D");
+            }
+        }
+        let out_dev = self.dev_f32_cell(&self.moe_out, 2 * h, "moe post out alloc");
+        // latent_up -> out[0..h]
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr(),
+                    out_dev.context().clone(),
+                    vec![h as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(
+                    &lat_dev,
+                    &l.latent_up,
+                    out_v,
+                    h,
+                    latent / 256,
+                    stream.cu_stream(),
+                )
+                .expect("moe latent_up kpar")
+            };
+        }
+        // shared_up -> s_up (f), clamp in place, shared_down -> out[h..2h]
+        let s_up_dev = self.dev_f32_cell(&self.moe_s_up, f, "moe s_up alloc");
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    s_up_dev.device_pointer().cu_deviceptr(),
+                    s_up_dev.context().clone(),
+                    vec![f as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_dev, &l.shared_up, out_v, f, h / 256, stream.cu_stream())
+                    .expect("moe shared_up kpar")
+            };
+        }
+        self.mxfp4
+            .relu_clamp_sq_async(&s_up_dev, relu_clamp, f)
+            .expect("moe shared clamp");
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr() + (h * 4) as u64,
+                    out_dev.context().clone(),
+                    vec![h as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(
+                    &s_up_dev,
+                    &l.shared_down,
+                    out_v,
+                    h,
+                    f / 256,
+                    stream.cu_stream(),
+                )
+                .expect("moe shared_down kpar")
+            };
+        }
+        // ONE 2h crossing; the final add on host (ggml: add(shared, mm))
+        let out = {
+            let mut po = self.pinned_moe_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < 2 * h).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, 2 * h)
+                        .expect("moe pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    out_dev.device_pointer().cu_deviceptr(),
+                    2 * h,
+                    stream,
+                )
+                .expect("moe post D2H");
+                stream.synchronize().expect("moe post sync");
+            }
+            let (lup, shared) = buf.as_slice().split_at(h);
+            lup.iter()
+                .zip(shared)
+                .map(|(&a, &b)| a + b)
+                .collect::<Vec<f32>>()
+        };
+        self.moe_post_micros.set(
+            self.moe_post_micros.get() + t0.elapsed().as_micros() as u64,
+        );
+        self.moe_post_steps.set(self.moe_post_steps.get() + 1);
+        Some(out)
+    }
+
+    /// The MoE-host arm's accumulated timings (the NEMO-MOEHOST line).
+    pub fn moe_host_stats(&self) -> ((u64, u64), (u64, u64)) {
+        (
+            (self.moe_pre_micros.get(), self.moe_pre_steps.get()),
+            (self.moe_post_micros.get(), self.moe_post_steps.get()),
+        )
+    }
+
+    /// The MQA GEMV round-trip over the class's shared scratch cells
+    /// (sequential sublayers — no overlap with the MoE cells).
+    fn mqa_gemv_rt(
+        &self,
+        blob: &Arc<Tensor<u32>>,
+        xin: &[f32],
+        n_out: usize,
+        k: usize,
+        label: &str,
+    ) -> Option<Vec<f32>> {
+        let q6k = self.q6k.as_ref()?;
+        if k % 256 != 0 || n_out == 0 || xin.is_empty() {
+            return None;
+        }
+        let stream = &self.stream;
+        let x_dev = self.dev_f32_cell(&self.mqa_x, xin.len(), label);
+        {
+            let mut px = self.pinned_mqa_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < xin.len()).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, xin.len())
+                        .expect("mqa pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..xin.len()].copy_from_slice(xin);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    xin.len(),
+                    stream,
+                )
+                .expect("mqa x H2D");
+            }
+        }
+        let out_dev = self.dev_f32_cell(&self.mqa_out, n_out, label);
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr(),
+                    out_dev.context().clone(),
+                    vec![n_out as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_dev, blob, out_v, n_out, k / 256, stream.cu_stream())
+                    .expect("mqa kpar")
+            };
+        }
+        let mut po = self.pinned_mqa_out.borrow_mut();
+        if po.as_ref().map(|b| b.len() < n_out).unwrap_or(true) {
+            *po = Some(
+                cuda_core::PinnedHostBuffer::zeroed(&self.ctx, n_out)
+                    .expect("mqa pinned out"),
+            );
+        }
+        let buf = po.as_mut().unwrap();
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<f32>(
+                buf.as_mut_ptr(),
+                out_dev.device_pointer().cu_deviceptr(),
+                n_out,
+                stream,
+            )
+            .expect("mqa D2H");
+            stream.synchronize().expect("mqa sync");
+        }
+        Some(buf.as_slice()[..n_out].to_vec())
+    }
+
+    /// #50 rung 4 class 3: the [q | k | v | indexer_attn_k] concat GEMV
+    /// (ONE launch from the block input). m==1 decode only.
+    pub fn mqa_qkv_gpu(
+        &self,
+        layer: usize,
+        x: &[f32],
+        m: usize,
+        qkv_rows: usize,
+        h: usize,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
+        let l = self.mqa_layers.get(ord)?;
+        let t0 = std::time::Instant::now();
+        let v = self.mqa_gemv_rt(&l.qkv, x, qkv_rows, h, "mqa qkv")?;
+        self.mqa_micros
+            .set(self.mqa_micros.get() + t0.elapsed().as_micros() as u64);
+        self.mqa_steps.set(self.mqa_steps.get() + 1);
+        Some(v)
+    }
+
+    /// #50 rung 4 class 3: the o_proj GEMV on the attention output.
+    pub fn mqa_o_gpu(
+        &self,
+        layer: usize,
+        attn_out: &[f32],
+        m: usize,
+        h: usize,
+        k: usize,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
+        let l = self.mqa_layers.get(ord)?;
+        let t0 = std::time::Instant::now();
+        let v = self.mqa_gemv_rt(&l.o, attn_out, h, k, "mqa o")?;
+        self.mqa_micros
+            .set(self.mqa_micros.get() + t0.elapsed().as_micros() as u64);
+        self.mqa_steps.set(self.mqa_steps.get() + 1);
+        Some(v)
+    }
+
+    /// #50 rung 4 class 3: the engaged-only indexer_attn_q_b GEMV on
+    /// the LN'd read (indexer_proj reads the raw x and stays CPU).
+    pub fn mqa_iq_gpu(
+        &self,
+        layer: usize,
+        qn: &[f32],
+        m: usize,
+        iq_rows: usize,
+        h: usize,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
+        let l = self.mqa_layers.get(ord)?;
+        let t0 = std::time::Instant::now();
+        let v = self.mqa_gemv_rt(&l.iq, qn, iq_rows, h, "mqa iq")?;
+        self.mqa_micros
+            .set(self.mqa_micros.get() + t0.elapsed().as_micros() as u64);
+        self.mqa_steps.set(self.mqa_steps.get() + 1);
+        Some(v)
+    }
+
+    /// The MQA arm's accumulated timing (the NEMO-MQA line).
+    pub fn mqa_stats(&self) -> (u64, u64) {
+        (self.mqa_micros.get(), self.mqa_steps.get())
+    }
+
+    /// #50 rung 4 class 4: the dense-FFN chain — up GEMV, relu² clamp
+    /// on device (the rung-2 wide-clamp kernel, bit-identical), down
+    /// GEMV, ONE h-float crossing out. m==1 decode only.
+    pub fn dense_ffn_gpu(
+        &self,
+        layer: usize,
+        x: &[f32],
+        m: usize,
+        h: usize,
+        f: usize,
+        relu_clamp: f32,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_DENSE_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let ord = self.dense_layer_ids.iter().position(|&l| l == layer)?;
+        let l = self.dense_layers.get(ord)?;
+        let q6k = self.q6k.as_ref()?;
+        if x.len() != h || h % 256 != 0 || f == 0 || f % 256 != 0 {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let stream = &self.stream;
+        let x_dev = self.dev_f32_cell(&self.dense_x, h, "dense x alloc");
+        {
+            let mut px = self.pinned_dense_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("dense pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..h].copy_from_slice(x);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    h,
+                    stream,
+                )
+                .expect("dense x H2D");
+            }
+        }
+        let s_up_dev = self.dev_f32_cell(&self.dense_s_up, f, "dense s_up alloc");
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    s_up_dev.device_pointer().cu_deviceptr(),
+                    s_up_dev.context().clone(),
+                    vec![f as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_dev, &l.up, out_v, f, h / 256, stream.cu_stream())
+                    .expect("dense up kpar")
+            };
+        }
+        self.mxfp4
+            .relu_clamp_sq_async(&s_up_dev, relu_clamp, f)
+            .expect("dense clamp");
+        let out_dev = self.dev_f32_cell(&self.dense_out, h, "dense out alloc");
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_dev.device_pointer().cu_deviceptr(),
+                    out_dev.context().clone(),
+                    vec![h as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&s_up_dev, &l.down, out_v, h, f / 256, stream.cu_stream())
+                    .expect("dense down kpar")
+            };
+        }
+        let out = {
+            let mut po = self.pinned_dense_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("dense pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    out_dev.device_pointer().cu_deviceptr(),
+                    h,
+                    stream,
+                )
+                .expect("dense D2H");
+                stream.synchronize().expect("dense sync");
+            }
+            buf.as_slice()[..h].to_vec()
+        };
+        self.dense_micros
+            .set(self.dense_micros.get() + t0.elapsed().as_micros() as u64);
+        self.dense_steps.set(self.dense_steps.get() + 1);
+        Some(out)
+    }
+
+    /// The dense arm's accumulated timing (the NEMO-DENSE line).
+    pub fn dense_stats(&self) -> (u64, u64) {
+        (self.dense_micros.get(), self.dense_steps.get())
+    }
+
     pub fn moe_experts(
         &self,
         layer: usize,
