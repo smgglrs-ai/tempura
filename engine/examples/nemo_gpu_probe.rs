@@ -1152,6 +1152,23 @@ fn bw_ladder(
                 }
             }
         }
+        // NEMO_PROBE_BW_SCPAIR=1: force each row's scale PAIRS equal (the
+        // two k32 halves of every k64 tile share one scale) -- if the
+        // fat BN>=32 A/B failure vanishes, the backend's wide path
+        // swaps/misassigns the per-half scale bytes; if it persists, the
+        // failure is elsewhere
+        if std::env::var("NEMO_PROBE_BW_SCPAIR").as_deref() == Ok("1") {
+            for e in 0..e_pool {
+                for r in 0..n {
+                    let row = (e * n + r) * row_bytes;
+                    let mut s = 0;
+                    while s < kb {
+                        pool[row + kb * 16 + s + 1] = pool[row + kb * 16 + s];
+                        s += 2;
+                    }
+                }
+            }
+        }
         // NEMO_PROBE_BW_SCMIN: lift the synthetic scale bytes off the
         // UE8M0 denormal floor (real convert output lives near e=128;
         // the A/B at scmin=127 isolates the denormal-handling class)
