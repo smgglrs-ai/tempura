@@ -410,6 +410,22 @@ impl NemoGpuModel {
         let stream = ctx
             .new_stream()
             .map_err(|e| format!("nemo_gpu: stream {e}"))?;
+        // #50 rung 5: the decode-attention wrapper (fixed splits keep
+        // the partial buffer sizes step-invariant — the qsa take_buf
+        // lesson)
+        let attn_wrapper = Some(
+            tempura_kernels::cutile_nemo_attn::NemoAttn::new(
+                &stream,
+                nx.mqa_heads,
+                nx.mqa_head_dim,
+                std::env::var("TEMPURA_NEMO_ATTN_SPLITS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&s| s > 0)
+                    .unwrap_or(8),
+            )
+            .map_err(|e| format!("nemo_gpu: attn wrapper: {e:?}"))?,
+        );
         // The registration needs the primary context CURRENT on this
         // thread (rc=201 without one -- the round-33 COH gate's find).
         // cuda-core's Context::new already retained THIS primary context;
@@ -890,19 +906,7 @@ impl NemoGpuModel {
             pinned_dense_out: std::cell::RefCell::new(None),
             dense_micros: std::cell::Cell::new(0),
             dense_steps: std::cell::Cell::new(0),
-            attn: std::cell::RefCell::new(Some(
-                tempura_kernels::cutile_nemo_attn::NemoAttn::new(
-                    &stream,
-                    nx.mqa_heads,
-                    nx.mqa_head_dim,
-                    std::env::var("TEMPURA_NEMO_ATTN_SPLITS")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .filter(|&s| s > 0)
-                        .unwrap_or(8),
-                )
-                .map_err(|e| format!("nemo_gpu: attn wrapper: {e:?}"))?,
-            )),
+            attn: std::cell::RefCell::new(attn_wrapper),
             attn_q: std::cell::RefCell::new(None),
             attn_out: std::cell::RefCell::new(None),
             pinned_attn_kv: std::cell::RefCell::new(None),
