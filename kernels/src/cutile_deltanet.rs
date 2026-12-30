@@ -1905,7 +1905,7 @@ impl CutileGdp {
         debug_assert_eq!(out_view.size(), m * part_cols);
         debug_assert_eq!(hist.size(), hist_rows * part_cols);
         let cpc = part_cols / c;
-        let (out_part, _x, _w, _h, _, _, _, _, _, _, _, _) = unsafe {
+        let (out_part, _x, _w, _h, _, _, _, _, _, _, _) = unsafe {
             kernels::gdp_conv(
                 out_view.partition([c]),
                 x.clone(),
@@ -1944,7 +1944,7 @@ impl CutileGdp {
         debug_assert_eq!(out_view.size(), hist_rows * part_cols);
         debug_assert_eq!(hist_in.size(), hist_rows * part_cols);
         let cpc = part_cols / c;
-        let (out_part, _x, _h, _, _, _, _, _) = unsafe {
+        let (out_part, _x, _h, _, _, _, _) = unsafe {
             kernels::gdp_hist_update(
                 out_view.partition([c]),
                 x.clone(),
@@ -2709,7 +2709,7 @@ mod tests {
         let hist_in_k = stage(pq, pk);
         let hist_in_v = stage(pq + pk, pv);
 
-        let gd = CutileGdp::new();
+        let mut gd = CutileGdp::new();
         let w_t_t = up(&stream, &w_t);
         let x_all = [&xq, &xk, &xv];
         let parts = [pq, pk, pv];
