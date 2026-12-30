@@ -1192,3 +1192,258 @@ impl CutileMxfp4Gemm {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "cutile")]
+mod tests {
+    use super::*;
+    use crate::ggml::{blocks::BlockMxfp4, dequantize::dequantize_row_mxfp4};
+
+    fn dev_stream() -> (Arc<cuda_core::Device>, Arc<cuda_core::Stream>) {
+        let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
+        let stream = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        (device, stream)
+    }
+
+    /// The rung-2 fat-tile A/B + the CPU-dequant anchor, at both recorded
+    /// nemochonk projection shapes' kb classes: bn=16 must be BIT-IDENTICAL
+    /// to the 8-wide kernel; bn>=32 is the backend's wide-tiling class,
+    /// gated at the cancellation-aware band (measured 2-3 ulp x abs_acc)
+    /// against the ggml-faithful dequant reference (external truth).
+    #[test]
+    fn mma_grouped_fat_matches_8wide_and_cpu() {
+        let (_d, stream) = dev_stream();
+        let gemm = CutileMxfp4Gemm::from_stream(stream.clone());
+        let ctx = stream.context().expect("ctx").clone();
+        for (label, n, k, kb) in [
+            ("up", 128usize, 768usize, 24usize),
+            ("down", 128usize, 4096usize, 128usize),
+        ] {
+            let e_pool = 4usize;
+            let row_bytes = kb * 17;
+            let mut pool = vec![0u8; e_pool * n * row_bytes];
+            let mut seed = 0xBEEF_C0DEu64;
+            for b in pool.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 33) as u8;
+            }
+            for e in 0..e_pool {
+                for r in 0..n {
+                    let row = (e * n + r) * row_bytes;
+                    for s in 0..kb {
+                        pool[row + kb * 16 + s] %= 201;
+                    }
+                }
+            }
+            let ids = [1i32, 2];
+            let mut xh = vec![0.0f32; 32 * k];
+            for gi in 0..2 {
+                for kk in 0..k {
+                    xh[gi * 16 * k + kk] = ((gi as f32 * 7.3 + kk as f32 * 0.11).sin()) * 0.9;
+                }
+            }
+            let mk_dev = |v: &[f32]| -> Arc<Tensor<f32>> {
+                Arc::new(
+                    api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+                        .sync_on(&stream)
+                        .expect("up"),
+                )
+            };
+            let x = mk_dev(&xh);
+            let x_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    x.device_pointer().cu_deviceptr(),
+                    ctx.clone(),
+                    vec![(32 * k) as i32],
+                    vec![1],
+                )
+            };
+            let packed_dev = api::copy_host_vec_to_device(&Arc::new(vec![0u8; 32 * k / 2]))
+                .sync_on(&stream)
+                .expect("p");
+            let scales_dev = api::copy_host_vec_to_device(&Arc::new(vec![0u8; 32 * k / 32]))
+                .sync_on(&stream)
+                .expect("s");
+            let flat = |b: &Arc<Tensor<u8>>, len: usize| -> Tensor<u8> {
+                unsafe {
+                    Tensor::<u8>::borrow_raw_parts(
+                        b.device_pointer().cu_deviceptr(),
+                        ctx.clone(),
+                        vec![len as i32],
+                        vec![1],
+                    )
+                }
+            };
+            gemm
+                .quantize_rows(
+                    &x_v,
+                    &flat(&packed_dev, 32 * k / 2),
+                    &flat(&scales_dev, 32 * k / 32),
+                    32,
+                    k,
+                )
+                .expect("quantize");
+            let typed = |b: &Arc<Tensor<u8>>, cols: usize| -> Arc<Tensor<f4e2m1fnx2>> {
+                Arc::new(unsafe {
+                    Tensor::<f4e2m1fnx2>::borrow_raw_parts(
+                        b.device_pointer().cu_deviceptr(),
+                        ctx.clone(),
+                        vec![32 as i32, cols as i32],
+                        vec![cols as i32, 1],
+                    )
+                })
+            };
+            let typed_s = |b: &Arc<Tensor<u8>>, cols: usize| -> Arc<Tensor<f8e8m0fnu>> {
+                Arc::new(unsafe {
+                    Tensor::<f8e8m0fnu>::borrow_raw_parts(
+                        b.device_pointer().cu_deviceptr(),
+                        ctx.clone(),
+                        vec![32 as i32, cols as i32],
+                        vec![cols as i32, 1],
+                    )
+                })
+            };
+            let lhs_packed = typed(&packed_dev, k / 2);
+            let lhs_scales = typed_s(&scales_dev, k / 32);
+            // rhs views over the pool bytes: data [E*N, KB*16], scales
+            // [E*N, KB], row stride KB*17 (the engine's blob layout)
+            let pool_dev = api::copy_host_vec_to_device(&Arc::new(pool.clone()))
+                .sync_on(&stream)
+                .expect("pool");
+            let p = pool_dev.device_pointer().cu_deviceptr();
+            let rhs_data = Arc::new(unsafe {
+                Tensor::<f4e2m1fnx2>::borrow_raw_parts(
+                    p,
+                    ctx.clone(),
+                    vec![(e_pool * n) as i32, (kb * 16) as i32],
+                    vec![row_bytes as i32, 1],
+                )
+            });
+            let rhs_scales = Arc::new(unsafe {
+                Tensor::<f8e8m0fnu>::borrow_raw_parts(
+                    p + (kb * 16) as u64,
+                    ctx.clone(),
+                    vec![(e_pool * n) as i32, kb as i32],
+                    vec![row_bytes as i32, 1],
+                )
+            });
+            let ids_dev = api::copy_host_vec_to_device(&Arc::new(ids.to_vec()))
+                .sync_on(&stream)
+                .expect("ids");
+            let ids_a = Arc::new(unsafe {
+                Tensor::<i32>::borrow_raw_parts(
+                    ids_dev.device_pointer().cu_deviceptr(),
+                    ctx.clone(),
+                    vec![2],
+                    vec![1],
+                )
+            });
+            let run = |bn: usize| -> Vec<f32> {
+                let out = api::copy_host_vec_to_device(&Arc::new(vec![0.0f32; 32 * n]))
+                    .sync_on(&stream)
+                    .expect("out");
+                let out_v = unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        out.device_pointer().cu_deviceptr(),
+                        ctx.clone(),
+                        vec![(32 * n) as i32],
+                        vec![1],
+                    )
+                };
+                if bn == 8 {
+                    gemm.mma_grouped(
+                        &out_v,
+                        &lhs_packed,
+                        &lhs_scales,
+                        &rhs_data,
+                        &rhs_scales,
+                        &ids_a,
+                        32,
+                        n,
+                        kb,
+                    )
+                    .expect("mma8");
+                } else {
+                    gemm.mma_grouped_fat(
+                        &out_v,
+                        &lhs_packed,
+                        &lhs_scales,
+                        &rhs_data,
+                        &rhs_scales,
+                        &ids_a,
+                        32,
+                        n,
+                        kb,
+                        bn,
+                    )
+                    .expect("mma fat");
+                }
+                out_v.to_host_vec().sync_on(&stream).expect("d2h")
+            };
+            let got8 = run(8);
+            for bn in [16usize, 32, 64, 128] {
+                if n % bn != 0 {
+                    continue;
+                }
+                let gotf = run(bn);
+                // CPU reference + cancellation-aware band
+                let mut deq = vec![0.0f32; 32];
+                let mut worst_ab = 0.0f64;
+                let mut mism = 0u64;
+                let mut worst_cpu = 0.0f64;
+                for gi in 0..2 {
+                    let e = ids[gi] as usize;
+                    let xr = &xh[gi * 16 * k..gi * 16 * k + k];
+                    for nn in 0..n {
+                        let row = (e * n + nn) * row_bytes;
+                        let mut acc = 0.0f64;
+                        let mut abs_acc = 0.0f64;
+                        for b in 0..kb {
+                            let mut blk = [0u8; 17];
+                            blk[0] = pool[row + kb * 16 + b];
+                            blk[1..17]
+                                .copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
+                            let rb: &[BlockMxfp4] = unsafe {
+                                std::slice::from_raw_parts(
+                                    &blk as *const u8 as *const BlockMxfp4,
+                                    1,
+                                )
+                            };
+                            dequantize_row_mxfp4(rb, &mut deq);
+                            for kk in 0..32 {
+                                let term = deq[kk] as f64 * xr[b * 32 + kk] as f64;
+                                acc += term;
+                                abs_acc += term.abs();
+                            }
+                        }
+                        let idx = gi * 16 * n + nn;
+                        let gv = gotf[idx] as f64;
+                        assert!(gv.is_finite(), "nan at bn={bn}");
+                        let rel = (gv - acc).abs() / (abs_acc * 0.1 + 1e-3);
+                        worst_cpu = worst_cpu.max(rel);
+                        if gotf[idx].to_bits() != got8[idx].to_bits() {
+                            mism += 1;
+                            worst_ab = worst_ab.max((gotf[idx] - got8[idx]).abs() as f64 / (abs_acc + 1e-9));
+                        }
+                    }
+                }
+                if bn == 16 {
+                    assert_eq!(mism, 0, "{label}: bn=16 must be bit-identical to the 8-wide kernel");
+                } else {
+                    assert!(
+                        worst_ab <= 1.0e-5,
+                        "{label}: bn={bn} ab band {worst_ab:.3e} exceeds the class gate"
+                    );
+                }
+                assert!(
+                    worst_cpu <= 1.0,
+                    "{label}: bn={bn} cpu gate {worst_cpu:.3e} (act-quant band)"
+                );
+            }
+        }
+    }
+}
