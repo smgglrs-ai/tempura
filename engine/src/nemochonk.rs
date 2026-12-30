@@ -781,44 +781,77 @@ fn mqa_sublayer(
     // ggml's non-flash op chain (kq, soft_max_ext with the scale inside,
     // kqv), on the f16-cached K/V.
     let kq_scale = 1.0f32 / (hd as f32).sqrt();
-    let k_cache = session.cache.k_data(cl, n_kv_total).into_owned();
-    let v_cache = session.cache.v_data(cl, n_kv_total).into_owned();
     let mut attn_out = vec![0.0f32; m * n_heads * hd];
-    let mut mask = vec![0.0f32; m * n_kv_total];
-    for t in 0..m {
-        let pos = pos0 + t;
-        let row = &mut mask[t * n_kv_total..(t + 1) * n_kv_total];
-        for (cell, mv) in row.iter_mut().enumerate() {
-            *mv = if cell <= pos { 0.0 } else { f32::NEG_INFINITY };
-        }
-        if engage {
-            for &cell in &unmask[t] {
-                row[cell as usize] = 0.0;
+    // #50 rung 5: the decode-attention consult (the flash-decoding
+    // class over the per-session device K/V mirror). The m==1 window
+    // is mask-free dense (the causal row is all-visible at decode and
+    // the top-k unmask is a no-op on it); the engaged indexer
+    // scores/top-k above stay CPU. TEMPURA_NO_MQA_ATTN_GPU bisects;
+    // fail-soft to the CPU reference below.
+    #[allow(unused_mut)]
+    let mut attn_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() && m == 1 {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.mqa_attn_gpu(
+                layer,
+                cl,
+                &q,
+                &k_cur,
+                &v_cur,
+                n_past,
+                n_kv_total,
+                n_heads,
+                hd,
+                kq_scale,
+                &session.cache,
+                &mut session.nemo_kv_dev,
+            ) {
+                attn_out[..n_heads * hd].copy_from_slice(&o);
+                attn_done = true;
             }
         }
     }
-    tempura_kernels::attention::naive_attention_masked(
-        &q,
-        &k_cache,
-        &v_cache,
-        &mut attn_out,
-        1,
-        m,
-        n_kv_total,
-        n_heads,
-        1,
-        hd,
-        kq_scale,
-        Some(&mask),
-        None,
-        None,
-    )
-    .unwrap();
+    if !attn_done {
+        let k_cache = session.cache.k_data(cl, n_kv_total).into_owned();
+        let v_cache = session.cache.v_data(cl, n_kv_total).into_owned();
+        let mut mask = vec![0.0f32; m * n_kv_total];
+        for t in 0..m {
+            let pos = pos0 + t;
+            let row = &mut mask[t * n_kv_total..(t + 1) * n_kv_total];
+            for (cell, mv) in row.iter_mut().enumerate() {
+                *mv = if cell <= pos { 0.0 } else { f32::NEG_INFINITY };
+            }
+            if engage {
+                for &cell in &unmask[t] {
+                    row[cell as usize] = 0.0;
+                }
+            }
+        }
+        tempura_kernels::attention::naive_attention_masked(
+            &q,
+            &k_cache,
+            &v_cache,
+            &mut attn_out,
+            1,
+            m,
+            n_kv_total,
+            n_heads,
+            1,
+            hd,
+            kq_scale,
+            Some(&mask),
+            None,
+            None,
+        )
+        .unwrap();
+    }
     if ladder() && layer == 3 {
         dump_row("kqv_out-3", &attn_out, m, n_heads * hd);
         // the raw kq dots (pre-scale) for head 0, token 0, cells 0..3 —
         // llama's kq-3 prints [160.4959, 120.0323, 108.0356, ...]
         let q0 = &q[..hd];
+        let k_cache = session.cache.k_data(cl, n_kv_total).into_owned();
         for cell in 0..3 {
             let krow = &k_cache[cell * hd..(cell + 1) * hd];
             let mut dot = 0.0f32;

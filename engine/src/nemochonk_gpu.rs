@@ -321,10 +321,59 @@ pub struct NemoGpuModel {
     pinned_dense_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
     dense_micros: std::cell::Cell<u64>,
     dense_steps: std::cell::Cell<u64>,
+    /// #50 rung 5 — the MQA decode-attention arm (the flash-decoding
+    /// class over the per-session device K/V mirror): the mask-free
+    /// dense window at m==1 (the CPU arm's (causal ∪ top-k) row is
+    /// all-visible at decode); the indexer scores/top-k stay CPU
+    /// (engaged-only). TEMPURA_NO_MQA_ATTN_GPU bisects; m==1 gate.
+    attn: std::cell::RefCell<Option<tempura_kernels::cutile_nemo_attn::NemoAttn>>,
+    attn_q: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    attn_out: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
+    pinned_attn_kv: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_attn_q: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    pinned_attn_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
+    attn_micros: std::cell::Cell<u64>,
+    attn_steps: std::cell::Cell<u64>,
 }
 
 unsafe impl Send for NemoGpuModel {}
 unsafe impl Sync for NemoGpuModel {}
+
+/// One sparse-MQA layer's device K/V mirror (#50 rung 5): flat
+/// [cap*hd] f32 rows, bit-identical to the host cache's
+/// f16-round-tripped values (the append uploads the same
+/// post-round-trip k_cur/v_cur rows the host cache holds).
+pub struct NemoKvSlot {
+    pub k: Option<Arc<Tensor<f32>>>,
+    pub v: Option<Arc<Tensor<f32>>>,
+    /// Valid rows (== the host cache's per-layer seq_len at the last
+    /// consult — the delta-sync invariant; ANY mismatch (a CPU
+    /// prefill advanced the cache, a fresh session, a grown cap)
+    /// forces a re-upload from the authoritative host cache).
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl NemoKvSlot {
+    fn empty() -> Self {
+        Self {
+            k: None,
+            v: None,
+            len: 0,
+            cap: 0,
+        }
+    }
+}
+
+/// Per-session device K/V mirror for the sparse-MQA decode attention,
+/// indexed by ATTENTION-layer ordinal (0..n_mqa), the Qwen4SessionQsa
+/// pattern: session-owned (structurally ABA-free — the mirror dies with
+/// the session), host cache authoritative.
+pub struct NemoSessionKv {
+    pub slots: Vec<NemoKvSlot>,
+}
+
+unsafe impl Send for NemoSessionKv {}
 
 /// The process-lifetime handle (the harness sets it after load; the CPU
 /// forward consults it). `None` = the pure-CPU rung-1 path.
@@ -841,6 +890,26 @@ impl NemoGpuModel {
             pinned_dense_out: std::cell::RefCell::new(None),
             dense_micros: std::cell::Cell::new(0),
             dense_steps: std::cell::Cell::new(0),
+            attn: std::cell::RefCell::new(
+                tempura_kernels::cutile_nemo_attn::NemoAttn::new(
+                    &stream,
+                    nx.mqa_heads,
+                    nx.mqa_head_dim,
+                    std::env::var("TEMPURA_NEMO_ATTN_SPLITS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(8),
+                )
+                .map_err(|e| format!("nemo_gpu: attn wrapper: {e:?}"))?,
+            ),
+            attn_q: std::cell::RefCell::new(None),
+            attn_out: std::cell::RefCell::new(None),
+            pinned_attn_kv: std::cell::RefCell::new(None),
+            pinned_attn_q: std::cell::RefCell::new(None),
+            pinned_attn_out: std::cell::RefCell::new(None),
+            attn_micros: std::cell::Cell::new(0),
+            attn_steps: std::cell::Cell::new(0),
         })
     }
 
@@ -2366,6 +2435,206 @@ impl NemoGpuModel {
     /// The MQA arm's accumulated timing (the NEMO-MQA line).
     pub fn mqa_stats(&self) -> (u64, u64) {
         (self.mqa_micros.get(), self.mqa_steps.get())
+    }
+
+    /// #50 rung 5: the decode attention+softmax on GPU (the
+    /// flash-decoding class, `cutile_nemo_attn`). m==1 only; fail-soft
+    /// to the CPU `naive_attention_masked`. The per-session device K/V
+    /// mirror follows the Qwen4SessionQsa pattern: the HOST cache stays
+    /// authoritative — a caught-up mirror (slot.len == n_past) appends
+    /// the current f16-round-tripped rows; a CPU prefill's advance
+    /// (slot.len < n_past), a fresh session, or a grown cap re-uploads
+    /// the delta/full window from the host cache. The m==1 window is
+    /// MASK-FREE (the CPU arm's (causal ∪ top-k) row is all-visible at
+    /// decode); the engaged indexer scores/top-k stay CPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mqa_attn_gpu(
+        &self,
+        layer: usize,
+        cl: usize,
+        q: &[f32],
+        k_cur: &[f32],
+        v_cur: &[f32],
+        n_past: usize,
+        n_kv: usize,
+        n_heads: usize,
+        hd: usize,
+        scale: f32,
+        cache: &crate::kv_cache::KvCache,
+        session_kv: &mut Option<NemoSessionKv>,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_MQA_ATTN_GPU").is_ok() {
+            return None;
+        }
+        let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
+        if n_kv == 0 || n_kv != n_past + 1 || q.len() < n_heads * hd {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let stream = &self.stream;
+
+        // the persistent cells
+        let q_dev = self.dev_f32_cell(&self.attn_q, n_heads * hd, "nemo attn q");
+        let out_dev = self.dev_f32_cell(&self.attn_out, n_heads * hd, "nemo attn out");
+
+        // the session mirror (fresh session -> empty slots -> full upload)
+        if session_kv.is_none() {
+            *session_kv = Some(NemoSessionKv {
+                slots: (0..self.mqa_layers.len()).map(|_| NemoKvSlot::empty()).collect(),
+            });
+        }
+        let dev = session_kv.as_mut().unwrap();
+        let slot = &mut dev.slots[ord];
+
+        // capacity growth -> full re-upload (the old buffer is simply
+        // dropped; the stream-ordered free rides cuda-core's retirement)
+        let mut full = slot.cap < n_kv;
+        if full {
+            let new_cap = (n_kv.max(slot.cap.saturating_mul(2)) + 255) & !255;
+            let k_new = api::zeros::<f32>(&[(new_cap * hd) as i32])
+                .sync_on(stream)
+                .ok()?;
+            let v_new = api::zeros::<f32>(&[(new_cap * hd) as i32])
+                .sync_on(stream)
+                .ok()?;
+            slot.k = Some(k_new.into());
+            slot.v = Some(v_new.into());
+            slot.cap = new_cap;
+            slot.len = 0;
+        }
+        let k_dev = slot.k.as_ref()?.clone();
+        let v_dev = slot.v.as_ref()?.clone();
+
+        if slot.len == n_past && !full {
+            // the append path: stage the current row through pinned
+            // memory (2 x hd floats), async H2D at the row offset
+            {
+                let mut pkv = self.pinned_attn_kv.borrow_mut();
+                if pkv.as_ref().map(|b| b.len() < 2 * hd).unwrap_or(true) {
+                    *pkv = Some(
+                        cuda_core::PinnedHostBuffer::zeroed(&self.ctx, 2 * hd)
+                            .expect("nemo attn pinned kv"),
+                    );
+                }
+                let buf = pkv.as_mut().unwrap();
+                let s = buf.as_mut_slice();
+                s[..hd].copy_from_slice(&k_cur[..hd]);
+                s[hd..2 * hd].copy_from_slice(&v_cur[..hd]);
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        k_dev.device_pointer().cu_deviceptr() + ((n_past * hd) as u64) * 4,
+                        buf.as_ptr(),
+                        hd,
+                        stream,
+                    )
+                    .expect("nemo attn k append H2D");
+                    cuda_core::memcpy_htod_async::<f32>(
+                        v_dev.device_pointer().cu_deviceptr() + ((n_past * hd) as u64) * 4,
+                        buf.as_ptr().add(hd),
+                        hd,
+                        stream,
+                    )
+                    .expect("nemo attn v append H2D");
+                }
+            }
+        } else {
+            // the delta/full path: the authoritative host cache covers
+            // [start, n_kv) INCLUDING the current row (the caller
+            // appended before consulting). Pageable async source; the
+            // end-of-consult stream sync orders it before any host
+            // mutation of the cache slab.
+            let start = if full || slot.len > n_past {
+                0
+            } else {
+                slot.len
+            };
+            let k_win = cache.k_data(cl, n_kv);
+            let v_win = cache.v_data(cl, n_kv);
+            if k_win.len() < n_kv * hd || v_win.len() < n_kv * hd {
+                return None; // fail-soft: malformed window
+            }
+            let elems = (n_kv - start) * hd;
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    k_dev.device_pointer().cu_deviceptr() + ((start * hd) as u64) * 4,
+                    k_win[start * hd..].as_ptr(),
+                    elems,
+                    stream,
+                )
+                .expect("nemo attn k delta H2D");
+                cuda_core::memcpy_htod_async::<f32>(
+                    v_dev.device_pointer().cu_deviceptr() + ((start * hd) as u64) * 4,
+                    v_win[start * hd..].as_ptr(),
+                    elems,
+                    stream,
+                )
+                .expect("nemo attn v delta H2D");
+            }
+        }
+        slot.len = n_kv;
+
+        // the q crossing (pinned)
+        {
+            let mut pq = self.pinned_attn_q.borrow_mut();
+            if pq.as_ref().map(|b| b.len() < n_heads * hd).unwrap_or(true) {
+                *pq = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, n_heads * hd)
+                        .expect("nemo attn pinned q"),
+                );
+            }
+            let buf = pq.as_mut().unwrap();
+            buf.as_mut_slice()[..n_heads * hd].copy_from_slice(q);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    q_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    n_heads * hd,
+                    stream,
+                )
+                .expect("nemo attn q H2D");
+            }
+        }
+
+        // the kernel pair (async; both launches on the shared stream)
+        {
+            let attn = self.attn.borrow();
+            let attn = attn.as_ref()?;
+            attn.attn_into_async(&out_dev, &q_dev, &k_dev, &v_dev, n_kv, scale, stream)
+                .ok()?;
+        }
+
+        // the D2H crossing + the one sync that orders the whole consult
+        let out = {
+            let mut po = self.pinned_attn_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < n_heads * hd).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, n_heads * hd)
+                        .expect("nemo attn pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    out_dev.device_pointer().cu_deviceptr(),
+                    n_heads * hd,
+                    stream,
+                )
+                .expect("nemo attn D2H");
+                stream.synchronize().expect("nemo attn sync");
+            }
+            buf.as_slice()[..n_heads * hd].to_vec()
+        };
+        self.attn_micros
+            .set(self.attn_micros.get() + t0.elapsed().as_micros() as u64);
+        self.attn_steps.set(self.attn_steps.get() + 1);
+        Some(out)
+    }
+
+    /// The MQA decode-attention arm's accumulated timing (the
+    /// NEMO-MQAATTN line).
+    pub fn attn_stats(&self) -> (u64, u64) {
+        (self.attn_micros.get(), self.attn_steps.get())
     }
 
     /// #50 rung 4 class 4: the dense-FFN chain — up GEMV, relu² clamp

@@ -231,6 +231,15 @@ fn main() {
                     mqa_us as f64 / 1e3 / mqa_steps as f64
                 );
             }
+            // #50 rung 5: the decode-attention arm's timing line
+            let (attn_us, attn_steps) = gpu.attn_stats();
+            if attn_steps > 0 {
+                println!(
+                    "NEMO-MQAATTN {} steps, {:.3} ms/step (attention+softmax, all MQA sublayers)",
+                    attn_steps,
+                    attn_us as f64 / 1e3 / attn_steps as f64
+                );
+            }
             // #50 rung 4 class 4: the dense arm's timing line
             let (dense_us, dense_steps) = gpu.dense_stats();
             if dense_steps > 0 {
