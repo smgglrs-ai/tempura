@@ -1405,7 +1405,85 @@ fn bw_ladder(
                     println!("FAIL: bw sanity gate ({label}/{tag}) — timings on garbage are void");
                     std::process::exit(1);
                 }
-                // -- the FAT-kernel bitwise A/B (fail-closed): same inputs,
+                // -- the FAT-kernel CPU-reference gate (external truth,
+                //    cancellation-aware -- the same gate the 8-wide
+                //    sanity runs; the A/B above only compares against
+                //    the 8-wide kernel, this anchors to the ggml
+                //    dequant reference) ---------------------------------
+                for bn in fat_bns.iter() {
+                    if n % bn != 0 {
+                        continue;
+                    }
+                    let outf = DeviceBuffer::<f32>::from_host(
+                        stream,
+                        &vec![0.0f32; 32 * n],
+                    )
+                    .expect("outf alloc");
+                    let outf_v = Arc::new(unsafe {
+                        Tensor::<f32>::borrow_raw_parts(
+                            outf.cu_deviceptr(),
+                            ctx.clone(),
+                            vec![(32 * n) as i32],
+                            vec![1],
+                        )
+                    });
+                    gemm.mma_grouped_fat(
+                        &outf_v,
+                        &lp2,
+                        &ls2,
+                        &data,
+                        &scales,
+                        &ids2a,
+                        32,
+                        n,
+                        kb,
+                        *bn,
+                    )
+                    .expect("sanity mma fat");
+                    stream.synchronize().expect("sync");
+                    let got = outf_v.clone().to_host_vec().sync_on(stream).expect("d2h");
+                    let mut deq = vec![0.0f32; 32];
+                    let mut worst = 0.0f64;
+                    let mut nan = false;
+                    for gi in 0..2 {
+                        let e = ids2[gi] as usize;
+                        let xr = &x2h[gi * 16 * k..gi * 16 * k + k];
+                        for nn in 0..n {
+                            let row = (e * n + nn) * row_bytes;
+                            let mut acc = 0.0f64;
+                            let mut abs_acc = 0.0f64;
+                            for b in 0..kb {
+                                let mut blk = [0u8; 17];
+                                blk[0] = pool[row + kb * 16 + b];
+                                blk[1..17].copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
+                                let rb: &[BlockMxfp4] = unsafe {
+                                    std::slice::from_raw_parts(&blk as *const u8 as *const BlockMxfp4, 1)
+                                };
+                                dequantize_row_mxfp4(rb, &mut deq);
+                                for kk in 0..32 {
+                                    let term = deq[kk] as f64 * xr[b * 32 + kk] as f64;
+                                    acc += term;
+                                    abs_acc += term.abs();
+                                }
+                            }
+                            let gv = got[gi * 16 * n + nn] as f64;
+                            if !gv.is_finite() {
+                                nan = true;
+                            }
+                            let rel = (gv - acc).abs() / (abs_acc * 0.1 + 1e-3);
+                            worst = worst.max(rel);
+                        }
+                    }
+                    println!(
+                        "BWLADDER|{label}|{tag}|fat_sanity|bn={bn}|worst_rel={worst:.3e}|nan={nan}|gate=1.0"
+                    );
+                    if nan || !(worst.is_finite()) || worst > 1.0 {
+                        println!(
+                            "FAIL: fat CPU-reference gate ({label}/{tag}/bn={bn}) — external truth, fail closed"
+                        );
+                        std::process::exit(1);
+                    }
+                }
                 //    the BN-fatted kernel vs the 8-wide one, every output
                 //    bit identical (the restructure's constructional
                 //    neutrality check) ------------------------------------
