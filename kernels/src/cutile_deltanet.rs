@@ -238,6 +238,140 @@ pub fn gdn_norm_z_ref(
 }
 
 // ---------------------------------------------------------------------------
+// GDP CPU reference ops (#50 rung 3 -- the nemochonk.rs gdp_sublayer
+// semantics, scalar twins for the kernel tests; the f64-dot reference for
+// the proj GEMM's cancellation-aware band).
+// ---------------------------------------------------------------------------
+
+/// The Q8_0-REPACKED row GEMV reference: f64 dot of dequantized weights
+/// against f32 activations. Repacked layout per row:
+/// `[kb*32 s8 data | kb f16 scales]`.
+pub fn gdp_proj_gemm_ref(
+    x: &[f32],
+    w_data: &[i8],
+    w_scales: &[f32], // f16 values already widened
+    row: usize,
+    k: usize,
+) -> f64 {
+    let kb = k / 32;
+    let data_base = row * kb * 32;
+    let sc_base = row * kb;
+    let mut acc = 0.0f64;
+    let mut blk = 0;
+    while blk < kb {
+        let d = w_scales[sc_base + blk] as f64;
+        for e in 0..32 {
+            let w = (w_data[data_base + blk * 32 + e] as f64) * d;
+            acc += w * x[blk * 32 + e] as f64;
+        }
+        blk += 1;
+    }
+    acc
+}
+
+/// The Householder GDP recurrence reference (the transposed-state
+/// row-parallel op order; gates folded exactly like the kernel).
+/// `q/k` are L2-NORMED inputs `[m, groups*hd]` / `[m, r*groups*hd]`,
+/// `v` the silu'd conv output `[m, r*groups*vpw]`; state is
+/// `[groups, hd, hd]` transposed (row jj = S[:, jj]).
+pub fn gdp_recurrent_ref(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    alpha_raw: &[f32],
+    beta_raw: &[f32],
+    dt_b: &[f32],
+    a_log: &[f32],
+    state: &mut [f32],
+    out_t: &mut [f32], // [groups*hd, m_pad] transposed
+    m: usize,
+    groups: usize,
+    r: usize,
+    hd: usize,
+    vpw: usize,
+    m_pad: usize,
+    scale: f32,
+) {
+    let kd = groups * hd;
+    let vd = groups * vpw;
+    for t in 0..m {
+        for gi in 0..groups {
+            let s_off = gi * hd * hd;
+            let a = alpha_raw[t * groups + gi] + dt_b[gi];
+            let dec_raw = (1.0f32 + a.exp()).ln() * a_log[gi];
+            for j in 0..r {
+                let dec = if j == 0 { dec_raw.exp() } else { 1.0 };
+                let k_off = t * (r * kd) + j * kd + gi * hd;
+                let v_off = t * (r * vd) + j * vd + gi * vpw;
+                let beta = {
+                    let b = beta_raw[t * (groups * r) + j * groups + gi];
+                    1.0 / (1.0 + (-b).exp())
+                };
+                for jj in 0..hd {
+                    let row = &mut state[s_off + jj * hd..s_off + (jj + 1) * hd];
+                    for e in row.iter_mut() {
+                        *e *= dec;
+                    }
+                    let mut ret = 0.0f32;
+                    for e in 0..hd {
+                        ret += row[e] * k[k_off + e];
+                    }
+                    let v_j = if jj < vpw { v[v_off + jj] } else { 0.0 };
+                    let dlt = beta * (v_j - ret);
+                    for e in 0..hd {
+                        row[e] += k[k_off + e] * dlt;
+                    }
+                }
+                if j == r - 1 {
+                    let q_off = t * kd + gi * hd;
+                    for jj in 0..hd {
+                        let row = &state[s_off + jj * hd..s_off + (jj + 1) * hd];
+                        let mut o = 0.0f32;
+                        for e in 0..hd {
+                            o += row[e] * q[q_off + e];
+                        }
+                        out_t[(gi * hd + jj) * m_pad + t] = o * scale;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The z-gate + per-group RMSNorm reference (nemochonk ORDER: silu(z)
+/// first, then RMSNorm over vpw).
+pub fn gdp_norm_z_ref(
+    dn_out_t: &[f32],
+    z: &[f32],
+    norm_w: &[f32],
+    m: usize,
+    groups: usize,
+    hd: usize,
+    vpw: usize,
+    m_pad: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let inner = groups * vpw;
+    let mut out = vec![0.0f32; m * inner];
+    for t in 0..m {
+        for gi in 0..groups {
+            let mut g = [0.0f32; 512];
+            for j in 0..vpw {
+                let x = dn_out_t[(gi * hd + j) * m_pad + t];
+                let zv = z[t * inner + gi * vpw + j];
+                g[j] = x * (zv / (1.0 + (-zv).exp()));
+            }
+            let sum: f32 = g[..vpw].iter().map(|v| v * v).sum();
+            let sc = 1.0 / (sum / vpw as f32 + eps).sqrt();
+            for j in 0..vpw {
+                out[t * inner + gi * vpw + j] = g[j] * sc * norm_w[gi * vpw + j];
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // cuTile kernels
 // ---------------------------------------------------------------------------
 
@@ -510,6 +644,350 @@ pub mod kernels {
         let neg1: Tile<f32, { [HD] }> = broadcast_scalar(-1.0_f32, shape![HD]);
         let z_s: Tile<f32, { [HD] }> = zt * (one / (one + exp(zt * neg1)));
         out.store(nx * z_s);
+    }
+
+    /// The GDP projection GEMV over Q8_0-REPACKED rows (#50 rung 3: the
+    /// Householder-GDP sublayer on this chain). Per row the repacked
+    /// layout is `[KB*32 s8 data | KB f16 scales]` -- two word-aligned
+    /// regions (the native 34-byte blocks interleaved with their f16
+    /// scales never tile-align). One program owns ROWS output rows;
+    /// the [C]-tile k-loop dequants with the per-32-block f16 scale
+    /// (ggml Q8_0 semantics: w = d * s8, `convert_tile` for the s8 ->
+    /// f32 widening -- exact), FMAs against f32 activations
+    /// element-wise, and reduces ONE [C]-accumulator per row at the
+    /// end (the dot as lane-partials + one reduce -- a reassociation
+    /// class vs the CPU block-sequential dot, probe-gated with the
+    /// cancellation-aware band). The `scales` tensor carries a 4-f16
+    /// slack tail: at C==32 the folded-away s1..s3 loads of the last
+    /// block stay in-bounds. m==1 (the bridge's decode shape).
+    #[cutile::entry()]
+    pub fn gdp_proj_gemm<const KB: i32, const ROWS: i32, const C: i32>(
+        out: &mut Tensor<f32, { [ROWS] }>,
+        x: &Tensor<f32, { [-1] }>,
+        w: &Tensor<i8, { [-1] }>,
+        scales: &Tensor<half::f16, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let row0 = pid * ROWS;
+        let bpt = C / 32; // blocks per tile
+        let tiles = KB / bpt;
+        let data_tiles_per_row = KB * 32 / C;
+        let mut assembled: Tile<f32, { [ROWS] }> = constant(0.0_f32, shape![ROWS]);
+        let row_sel: Tile<i32, { [ROWS] }> = iota(shape![ROWS]);
+        let mut r: i32 = 0;
+        while r < ROWS {
+            let row = row0 + r;
+            let data_base = row * data_tiles_per_row;
+            let sc_base = row * KB;
+            let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+            let mut ti: i32 = 0;
+            while ti < tiles {
+                let blk0 = ti * bpt;
+                let w8: Tile<i8, { [C] }> = w.partition(shape![C]).load([data_base + ti]);
+                let xt: Tile<f32, { [C] }> = x.partition(shape![C]).load([ti]);
+                let s0: Tile<half::f16, { [1] }> = scales.partition(shape![1]).load([sc_base + blk0]);
+                let s1: Tile<half::f16, { [1] }> =
+                    scales.partition(shape![1]).load([sc_base + blk0 + 1]);
+                let s2: Tile<half::f16, { [1] }> =
+                    scales.partition(shape![1]).load([sc_base + blk0 + 2]);
+                let s3: Tile<half::f16, { [1] }> =
+                    scales.partition(shape![1]).load([sc_base + blk0 + 3]);
+                let s0f: Tile<f32, { [1] }> = convert_tile(s0);
+                let s1f: Tile<f32, { [1] }> = convert_tile(s1);
+                let s2f: Tile<f32, { [1] }> = convert_tile(s2);
+                let s3f: Tile<f32, { [1] }> = convert_tile(s3);
+                // per-element scale: block sub-range bpt==1 folds every
+                // select to s0 (the JIT const-folds the iota>>5 zeros)
+                let sub: Tile<i32, { [C] }> = shri(iota(shape![C]), 5);
+                let sel01: Tile<f32, { [C] }> = select(
+                    eq_tile(sub, broadcast_scalar(0, shape![C])),
+                    s0f.broadcast(shape![C]),
+                    s1f.broadcast(shape![C]),
+                );
+                let sel23: Tile<f32, { [C] }> = select(
+                    eq_tile(sub, broadcast_scalar(2, shape![C])),
+                    s2f.broadcast(shape![C]),
+                    s3f.broadcast(shape![C]),
+                );
+                let scale: Tile<f32, { [C] }> = select(
+                    eq_tile(shri(sub, 1), broadcast_scalar(0, shape![C])),
+                    sel01,
+                    sel23,
+                );
+                let wt: Tile<f32, { [C] }> = convert_tile(w8);
+                acc = acc + wt * scale * xt;
+                ti = ti + 1;
+            }
+            let dot: Tile<f32, { [1] }> = reduce_sum(acc, 0i32).reshape(shape![1]);
+            let mask: Tile<bool, { [ROWS] }> =
+                eq_tile(row_sel, broadcast_scalar(r, shape![ROWS]));
+            assembled = select(mask, dot.broadcast(shape![ROWS]), assembled);
+            r = r + 1;
+        }
+        out.store(assembled);
+    }
+
+    /// GDP conv1d (no bias, SiLU at store) over ONE projection part of
+    /// the interleaved conv row `[q | k_0..k_{r-1} | v_0..v_{r-1}]`, with
+    /// the history read as a strided slice of the `[hist, channels]`
+    /// conv_state (tile-unit strides -- hist_cpc/hist_off pre-divided by
+    /// C; the nemochonk conv_state is ONE buffer across all three parts).
+    /// Grid: m*cpc programs over [C]-tiles.
+    #[cutile::entry()]
+    pub fn gdp_conv<const C: i32>(
+        out: &mut Tensor<f32, { [C] }>,
+        x: &Tensor<f32, { [-1] }>,
+        w_t: &Tensor<f32, { [-1] }>,
+        hist: &Tensor<f32, { [-1] }>,
+        m: i32,
+        x_cpc: i32,
+        cpc: i32,
+        w_cpc: i32,
+        w_off: i32,
+        hist_cpc: i32,
+        hist_off: i32,
+        hist_rows: i32,
+        ks: i32,
+    ) {
+        let pid = program_id(0);
+        let t = pid / cpc;
+        let c = pid % cpc;
+        let zero: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let mut acc: Tile<f32, { [C] }> = zero;
+        let mut ki: i32 = 0;
+        while ki < ks {
+            let src_t = t - (hist_rows - ki);
+            let xt: Tile<f32, { [C] }> = if src_t >= 0 {
+                x.partition(shape![C]).load([src_t * x_cpc + c])
+            } else {
+                hist
+                    .partition(shape![C])
+                    .load([(hist_rows + src_t) * hist_cpc + hist_off + c])
+            };
+            let wt: Tile<f32, { [C] }> = w_t
+                .partition(shape![C])
+                .load([ki * w_cpc + w_off + c]);
+            acc = acc + xt * wt;
+            ki = ki + 1;
+        }
+        let one: Tile<f32, { [C] }> = broadcast_scalar(1.0_f32, shape![C]);
+        let neg1: Tile<f32, { [C] }> = broadcast_scalar(-1.0_f32, shape![C]);
+        out.store(acc * (one / (one + exp(acc * neg1))));
+    }
+
+    /// GDP history roll into the ping-pong pair (see [`gdp_conv`] for
+    /// the strided-slice params). Grid: hist_rows*cpc programs.
+    #[cutile::entry()]
+    pub fn gdp_hist_update<const C: i32>(
+        out: &mut Tensor<f32, { [C] }>,
+        x: &Tensor<f32, { [-1] }>,
+        hist_in: &Tensor<f32, { [-1] }>,
+        m: i32,
+        x_cpc: i32,
+        cpc: i32,
+        hist_cpc: i32,
+        hist_off: i32,
+        hist_rows: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / cpc;
+        let c = pid % cpc;
+        let src = m + r;
+        let tile: Tile<f32, { [C] }> = if src >= hist_rows {
+            x.partition(shape![C]).load([(src - hist_rows) * x_cpc + c])
+        } else {
+            hist_in
+                .partition(shape![C])
+                .load([src * hist_cpc + hist_off + c])
+        };
+        out.store(tile);
+    }
+
+    /// GDP post-conv L2 norm: norm the [HD]-wide q (steps==1) or k_j
+    /// (steps==r) group rows of one conv part. The CPU form
+    /// (nemochonk.rs l2_norm_in_place): scale = 1/max(sqrt(f32 sum),
+    /// eps), multiply -- mirrored exactly (the f64-accumulated CPU sum
+    /// is the band in the test). Grid: m*groups*steps programs.
+    #[cutile::entry()]
+    pub fn gdp_l2norm<const HD: i32>(
+        out: &mut Tensor<f32, { [HD] }>,
+        src: &Tensor<f32, { [-1] }>,
+        eps: f32,
+        groups: i32,
+        steps: i32,
+        src_stride: i32,
+        src_step_stride: i32,
+    ) {
+        let pid = program_id(0);
+        let per_row = groups * steps;
+        let t = pid / per_row;
+        let rem = pid % per_row;
+        let j = rem / groups;
+        let gi = rem % groups;
+        let x: Tile<f32, { [HD] }> =
+            src
+                .partition(shape![HD])
+                .load([t * src_stride + j * src_step_stride + gi]);
+        let sq: Tile<f32, { [1] }> = reduce_sum(x * x, 0i32).reshape(shape![1]);
+        let s: Tile<f32, { [1] }> = max_tile(
+            sqrt(sq, rounding::NearestEven, ftz::Disabled),
+            broadcast_scalar(eps, shape![1]),
+        );
+        let inv: Tile<f32, { [1] }> =
+            broadcast_scalar(1.0_f32, shape![1]) / s;
+        out.store(x * inv.broadcast(shape![HD]));
+    }
+
+    /// The Householder GDP recurrence (the nemochonk r-step replay:
+    /// decay applied on the FIRST step, the query read on the LAST --
+    /// ggml's one-chunk front-pad-q/end-pad-g semantics). Row-parallel
+    /// over the TRANSPOSED [groups, d, d] state exactly like
+    /// [`gdn_recurrent`]: program p owns state row (gi = p/HD,
+    /// jj = p%HD) as an [HD]-tile. Gates fold in-kernel: beta_j =
+    /// sigmoid(beta_raw[t*g*r + j*g + gi]), decay = exp(softplus(
+    /// alpha_raw + dt_b) * a_log) at j==0. v reads the CONV OUTPUT
+    /// directly (rows jj >= vpw take zero -- the CPU's v_pad, via the
+    /// scalar-if form). out_t receives the transposed [g*d, M] rows
+    /// (rows jj >= vpw hold the never-read q-dot).
+    #[cutile::entry()]
+    pub fn gdp_recurrent<const HD: i32, const M: i32>(
+        state: &mut Tensor<f32, { [HD] }>,
+        out_t: &mut Tensor<f32, { [M] }>,
+        q: &Tensor<f32, { [-1] }>,
+        k: &Tensor<f32, { [-1] }>,
+        v: &Tensor<f32, { [-1] }>,
+        alpha_raw: &Tensor<f32, { [-1] }>,
+        beta_raw: &Tensor<f32, { [-1] }>,
+        dt_b: &Tensor<f32, { [-1] }>,
+        a_log: &Tensor<f32, { [-1] }>,
+        m: i32,
+        groups: i32,
+        r: i32,
+        vpw: i32,
+        q_stride: i32,
+        k_stride: i32,
+        k_step_stride: i32,
+        v_stride: i32,
+        v_step_stride: i32,
+        v_group_stride: i32,
+        scale: f32,
+    ) {
+        let p = program_id(0);
+        let gi = p / HD;
+        let jj = p % HD;
+        let mut s: Tile<f32, { [HD] }> = state.load();
+        let mut acc: Tile<f32, { [M] }> = constant(0.0_f32, shape![M]);
+        let one: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
+        let neg1: Tile<f32, { [1] }> = broadcast_scalar(-1.0_f32, shape![1]);
+        let zero_i: Tile<i32, { [1] }> = broadcast_scalar(0, shape![1]);
+        let rm1_i: Tile<i32, { [1] }> = broadcast_scalar(r - 1, shape![1]);
+        let zero_f: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+        let mut t: i32 = 0;
+        while t < m {
+            let a_t: Tile<f32, { [1] }> = alpha_raw
+                .partition(shape![1])
+                .load([t * groups + gi]);
+            let dtb: Tile<f32, { [1] }> = dt_b.partition(shape![1]).load([gi]);
+            let al: Tile<f32, { [1] }> = a_log.partition(shape![1]).load([gi]);
+            let dec_raw: Tile<f32, { [1] }> = log(one + exp(a_t + dtb)) * al;
+            let q_t: Tile<f32, { [HD] }> =
+                q.partition(shape![HD]).load([t * q_stride + gi]);
+            let mut j: i32 = 0;
+            while j < r {
+                let j_tile: Tile<i32, { [1] }> = broadcast_scalar(j, shape![1]);
+                let dec: Tile<f32, { [1] }> = select(
+                    eq_tile(j_tile, zero_i),
+                    exp(dec_raw),
+                    one,
+                );
+                let k_t: Tile<f32, { [HD] }> = k
+                    .partition(shape![HD])
+                    .load([t * k_stride + j * k_step_stride + gi]);
+                let v_j: Tile<f32, { [1] }> = if jj < vpw {
+                    v.partition(shape![1])
+                        .load([t * v_stride + j * v_step_stride + gi * v_group_stride + jj])
+                } else {
+                    zero_f
+                };
+                let b_t: Tile<f32, { [1] }> = beta_raw
+                    .partition(shape![1])
+                    .load([t * (groups * r) + j * groups + gi]);
+                let beta_j: Tile<f32, { [1] }> = one / (one + exp(b_t * neg1));
+                s = s * dec.broadcast(shape![HD]);
+                let ret0: Tile<f32, { [] }> = reduce_sum(s * k_t, 0i32);
+                let retrieved: Tile<f32, { [1] }> = ret0.reshape(shape![1]);
+                let dlt: Tile<f32, { [1] }> = beta_j * (v_j - retrieved);
+                s = s + k_t * dlt.broadcast(shape![HD]);
+                let o0: Tile<f32, { [] }> = reduce_sum(s * q_t, 0i32);
+                let o: Tile<f32, { [1] }> =
+                    o0.reshape(shape![1]) * broadcast_scalar(scale, shape![1]);
+                let o_sel: Tile<f32, { [1] }> =
+                    select(eq_tile(j_tile, rm1_i), o, zero_f);
+                let idx: Tile<i32, { [M] }> = iota(shape![M]);
+                let mask: Tile<bool, { [M] }> =
+                    eq_tile(idx, broadcast_scalar(t, shape![M]));
+                acc = select(mask, o_sel.broadcast(shape![M]), acc);
+                j = j + 1;
+            }
+            t = t + 1;
+        }
+        state.store(s);
+        out_t.store(acc);
+    }
+
+    /// GDP z-gate + per-group RMSNorm in the nemochonk ORDER (silu(z)
+    /// multiplies FIRST, then RMSNorm over vpw with ssm_norm -- the
+    /// REVERSE of [`gdn_norm_z`]'s norm-then-gate). Reads the
+    /// transposed recurrence output through the rank-2 gather view.
+    /// Grid: m*groups programs over [VPW]-tiles.
+    #[cutile::entry()]
+    pub unsafe fn gdp_norm_z<const VPW: i32>(
+        out: &mut Tensor<f32, { [VPW] }>,
+        dn_out_t: &Tensor<f32, { [-1, 1] }>,
+        z: &Tensor<f32, { [-1] }>,
+        norm_w: &Tensor<f32, { [-1] }>,
+        eps: f32,
+        inv_vpw: f32,
+        groups: i32,
+        d: i32,
+        m_pad: i32,
+    ) {
+        let pid = program_id(0);
+        let t = pid / groups;
+        let gi = pid % groups;
+        let base: Tile<i32, { [VPW] }> = broadcast_scalar(gi * d, shape![VPW]);
+        let idxs: Tile<i32, { [VPW] }> = (iota(shape![VPW]) + base)
+            * broadcast_scalar(m_pad, shape![VPW])
+            + broadcast_scalar(t, shape![VPW]);
+        let view: GatherScatterView<f32, { [VPW, 1] }, 0> =
+            make_gather_scatter_view(dn_out_t, shape![VPW, 1], padding::None);
+        let (tile2, _): (Tile<f32, { [VPW, 1] }>, Token) = load_view_raw(
+            &view,
+            (idxs, 0i32),
+            None,
+            ordering::Weak,
+            scope::Device,
+            tma::Disabled,
+            None,
+            [false, false],
+            shape![VPW, 1],
+        );
+        let x: Tile<f32, { [VPW] }> = tile2.reshape(shape![VPW]);
+        let zt: Tile<f32, { [VPW] }> = z.partition(shape![VPW]).load([t * groups + gi]);
+        let one: Tile<f32, { [VPW] }> = broadcast_scalar(1.0_f32, shape![VPW]);
+        let neg1: Tile<f32, { [VPW] }> = broadcast_scalar(-1.0_f32, shape![VPW]);
+        let z_s: Tile<f32, { [VPW] }> = zt * (one / (one + exp(zt * neg1)));
+        let g: Tile<f32, { [VPW] }> = x * z_s;
+        let sum0: Tile<f32, { [] }> = reduce_sum(g * g, 0i32);
+        let sum1: Tile<f32, { [1] }> = sum0.reshape(shape![1]);
+        let me: Tile<f32, { [1] }> =
+            sum1 * broadcast_scalar(inv_vpw, shape![1]) + broadcast_scalar(eps, shape![1]);
+        let sc: Tile<f32, { [1] }> =
+            broadcast_scalar(1.0_f32, shape![1]) / sqrt(me, rounding::NearestEven, ftz::Disabled);
+        let w: Tile<f32, { [VPW] }> = norm_w.partition(shape![VPW]).load([gi]);
+        out.store(
+            g * broadcast_scalar(tile_to_scalar(reduce_sum(sc, 0i32)), shape![VPW]) * w,
+        );
     }
 
     /// Qwen4 twin of [`gdn_norm_z`]: the z gate is a plain SIGMOID
@@ -1145,6 +1623,393 @@ impl CutileDeltaNet {
         // replace-insert frees the anchor mid-flight (#24 root cause).
         self.put_buf(dn_size, dn_back);
         Ok(out_part.unpartition())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GDP host launchers (#50 rung 3 -- the nemochonk Householder sublayer)
+// ---------------------------------------------------------------------------
+
+/// The GDP kernel set's host launcher. The bridge owns ONE instance and
+/// ONE persistent scratch set (fixed decode shapes, single-session v1:
+/// every buffer is written before it is read each step, so dedicated
+/// OWNERS + non-owning [n] views per call -- the take_buf discipline
+/// without the pool -- keep the addresses stable across steps). Every
+/// launch is `.async_on(stream)`; ordering is the stream's.
+pub struct CutileGdp {
+    proj_out: Option<Arc<Tensor<f32>>>,
+    conv_q: Option<Arc<Tensor<f32>>>,
+    conv_k: Option<Arc<Tensor<f32>>>,
+    conv_v: Option<Arc<Tensor<f32>>>,
+    q_n: Option<Arc<Tensor<f32>>>,
+    k_n: Option<Arc<Tensor<f32>>>,
+    out_t: Option<Arc<Tensor<f32>>>,
+    normed: Option<Arc<Tensor<f32>>>,
+}
+
+unsafe impl Send for CutileGdp {}
+unsafe impl Sync for CutileGdp {}
+
+impl Default for CutileGdp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CutileGdp {
+    pub fn new() -> Self {
+        Self {
+            proj_out: None,
+            conv_q: None,
+            conv_k: None,
+            conv_v: None,
+            q_n: None,
+            k_n: None,
+            out_t: None,
+            normed: None,
+        }
+    }
+
+    fn ensure(
+        slot: &mut Option<Arc<Tensor<f32>>>,
+        stream: &Arc<Stream>,
+        n: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        if slot.is_none() {
+            *slot = Some(Arc::new(
+                api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?,
+            ));
+        }
+        Ok(slot.as_ref().expect("just-set").clone())
+    }
+
+    /// A non-owning [n] view over an owner (the take_buf view pattern:
+    /// the anchor stays in the struct, the view feeds the partition).
+    fn view_of(owner: &Arc<Tensor<f32>>, n: usize) -> Tensor<f32> {
+        let ptr = owner.device_pointer().cu_deviceptr();
+        unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                ptr,
+                owner.context(),
+                vec![n as i32],
+                vec![1],
+            )
+        }
+    }
+
+    /// The [n] proj_out buffer (the concat GEMV output view).
+    pub fn proj_out_view(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.proj_out, stream, n)?;
+        Ok(Self::view_of(&owner, n))
+    }
+
+    /// The concat projection GEMV (m==1). `x` is [k] f32; `w_data`
+    /// [n, kb*32] i8; `w_scales` [n*kb + 4] f16 (the 4-f16 slack tail).
+    pub fn proj_gemm(
+        &mut self,
+        stream: &Arc<Stream>,
+        out_view: Tensor<f32>,
+        x: &Arc<Tensor<f32>>,
+        w_data: &Arc<Tensor<i8>>,
+        w_scales: &Arc<Tensor<half::f16>>,
+        n: usize,
+        kb: usize,
+        rows: usize,
+        c: usize,
+    ) -> Result<()> {
+        debug_assert_eq!(out_view.size(), n);
+        debug_assert_eq!(n % rows, 0);
+        let (out_part, _x, _w, _s) = unsafe {
+            kernels::gdp_proj_gemm(
+                out_view.partition([rows as i32]),
+                x.clone(),
+                w_data.clone(),
+                w_scales.clone(),
+            )
+            .generics(vec![kb.to_string(), rows.to_string(), c.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        drop(out_part.unpartition());
+        Ok(())
+    }
+
+    /// One conv part (silu folded at store). `hist` is the FULL
+    /// `[hist_rows, channels]` conv_state; the strided-slice params are
+    /// pre-divided by `c` (tile units). `out_view`/`x` are the part's
+    /// own buffers ([m*part_cols] / [m*part_cols]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_part(
+        &self,
+        stream: &Arc<Stream>,
+        out_view: Tensor<f32>,
+        x: &Arc<Tensor<f32>>,
+        w_t: &Arc<Tensor<f32>>,
+        hist: &Arc<Tensor<f32>>,
+        m: usize,
+        part_cols: usize,
+        c: usize,
+        channels: usize,
+        part_off: usize,
+        hist_rows: usize,
+        ks: usize,
+    ) -> Result<()> {
+        debug_assert_eq!(out_view.size(), m * part_cols);
+        let cpc = part_cols / c;
+        let (out_part, _x, _w, _h, _, _, _, _, _, _, _, _, _) = unsafe {
+            kernels::gdp_conv(
+                out_view.partition([c as i32]),
+                x.clone(),
+                w_t.clone(),
+                hist.clone(),
+                m as i32,
+                cpc as i32,
+                cpc as i32,
+                (channels / c) as i32,
+                (part_off / c) as i32,
+                (channels / c) as i32,
+                (part_off / c) as i32,
+                hist_rows as i32,
+                ks as i32,
+            )
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        drop(out_part.unpartition());
+        Ok(())
+    }
+
+    /// One conv part's history roll (into the ping-pong pair's FULL
+    /// [hist_rows*channels] buffer; the part slice via tile offsets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hist_update_part(
+        &self,
+        stream: &Arc<Stream>,
+        out_view: Tensor<f32>,
+        x: &Arc<Tensor<f32>>,
+        hist_in: &Arc<Tensor<f32>>,
+        m: usize,
+        part_cols: usize,
+        c: usize,
+        channels: usize,
+        part_off: usize,
+        hist_rows: usize,
+    ) -> Result<()> {
+        debug_assert_eq!(out_view.size(), hist_rows * channels);
+        let cpc = part_cols / c;
+        let (out_part, _x, _h, _, _, _, _, _, _) = unsafe {
+            kernels::gdp_hist_update(
+                out_view.partition([c as i32]),
+                x.clone(),
+                hist_in.clone(),
+                m as i32,
+                cpc as i32,
+                cpc as i32,
+                (channels / c) as i32,
+                (part_off / c) as i32,
+                hist_rows as i32,
+            )
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        drop(out_part.unpartition());
+        Ok(())
+    }
+
+    /// The post-conv L2 norm for the q part (steps==1) or the k part
+    /// (steps==r). `out_view` is [m*steps*groups*hd].
+    #[allow(clippy::too_many_arguments)]
+    pub fn l2norm(
+        &self,
+        stream: &Arc<Stream>,
+        out_view: Tensor<f32>,
+        src: &Arc<Tensor<f32>>,
+        eps: f32,
+        m: usize,
+        groups: usize,
+        steps: usize,
+        part_cols: usize,
+        step_stride: usize,
+        hd: usize,
+    ) -> Result<()> {
+        debug_assert_eq!(out_view.size(), m * steps * groups * hd);
+        let (out_part, _s, _, _, _, _, _) = unsafe {
+            kernels::gdp_l2norm(
+                out_view.partition([hd as i32]),
+                src.clone(),
+                eps,
+                groups as i32,
+                steps as i32,
+                (part_cols / hd) as i32,
+                (step_stride / hd) as i32,
+            )
+            .generics(vec![hd.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        drop(out_part.unpartition());
+        Ok(())
+    }
+
+    /// The Householder recurrence (state in-place through `state_view`;
+    /// out_t the transposed [g*d, m_pad] rows). Gates folded
+    /// (alpha_raw/beta_raw straight from the proj GEMV output slices).
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent(
+        &self,
+        stream: &Arc<Stream>,
+        state_view: Tensor<f32>,
+        out_t_view: Tensor<f32>,
+        q: &Arc<Tensor<f32>>,
+        k: &Arc<Tensor<f32>>,
+        v: &Arc<Tensor<f32>>,
+        alpha_raw: &Arc<Tensor<f32>>,
+        beta_raw: &Arc<Tensor<f32>>,
+        dt_b: &Arc<Tensor<f32>>,
+        a_log: &Arc<Tensor<f32>>,
+        m: usize,
+        groups: usize,
+        r: usize,
+        hd: usize,
+        vpw: usize,
+        m_pad: usize,
+        scale: f32,
+    ) -> Result<()> {
+        debug_assert_eq!(state_view.size(), groups * hd * hd);
+        debug_assert_eq!(out_t_view.size(), groups * hd * m_pad);
+        let qd = groups * hd;
+        let kd = groups * hd * r;
+        let vd = groups * vpw * r;
+        let (state_part, out_part, _q, _k, _v, _a, _b, _d, _l, _, _, _, _, _, _, _, _, _, _) =
+            unsafe {
+                kernels::gdp_recurrent(
+                    state_view.partition([hd as i32]),
+                    out_t_view.partition([m_pad as i32]),
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    alpha_raw.clone(),
+                    beta_raw.clone(),
+                    dt_b.clone(),
+                    a_log.clone(),
+                    m as i32,
+                    groups as i32,
+                    r as i32,
+                    vpw as i32,
+                    (qd / hd) as i32,
+                    (kd / hd) as i32,
+                    (qd / hd) as i32,
+                    vd as i32,
+                    (groups * vpw) as i32,
+                    vpw as i32,
+                    scale,
+                )
+                .generics(vec![hd.to_string(), m_pad.to_string()])
+                .async_on(stream)
+                .map_err(err)?
+            };
+        drop(state_part.unpartition());
+        drop(out_part.unpartition());
+        Ok(())
+    }
+
+    /// The z-gate + per-group RMSNorm (nemochonk order). `out_view` is
+    /// [m*groups*vpw]; `dn_out_t` the persistent [g*d*m_pad] buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_z(
+        &self,
+        stream: &Arc<Stream>,
+        out_view: Tensor<f32>,
+        dn_out_t: &Arc<Tensor<f32>>,
+        z: &Arc<Tensor<f32>>,
+        norm_w: &Arc<Tensor<f32>>,
+        eps: f32,
+        m: usize,
+        groups: usize,
+        hd: usize,
+        vpw: usize,
+        m_pad: usize,
+    ) -> Result<()> {
+        debug_assert_eq!(out_view.size(), m * groups * vpw);
+        let dn_r2: Arc<Tensor<f32>> = dn_out_t
+            .reshape(&[(groups * hd * m_pad) as i32, 1])
+            .map_err(err)?
+            .into();
+        let (out_part, _dn, _z, _w, _, _, _, _, _) = unsafe {
+            kernels::gdp_norm_z(
+                out_view.partition([vpw as i32]),
+                dn_r2,
+                z.clone(),
+                norm_w.clone(),
+                eps,
+                1.0 / vpw as f32,
+                groups as i32,
+                hd as i32,
+                m_pad as i32,
+            )
+            .generics(vec![vpw.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        drop(out_part.unpartition());
+        Ok(())
+    }
+
+    /// Scratch buffers for the bridge (fixed shapes; allocated on
+    /// first use). Returns (proj_out, conv_q, conv_k, conv_v, q_n, k_n,
+    /// out_t, normed) owners.
+    #[allow(clippy::type_complexity)]
+    pub fn ensure_scratch(
+        &mut self,
+        stream: &Arc<Stream>,
+        n_proj: usize,
+        qd: usize,
+        kd: usize,
+        vd: usize,
+        gd: usize,
+        inner: usize,
+        m_pad: usize,
+    ) -> Result<()> {
+        Self::ensure(&mut self.proj_out, stream, n_proj)?;
+        Self::ensure(&mut self.conv_q, stream, qd)?;
+        Self::ensure(&mut self.conv_k, stream, kd)?;
+        Self::ensure(&mut self.conv_v, stream, vd)?;
+        Self::ensure(&mut self.q_n, stream, qd)?;
+        Self::ensure(&mut self.k_n, stream, kd)?;
+        Self::ensure(&mut self.out_t, stream, gd * m_pad)?;
+        Self::ensure(&mut self.normed, stream, inner)?;
+        Ok(())
+    }
+
+    pub fn conv_q(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.conv_q, stream, n)?;
+        Ok(Self::view_of(&owner, n))
+    }
+    pub fn conv_k(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.conv_k, stream, n)?;
+        Ok(Self::view_of(&owner, n))
+    }
+    pub fn conv_v(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.conv_v, stream, n)?;
+        Ok(Self::view_of(&owner, n))
+    }
+    pub fn q_n(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.q_n, stream, n)?;
+        Ok(Self::view_of(&owner, n))
+    }
+    pub fn k_n(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.k_n, stream, n)?;
+        Ok(Self::view_of(&owner, n))
+    }
+    pub fn out_t(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.out_t, stream, n)?;
+        Ok(Self::view_of(&owner, n))
+    }
+    pub fn normed(&mut self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        let owner = Self::ensure(&mut self.normed, stream, n)?;
+        Ok(Self::view_of(&owner, n))
     }
 }
 
