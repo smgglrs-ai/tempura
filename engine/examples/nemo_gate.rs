@@ -211,6 +211,17 @@ fn main() {
                     lm_us as f64 / 1e3 / lm_steps as f64
                 );
             }
+            // #50 rung 4 class 2: the MoE-host arm's timing lines
+            let ((pre_us, pre_steps), (post_us, post_steps)) = gpu.moe_host_stats();
+            if pre_steps > 0 {
+                println!(
+                    "NEMO-MOEHOST pre {} steps, {:.3} ms/step; post {} steps, {:.3} ms/step",
+                    pre_steps,
+                    pre_us as f64 / 1e3 / pre_steps as f64,
+                    post_steps,
+                    post_us as f64 / 1e3 / post_steps as f64
+                );
+            }
         }
         if mode == "digest" || mode == "all" {
             // per-position logprob ladder (the TD-ladder class): prints the

@@ -811,10 +811,27 @@ fn latent_moe(
 
     // router logits + latent down, both from the shortcut read
     let mut logits = vec![0.0f32; m * e];
-    qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
     let probs_b = weight_f32(qw, &format!("{prefix}.mlp.exp_probs_bias.weight"));
     let mut lat = vec![0.0f32; m * latent];
-    qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+    // #50 rung 4 class 2: the pre consult — ONE concat [gate |
+    // latent_down] kpar GEMV (m==1 decode; fails soft to the CPU qmms;
+    // TEMPURA_NO_MOE_HOST bisects)
+    #[allow(unused_mut)]
+    let mut pre_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some((gl, la)) = gpu.moe_host_pre(layer, routed, m, e, latent, h) {
+                logits.copy_from_slice(&gl);
+                lat.copy_from_slice(&la);
+                pre_done = true;
+            }
+        }
+    }
+    if !pre_done {
+        qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
+        qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+    }
 
     // per-token top-k routing: sigmoid scores, score-space bias, unbiased
     // weights normalized (the F16-min clamp branch — expert_weights_norm_eps
@@ -1001,18 +1018,44 @@ fn latent_moe(
     }
 
     // shared expert OUTSIDE the latent, from x
-    let mut shared = vec![0.0f32; m * h];
-    let mut s_up = vec![0.0f32; m * f];
-    qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
-    for a in s_up.iter_mut() {
-        *a = relu_clamp_sq(*a, nx.relu_clamp);
+    // #50 rung 4 class 2: the post consult — latent_up + the shared
+    // chain + the final add in ONE device round-trip (the relu² clamp
+    // rides the rung-2 wide-clamp kernel); fails soft to the CPU path
+    // below (TEMPURA_NO_MOE_HOST bisects).
+    #[allow(unused_mut)]
+    let mut post_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.moe_host_post(
+                layer,
+                &moe,
+                x,
+                m,
+                h,
+                latent,
+                f,
+                nx.relu_clamp,
+            ) {
+                out[..m * h].copy_from_slice(&o);
+                post_done = true;
+            }
+        }
     }
-    qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
+    if !post_done {
+        let mut shared = vec![0.0f32; m * h];
+        let mut s_up = vec![0.0f32; m * f];
+        qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
+        for a in s_up.iter_mut() {
+            *a = relu_clamp_sq(*a, nx.relu_clamp);
+        }
+        qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
 
-    // out = shared + latent_up @ routed (ggml: add(shared, mm(latent_up)))
-    qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
-    for (o, s) in out.iter_mut().zip(&shared) {
-        *o += s;
+        // out = shared + latent_up @ routed (ggml: add(shared, mm(latent_up)))
+        qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
+        for (o, s) in out.iter_mut().zip(&shared) {
+            *o += s;
+        }
     }
 }
 
