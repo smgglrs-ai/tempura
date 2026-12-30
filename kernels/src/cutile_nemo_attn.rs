@@ -152,16 +152,15 @@ pub struct NemoAttn {
 
 impl NemoAttn {
     pub fn new(stream: &Arc<Stream>, n_heads: usize, hd: usize, splits: usize) -> Result<Self> {
-        let pacc = api::zeros::<f32>(&[(n_heads * splits * hd) as i32])
+        let pacc = api::zeros::<f32>(&[n_heads * splits * hd])
             .sync_on(stream)
             .map_err(err)?;
-        let pm = api::zeros::<f32>(&[(n_heads * splits) as i32])
+        let pm = api::zeros::<f32>(&[n_heads * splits])
             .sync_on(stream)
             .map_err(err)?;
-        let pl = api::zeros::<f32>(&[(n_heads * splits) as i32])
+        let pl = api::zeros::<f32>(&[n_heads * splits])
             .sync_on(stream)
             .map_err(err)?;
-        let _ = device;
         Ok(Self {
             n_heads,
             hd,
@@ -196,11 +195,28 @@ impl NemoAttn {
         if n_kv == 0 {
             return Err(KernelError::InvalidConfig("nemo attn: n_kv == 0".into()));
         }
+        // borrowed views over the persistent partials (the engine's
+        // relu_clamp_sq pattern: mut-arg entries take partitioned
+        // borrowed views; the buffers stay owned here)
+        let mk_view = |t: &Tensor<f32>, elems: usize| -> Tensor<f32> {
+            unsafe {
+                Tensor::borrow_raw_parts(
+                    t.device_pointer().cu_deviceptr(),
+                    t.context().clone(),
+                    vec![elems as i32],
+                    vec![1],
+                )
+            }
+        };
+        let np = self.n_heads * self.splits;
+        let pacc_v = mk_view(&self.pacc, np * self.hd);
+        let pm_v = mk_view(&self.pm, np);
+        let pl_v = mk_view(&self.pl, np);
         let (pacc_p, pm_p, pl_p, _, _, _, _, _, _) = unsafe {
             kernels::nemo_mqa_attn_split(
-                self.pacc.partition([self.hd]),
-                self.pm.partition([1]),
-                self.pl.partition([1]),
+                pacc_v.partition([self.hd]),
+                pm_v.partition([1]),
+                pl_v.partition([1]),
                 q.clone(),
                 k.clone(),
                 v.clone(),
@@ -215,14 +231,7 @@ impl NemoAttn {
         let pacc_t = Arc::new(pacc_p.unpartition());
         let pm_t = Arc::new(pm_p.unpartition());
         let pl_t = Arc::new(pl_p.unpartition());
-        let out_view: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(
-                out.device_pointer().cu_deviceptr(),
-                out.context().clone(),
-                vec![(self.n_heads * self.hd) as i32],
-                vec![1],
-            )
-        };
+        let out_view: Tensor<f32> = mk_view(out, n);
         let (_o, _, _, _, _) = unsafe {
             kernels::nemo_mqa_attn_combine(
                 out_view.partition([self.hd]),
