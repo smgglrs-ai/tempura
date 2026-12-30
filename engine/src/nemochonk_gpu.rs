@@ -334,6 +334,20 @@ pub struct NemoGpuModel {
     pinned_attn_out: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<f32>>>,
     attn_micros: std::cell::Cell<u64>,
     attn_steps: std::cell::Cell<u64>,
+    /// #50 rung 5 lever 2 — the bridge-chain per-op probe cells
+    /// (NEMO_BRIDGE_PROF=1: a stream sync after each op so the
+    /// accumulated times are honest device+overhead per op; the
+    /// syncs themselves add ~15us x 8 x 28/step, recorded in the
+    /// probe's wall inflation). The NEMO-MOEEXP line.
+    bx_h2d: std::cell::Cell<u64>,
+    bx_qx: std::cell::Cell<u64>,
+    bx_up: std::cell::Cell<u64>,
+    bx_clamp: std::cell::Cell<u64>,
+    bx_qa: std::cell::Cell<u64>,
+    bx_down: std::cell::Cell<u64>,
+    bx_gather: std::cell::Cell<u64>,
+    bx_d2h: std::cell::Cell<u64>,
+    bx_steps: std::cell::Cell<u64>,
 }
 
 unsafe impl Send for NemoGpuModel {}
@@ -914,6 +928,15 @@ impl NemoGpuModel {
             pinned_attn_out: std::cell::RefCell::new(None),
             attn_micros: std::cell::Cell::new(0),
             attn_steps: std::cell::Cell::new(0),
+            bx_h2d: std::cell::Cell::new(0),
+            bx_qx: std::cell::Cell::new(0),
+            bx_up: std::cell::Cell::new(0),
+            bx_clamp: std::cell::Cell::new(0),
+            bx_qa: std::cell::Cell::new(0),
+            bx_down: std::cell::Cell::new(0),
+            bx_gather: std::cell::Cell::new(0),
+            bx_d2h: std::cell::Cell::new(0),
+            bx_steps: std::cell::Cell::new(0),
         })
     }
 
@@ -2641,6 +2664,35 @@ impl NemoGpuModel {
         (self.attn_micros.get(), self.attn_steps.get())
     }
 
+    /// The bridge-chain per-op probe cells (the NEMO-MOEEXP line;
+    /// meaningful only under NEMO_BRIDGE_PROF=1 — the sync-per-op
+    /// protocol).
+    #[allow(clippy::type_complexity)]
+    pub fn bridge_stats(
+        &self,
+    ) -> (
+        (u64, u64),
+        (u64, u64),
+        (u64, u64),
+        (u64, u64),
+        (u64, u64),
+        (u64, u64),
+        (u64, u64),
+        (u64, u64),
+    ) {
+        let st = self.bx_steps.get();
+        (
+            (self.bx_h2d.get(), st),
+            (self.bx_qx.get(), st),
+            (self.bx_up.get(), st),
+            (self.bx_clamp.get(), st),
+            (self.bx_qa.get(), st),
+            (self.bx_down.get(), st),
+            (self.bx_gather.get(), st),
+            (self.bx_d2h.get(), st),
+        )
+    }
+
     /// #50 rung 4 class 4: the dense-FFN chain — up GEMV, relu² clamp
     /// on device (the rung-2 wide-clamp kernel, bit-identical), down
     /// GEMV, ONE h-float crossing out. m==1 decode only.
@@ -2835,6 +2887,20 @@ impl NemoGpuModel {
         let group_expert_dev = self.mma_group_expert.borrow().clone();
         let row_src_dev = self.mma_row_src.borrow().clone();
 
+        // #50 rung 5 lever 2: the bridge-chain probe (NEMO_BRIDGE_PROF=1
+        // adds a sync after each op — honest device+overhead per op at
+        // the cost of ~15us x 8 syncs/layer of wall inflation)
+        let prof = std::env::var("NEMO_BRIDGE_PROF").is_ok();
+        let mut t_prof = std::time::Instant::now();
+        macro_rules! prof_step {
+            ($cell:ident) => {
+                if prof {
+                    stream.synchronize().expect("bridge prof sync");
+                    self.$cell.set(self.$cell.get() + t_prof.elapsed().as_micros() as u64);
+                    t_prof = std::time::Instant::now();
+                }
+            };
+        }
         // -- pack the permuted, zero-padded activations into pinned -------
         {
             let mut px = self.pinned_x.borrow_mut();
@@ -2911,6 +2977,7 @@ impl NemoGpuModel {
                 .expect("nemo-gpu: row_src H2D");
             }
         }
+        prof_step!(bx_h2d);
         // zero the pad rows of the PACKED/scale buffers is unnecessary:
         // the quantizer writes every row of [g16, K] (pad rows = 0 input
         // -> e=1 scale, all-zero nibbles -- harmless: the mma's pad-row
@@ -2963,6 +3030,7 @@ impl NemoGpuModel {
         self.mxfp4
             .quantize_rows_wide_async(&x_f32, &x_packed, &x_scales, g16, latent)
             .expect("nemo-gpu: x quantize");
+        prof_step!(bx_qx);
         if lad {
             // the quantizer A/B: download slot 0's first 32 elements'
             // packed bytes + scale vs a host-side twin of the GGML-split
@@ -3072,12 +3140,15 @@ impl NemoGpuModel {
             blob.up_kb,
             up_bn,
         );
+        prof_step!(bx_up);
         self.mxfp4
             .relu_clamp_sq_async(&act_pad, relu_clamp, g16 * f)
             .expect("nemo-gpu: act clamp");
+        prof_step!(bx_clamp);
         self.mxfp4
             .quantize_rows_wide_async(&act_pad, &act_packed, &act_scales, g16, f)
             .expect("nemo-gpu: act quantize");
+        prof_step!(bx_qa);
         run_mma(
             &routed_pad,
             &act_packed_v,
@@ -3089,9 +3160,11 @@ impl NemoGpuModel {
             blob.down_kb,
             down_bn,
         );
+        prof_step!(bx_down);
         self.mxfp4
             .gather_rows_async(&routed, &routed_pad, &row_src_dev, r, latent, g16 * latent)
             .expect("nemo-gpu: gather");
+        prof_step!(bx_gather);
         if lad {
             // dump the padded up-output (act) row of slot 0 + the gathered
             // routed row of slot 0, straight off the device
@@ -3130,6 +3203,12 @@ impl NemoGpuModel {
             stream.synchronize().expect("nemo-gpu: stream sync");
             buf.as_slice()[..r * latent].to_vec()
         };
+        if prof {
+            // the D2H + the sync (the tail crossing) — timed to the fold
+            self.bx_d2h.set(self.bx_d2h.get() + t_prof.elapsed().as_micros() as u64);
+            self.bx_steps.set(self.bx_steps.get() + 1);
+            t_prof = std::time::Instant::now();
+        }
         let mut out = vec![0.0f32; m * latent];
         for t in 0..m {
             let dst = &mut out[t * latent..(t + 1) * latent];

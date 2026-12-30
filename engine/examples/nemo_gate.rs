@@ -240,6 +240,25 @@ fn main() {
                     attn_us as f64 / 1e3 / attn_steps as f64
                 );
             }
+            // #50 rung 5 lever 2: the bridge-chain decomposition (the
+            // NEMO_BRIDGE_PROF sync-per-op protocol)
+            let (h2d, qx, up, clamp, qa, down, gather, d2h) = gpu.bridge_stats();
+            if h2d.1 > 0 {
+                let ms = |x: &(u64, u64)| x.0 as f64 / 1e3 / x.1 as f64;
+                println!(
+                    "NEMO-MOEEXP {} layer-calls: h2d {:.3} | quant_x {:.3} | mma_up {:.3} | clamp {:.3} | quant_act {:.3} | mma_down {:.3} | gather {:.3} | d2h {:.3} ms/layer-call (sum {:.3})",
+                    h2d.1,
+                    ms(&h2d),
+                    ms(&qx),
+                    ms(&up),
+                    ms(&clamp),
+                    ms(&qa),
+                    ms(&down),
+                    ms(&gather),
+                    ms(&d2h),
+                    ms(&h2d) + ms(&qx) + ms(&up) + ms(&clamp) + ms(&qa) + ms(&down) + ms(&gather) + ms(&d2h),
+                );
+            }
             // #50 rung 4 class 4: the dense arm's timing line
             let (dense_us, dense_steps) = gpu.dense_stats();
             if dense_steps > 0 {
