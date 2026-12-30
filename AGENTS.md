@@ -31,7 +31,9 @@ Hardware-agnostic core, Rust-native acceleration:
     ppl arm; kernels' `npu-intel` remains a stub — `npu-qualcomm`
     was DELETED 2026-12-29 per the org#10 audit R8: zero consumers,
     todo!()-only, no roadmap backing),
-  - NVIDIA via cuda-oxide (https://github.com/NVlabs/cuda-oxide).
+  - NVIDIA via cuda-oxide (the org fork: git dep `smgglrs-ai/cuda-oxide`
+    @ tag `v2026.12-capture`, upstream `NVLabs/cuda-oxide` + the
+    capture-tolerance patches — org #10 R2).
 
 **GB10 CLUSTER (TP phase substrate, 2026-12-08):** three DGX Spark-class
 nodes — gx10-9b99.local (192.168.1.91), gx10-a772.local (192.168.1.92),
@@ -531,7 +533,7 @@ kernel-api ──── traits only, zero impls (the verification contract)
     │
 kernels ─────── all kernel implementations (CPU ref + optimized + GPU)
     │             ├─ crates/staticpar: static-partition thread pool
-    │             └─ tp-ring (git dep, smgglrs-ai/collectives @ v0.2.0): the
+    │             └─ tp-ring (git dep, smgglrs-ai/collectives @ v0.2.1): the
                   collectives — chunked ring allreduce/allgather (TP) +
                   the EP all-to-all (dispatch + ordered combine) over
                   NIXL/UCX and the pure-Rust uverbs UvWire; drivers are
@@ -651,7 +653,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   pattern), epoch GraphBarrier, raw-pointer graph dispatch. Used by kernels
   for decode GEMV parallelism.
 
-- **tp-ring** (git dep `smgglrs-ai/collectives`, tag `v0.2.0`; extracted
+- **tp-ring** (git dep `smgglrs-ai/collectives`, tag `v0.2.1`; extracted
   from this workspace org #7, 2026-12-26) — the collective engine: the
   chunked ring allreduce/allgather (TP, rounds 22-28, `RingWire` over
   NIXL/UCX + the pure-Rust uverbs UvWire) AND the EP all-to-all
@@ -1064,15 +1066,23 @@ locally.
      "lean verifier: could not locate `lake`" (hit on the GB10 host,
      2026-12-01). The old fork
      (mma.sync, invariant.load) was dropped 2026-10-29: no tempura
-     kernel used the fork-only features. DIVERGENCE-FREE POLICY
-     (2026-11-10): tempura builds exclusively against upstream main --
-     the last fork-only dependency (the `vec_width` optimization hint
-     on the three cutile GEMV kernels, from the feat/mma-sync lineage)
-     was removed; gpu-remote.sh builds ALL oxide crates with the
-     upstream backend (oxide-gemv/Q2_0 validated: PTX byte-identical to
-     the fork-built one, self-tests exact). Fork branches stay archived
-     on the fork remote; the untracked fork backend at the cuda-oxide
-     repo root (crates/rustc-codegen-cuda) is dead weight.
+     kernel used the fork-only features. DIVERGENCE POLICY (org #10
+     R2, 2026-12-30): the KERNEL CODEGEN stays divergence-free --
+     tempura builds all oxide crates with the upstream backend (the
+     last fork-only codegen dependency, the `vec_width` optimization
+     hint on the three cutile GEMV kernels, was removed 2026-11-10;
+     oxide-gemv/Q2_0 validated PTX byte-identical to the fork-built
+     one, self-tests exact; the untracked fork backend at the
+     cuda-oxide repo root (crates/rustc-codegen-cuda) is dead
+     weight) -- but the FORK ITSELF is the pinned dependency source:
+     the capture-tolerance patches (v2 process-wide capture gate +
+     v3 completion::quiesce, 2026-12-07) are load-bearing for every
+     CUDA-graph path and exist ONLY on the fork (upstream submission
+     pending), so tempura git-deps `smgglrs-ai/cuda-oxide` @ tag
+     `v2026.12-capture` (fork main + the patches; the tp-ring pin
+     pattern). The eight sibling path deps that preceded it were the
+     org #7 anti-pattern: CI resolved UNPATCHED upstream, local
+     builds resolved whatever branch happened to be checked out.
    Both coexist: oxide kernels auto-loaded from PTX when present, cuTile
    fallback. A third path: hand-written **sm_120a PTX** modules for Blackwell
    (dp4a/mma.sync/cp.async mbar kernels, stream-K batch GEMM).
@@ -1601,9 +1611,10 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   sleeps — replaced by cuda-oxide local patch v3's
   `completion::quiesce` (an IN_FLIGHT counter waited to zero
   post-sync; order-independent — the worker's swap_remove breaks
-  FIFO), capture now ~25 ms; scripts/cuda-oxide-capture-tolerance.patch
-  regenerated as the full v2+v3 diff (RE-APPLY to any fresh
-  cuda-oxide checkout). ppl gate PASS 6.1428 = 1.0152x llama 0 NaN
+  FIFO), capture now ~25 ms; the v2+v3 diff lived in
+  scripts/cuda-oxide-capture-tolerance.patch until org #10 R2
+  (2026-12-30) merged it into the fork's tagged main — the git dep
+  IS the patch now; no re-applying. ppl gate PASS 6.1428 = 1.0152x llama 0 NaN
   (arms 1/2/4 exactly the recorded values); engine 334/334; smokes
   (chat stream+nonstream, completions, 4 concurrent greedy sessions)
   green. Recorded: the server's near-tie nondeterminism (same-prompt
@@ -1668,8 +1679,9 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   made it MORE likely). The patch is now v2: a process-wide capture
   gate serializes begin/end_capture against the retirement frees.
   Reproducer scripts/free-capture-race-repro.rs, upstream writeup
-  scripts/cuda-oxide-capture-race-upstream.md — APPLY v2 to the
-  cuda-oxide checkout before building ANY graph path;
+  scripts/cuda-oxide-capture-race-upstream.md — the patches are the
+  pinned fork tag now (org #10 R2): building against
+  smgglrs-ai/cuda-oxide @ v2026.12-capture IS applying them;
   (c) the f32 m=1 route is the coalesced GEMV into a pooled
   out_buf (the tiled GEMM's zeros+sync_on lock is capture-illegal);
   (d) the stage-B wrong-pool ret class round two (k/q_idx/v drained

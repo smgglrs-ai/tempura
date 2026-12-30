@@ -30,8 +30,8 @@ opentelemetry = { version = "0.27", optional = true }
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"], optional = true }
 opentelemetry-otlp = { version = "0.27", features = ["tonic"], optional = true }
 tracing-opentelemetry = { version = "0.28", optional = true }
-cutile = { path = "../../../NVLabs/cuda-oxide/cutile-rs/cutile", optional = true }
-cuda-core = { path = "../../../NVLabs/cuda-oxide/cuda-core", optional = true }
+cutile = { workspace = true, optional = true }
+cuda-core = { workspace = true, optional = true }
 
 [features]
 default = []

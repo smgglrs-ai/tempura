@@ -35,8 +35,8 @@ memmap2 = "0.9"
 sha2 = "0.10"
 rand = "0.9"
 rayon = "1"
-cutile = { path = "../../../NVLabs/cuda-oxide/cutile-rs/cutile", optional = true }
-cuda-core = { path = "../../../NVLabs/cuda-oxide/cuda-core", optional = true }
+cutile = { workspace = true, optional = true }
+cuda-core = { workspace = true, optional = true }
 minijinja = { version = "2", features = ["json"] }
 vstd = { workspace = true }
 hf-chat-template = "0.2.1"
