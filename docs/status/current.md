@@ -76,16 +76,20 @@ worst rel-of-abs_acc 4.245e-7, gate 1e-4 — the rung-2 2-3 ulp band
 class). The 2560 ratio improves the rung-4 record's 1.02164 →
 1.02217 (+5e-4, the same class at the long window).
 
-**THE EXIT NUMBERS (the mandate's metrics):**
+**THE EXIT NUMBERS (the mandate's metrics; NEMO-line units are
+per-SUBLAYER-CALL — NEMO-GDP's 0.571 x 32 calls = the 18.3 ms/step
+the span protocol sees):**
 - **The MQA nonproj wall (the context-growing ~22 ms @ ctx 512 arm):
-NEMO-MQAATTN 0.417 ms/step** (all 8 MQA sublayers, 8128 consults;
-0.605 at the 2560 window) — **the arm fell ~50x**; the ppl wall
-delta −attn is −30.5 s over 1016 GPU steps = **−30.0 ms/step** at
-the gate shape (the attention+softmax + the k/v into_owned copies
-it obviates).
+the consult costs 0.418 ms/sublayer-call = 3.34 ms/step over the 8
+MQA sublayers** (4.84 ms/step at the 2560 window); the ppl wall
+delta −attn is −30.5 s over 1016 GPU steps = **−30.0 ms/step at the
+gate shape** (the attention+softmax ~27-28 + the k/v into_owned
+copies ~2-3 it obviates) — **the arm fell ~9x wall-measured, ~6.6x
+vs the span-extrapolated pure-attention ~22**.
 - **The activation tail: the quantize/clamp class fell 0.464 →
-0.124 ms/layer-call (3.7x)**; the bridge wall −9.4 ms/step (the
-wall-measured rowsel attribution: 209.9 → 201.0 s over 1016 steps).
+0.124 ms/layer-call (3.7x; 13.0 → 3.5 ms/step over the 28 MoE
+layers)**; the bridge wall −9.4 ms/step (the wall-measured rowsel
+attribution: 209.9 → 201.0 s over 1016 steps).
 The bridge is now mma-dominated (0.35 ms/layer-call, at the measured
 bandwidth ceiling — rung-2's physics, no headroom without changing
 what the mma reads).
@@ -110,9 +114,10 @@ the launch-batching class); (d) the attn consult's per-layer sync
 round trip + 8 syncs/step); (e) the reg-vs-dev re-measure at the new
 class before the TP design freeze (rung 6).
 
-**The step, after rung 5 (the honest physics):** trunk ~11 + GDP 15.9
-+ bridge ~11.2 + attn 0.4-0.6 + misc/lm ~4 ≈ **~45.3 ms/step at the
-32-step class (the measured steady state)** — the MQA-attention wall is GONE from the
+**The step, after rung 5 (the honest physics):** GDP ~18.3 + bridge
+~11.2 + trunk-projections/host ~11.7 (lm 3.46 + MoE host 5.5 + MQA
+proj 1.26 + dense 1.49) + attn ~3.3 + hc/misc ~1 ≈ **~45.3 ms/step
+at the 32-step class (the measured steady state) ≈ 22.1 tok/s** — the MQA-attention wall is GONE from the
 decomposition; the bridge is at the mma's bandwidth physics; the next
 levers are the GDP round's 15.9 (the trunk-after's own wall) and TP.
 
