@@ -59,6 +59,16 @@ fn main() {
         return;
     }
 
+    // #50 rung 3 rung 1 — the GDP projection-GEMV bandwidth + numerics
+    // probe (NEMO_PROBE_GDP=1): gdp_proj_gemm over Q8_0-repacked rows at
+    // the recorded decode shapes (concat n=18528 k=3072; o_proj n=3072
+    // k=1536), ROWS x C sweep, event-timed per launch; numerics vs the
+    // CPU f64 reference on sampled rows (the cancellation-aware band).
+    if std::env::var("NEMO_PROBE_GDP").is_ok() {
+        gdp_probe(&stream);
+        return;
+    }
+
     // -- synthetic blob: random bytes (valid MXFP4 by construction) -------
     let blob_bytes = E * N * K_BLOCKS * tempura_kernels::ggml::blocks::BLOCK_MXFP4_SIZE;
     let mut blob = vec![0u8; blob_bytes];
@@ -661,6 +671,165 @@ fn main() {
                     }
                 }
 
+        }
+    }
+}
+
+/// #50 rung 3 rung 1 — the GDP proj-GEMV probe (NEMO_PROBE_GDP=1).
+///
+/// The GDP sublayer's exit (<= ~20 ms/step from 90.6) is bounded below by
+/// the projection weight read: 32 GDP layers x 61.6M params at Q8_0
+/// density = ~2.09 GB/step. This probe measures the DSL kernel's
+/// achievable GB/s at the two recorded decode shapes (the concat
+/// q|k|v|z|beta|alpha GEMV and the o_proj), sweeping ROWS (rows per
+/// program) x C (k-tile width) -- the discriminator's fatter-programs
+/// discipline -- and gates numerics on sampled rows against the CPU f64
+/// reference (the reassociation band, cancellation-aware).
+fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
+    use tempura_kernels::cutile_deltanet::{gdp_proj_gemm_ref, CutileGdp};
+
+    let getenv_num = |k: &str, d: usize| -> usize {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(d)
+    };
+    let iters = getenv_num("NEMO_PROBE_GDP_ITERS", 30);
+    let runs = getenv_num("NEMO_PROBE_GDP_RUNS", 3);
+    let warmup = 3usize;
+    let rows_sweep: Vec<usize> = std::env::var("NEMO_PROBE_GDP_ROWS")
+        .unwrap_or_else(|_| "4,8,16,32".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let c_sweep: Vec<usize> = std::env::var("NEMO_PROBE_GDP_C")
+        .unwrap_or_else(|_| "32,128".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+
+    let gd = CutileGdp::new();
+    // (label, n, k, kb) at the recorded rung-3 decode shapes; the concat
+    // n=18528 = 3072 q + 9216 k + 4608 v + 1536 z + 72 beta + 24 alpha.
+    let shapes: &[(&str, usize, usize, usize, usize)] = &[
+        ("concat", 18528, 3072, 96, 32),
+        ("o_proj", 3072, 1536, 48, 32),
+    ];
+
+    for &(label, n, k, kb, layers) in shapes {
+        // synthetic repacked blob: random s8 data + f16-representable
+        // scales (any s8 is valid Q8_0 payload)
+        let mut seed = 0x64D064D0u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        let data: Vec<i8> = (0..n * kb * 32).map(|_| (rnd() % 256 - 128) as i8).collect();
+        let scales_f32: Vec<f32> = (0..n * kb)
+            .map(|_| {
+                let e = rnd() % 12 - 6;
+                let m = 1 + (rnd() % 16);
+                (m as f32 / 16.0) * (2.0f32).powi(e)
+            })
+            .collect();
+        let scales: Vec<half::f16> = scales_f32
+            .iter()
+            .map(|v| half::f16::from_f32(*v))
+            .chain(std::iter::repeat(half::f16::ZERO).take(4))
+            .collect();
+        let x: Vec<f32> = (0..k).map(|_| rnd() as f32 / 1e6).collect();
+
+        let data_t: Arc<Tensor<i8>> = cutile::api::copy_host_vec_to_device(
+            &std::sync::Arc::new(data.clone()),
+        )
+        .sync_on(stream)
+        .expect("data upload")
+        .into();
+        let scales_t: Arc<Tensor<half::f16>> =
+            cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(scales))
+                .sync_on(stream)
+                .expect("scales upload")
+                .into();
+        let x_t: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
+            x.clone(),
+        ))
+        .sync_on(stream)
+        .expect("x upload")
+        .into();
+
+        let bytes = n * kb * 32 + n * kb * 2 + k * 4;
+        for &rows in &rows_sweep {
+            if n % rows != 0 {
+                continue;
+            }
+            for &c in &c_sweep {
+                if c > 128 || kb % (c / 32) != 0 {
+                    continue;
+                }
+                // warmup (JIT on first call)
+                for _ in 0..warmup {
+                    let out_view = gd.proj_out_view(stream, n).expect("out buf");
+                    gd.proj_gemm(stream, out_view, &x_t, &data_t, &scales_t, n, kb, rows, c)
+                        .expect("warmup launch");
+                }
+                let mut times = Vec::new();
+                for _ in 0..runs {
+                    let start = stream.record_event(timing()).expect("event");
+                    for _ in 0..iters {
+                        let out_view = gd.proj_out_view(stream, n).expect("out buf");
+                        gd.proj_gemm(
+                            stream,
+                            out_view,
+                            &x_t,
+                            &data_t,
+                            &scales_t,
+                            n,
+                            kb,
+                            rows,
+                            c,
+                        )
+                        .expect("launch");
+                    }
+                    let end = stream.record_event(timing()).expect("event");
+                    times.push(start.elapsed_ms(&end).expect("elapsed") / iters as f64);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best = times[0];
+                let gbps = bytes as f64 / (best * 1e-3) / 1e9;
+                let per_step_ms = best * layers as f64;
+                println!(
+                    "GDP|{label}|n={n}|k={k}|rows={rows}|C={c}|best_ms={best:.4}|GBps={gbps:.1}|x{layers}_layers={per_step_ms:.2}ms/step"
+                );
+
+                // numerics on sampled rows (every swept combo -- cheap)
+                let owner = gd.proj_out.take().unwrap();
+                let got = owner
+                    .to_host_vec()
+                    .sync_on(stream)
+                    .expect("out download");
+                let mut checked = 0usize;
+                let mut worst_rel = 0.0f64;
+                for row in (0..n).step_by((n / 32).max(1)) {
+                    let want = gdp_proj_gemm_ref(&x, &data, &scales_f32, row, k);
+                    let terms: f64 = (0..k)
+                        .map(|i| {
+                            let d = scales_f32[row * kb + i / 32] as f64;
+                            (data[row * kb * 32 + i] as f64) * d * x[i] as f64
+                        })
+                        .map(|t| t.abs())
+                        .sum();
+                    let diff = (got[row] as f64 - want).abs();
+                    let rel = if terms > 0.0 { diff / terms } else { diff };
+                    worst_rel = worst_rel.max(rel);
+                    assert!(
+                        diff <= 1e-4 * terms + 1e-6,
+                        "GDP numerics row={row} gpu={} cpu={want} diff={diff}"
+                    );
+                    checked += 1;
+                }
+                println!("GDP|{label}|rows={rows}|C={c}|checked={checked} rows|worst_rel={worst_rel:.2e}|PASS");
+            }
         }
     }
 }

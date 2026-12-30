@@ -2431,4 +2431,346 @@ mod tests {
             assert!((g - r).abs() < 1e-5, "norm_z perm gpu={g} cpu={r}");
         }
     }
+
+    fn up_generic<T: cutile::core::ElementType + Clone>(
+        stream: &Arc<Stream>,
+        v: Vec<T>,
+    ) -> Arc<Tensor<T>> {
+        api::copy_host_vec_to_device(&Arc::new(v))
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+            .into()
+    }
+
+    /// The Q8_0-repacked proj GEMM vs the f64 CPU reference
+    /// (cancellation-aware band -- the reassociation class).
+    #[test]
+    fn gdp_proj_gemm_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (n, k) = (8usize, 256usize);
+        let kb = k / 32;
+        let (rows, c) = (2usize, 128usize);
+        // random weights: s8 data + f16-representable scales
+        let mut seed = 0xC0FFEE_u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        let w_data: Vec<i8> = (0..n * kb * 32).map(|_| (rnd() % 256 - 128) as i8).collect();
+        let w_scales_f32: Vec<f32> = (0..n * kb)
+            .map(|_| {
+                let e = rnd() % 12 - 6;
+                let m = 1 + (rnd() % 16);
+                (m as f32 / 16.0) * (2.0f32).powi(e)
+            })
+            .collect();
+        let w_scales: Vec<half::f16> = w_scales_f32
+            .iter()
+            .map(|v| half::f16::from_f32(*v))
+            .chain(std::iter::repeat(half::f16::ZERO).take(4))
+            .collect();
+        let x: Vec<f32> = (0..k).map(|_| rnd() as f32 / 1e6).collect();
+
+        let gd = CutileGdp::new();
+        let out = gd.proj_out_view(&stream, n).unwrap();
+        gd.proj_gemm(
+            &stream,
+            out,
+            &up(&stream, &x),
+            &up_generic::<i8>(stream.clone(), w_data.clone()),
+            &up_generic::<half::f16>(stream.clone(), w_scales.clone()),
+            n,
+            kb,
+            rows,
+            c,
+        )
+        .unwrap();
+        let got = down(&stream, &Arc::new(Arc::try_unwrap(gd.proj_out.take().unwrap()).unwrap()));
+        for row in 0..n {
+            let want = gdp_proj_gemm_ref(&x, &w_data, &w_scales_f32, row, k);
+            // cancellation-aware: |got-ref| <= 1e-4 * sum|terms| + 1e-6
+            let terms: f64 = (0..k)
+                .map(|i| {
+                    let d = w_scales_f32[row * kb + i / 32] as f64;
+                    (w_data[row * kb * 32 + i] as f64) * d * x[i] as f64
+                })
+                .map(|t| t.abs())
+                .sum();
+            let diff = (got[row] as f64 - want).abs();
+            assert!(
+                diff <= 1e-4 * terms + 1e-6,
+                "proj row={row} gpu={} cpu={want} diff={diff} terms={terms}"
+            );
+        }
+    }
+
+    /// The GDP conv1d (3 strided parts, silu at store) + hist roll vs
+    /// scalar CPU twins.
+    #[test]
+    fn gdp_conv_hist_match_cpu() {
+        let (_d, stream) = dev_stream();
+        let (m, ks) = (4usize, 4usize);
+        // three parts: q [64], k [128], v [64] -> channels 256
+        let (pq, pk, pv) = (64usize, 128usize, 64usize);
+        let channels = pq + pk + pv;
+        let hist_rows = ks - 1;
+        let c = 32usize;
+        let mut seed = 0x5EED_u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f32) / 2.0e9 - 1.0
+        };
+        let xq: Vec<f32> = (0..m * pq).map(|_| rnd()).collect();
+        let xk: Vec<f32> = (0..m * pk).map(|_| rnd()).collect();
+        let xv: Vec<f32> = (0..m * pv).map(|_| rnd()).collect();
+        let conv_w: Vec<f32> = (0..channels * ks).map(|_| rnd()).collect();
+        let mut w_t = vec![0.0f32; ks * channels];
+        for ki in 0..ks {
+            for ch in 0..channels {
+                w_t[ki * channels + ch] = conv_w[ch * ks + ki];
+            }
+        }
+        let hist_in: Vec<f32> = (0..hist_rows * channels).map(|_| rnd()).collect();
+
+        let gd = CutileGdp::new();
+        let w_t_t = up(&stream, &w_t);
+        let hist_t = up(&stream, &hist_in);
+        // the hist ping-pong OUT buffer (owned; the roll writes it)
+        let hist_out = up(&stream, &vec![0.0f32; hist_rows * channels]);
+        let hist_out_view = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                hist_out.device_pointer().cu_deviceptr(),
+                hist_out.context().clone(),
+                vec![(hist_rows * channels) as i32],
+                vec![1],
+            )
+        };
+        let x_all = [&xq, &xk, &xv];
+        let parts = [pq, pk, pv];
+        let offs = [0usize, pq, pq + pk];
+        let mut conv_outs = Vec::new();
+        for (pi, &pc) in parts.iter().enumerate() {
+            let x_p = up(&stream, x_all[pi]);
+            let conv_v = match pi {
+                0 => gd.conv_q(&stream, m * pc).unwrap(),
+                1 => gd.conv_k(&stream, m * pc).unwrap(),
+                _ => gd.conv_v(&stream, m * pc).unwrap(),
+            };
+            gd.conv_part(
+                &stream,
+                conv_v,
+                &x_p,
+                &w_t_t,
+                &hist_t,
+                m,
+                pc,
+                c,
+                channels,
+                offs[pi],
+                hist_rows,
+                ks,
+            )
+            .unwrap();
+            let conv_owner = match pi {
+                0 => gd.conv_q.take().unwrap(),
+                1 => gd.conv_k.take().unwrap(),
+                _ => gd.conv_v.take().unwrap(),
+            };
+            conv_outs.push(down(&stream, &conv_owner));
+            gd.hist_update_part(
+                &stream,
+                unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        hist_out_view.device_pointer().cu_deviceptr(),
+                        hist_out_view.context().clone(),
+                        vec![(hist_rows * channels) as i32],
+                        vec![1],
+                    )
+                },
+                &x_p,
+                &hist_t,
+                m,
+                pc,
+                c,
+                channels,
+                offs[pi],
+                hist_rows,
+            )
+            .unwrap();
+        }
+        drop(hist_out_view);
+
+        // CPU twins
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        for (pi, &pc) in parts.iter().enumerate() {
+            let x_p = x_all[pi];
+            for t in 0..m {
+                for ch in 0..pc {
+                    let mut acc = 0.0f32;
+                    for ki in 0..ks {
+                        let src_t = t as isize - hist_rows as isize + ki as isize;
+                        let val = if src_t >= 0 {
+                            x_p[src_t as usize * pc + ch]
+                        } else {
+                            hist_in[(hist_rows as isize + src_t) as usize * channels
+                                + offs[pi]
+                                + ch]
+                        };
+                        acc += val * conv_w[(offs[pi] + ch) * ks + ki];
+                    }
+                    let want = silu(acc);
+                    let got = conv_outs[pi][t * pc + ch];
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "conv part={pi} t={t} ch={ch} gpu={got} cpu={want}"
+                    );
+                }
+            }
+        }
+        // hist roll: new hist = rows [m, m+hist_rows) of [hist || x]
+        let hist_got = down(&stream, &hist_out);
+        for hi in 0..hist_rows {
+            for ch in 0..channels {
+                let src = m + hi;
+                let want = if src >= hist_rows {
+                    let (pi, lch) = if ch < pq {
+                        (0, ch)
+                    } else if ch < pq + pk {
+                        (1, ch - pq)
+                    } else {
+                        (2, ch - pq - pk)
+                    };
+                    x_all[pi][(src - hist_rows) * parts[pi] + lch]
+                } else {
+                    hist_in[src * channels + ch]
+                };
+                let got = hist_got[hi * channels + ch];
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "hist r={hi} ch={ch} gpu={got} cpu={want}"
+                );
+            }
+        }
+    }
+
+    /// The Householder GDP recurrence vs the scalar CPU twin (band: the
+    /// f32 lane-sum order vs the sequential dot).
+    #[test]
+    fn gdp_recurrent_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (m, groups, hd, r, vpw) = (3usize, 2usize, 16usize, 2usize, 8usize);
+        let m_pad = next_pow2(m);
+        let qd = groups * hd;
+        let kd = groups * hd * r;
+        let vd = groups * vpw * r;
+        let gd_dim = groups * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut seed = 0x1234_u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f32) / 2.0e9 - 1.0
+        };
+        let q: Vec<f32> = (0..m * qd).map(|_| rnd()).collect();
+        let k: Vec<f32> = (0..m * kd).map(|_| rnd()).collect();
+        let v: Vec<f32> = (0..m * vd).map(|_| rnd()).collect();
+        let alpha_raw: Vec<f32> = (0..m * groups).map(|_| rnd()).collect();
+        let beta_raw: Vec<f32> = (0..m * groups * r).map(|_| rnd()).collect();
+        let dt_b: Vec<f32> = (0..groups).map(|_| rnd()).collect();
+        let a_log: Vec<f32> = (0..groups).map(|_| -0.5 - rnd()).collect();
+
+        let gd = CutileGdp::new();
+        let state = up(&stream, &vec![0.0f32; groups * hd * hd]);
+        let out_t = up(&stream, &vec![0.0f32; gd_dim * m_pad]);
+        let view = |t: &Arc<Tensor<f32>>, n: usize| unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                t.device_pointer().cu_deviceptr(),
+                t.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        };
+        gd.recurrent(
+            &stream,
+            view(&state, groups * hd * hd),
+            view(&out_t, gd_dim * m_pad),
+            &up(&stream, &q),
+            &up(&stream, &k),
+            &up(&stream, &v),
+            &up(&stream, &alpha_raw),
+            &up(&stream, &beta_raw),
+            &up(&stream, &dt_b),
+            &up(&stream, &a_log),
+            m,
+            groups,
+            r,
+            hd,
+            vpw,
+            m_pad,
+            scale,
+        )
+        .unwrap();
+
+        let mut cpu_state = vec![0.0f32; groups * hd * hd];
+        let mut cpu_out_t = vec![0.0f32; gd_dim * m_pad];
+        gdp_recurrent_ref(
+            &q, &k, &v, &alpha_raw, &beta_raw, &dt_b, &a_log, &mut cpu_state,
+            &mut cpu_out_t, m, groups, r, hd, vpw, m_pad, scale,
+        );
+        let got_state = down(&stream, &state);
+        let got_out_t = down(&stream, &out_t);
+        let mut worst = 0.0f32;
+        for (g, r) in zip2(&got_state, &cpu_state) {
+            let d = (g - r).abs();
+            worst = worst.max(d);
+            assert!(d < 2e-4, "state gpu={g} cpu={r} (worst {worst})");
+        }
+        for (g, r) in zip2(&got_out_t, &cpu_out_t) {
+            let d = (g - r).abs();
+            assert!(d < 2e-4, "out_t gpu={g} cpu={r}");
+        }
+    }
+
+    /// The z-gate + per-group RMSNorm (nemochonk order) vs the CPU twin.
+    #[test]
+    fn gdp_norm_z_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (m, groups, hd, vpw) = (2usize, 2usize, 8usize, 4usize);
+        let m_pad = next_pow2(m);
+        let gd_dim = groups * hd;
+        let eps = 1e-6f32;
+        let mut seed = 0x777_u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f32) / 2.0e9 - 1.0
+        };
+        let dn_out_t: Vec<f32> = (0..gd_dim * m_pad).map(|_| rnd()).collect();
+        let z: Vec<f32> = (0..m * groups * vpw).map(|_| rnd()).collect();
+        let norm_w: Vec<f32> = (0..groups * vpw).map(|_| rnd()).collect();
+
+        let gd = CutileGdp::new();
+        let out_v = gd.normed(&stream, m * groups * vpw).unwrap();
+        gd.norm_z(
+            &stream,
+            out_v,
+            &up(&stream, &dn_out_t),
+            &up(&stream, &z),
+            &up(&stream, &norm_w),
+            eps,
+            m,
+            groups,
+            hd,
+            vpw,
+            m_pad,
+        )
+        .unwrap();
+        let normed_owner = gd.normed.take().unwrap();
+        let got = down(&stream, &normed_owner);
+        let want = gdp_norm_z_ref(
+            &dn_out_t, &z, &norm_w, m, groups, hd, vpw, m_pad, eps,
+        );
+        for (g, r) in zip2(&got, &want) {
+            assert!((g - r).abs() < 1e-5, "norm_z gpu={g} cpu={r}");
+        }
+    }
 }
