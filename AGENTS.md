@@ -1185,7 +1185,21 @@ bit-neutral, bn>=32 is the backend's wide-tiling class — band-gated
 clamp ([128]-tiles, TEMPURA_NO_WIDE_CLAMP) + the fat quantizer (TB
 blocks/program via the grid_hint dummy arg, TEMPURA_NO_FAT_QUANT /
 TEMPURA_NEMO_QUANT_TB) — both bit-identical to their [1]/[16]
-predecessors (engine-level nll+bits EXACTLY equal).
+predecessors (engine-level nll+bits EXACTLY equal). Since rung 4 the
+trunk projections ride the same Q6K-requant + kpar8_db language
+per-class (lm_head / the MoE host / the MQA projections / the dense
+FFN; per-class TEMPURA_NO_* bisects, m==1 gates keep prefill on the
+CPU forward). Since rung 5 the MQA DECODE ATTENTION rides the
+flash-decoding pair over a per-session device K/V mirror
+(`cutile_nemo_attn`, the Qwen4SessionQsa pattern; the m==1 window is
+MASK-FREE dense — tempura's engaged mask is the causal UNION while
+llama.cpp's build_top_k_mask is the top-k INTERSECTION, the recorded
+#50 divergence; TEMPURA_NO_MQA_ATTN_GPU, online-softmax band ~4e-7
+rel-of-abs_acc CPU-anchored) and the bridge's quantizers are
+ROW-SELECTIVE — only the r valid rows of the g16 padding are walked,
+the clamp fused inline (`relu_clamp_sq_quantize_rows_sel`;
+TEMPURA_NO_ROWSEL_QUANT; bit-identical for the valid rows, stale
+always-finite pad bytes never read past the gather).
 
 ## PrismML Bonsai support
 
