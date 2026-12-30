@@ -709,7 +709,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
         .collect();
     let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
 
-    let gd = CutileGdp::new();
+    let mut gd = CutileGdp::new();
     // (label, n, k, kb) at the recorded rung-3 decode shapes; the concat
     // n=18528 = 3072 q + 9216 k + 4608 v + 1536 z + 72 beta + 24 alpha.
     let shapes: &[(&str, usize, usize, usize, usize)] = &[
