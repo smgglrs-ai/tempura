@@ -226,6 +226,189 @@ pub mod kernels {
         x.store(r * r);
     }
 
+    /// The rung-2 WIDE clamp (the same restructure class as the fat mma):
+    /// [128]-element tiles per program, len/128 programs -- identical
+    /// per-element op sequence (bit-identical by construction), 128x
+    /// fewer programs. Requires `len % 128 == 0` (the dispatcher routes
+    /// the tail to the [1]-wide kernel).
+    #[cutile::entry()]
+    pub fn relu_clamp_sq_inplace_wide(x: &mut Tensor<f32, { [128] }>, limit: f32) {
+        let v: Tile<f32, { [128] }> = x.load();
+        let lim: Tile<f32, { [128] }> = broadcast_scalar(limit, shape![128]);
+        let t: Tile<f32, { [128] }> = tanh(v / lim);
+        let clamped: Tile<f32, { [128] }> = t * lim;
+        let zero: Tile<f32, { [128] }> = broadcast_scalar(0.0_f32, shape![128]);
+        let r: Tile<f32, { [128] }> = select(gt_tile(clamped, zero), clamped, zero);
+        x.store(r * r);
+    }
+
+    /// The rung-2 WIDE quantizer (the same restructure class): TB blocks
+    /// per program with computed tile stores -- identical per-block op
+    /// sequence (bit-identical by construction; each block's max/scale/
+    /// ladder/pack is independent). `TB` blocks per program, grid
+    /// blocks/TB.
+    #[cutile::entry()]
+    pub unsafe fn mxfp4_quantize_blocks<const TB: i32>(
+        packed: &mut Tensor<u8, { [16 * TB] }>,
+        scales: &Tensor<u8, { [-1] }>,
+        x: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let part_x = x.partition(shape![16]);
+        let mut part_p = packed.partition_full_mut(shape![16]);
+        let mut part_s = scales.partition_full_mut(shape![1]);
+        let mut tb: i32 = 0;
+        while tb < TB {
+            let blk_id = pid * TB + tb;
+            let a: Tile<f32, { [16] }> = part_x.load([blk_id * 2]);
+            let b: Tile<f32, { [16] }> = part_x.load([blk_id * 2 + 1]);
+            let zero_f: Tile<f32, { [16] }> = broadcast_scalar(0.0_f32, shape![16]);
+            let abs_a: Tile<f32, { [16] }> = select(gt_tile(a, zero_f), a, zero_f - a);
+            let abs_b: Tile<f32, { [16] }> = select(gt_tile(b, zero_f), b, zero_f - b);
+            let max_a: Tile<f32, { [] }> = reduce_max(abs_a, 0i32);
+            let max_b: Tile<f32, { [] }> = reduce_max(abs_b, 0i32);
+            let max_ab: Tile<f32, { [] }> = maxf(max_a, max_b, nan::Disabled, ftz::Disabled);
+            let max_t: Tile<f32, { [1] }> = max_ab.reshape(shape![1]);
+            // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
+            let six: Tile<f32, { [1] }> = broadcast_scalar(6.0_f32, shape![1]);
+            let ratio: Tile<f32, { [1] }> = max_t / six;
+            let log2e: Tile<f32, { [1] }> =
+                broadcast_scalar(1.4426950408889634_f32, shape![1]);
+            let l2: Tile<f32, { [1] }> = log(ratio) * log2e;
+            let fl: Tile<f32, { [1] }> = floor(l2);
+            let one_f1: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
+            let zero_f1: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+            let ceil_l2: Tile<f32, { [1] }> = fl + select(gt_tile(l2, fl), one_f1, zero_f1);
+            let e127: Tile<f32, { [1] }> =
+                ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
+            let e_clamped: Tile<f32, { [1] }> = minf(
+                maxf(
+                    e127,
+                    broadcast_scalar(1.0_f32, shape![1]),
+                    nan::Disabled,
+                    ftz::Disabled,
+                ),
+                broadcast_scalar(254.0_f32, shape![1]),
+                nan::Disabled,
+                ftz::Disabled,
+            );
+            let magic_bias1: Tile<f32, { [1] }> =
+                broadcast_scalar(8388608.0_f32, shape![1]);
+            let e_bits: Tile<u32, { [1] }> = andi(
+                bitcast(e_clamped + magic_bias1),
+                broadcast_scalar(0xFF_u32, shape![1]),
+            );
+            // scale value = 2^(e-127)
+            let scale_pow2: Tile<f32, { [1] }> = bitcast(shli(
+                e_bits,
+                broadcast_scalar(23_u32, shape![1]),
+                overflow::NoUnsignedWrap,
+            ));
+            let qa: Tile<f32, { [16] }> = a / scale_pow2.broadcast(shape![16]);
+            let qb: Tile<f32, { [16] }> = b / scale_pow2.broadcast(shape![16]);
+            let abs_qa: Tile<f32, { [16] }> = select(gt_tile(qa, zero_f), qa, zero_f - qa);
+            let abs_qb: Tile<f32, { [16] }> = select(gt_tile(qb, zero_f), qb, zero_f - qb);
+            // the E2M1 midpoint ladder, INLINED (the DSL rejects closures
+            // as standalone values) -- midpoint boundaries, ties up
+            let ladder_a: Tile<f32, { [16] }> = select(
+                lt_tile(abs_qa, broadcast_scalar(0.25_f32, shape![16])),
+                broadcast_scalar(0.0_f32, shape![16]),
+                select(
+                    lt_tile(abs_qa, broadcast_scalar(0.75_f32, shape![16])),
+                    broadcast_scalar(1.0_f32, shape![16]),
+                    select(
+                        lt_tile(abs_qa, broadcast_scalar(1.25_f32, shape![16])),
+                        broadcast_scalar(2.0_f32, shape![16]),
+                        select(
+                            lt_tile(abs_qa, broadcast_scalar(1.75_f32, shape![16])),
+                            broadcast_scalar(3.0_f32, shape![16]),
+                            select(
+                                lt_tile(abs_qa, broadcast_scalar(2.5_f32, shape![16])),
+                                broadcast_scalar(4.0_f32, shape![16]),
+                                select(
+                                    lt_tile(abs_qa, broadcast_scalar(3.5_f32, shape![16])),
+                                    broadcast_scalar(5.0_f32, shape![16]),
+                                    select(
+                                        lt_tile(abs_qa, broadcast_scalar(5.0_f32, shape![16])),
+                                        broadcast_scalar(6.0_f32, shape![16]),
+                                        broadcast_scalar(7.0_f32, shape![16]),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            );
+            let ladder_b: Tile<f32, { [16] }> = select(
+                lt_tile(abs_qb, broadcast_scalar(0.25_f32, shape![16])),
+                broadcast_scalar(0.0_f32, shape![16]),
+                select(
+                    lt_tile(abs_qb, broadcast_scalar(0.75_f32, shape![16])),
+                    broadcast_scalar(1.0_f32, shape![16]),
+                    select(
+                        lt_tile(abs_qb, broadcast_scalar(1.25_f32, shape![16])),
+                        broadcast_scalar(2.0_f32, shape![16]),
+                        select(
+                            lt_tile(abs_qb, broadcast_scalar(1.75_f32, shape![16])),
+                            broadcast_scalar(3.0_f32, shape![16]),
+                            select(
+                                lt_tile(abs_qb, broadcast_scalar(2.5_f32, shape![16])),
+                                broadcast_scalar(4.0_f32, shape![16]),
+                                select(
+                                    lt_tile(abs_qb, broadcast_scalar(3.5_f32, shape![16])),
+                                    broadcast_scalar(5.0_f32, shape![16]),
+                                    select(
+                                        lt_tile(abs_qb, broadcast_scalar(5.0_f32, shape![16])),
+                                        broadcast_scalar(6.0_f32, shape![16]),
+                                        broadcast_scalar(7.0_f32, shape![16]),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            );
+            let idx_a: Tile<f32, { [16] }> = ladder_a;
+            let idx_b: Tile<f32, { [16] }> = ladder_b;
+            let mb: Tile<f32, { [16] }> = broadcast_scalar(8388608.0_f32, shape![16]);
+            let nib_a: Tile<u32, { [16] }> = andi(
+                bitcast(idx_a + mb),
+                broadcast_scalar(0x7_u32, shape![16]),
+            );
+            let nib_b: Tile<u32, { [16] }> = andi(
+                bitcast(idx_b + mb),
+                broadcast_scalar(0x7_u32, shape![16]),
+            );
+            // the sign mask as 1<<31 (the JIT literal parser overflows at 2^31)
+            let sign_mask: Tile<u32, { [16] }> = shli(
+                broadcast_scalar(1_u32, shape![16]),
+                broadcast_scalar(31_u32, shape![16]),
+                overflow::NoUnsignedWrap,
+            );
+            let sign_a: Tile<u32, { [16] }> = shri(
+                andi(bitcast(a), sign_mask),
+                broadcast_scalar(28_u32, shape![16]),
+            );
+            let sign_b: Tile<u32, { [16] }> = shri(
+                andi(bitcast(b), sign_mask),
+                broadcast_scalar(28_u32, shape![16]),
+            );
+            let sa: Tile<u32, { [16] }> = ori(nib_a, sign_a);
+            let sb: Tile<u32, { [16] }> = ori(nib_b, sign_b);
+            // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
+            let bytes: Tile<u32, { [16] }> = ori(
+                sa,
+                shli(sb, broadcast_scalar(4_u32, shape![16]), overflow::NoUnsignedWrap),
+            );
+            let bytes8: Tile<u8, { [16] }> = trunci(bytes, overflow::NoUnsignedWrap);
+            part_p.store(bytes8, [blk_id]);
+            // the scale byte at the computed block index
+            let scale8: Tile<u8, { [1] }> = trunci(e_bits, overflow::NoUnsignedWrap);
+            part_s.store(scale8, [blk_id]);
+            tb = tb + 1;
+        }
+    }
+
     /// The scalar rows-GEMV over the REPACKED staging layout (the accurate
     /// tier): per row `[KB*16 data bytes][KB scale bytes]` -- the 16-byte
     /// data blocks are word-aligned (no 17-byte window math), scales at
@@ -764,11 +947,82 @@ impl CutileMxfp4Gemm {
                 vec![1],
             )
         };
-        let (_b, _lim) = unsafe {
-            kernels::relu_clamp_sq_inplace(view.partition([1]), limit as f32)
+        // the rung-2 wide path: [128]-tiles when the length divides (the
+        // bridge's g16*N lengths always do); the [1] kernel keeps the
+        // tails. TEMPURA_NO_WIDE_CLAMP=1 bisects.
+        let wide = len % 128 == 0
+            && std::env::var("TEMPURA_NO_WIDE_CLAMP").as_deref() != Ok("1");
+        if wide {
+            let (_b, _lim) = unsafe {
+                kernels::relu_clamp_sq_inplace_wide(view.partition([128]), limit as f32)
+                    .async_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            };
+        } else {
+            let (_b, _lim) = unsafe {
+                kernels::relu_clamp_sq_inplace(view.partition([1]), limit as f32)
+                    .async_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            };
+        }
+        Ok(())
+    }
+
+    /// The rung-2 fat quantizer: TB blocks per program (identical
+    /// per-block op sequence -- bit-identical by construction). Routes
+    /// to the [16]-block kernel when blocks % TB != 0 (TEMPURA_NO_FAT_QUANT
+    /// bisects). [`Self::quantize_rows`] contract otherwise.
+    pub fn quantize_rows_wide_async(
+        &self,
+        x: &Tensor<f32>,
+        packed: &Tensor<u8>,
+        scales: &Tensor<u8>,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        if k % 32 != 0 {
+            return Err(KernelError::InvalidConfig("quantize_rows: k%32".into()));
+        }
+        let blocks = rows * k / 32;
+        if x.size() < rows * k || packed.size() < rows * k / 2 || scales.size() < blocks {
+            return Err(KernelError::InvalidConfig("quantize_rows: buffer sizes".into()));
+        }
+        let stream = &self.stream;
+        let ctx = x.context().clone();
+        let x_v: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(x.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k) as i32], vec![1])
+        };
+        let p_v: Tensor<u8> = unsafe {
+            Tensor::borrow_raw_parts(packed.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k / 2) as i32], vec![1])
+        };
+        let s_v: Tensor<u8> = unsafe {
+            Tensor::borrow_raw_parts(scales.device_pointer().cu_deviceptr(), ctx, vec![blocks as i32], vec![1])
+        };
+        let tb: usize = std::env::var("TEMPURA_NEMO_QUANT_TB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8);
+        let fat = blocks % tb == 0
+            && tb >= 2
+            && std::env::var("TEMPURA_NO_FAT_QUANT").as_deref() != Ok("1");
+        if fat {
+            let (_p, _s, _x) = unsafe {
+                kernels::mxfp4_quantize_blocks(
+                    p_v.partition([(16 * tb) as i32]),
+                    &s_v,
+                    &x_v,
+                )
+                .generics(vec![tb.to_string()])
                 .async_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
-        };
+            };
+        } else {
+            let (_p, _s, _x) = unsafe {
+                kernels::mxfp4_quantize_block(p_v.partition([16]), &s_v, &x_v)
+                    .async_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            };
+        }
         Ok(())
     }
 
@@ -1215,6 +1469,163 @@ mod tests {
             .sync_on(stream)
             .map_err(|e| e.to_string())
             .unwrap()
+    }
+
+    fn up_f32(stream: &Arc<Stream>, v: &[f32]) -> Arc<Tensor<f32>> {
+        api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+            .into()
+    }
+
+    fn up_u8(stream: &Arc<Stream>, v: &[u8]) -> Arc<Tensor<u8>> {
+        api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+            .into()
+    }
+
+    fn down_u8(stream: &Arc<Stream>, t: &Arc<Tensor<u8>>) -> Vec<u8> {
+        t.to_host_vec()
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+    }
+
+    /// The rung-2 wide clamp must be BIT-IDENTICAL to the [1]-wide kernel
+    /// (identical per-element op sequence, elementwise).
+    #[test]
+    fn relu_clamp_sq_wide_bit_identical() {
+        let (_d, stream) = dev_stream();
+        let gemm = CutileMxfp4Gemm::from_stream(stream.clone());
+        let ctx = stream.context().clone();
+        let len = 4096usize;
+        let mut seed = 0x5EED_1234u64;
+        let mut xh = vec![0.0f32; len];
+        for v in xh.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = f32::from_bits((seed >> 40) as u32 & 0x3F800000 | 0x20000000)
+                - 3.0;
+        }
+        let run = |wide: bool| -> Vec<f32> {
+            let buf = up_f32(&stream, &xh);
+            let view: Tensor<f32> = unsafe {
+                Tensor::borrow_raw_parts(
+                    buf.device_pointer().cu_deviceptr(),
+                    ctx.clone(),
+                    vec![len as i32],
+                    vec![1],
+                )
+            };
+            if wide {
+                let (_b, _l) = unsafe {
+                    kernels::relu_clamp_sq_inplace_wide(view.partition([128]), 7.3_f32)
+                        .sync_on(&stream)
+                        .map_err(|e| e.to_string())
+                        .unwrap()
+                };
+            } else {
+                let (_b, _l) = unsafe {
+                    kernels::relu_clamp_sq_inplace(view.partition([1]), 7.3_f32)
+                        .sync_on(&stream)
+                        .map_err(|e| e.to_string())
+                        .unwrap()
+                };
+            }
+            down_f32(&stream, &buf)
+        };
+        let got1 = run(false);
+        let gotw = run(true);
+        for (a, b) in got1.iter().zip(gotw.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "wide clamp must be bit-identical");
+        }
+        // the dispatcher routes by length divisibility (smoke)
+        let buf = up_f32(&stream, &xh);
+        let _ = gemm.relu_clamp_sq(&buf, 7.3, len).unwrap();
+    }
+
+    /// The rung-2 fat quantizer must be BIT-IDENTICAL to the per-block
+    /// kernel (identical per-block op sequence; blocks are independent).
+    #[test]
+    fn mxfp4_quantize_blocks_bit_identical() {
+        let (_d, stream) = dev_stream();
+        let gemm = CutileMxfp4Gemm::from_stream(stream.clone());
+        let ctx = stream.context().clone();
+        let (rows, k) = (64usize, 768usize);
+        let blocks = rows * k / 32;
+        let mut seed = 0x9E37_79B9u64;
+        let mut xh = vec![0.0f32; rows * k];
+        for v in xh.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = ((seed >> 33) as i32 as f32) / 1e7;
+        }
+        let run = |fat: bool, tb: usize| -> (Vec<u8>, Vec<u8>) {
+            let x = up_f32(&stream, &xh);
+            let p = up_u8(&stream, &vec![0u8; rows * k / 2]);
+            let s = up_u8(&stream, &vec![0u8; blocks]);
+            let x_v: Tensor<f32> = unsafe {
+                Tensor::borrow_raw_parts(
+                    x.device_pointer().cu_deviceptr(),
+                    ctx.clone(),
+                    vec![(rows * k) as i32],
+                    vec![1],
+                )
+            };
+            let p_v: Tensor<u8> = unsafe {
+                Tensor::borrow_raw_parts(
+                    p.device_pointer().cu_deviceptr(),
+                    ctx.clone(),
+                    vec![(rows * k / 2) as i32],
+                    vec![1],
+                )
+            };
+            let s_v: Tensor<u8> = unsafe {
+                Tensor::borrow_raw_parts(
+                    s.device_pointer().cu_deviceptr(),
+                    ctx.clone(),
+                    vec![blocks as i32],
+                    vec![1],
+                )
+            };
+            if fat {
+                let (_p, _s, _x) = unsafe {
+                    kernels::mxfp4_quantize_blocks(p_v.partition([(16 * tb) as i32]), &s_v, &x_v)
+                        .generics(vec![tb.to_string()])
+                        .sync_on(&stream)
+                        .map_err(|e| e.to_string())
+                        .unwrap()
+                };
+            } else {
+                let (_p, _s, _x) = unsafe {
+                    kernels::mxfp4_quantize_block(p_v.partition([16]), &s_v, &x_v)
+                        .sync_on(&stream)
+                        .map_err(|e| e.to_string())
+                        .unwrap()
+                };
+            }
+            (down_u8(&stream, &p), down_u8(&stream, &s))
+        };
+        let (p1, s1) = run(false, 1);
+        for tb in [2usize, 8] {
+            let (pf, sf) = run(true, tb);
+            assert_eq!(p1, pf, "fat quantizer packed bytes (tb={tb})");
+            assert_eq!(s1, sf, "fat quantizer scale bytes (tb={tb})");
+        }
+        // the dispatcher's fat route (smoke)
+        let x = up_f32(&stream, &xh);
+        let p = up_u8(&stream, &vec![0u8; rows * k / 2]);
+        let s = up_u8(&stream, &vec![0u8; blocks]);
+        let x_v: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(
+                x.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(rows * k) as i32],
+                vec![1],
+            )
+        };
+        let _ = gemm.quantize_rows_wide_async(&x_v, &p, &s, rows, k).unwrap();
     }
 
     /// The rung-2 fat-tile A/B + the CPU-dequant anchor, at both recorded

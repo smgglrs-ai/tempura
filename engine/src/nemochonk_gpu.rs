@@ -1578,7 +1578,7 @@ impl NemoGpuModel {
         }
         // -- quantize + up mma + clamp --------------------------------------
         self.mxfp4
-            .quantize_rows_async(&x_f32, &x_packed, &x_scales, g16, latent)
+            .quantize_rows_wide_async(&x_f32, &x_packed, &x_scales, g16, latent)
             .expect("nemo-gpu: x quantize");
         if lad {
             // the quantizer A/B: download slot 0's first 32 elements'
@@ -1693,7 +1693,7 @@ impl NemoGpuModel {
             .relu_clamp_sq_async(&act_pad, relu_clamp, g16 * f)
             .expect("nemo-gpu: act clamp");
         self.mxfp4
-            .quantize_rows_async(&act_pad, &act_packed, &act_scales, g16, f)
+            .quantize_rows_wide_async(&act_pad, &act_packed, &act_scales, g16, f)
             .expect("nemo-gpu: act quantize");
         run_mma(
             &routed_pad,
