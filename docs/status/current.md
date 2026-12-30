@@ -89,7 +89,9 @@ can more easily run benchmarks or any suite that talk OpenAI API by default"):**
 345513e1 -> e65fa46e; the wiring 2d00aca4 (rung A + the fmt rider —
 honestly mixed after a staging slip; the split was blocked by the session's
 git guards) -> 0fe4efae (rungs D + bench-default-OpenAI). The round-close CI
-Kani run on the tip: [CITED AT CLOSE].
+Kani run: **52632127582 on the code tip 0fe4efae — full matrix SUCCESS
+(62 jobs green + the all-SKIPped kani-server shard); 09be1bab adds only
+this status entry, docs-only**.
 
 ---
 
