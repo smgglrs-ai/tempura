@@ -1019,7 +1019,7 @@ impl CutileMxfp4Gemm {
             let g_v: Tensor<u8> = unsafe {
                 Tensor::borrow_raw_parts(
                     packed.device_pointer().cu_deviceptr(),
-                    ctx.clone(),
+                    x.context().clone(),
                     vec![blocks as i32],
                     vec![1],
                 )
