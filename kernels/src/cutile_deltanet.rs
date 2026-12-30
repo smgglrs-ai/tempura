@@ -245,7 +245,7 @@ pub fn gdn_norm_z_ref(
 
 /// The Q8_0-REPACKED row GEMV reference: f64 dot of dequantized weights
 /// against f32 activations. Repacked layout per row:
-/// `[kb*32 s8 data | kb f16 scales]`.
+/// `[kb*32 s8 data | kb f32 scales]` (the f16 d widened -- exact).
 pub fn gdp_proj_gemm_ref(
     x: &[f32],
     w_data: &[i8],
@@ -648,16 +648,18 @@ pub mod kernels {
 
     /// The GDP projection GEMV over Q8_0-REPACKED rows (#50 rung 3: the
     /// Householder-GDP sublayer on this chain). Per row the repacked
-    /// layout is `[KB*32 s8 data | KB f16 scales]` -- two word-aligned
+    /// layout is `[KB*32 s8 data | KB f32 scales]` -- two word-aligned
     /// regions (the native 34-byte blocks interleaved with their f16
-    /// scales never tile-align). One program owns ROWS output rows;
-    /// the [C]-tile k-loop dequants with the per-32-block f16 scale
-    /// (ggml Q8_0 semantics: w = d * s8, `convert_tile` for the s8 ->
-    /// f32 widening -- exact), FMAs against f32 activations
+    /// scales never tile-align; scales are stored WIDENED to f32 --
+    /// exact, and the [1]-f16 tile load is outside the DSL's load
+    /// grammar). One program owns ROWS output rows; the [C]-tile
+    /// k-loop dequants with the per-32-block scale (ggml Q8_0
+    /// semantics: w = d * s8, `convert_tile` for the s8 -> f32
+    /// widening -- exact), FMAs against f32 activations
     /// element-wise, and reduces ONE [C]-accumulator per row at the
     /// end (the dot as lane-partials + one reduce -- a reassociation
     /// class vs the CPU block-sequential dot, probe-gated with the
-    /// cancellation-aware band). The `scales` tensor carries a 4-f16
+    /// cancellation-aware band). The `scales` tensor carries a 4-f32
     /// slack tail: at C==32 the folded-away s1..s3 loads of the last
     /// block stay in-bounds. m==1 (the bridge's decode shape).
     #[cutile::entry()]
@@ -665,7 +667,7 @@ pub mod kernels {
         out: &mut Tensor<f32, { [ROWS] }>,
         x: &Tensor<f32, { [-1] }>,
         w: &Tensor<i8, { [-1] }>,
-        scales: &Tensor<half::f16, { [-1] }>,
+        scales: &Tensor<f32, { [-1] }>,
     ) {
         let pid = program_id(0);
         let row0 = pid * ROWS;
@@ -685,17 +687,13 @@ pub mod kernels {
                 let blk0 = ti * bpt;
                 let w8: Tile<i8, { [C] }> = w.partition(shape![C]).load([data_base + ti]);
                 let xt: Tile<f32, { [C] }> = x.partition(shape![C]).load([ti]);
-                let s0: Tile<half::f16, { [1] }> = scales.partition(shape![1]).load([sc_base + blk0]);
-                let s1: Tile<half::f16, { [1] }> =
+                let s0f: Tile<f32, { [1] }> = scales.partition(shape![1]).load([sc_base + blk0]);
+                let s1f: Tile<f32, { [1] }> =
                     scales.partition(shape![1]).load([sc_base + blk0 + 1]);
-                let s2: Tile<half::f16, { [1] }> =
+                let s2f: Tile<f32, { [1] }> =
                     scales.partition(shape![1]).load([sc_base + blk0 + 2]);
-                let s3: Tile<half::f16, { [1] }> =
+                let s3f: Tile<f32, { [1] }> =
                     scales.partition(shape![1]).load([sc_base + blk0 + 3]);
-                let s0f: Tile<f32, { [1] }> = convert_tile(s0);
-                let s1f: Tile<f32, { [1] }> = convert_tile(s1);
-                let s2f: Tile<f32, { [1] }> = convert_tile(s2);
-                let s3f: Tile<f32, { [1] }> = convert_tile(s3);
                 // per-element scale: block sub-range bpt==1 folds every
                 // select to s0 (the JIT const-folds the iota>>5 zeros)
                 let sub: Tile<i32, { [C] }> =
@@ -1710,14 +1708,15 @@ impl CutileGdp {
     }
 
     /// The concat projection GEMV (m==1). `x` is [k] f32; `w_data`
-    /// [n, kb*32] i8; `w_scales` [n*kb + 4] f16 (the 4-f16 slack tail).
+    /// [n, kb*32] i8; `w_scales` [n*kb + 4] f32 (widened from the
+    /// GGUF's f16 -- exact; the 4-f32 slack tail).
     pub fn proj_gemm(
         &mut self,
         stream: &Arc<Stream>,
         out_view: Tensor<f32>,
         x: &Arc<Tensor<f32>>,
         w_data: &Arc<Tensor<i8>>,
-        w_scales: &Arc<Tensor<half::f16>>,
+        w_scales: &Arc<Tensor<f32>>,
         n: usize,
         kb: usize,
         rows: usize,
@@ -2462,17 +2461,13 @@ mod tests {
             (seed >> 33) as i32
         };
         let w_data: Vec<i8> = (0..n * kb * 32).map(|_| (rnd() % 256 - 128) as i8).collect();
-        let w_scales_f32: Vec<f32> = (0..n * kb)
+        let w_scales: Vec<f32> = (0..n * kb)
             .map(|_| {
                 let e = rnd() % 12 - 6;
                 let m = 1 + (rnd() % 16);
                 (m as f32 / 16.0) * (2.0f32).powi(e)
             })
-            .collect();
-        let w_scales: Vec<half::f16> = w_scales_f32
-            .iter()
-            .map(|v| half::f16::from_f32(*v))
-            .chain(std::iter::repeat(half::f16::ZERO).take(4))
+            .chain(std::iter::repeat(0.0).take(4))
             .collect();
         let x: Vec<f32> = (0..k).map(|_| rnd() as f32 / 1e6).collect();
 
@@ -2483,7 +2478,7 @@ mod tests {
             out,
             &up(&stream, &x),
             &up_generic::<i8>(stream.clone(), w_data.clone()),
-            &up_generic::<half::f16>(stream.clone(), w_scales.clone()),
+            &up(&stream, &w_scales),
             n,
             kb,
             rows,
@@ -2492,11 +2487,11 @@ mod tests {
         .unwrap();
         let got = down(&stream, &Arc::new(Arc::try_unwrap(gd.proj_out.take().unwrap()).unwrap()));
         for row in 0..n {
-            let want = gdp_proj_gemm_ref(&x, &w_data, &w_scales_f32, row, k);
+            let want = gdp_proj_gemm_ref(&x, &w_data, &w_scales, row, k);
             // cancellation-aware: |got-ref| <= 1e-4 * sum|terms| + 1e-6
             let terms: f64 = (0..k)
                 .map(|i| {
-                    let d = w_scales_f32[row * kb + i / 32] as f64;
+                    let d = w_scales[row * kb + i / 32] as f64;
                     (w_data[row * kb * 32 + i] as f64) * d * x[i] as f64
                 })
                 .map(|t| t.abs())

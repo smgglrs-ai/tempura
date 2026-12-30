@@ -726,17 +726,13 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             (seed >> 33) as i32
         };
         let data: Vec<i8> = (0..n * kb * 32).map(|_| (rnd() % 256 - 128) as i8).collect();
-        let scales_f32: Vec<f32> = (0..n * kb)
+        let scales: Vec<f32> = (0..n * kb)
             .map(|_| {
                 let e = rnd() % 12 - 6;
                 let m = 1 + (rnd() % 16);
                 (m as f32 / 16.0) * (2.0f32).powi(e)
             })
-            .collect();
-        let scales: Vec<half::f16> = scales_f32
-            .iter()
-            .map(|v| half::f16::from_f32(*v))
-            .chain(std::iter::repeat(half::f16::ZERO).take(4))
+            .chain(std::iter::repeat(0.0).take(4))
             .collect();
         let x: Vec<f32> = (0..k).map(|_| rnd() as f32 / 1e6).collect();
 
@@ -746,8 +742,8 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
         .sync_on(stream)
         .expect("data upload")
         .into();
-        let scales_t: Arc<Tensor<half::f16>> =
-            cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(scales))
+        let scales_t: Arc<Tensor<f32>> =
+            cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(scales.clone()))
                 .sync_on(stream)
                 .expect("scales upload")
                 .into();
@@ -758,7 +754,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
         .expect("x upload")
         .into();
 
-        let bytes = n * kb * 32 + n * kb * 2 + k * 4;
+        let bytes = n * kb * 32 + n * kb * 4 + k * 4;
         for &rows in &rows_sweep {
             if n % rows != 0 {
                 continue;
@@ -811,10 +807,10 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                 let mut checked = 0usize;
                 let mut worst_rel = 0.0f64;
                 for row in (0..n).step_by((n / 32).max(1)) {
-                    let want = gdp_proj_gemm_ref(&x, &data, &scales_f32, row, k);
+                    let want = gdp_proj_gemm_ref(&x, &data, &scales, row, k);
                     let terms: f64 = (0..k)
                         .map(|i| {
-                            let d = scales_f32[row * kb + i / 32] as f64;
+                            let d = scales[row * kb + i / 32] as f64;
                             (data[row * kb * 32 + i] as f64) * d * x[i] as f64
                         })
                         .map(|t| t.abs())
