@@ -138,13 +138,31 @@ impl DeterministicWeightLoader {
                 format!("{prefix}.post_attention_layernorm.weight"),
                 vec![1.0; h],
             );
-            tensors.insert(format!("{prefix}.self_attn.q_proj.weight"), rand_vec(q_dim * h));
-            tensors.insert(format!("{prefix}.self_attn.k_proj.weight"), rand_vec(kv_dim * h));
-            tensors.insert(format!("{prefix}.self_attn.v_proj.weight"), rand_vec(kv_dim * h));
-            tensors.insert(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
-            tensors.insert(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+            tensors.insert(
+                format!("{prefix}.self_attn.q_proj.weight"),
+                rand_vec(q_dim * h),
+            );
+            tensors.insert(
+                format!("{prefix}.self_attn.k_proj.weight"),
+                rand_vec(kv_dim * h),
+            );
+            tensors.insert(
+                format!("{prefix}.self_attn.v_proj.weight"),
+                rand_vec(kv_dim * h),
+            );
+            tensors.insert(
+                format!("{prefix}.self_attn.o_proj.weight"),
+                rand_vec(h * q_dim),
+            );
+            tensors.insert(
+                format!("{prefix}.mlp.gate_proj.weight"),
+                rand_vec(inter * h),
+            );
             tensors.insert(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
-            tensors.insert(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+            tensors.insert(
+                format!("{prefix}.mlp.down_proj.weight"),
+                rand_vec(h * inter),
+            );
         }
 
         Self { tensors }
@@ -245,10 +263,7 @@ fn chat_request_body(user_msg: &str, extra: serde_json::Value) -> serde_json::Va
     body
 }
 
-async fn post_chat(
-    state: &AppState,
-    body: serde_json::Value,
-) -> (StatusCode, String, Vec<String>) {
+async fn post_chat(state: &AppState, body: serde_json::Value) -> (StatusCode, String, Vec<String>) {
     let app = tempura_server::api::router().with_state(state.clone());
     let req = Request::builder()
         .method("POST")
@@ -332,9 +347,13 @@ fn oracle_tokens(state: &AppState, user_msg: &str, enable_thinking: Option<bool>
         top_p: 1.0,
         ..SamplingParams::default()
     };
-    state
-        .model
-        .generate(&mut session, &ids, MAX_TOKENS, &params, tokenizer.eos_token_id())
+    state.model.generate(
+        &mut session,
+        &ids,
+        MAX_TOKENS,
+        &params,
+        tokenizer.eos_token_id(),
+    )
 }
 
 fn assert_stream_wellformed(events: &[String]) -> Vec<serde_json::Value> {
@@ -408,7 +427,10 @@ async fn stream_include_usage_tail_is_final_event_and_only_when_requested() {
     // WITH include_usage: the usage chunk is the final JSON event
     let (status, _, events) = post_chat(
         &state,
-        chat_request_body(msg, serde_json::json!({"stream_options": {"include_usage": true}})),
+        chat_request_body(
+            msg,
+            serde_json::json!({"stream_options": {"include_usage": true}}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -437,7 +459,10 @@ async fn stream_include_usage_tail_is_final_event_and_only_when_requested() {
         .count();
     let prompt_tokens = encoded_prompt_len(&state, msg, None);
     assert_eq!(usage["prompt_tokens"].as_u64().unwrap(), prompt_tokens);
-    assert_eq!(usage["completion_tokens"].as_u64().unwrap(), n_content as u64);
+    assert_eq!(
+        usage["completion_tokens"].as_u64().unwrap(),
+        n_content as u64
+    );
     assert_eq!(
         usage["total_tokens"].as_u64().unwrap(),
         prompt_tokens + n_content as u64
@@ -445,15 +470,21 @@ async fn stream_include_usage_tail_is_final_event_and_only_when_requested() {
 
     // WITHOUT stream_options: no event carries usage; the last JSON
     // event is a content chunk
-    let (status, _, events) = post_chat(&state, chat_request_body(msg, serde_json::json!({}))).await;
+    let (status, _, events) =
+        post_chat(&state, chat_request_body(msg, serde_json::json!({}))).await;
     assert_eq!(status, StatusCode::OK);
     let chunks = assert_stream_wellformed(&events);
     for c in &chunks {
-        assert!(c.get("usage").is_none(), "usage must not appear unrequested");
+        assert!(
+            c.get("usage").is_none(),
+            "usage must not appear unrequested"
+        );
     }
     let (last_json, _) = chunks.split_last().unwrap();
     assert!(
-        last_json["choices"][0]["delta"]["content"].as_str().is_some(),
+        last_json["choices"][0]["delta"]["content"]
+            .as_str()
+            .is_some(),
         "without include_usage the tail is a content chunk"
     );
 }
@@ -538,8 +569,11 @@ async fn stop_sequence_mid_stream_truncates_and_tail_stays_wellformed() {
     // boundaries (the holdback keeps the partial stop prefix client-invisible),
     // the final JSON event carries finish_reason "stop", and the tail
     // stays well-formed.
-    let (status, _, events) =
-        post_chat(&state, chat_request_body(msg, serde_json::json!({"stop": stop}))).await;
+    let (status, _, events) = post_chat(
+        &state,
+        chat_request_body(msg, serde_json::json!({"stop": stop})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let chunks = assert_stream_wellformed(&events);
     let assembled: String = chunks
@@ -598,17 +632,18 @@ async fn stop_at_chunk_edge_swallows_the_completing_chunk() {
         .find(|&k| !full[..boundaries[k - 1]].contains(per_token[k].as_str()))
         .expect("fixture must emit a token whose text first occurs at chunk k");
     let stop = per_token[k].clone();
-    let stop_pos = full
-        .find(&stop)
-        .expect("stop occurs in the generated text");
+    let stop_pos = full.find(&stop).expect("stop occurs in the generated text");
     assert_eq!(
         stop_pos,
         boundaries[k - 1],
         "fixture drift: stop must first occur as the whole chunk k"
     );
 
-    let (status, _, events) =
-        post_chat(&state, chat_request_body(msg, serde_json::json!({"stop": stop}))).await;
+    let (status, _, events) = post_chat(
+        &state,
+        chat_request_body(msg, serde_json::json!({"stop": stop})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let chunks = assert_stream_wellformed(&events);
     let contents: Vec<&str> = chunks
@@ -686,12 +721,10 @@ async fn stop_truncation_keeps_the_usage_tail_contract() {
     let usage = last_json["usage"]
         .as_object()
         .expect("usage chunk stays the final JSON event under stop truncation");
-    assert!(
-        last_json["choices"]
-            .as_array()
-            .expect("usage chunk choices")
-            .is_empty()
-    );
+    assert!(last_json["choices"]
+        .as_array()
+        .expect("usage chunk choices")
+        .is_empty());
     let (finish_chunk, content_chunks) = rest.split_last().unwrap();
     assert_eq!(
         finish_chunk["choices"][0]["finish_reason"], "stop",
@@ -738,13 +771,17 @@ async fn stream_thinking_mode_reassembles_through_holdback_and_flush() {
     let chunks = assert_stream_wellformed(&events);
     let reasoning: String = chunks
         .iter()
-        .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str().map(|s| {
-            assert!(
-                c["choices"][0]["delta"]["content"].is_null(),
-                "reasoning chunks must not carry content"
-            );
-            s
-        }))
+        .filter_map(|c| {
+            c["choices"][0]["delta"]["reasoning_content"]
+                .as_str()
+                .map(|s| {
+                    assert!(
+                        c["choices"][0]["delta"]["content"].is_null(),
+                        "reasoning chunks must not carry content"
+                    );
+                    s
+                })
+        })
         .collect();
     for c in &chunks {
         assert!(
