@@ -1411,8 +1411,9 @@ fn bw_ladder(
                     for (a, b) in gotf.iter().zip(got8.iter()) {
                         if a.to_bits() != b.to_bits() {
                             mism += 1;
-                            max_abs = max_abs.max((*a - *b).abs());
-                            max_rel = max_rel.max((*a - *b).abs() / a.abs().max(1e-6));
+                            let d = (*a - *b).abs() as f64;
+                            max_abs = max_abs.max(d);
+                            max_rel = max_rel.max(d / a.abs().max(1e-6) as f64);
                         }
                     }
                     println!(
