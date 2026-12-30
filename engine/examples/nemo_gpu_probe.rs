@@ -1406,20 +1406,30 @@ fn bw_ladder(
                     let gotf = outf_v.clone().to_host_vec().sync_on(stream).expect("d2h");
                     let got8 = out2_v.clone().to_host_vec().sync_on(stream).expect("d2h8");
                     let mut mism = 0u64;
+                    let mut max_abs = 0.0f64;
+                    let mut max_rel = 0.0f64;
                     for (a, b) in gotf.iter().zip(got8.iter()) {
                         if a.to_bits() != b.to_bits() {
                             mism += 1;
+                            max_abs = max_abs.max((*a - *b).abs());
+                            max_rel = max_rel.max((*a - *b).abs() / a.abs().max(1e-6));
                         }
                     }
                     println!(
-                        "BWLADDER|{label}|{tag}|fat_ab|bn={bn}|mismatch_bits={mism}/{}",
+                        "BWLADDER|{label}|{tag}|fat_ab|bn={bn}|mismatch_bits={mism}/{}|max_abs={max_abs:.3e}|max_rel={max_rel:.3e}",
                         gotf.len()
                     );
                     if mism != 0 {
-                        println!(
-                            "FAIL: fat A/B ({label}/{tag}/bn={bn}) — the restructure must be bit-neutral"
-                        );
-                        std::process::exit(1);
+                        // STRICT (default): the restructure is bit-neutral
+                        // or it does not ship; RELAX=1 lets the BN>=32
+                        // backend-tiling class report its value band for
+                        // the sweep (the ppl gate stays the ship arbiter).
+                        if std::env::var("NEMO_PROBE_BW_FAT_RELAX").as_deref() != Ok("1") {
+                            println!(
+                                "FAIL: fat A/B ({label}/{tag}/bn={bn}) — the restructure must be bit-neutral"
+                            );
+                            std::process::exit(1);
+                        }
                     }
                 }
             }
