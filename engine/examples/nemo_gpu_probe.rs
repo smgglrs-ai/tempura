@@ -13,7 +13,7 @@
 //! arch -- sm_120a on fishtank, sm_121 on the GB10s).
 
 use cuda_core::CudaContext;
-use cutile::prelude::{DeviceOp, IntoPartition, ToHostVec};
+use cutile::prelude::{DeviceOp, IntoPartition, TileKernel, ToHostVec};
 use std::ffi::CString;
 use cutile::tensor::Tensor;
 use std::sync::Arc;
