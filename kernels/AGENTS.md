@@ -2,10 +2,19 @@
 
 Build recipes and load-bearing quirks for the cuda-oxide kernel crates. This file is loaded automatically when working under kernels/.
 
-We use upstream cuda-oxide main at `~/Code/github.com/NVLabs/cuda-oxide`
-(switched from the fork 2026-10-29: no tempura kernel used the fork-only
-features — mma.sync, invariant.load, multi-output ptx_asm — and upstream
-gained libm-to-libdevice, u64 cooperative groups, and #[nounroll]).
+The workspace deps pin the org FORK: `smgglrs-ai/cuda-oxide` git dep @
+tag `v2026.12-capture` (org #10 R2, 2026-12-30) — upstream main plus
+the capture-tolerance patches (v2+v3), the load-bearing fix for the
+deferred-free/capture races; the tracked patch file is retired (the
+tag IS the patch). The local checkout at
+`~/Code/github.com/NVLabs/cuda-oxide` (fork remote, branch
+`capture-tolerance` == the tag's tree) remains the workstation clone
+for backend `.so` builds and PTX regeneration — keep it AT the tag's
+commit when building.
+(The 2026-10-29 switch from the old fork was about the codegen
+backend: no tempura kernel used the fork-only features — mma.sync,
+invariant.load, multi-output ptx_asm — and upstream had gained
+libm-to-libdevice, u64 cooperative groups, and #[nounroll].)
 **Adopted v0.5.0 (32b93c104) 2026-12-02** (branch `oxadopt-v2`, 13
 commits past the b9e9c240c baseline): backend .so rebuilt on both hosts
 (cross-host md5-identical), all oxide PTX regenerated — the pp128

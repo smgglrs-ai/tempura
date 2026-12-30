@@ -1,18 +1,31 @@
 name: cargo-deny
 
-# tempura's supply-chain gate (org #9 sweep, the org #5 rung).
+# tempura's supply-chain gate (org #5's rung, adopted in the org #9
+# dependency versions sweep; updated by org #10 R2, 2026-12-30).
 #
-# NOT the shared reusable call (smgglrs-ai/.github cargo-deny.yml@v5): the
-# EmbarkStudios action runs cargo-deny in a Docker container that mounts ONLY
-# the caller repo at /github/workspace, but tempura's cuda-oxide deps are
-# RELATIVE SIBLING path deps (../../NVLabs from the workspace root — the D3
-# anti-pattern class, org #10 R2's queued fix), so cargo metadata cannot
-# resolve inside the container. The kani.yml layout (checkout tempura +
-# cuda-oxide as siblings) is the established mechanism; this job is that
-# pattern applied to the same four-section fail-closed check, against the
-# same in-tree deny.toml policy (shared default @ v5 + tempura's tracked
-# exceptions). When R2 converts the path deps to git deps, this can flip to
-# the reusable call with config: deny.toml.
+# STILL the in-tree form, NOT the shared reusable call
+# (smgglrs-ai/.github cargo-deny.yml@v5) — but for a DIFFERENT reason
+# than the one R2 queued. The original blocker (the action's container
+# mounts only the caller repo, so the RELATIVE SIBLING cuda-oxide path
+# deps could not resolve) is GONE: R2 converted the eight path deps to
+# git deps pinned to the fork tag (v2026.12-capture), and cargo now
+# fetches them from the remote during resolution — the sibling-checkout
+# scaffolding is deleted. The REMAINING blocker is the container's
+# TOOLCHAIN AGE: the pinned EmbarkStudios action (v2.1.2,
+# 70f81531115945ba6eb6b941ec9d39d063438eb9) ships rust:1.85.0-alpine,
+# and this workspace's resolve carries model-hub with rust-version
+# 1.98 — cargo metadata fails inside the container regardless of the
+# mount (the runner-side RUSTUP_TOOLCHAIN override below exists for
+# the same floor, against this repo's own toolchain pin). The
+# unblocking condition: a shared-workflow revision whose action pin
+# ships rust >= 1.98 (a .github-repo change touching all five
+# consumers — its own round). Everything else about this job matches
+# the reusable form's fail-closed contract: the same four-section
+# check, against the same in-tree deny.toml policy (shared default
+# @ v5 + tempura's tracked exceptions), run on every push/PR to main.
+#
+# An UNRUN gate is a vacuous pass — this job runs on every push to
+# main and every PR.
 
 on:
   push:
@@ -23,24 +36,22 @@ on:
 env:
   CARGO_DENY_VERSION: "0.21.0"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   deny:
     name: cargo-deny (check advisories bans licenses sources)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      # Layout: tempura at smgglrs-ai/tempura, cuda-oxide at NVLabs/cuda-oxide
-      # (the kani.yml sibling contract; cargo resolves optional path-dep
-      # manifests even with features off).
       - uses: actions/checkout@v4
         with:
           path: smgglrs-ai/tempura
-
-      - uses: actions/checkout@v4
-        with:
-          repository: NVLabs/cuda-oxide
-          path: NVLabs/cuda-oxide
-          fetch-depth: 1
 
       - name: Install cargo-deny
         run: cargo install --version ${CARGO_DENY_VERSION} --locked cargo-deny
@@ -59,14 +70,18 @@ jobs:
             echo "::error::deny config '$CFG' not found (adoption misconfigured)"
             exit 1
           fi
-          # The graph is the MAXIMAL TEMPURA-OWNED feature set: the transports
-          # (nixl/uverbs), the NPU stack (npu-intel), telemetry (otlp), openmp
-          # — every feature whose dependency tree tempura controls. The
-          # cuda/cutile features are EXCLUDED: they pull the FOREIGN
-          # NVLabs/cuda-oxide workspace (public-metadata crates with versionless
-          # intra-workspace path deps — unfixable from this repo; org #10 R2's
-          # queued fix converts them to git deps). Fail-closed on all four
-          # sections over everything tempura owns.
+          # The graph is the MAXIMAL feature set (--all-features, the
+          # collectives precedent): the transports (nixl/uverbs/
+          # nixl-vram), the NPU stack (npu-intel), telemetry (otlp),
+          # openmp, AND the GPU line (cuda/cutile/oxide-gemv) — every
+          # feature whose dependency tree tempura controls. The GPU
+          # features' old exclusion died with the path deps (org #10
+          # R2): the fork's crates are git-sourced, versioned, and
+          # advisory/license/source-clean — the whole --all-features
+          # graph passes all four sections (validated locally,
+          # 2026-12-30). cargo metadata does not build, so the CUDA
+          # toolkit is not needed on the runner. Fail-closed on all
+          # four sections over everything tempura owns.
           cargo deny --config "$CFG" \
-            --features nixl,uverbs,npu-intel,otlp,openmp \
+            --all-features \
             check advisories bans licenses sources

@@ -1,7 +1,11 @@
 # cuda-oxide: deferred `cuMemFreeAsync` racing stream-capture teardown crashes inside libcuda
 
-Upstream-issue writeup (NVlabs/cuda-oxide). Local fix:
-`scripts/cuda-oxide-capture-tolerance.patch` (v2, 2026-12-07). Reproducer:
+Upstream-issue writeup (NVlabs/cuda-oxide). Local fix: the
+capture-tolerance patches (v2+v3) — merged into the org fork's main
+and pinned by tempura's git dep (`smgglrs-ai/cuda-oxide` @ tag
+`v2026.12-capture`, org #10 R2, 2026-12-30; the retired tracked patch
+file `scripts/cuda-oxide-capture-tolerance.patch` carried the same
+diff at v2). Reproducer:
 `scripts/free-capture-race-repro.rs` (a `cuda-core` example; standalone, no
 tempura code).
 
