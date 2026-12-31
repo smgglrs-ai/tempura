@@ -442,7 +442,7 @@ fn resolve(name: &str, bid: Option<usize>, blocks: &[Block]) -> Source {
                 k: l("attention.k_conv1d.weight"),
                 v: l("attention.v_conv1d.weight"),
             },
-            "ssm_a.weight" => one(l("attention.decay.A_log.weight"), Xform::NegExp),
+            "ssm_a.weight" => one(l("attention.decay.A_log"), Xform::NegExp),
             "ssm_dt.bias" => one(l("attention.decay.dt_bias"), Xform::None),
             "ssm_norm.weight" => one(l("attention.o_norm.weight"), Xform::None),
             "ssm_alpha.weight" => one(l("attention.w_decay.weight"), Xform::None),
