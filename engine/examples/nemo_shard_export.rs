@@ -936,8 +936,19 @@ fn verify(
             if kept_names.remove(t.name.as_str()) {
                 continue;
             }
-            if fused_experts_nemo(&t.name, &t.dims).is_some() {
-                continue; // its kept parts carry per-expert names
+            if let Some((blk, proj, n_e)) = fused_experts_nemo(&t.name, &t.dims) {
+                // the fused tensor's kept parts carry per-expert names —
+                // consume exactly the rank's block
+                assert!(t.bytes % n_e == 0, "fused {} not expert-divisible", t.name);
+                for e in elo..ehi {
+                    let name = format!("blk.{blk}.{proj}_exps.{e}.weight");
+                    assert!(
+                        kept_names.remove(name.as_str()),
+                        "kept per-expert {name} absent from the source fused {}",
+                        t.name
+                    );
+                }
+                continue;
             }
             if expert_id_of(&t.name).is_some() {
                 n_foreign += 1; // a pre-split foreign expert (defensive arm)
