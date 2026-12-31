@@ -1117,7 +1117,16 @@ fn main() {
     let excluded: HashSet<String> = ckpt
         .tensors
         .keys()
-        .filter(|n| n.starts_with("mtp_") || n.starts_with("vision_"))
+        .filter(|n| {
+            // The text-model convert's exclusion rule: MTP (--no-mtp) and
+            // the vision stack (the mmproj sidecar) never reach the GGUF.
+            // The vision side's two BARE globals sit outside the
+            // vision_/vision_encoder prefixes (the mmproj path).
+            n.starts_with("mtp_")
+                || n.starts_with("vision_")
+                || *n == "patch_merger.merging_layer.weight"
+                || *n == "pre_mm_projector_norm.weight"
+        })
         .cloned()
         .collect();
     let orphans: Vec<&String> = ckpt
