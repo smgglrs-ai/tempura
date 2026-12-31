@@ -1982,7 +1982,10 @@ pub fn forward_nemochonk_tp(
     ep: &mut dyn crate::ep::EpExchange,
     dims: &crate::tp::NemoTpDims,
 ) -> Vec<f32> {
-    debug_assert!(
+    // FAIL CLOSED in release too (the gate runs release): a global-nx
+    // call would compute wrong windows silently — the vacuous-pass
+    // class the bit-exact gate must never allow.
+    assert!(
         nx.gdp_groups == dims.gdp_len && nx.mqa_heads == dims.base.heads_loc,
         "forward_nemochonk_tp: build the session with the LOCAL config (local_config_nemo)"
     );
@@ -2466,16 +2469,17 @@ mod tests {
                             let mut ep: EpRun<_> =
                                 EpRun::new(wire, r as u32, world, n_experts, h, 16, 1024, 64);
                             let local = local_config_nemo(cfg, &dims);
+                            let nx_local = local.nemochonk.as_ref().unwrap();
                             let mut sess = InferenceSession::new(&local, crate::trace::TraceLevel::Off, 1);
                             let mut out = Vec::new();
                             out.push(forward_nemochonk_tp(
-                                &qw, &local, nx, &mut sess, prompt, &mut ep, &dims,
+                                &qw, &local, nx_local, &mut sess, prompt, &mut ep, &dims,
                             ));
                             for tok in decode_tokens {
                                 out.push(forward_nemochonk_tp(
                                     &qw,
                                     &local,
-                                    nx,
+                                    nx_local,
                                     &mut sess,
                                     &[*tok],
                                     &mut ep,
