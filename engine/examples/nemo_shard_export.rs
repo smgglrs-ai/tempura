@@ -835,6 +835,18 @@ fn verify(
             .map(|(_dt, b)| b.to_vec())
             .or_else(|| sq.get_bf16(&engine).map(|b| b.to_vec()))
             .or_else(|| sq.get_f16(&engine).map(|b| b.to_vec()))
+            // F32 tensors dequant into the heap f32 map (the loader's
+            // keep_raw excludes F32 from the mmap-typed path) — compare
+            // the BITS (NaN-safe, sign-of-zero-safe).
+            .or_else(|| {
+                sq.get_f32(&engine).map(|v| {
+                    let mut b = Vec::with_capacity(v.len() * 4);
+                    for x in v {
+                        b.extend_from_slice(&x.to_bits().to_le_bytes());
+                    }
+                    b
+                })
+            })
             .unwrap_or_else(|| panic!("shard missing served tensor {engine} ({})", out.name));
         let logical = logical_bytes(&out.dims, out.dtype);
         assert!(
@@ -964,6 +976,15 @@ fn verify(
                 .map(|(_dt, b)| b.to_vec())
                 .or_else(|| fq.get_bf16(&engine).map(|b| b.to_vec()))
                 .or_else(|| fq.get_f16(&engine).map(|b| b.to_vec()))
+                .or_else(|| {
+                    fq.get_f32(&engine).map(|v| {
+                        let mut b = Vec::with_capacity(v.len() * 4);
+                        for x in v {
+                            b.extend_from_slice(&x.to_bits().to_le_bytes());
+                        }
+                        b
+                    })
+                })
                 .unwrap_or_else(|| panic!("full model missing {engine}"));
             let (si, _ti) = src_by_name.get(&src_key_of(out)).copied().unwrap();
             let src: &[u8] = &src_shards[si].bytes[st.src.1..st.src.1 + st.bytes];
