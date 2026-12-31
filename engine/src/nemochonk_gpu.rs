@@ -2091,14 +2091,14 @@ impl NemoGpuModel {
                 .expect("gdp o x H2D");
             }
         }
-        let x_v = unsafe {
+        let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
             Tensor::<f32>::borrow_raw_parts(
                 x_dev.device_pointer().cu_deviceptr(),
                 x_dev.context().clone(),
                 vec![k as i32],
                 vec![1],
             )
-        };
+        });
         let o_out = {
             let mut slot = self.o_out.borrow_mut();
             if slot.as_ref().map(|t| t.size() < h).unwrap_or(true) {
