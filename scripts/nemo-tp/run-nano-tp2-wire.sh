@@ -49,7 +49,12 @@ if [ -z "${SKIP_BUILD:-}" ]; then
 fi
 
 PPL_ENV="TEMPURA_PPL_CTX=$CTX TEMPURA_PPL_CHUNKS=$CHUNKS"
-WIRE_ENV="TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1"
+# THE DEVICE PINNING IS PER-NODE (the fabric map): the 9b99↔a772 pair
+# rides 9b99's mlx5_0 ↔ a772's mlx5_1 (10.12.0.0/31). At N=2 every
+# post rides the SUCC link (`fwd = single || dst == succ`), so each
+# node's SUCC must name ITS peer-facing port.
+WIRE_ENV_R0="TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_0"
+WIRE_ENV_R1="TEMPURA_RING_SUCC_DEV=mlx5_1 TEMPURA_RING_PRED_DEV=mlx5_1"
 
 mono_line() {
     if [ -n "${MONO:-}" ]; then
@@ -66,10 +71,10 @@ cleanup() { kill "$COORD_PID" 2>/dev/null || true; ssh "$R1" "pkill -x nemo_gate
 trap cleanup EXIT
 sleep 1
 
-env $PPL_ENV $WIRE_ENV $PIN "$BIN" "$SHARD0" "$CORPUS" tp \
+env $PPL_ENV $WIRE_ENV_R0 $PIN "$BIN" "$SHARD0" "$CORPUS" tp \
     --rank 0 --world 2 --coord "127.0.0.1:$PORT" > "$WORK/rank-0.log" 2>&1 &
 P0=$!
-ssh "$R1" "cd '$W0' && export $PPL_ENV $WIRE_ENV && $PIN '$BIN' '$SHARD1' '$CORPUS' tp --rank 1 --world 2 --coord '$COORD_IP:$PORT'" \
+ssh "$R1" "cd '$W0' && export $PPL_ENV $WIRE_ENV_R1 && $PIN '$BIN' '$SHARD1' '$CORPUS' tp --rank 1 --world 2 --coord '$COORD_IP:$PORT'" \
     > "$WORK/rank-1.log" 2>&1 &
 P1=$!
 fail=0
