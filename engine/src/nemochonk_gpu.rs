@@ -1071,9 +1071,21 @@ impl NemoGpuModel {
             // (blk=6, within=100) -> half=0, sub=3, l=4, group=6 -> scale
             // word 2 byte 2; ql byte 36 = word 14 byte 0 HIGH nibble; qh
             // byte 4 = word 38 byte 0 bits 6-7 (the ggml layout this
-            // repo's dequantizer reads).
+            // repo's dequantizer reads). #50 R7g: the probe rows FILTER
+            // to the matrix — a shard's windowed concat has 9264 rows at
+            // TP=2 and the mono-tuned rows (12345/17000) would index out
+            // of bounds (the first gate run's find: index 12345*636+318,
+            // len 9264*636 — the panic fired BEFORE the bridge line,
+            // fail-closed).
             let kb = h / 256;
-            for probe in [0usize, 7, 123, 4567, 9021, 12345, 17000, n_concat - 1] {
+            let mut probes: Vec<usize> = [0usize, 7, 123, 4567, 9021, 12345, 17000]
+                .into_iter()
+                .filter(|&p| p < n_concat)
+                .collect();
+            if !probes.contains(&(n_concat - 1)) {
+                probes.push(n_concat - 1);
+            }
+            for probe in &probes {
                 let base = probe * kb * 53 + 6 * 53;
                 let d_f32 = f32::from_bits(packed[base]);
                 let sc = (((packed[base + 2] >> 16) & 0xFF) as i32 - 128) as f32;
@@ -1320,8 +1332,16 @@ impl NemoGpuModel {
                 h,
             )
             .map_err(|err| format!("moe-host layer {layer} pre encode: {err:?}"))?;
-            for row in [0usize, 1, 511, 512, 900, (e + latent) - 1] {
-                Self::q6k_layout_probe(&packed, &concat, kb_pre, row, &format!("moe {layer} pre"))?;
+            // #50 R7g: the probe rows FILTER to the matrix (the GDP
+            // build's mono-tuned-row lesson — a smaller model or a
+            // windowed build would index out of bounds).
+            let mut pre_probes: Vec<usize> =
+                [0usize, 1, 511, 512, 900].into_iter().filter(|&p| p < e + latent).collect();
+            if !pre_probes.contains(&((e + latent) - 1)) {
+                pre_probes.push((e + latent) - 1);
+            }
+            for row in &pre_probes {
+                Self::q6k_layout_probe(&packed, &concat, kb_pre, *row, &format!("moe {layer} pre"))?;
             }
             let upload = |packed: Vec<u32>| -> Result<Arc<Tensor<u32>>, String> {
                 api::copy_host_vec_to_device(&Arc::new(packed))
