@@ -829,10 +829,15 @@ pub fn stamp_rank_nemo(
 /// the shard's rank-local tensor shapes); routing stays GLOBAL (the
 /// replicated router), vocab stays GLOBAL (the embedding_sliced stamp),
 /// and the FFN-family per-block lengths stay (the dense/shexp/latent
-/// tensors replicate full-width).
+/// tensors replicate full-width). `deltanet_num_heads` MUST shrink with
+/// the window too: `DeltaNetState::new` sizes the per-layer recurrence
+/// state from it (the loader pins it to `gdp_groups` at config
+/// extraction), and the local forward's `debug_assert_eq!(state.len(),
+/// g*d*d)` fails against a global-sized state (R7c).
 pub fn local_config_nemo(config: &ModelConfig, dims: &NemoTpDims) -> ModelConfig {
     let mut c = config.clone();
     c.num_attention_heads = dims.base.heads_loc;
+    c.deltanet_num_heads = Some(dims.gdp_len);
     let Some(nx) = c.nemochonk.as_mut() else {
         return c;
     };
@@ -3948,6 +3953,34 @@ mod tests {
             assert_eq!(d.gdp_state, 128);
             assert_eq!(d.gdp_householder, 3);
         }
+    }
+
+    /// R7c: the rank-local config must shrink `deltanet_num_heads` with
+    /// the group window — `DeltaNetState::new` sizes the per-layer
+    /// recurrence state from it (the loader pins it to `gdp_groups` at
+    /// config extraction), and a global-sized state fails the local
+    /// forward's `debug_assert_eq!(state.len(), g*d*d)`.
+    #[test]
+    fn test_nemo_local_config_sizes_local_state() {
+        let cfg = nemo_test_config(40, &nano_kv_blocks(), 24, 16, 512, 262144);
+        let d = stamp_rank_nemo(
+            validate_nemochonk_composed_tp_ep(&cfg, 2).unwrap(),
+            &cfg,
+            TpShard::new(0, 2),
+        )
+        .unwrap();
+        let local = local_config_nemo(&cfg, &d);
+        let nx = local.nemochonk.as_ref().unwrap();
+        assert_eq!(nx.gdp_groups, 12);
+        assert_eq!(local.deltanet_num_heads, Some(12));
+        assert_eq!(
+            local.deltanet_num_heads.map(|g| g * 128 * 128),
+            Some(12 * 128 * 128),
+            "the local DeltaNetState slot must be g_loc * d * d"
+        );
+        // routing + vocab stay GLOBAL
+        assert_eq!(nx.n_experts, cfg.n_experts);
+        assert_eq!(local.vocab_size, cfg.vocab_size);
     }
 
     /// The group-window discipline: contiguous, covering, remainder on

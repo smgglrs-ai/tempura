@@ -24,6 +24,23 @@
 //! Modes: greedy (default), ppl, digest, u1probe, all
 //! Env: TEMPURA_PPL_CTX (512), TEMPURA_PPL_CHUNKS (4),
 //!      NEMO_PROMPT_FILE (prompt.txt), NEMO_GREEDY_STEPS (64)
+//!
+//! R7c (#50) — the composed-TP arms (the ppl protocol, eval.rs's exact
+//! shape):
+//!   tp-inproc --model SHARD_R0.gguf --model2 SHARD_R1.gguf [corpus] tp-inproc
+//!              both ranks in ONE process over the in-process MemA2a
+//!              transport (the debugging phase — no fabric, no
+//!              coordinator; threads + blocking collectives keep the
+//!              ranks in lockstep)
+//!   tp        --model SHARD.gguf [corpus] tp --rank R --world W
+//!              --coord H:P [--seg-bytes B] [--slots S]
+//!              one rank process over the REAL uverbs wire (the
+//!              UvWire A2A extension; the coordinator is
+//!              `tp --mode coord` or tp-ring's own) — requires the
+//!              engine `uverbs` feature.
+//! Both arms fail CLOSED when the shard carries no TP stamps; the
+//! active TEMPURA_* env is echoed into the log (the class-pinning
+//! audit, the qwen4 2026-12-22c discipline).
 
 use std::path::Path;
 
@@ -41,6 +58,18 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Echo every active TEMPURA_*/NEMO_* env into the log — the
+/// class-pinning audit (a bisected arm must be VISIBLE as such; the
+/// qwen4 composed-gate discipline).
+fn echo_env() {
+    let mut vars: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("TEMPURA_") || k.starts_with("NEMO_"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    vars.sort();
+    println!("NEMO-ENV [{}]", vars.join(" "));
+}
+
 fn report(name: &str, r: &PplResult) {
     println!(
         "NEMO-PPL {name} ppl {:.4} nll {:.6} bits {:016x} count {} chunks {} NaN {} {:.1}s",
@@ -54,6 +83,16 @@ fn report(name: &str, r: &PplResult) {
     );
 }
 
+fn vm_hwm_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
 fn f64_bits_sum(x: &[f32]) -> u64 {
     // a stable digest: the sum of the f32 bit patterns (collision-safe
     // enough for divergence localization; position-wise digests below)
@@ -62,6 +101,459 @@ fn f64_bits_sum(x: &[f32]) -> u64 {
         acc = acc.wrapping_add(v.to_bits() as u64).wrapping_mul(0x100000001b3);
     }
     acc
+}
+
+// -- R7c: the composed-TP arms ---------------------------------------------
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn flag_u(args: &[String], name: &str, default: usize) -> usize {
+    flag(args, name)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+/// One rank's loaded TP shard: the LOCAL config (the loader's
+/// stamp-reading), the STAMPED plan, the weights, the tokenizer.
+struct TpShard {
+    config: ModelConfig,
+    nx: tempura_engine::config::NemoChonkExtras,
+    dims: tempura_engine::tp::NemoTpDims,
+    qw: tempura_engine::weights::QuantizedWeights,
+    tokenizer: Tokenizer,
+    metadata: std::collections::HashMap<String, tempura_engine::gguf_loader::GgufValue>,
+}
+
+fn load_tp_shard(path: &Path) -> TpShard {
+    let t0 = std::time::Instant::now();
+    let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(path)
+        .unwrap_or_else(|e| panic!("load shard {path:?}: {e}"));
+    let config = loader.config.clone();
+    let metadata = loader.metadata.clone();
+    // FAIL CLOSED: a shard without stamps is not a composed shard — the
+    // mono forward on a windowed weight set would be silently wrong.
+    let dims = loader.nemo_tp_dims.clone().unwrap_or_else(|| {
+        panic!(
+            "{path:?} carries no tempura.tp.{{rank,world}} stamps — not a nemochonk TP shard"
+        )
+    });
+    let nx = config.nemochonk.clone().expect("not a nemochonk GGUF");
+    let tokenizer = Tokenizer::from_gguf_metadata(&metadata).expect("tokenizer extraction failed");
+    let qw = loader.to_quantized_weights();
+    println!(
+        "NEMO-TP-LOAD rank {} world {} in {:.1}s: groups [{},{}) experts [{},{}) mqa {}/{} vocab [{},{})",
+        dims.base.rank,
+        dims.base.world,
+        t0.elapsed().as_secs_f32(),
+        dims.gdp_lo,
+        dims.gdp_lo + dims.gdp_len,
+        dims.ep_lo,
+        dims.ep_lo + dims.ep_len,
+        dims.mqa_real(),
+        dims.mqa_global(),
+        dims.base.vocab_lo,
+        dims.base.vocab_lo + dims.base.vocab_loc,
+    );
+    TpShard {
+        config,
+        nx,
+        dims,
+        qw,
+        tokenizer,
+        metadata,
+    }
+}
+
+/// The ppl arm shared by mono and the TP ranks — ONE protocol
+/// implementation (eval.rs's exact shape: ctx/chunks envs, add_bos from
+/// metadata, chunk[0]=bos, fresh session per chunk, prefill first+1,
+/// m=1 decodes over the scored window).
+fn ppl_arm<M: InferenceModel>(
+    model: &M,
+    config: &ModelConfig,
+    tokenizer: &Tokenizer,
+    metadata: &std::collections::HashMap<String, tempura_engine::gguf_loader::GgufValue>,
+    corpus_path: &Path,
+    name: &str,
+) -> PplResult {
+    let n_ctx = env_usize("TEMPURA_PPL_CTX", 512);
+    let max_chunks: Option<usize> = match std::env::var("TEMPURA_PPL_CHUNKS") {
+        Ok(v) if v == "-1" => None,
+        Ok(v) => v.parse::<i64>().ok().map(|n| n.max(0) as usize),
+        Err(_) => Some(4),
+    };
+    let add_bos = metadata
+        .get("tokenizer.ggml.add_bos_token")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let bos = if add_bos {
+        tokenizer.bos_token_id()
+    } else {
+        None
+    };
+    let corpus = std::fs::read_to_string(corpus_path)
+        .unwrap_or_else(|e| panic!("failed to read corpus: {e}"));
+    let tokens = tokenizer
+        .encode(&corpus)
+        .expect("corpus tokenization failed");
+    println!(
+        "NEMO-CORPUS {name} {} chars -> {} tokens (ctx {n_ctx}, chunks {:?})",
+        corpus.len(),
+        tokens.len(),
+        max_chunks
+    );
+    let opts = PplOptions {
+        n_ctx,
+        max_chunks,
+        chunk_offset: 0,
+        bos,
+        progress: true,
+        collect_logprobs: true,
+    };
+    let r = perplexity(model, config, &tokens, &opts).expect("corpus too short for one chunk");
+    report(name, &r);
+    r
+}
+
+/// The composed-TP adapter: eval.rs's InferenceModel over
+/// `forward_nemochonk_tp` (the ppl protocol drives identical, lockstep
+/// call sequences on every rank).
+struct NemoTpRun<W: tp_ring::alltoall::A2aWire + Send> {
+    qw: tempura_engine::weights::QuantizedWeights,
+    cfg: ModelConfig,
+    nx: tempura_engine::config::NemoChonkExtras,
+    dims: tempura_engine::tp::NemoTpDims,
+    tokenizer: Tokenizer,
+    metadata: std::collections::HashMap<String, tempura_engine::gguf_loader::GgufValue>,
+    ep: std::sync::Mutex<tempura_engine::ep::EpRun<W>>,
+}
+
+impl<W: tp_ring::alltoall::A2aWire + Send> NemoTpRun<W> {
+    fn new(shard: TpShard, wire: W, seg_bytes: usize, slots: usize) -> Self {
+        let max_rows = env_usize("TEMPURA_PPL_CTX", 512) / 2 + 1;
+        let n_experts = shard.nx.n_experts;
+        let h = shard.config.hidden_size;
+        let ep = tempura_engine::ep::EpRun::new(
+            wire,
+            shard.dims.base.rank,
+            shard.dims.base.world,
+            n_experts,
+            h,
+            max_rows,
+            seg_bytes,
+            slots,
+        );
+        Self {
+            qw: shard.qw,
+            cfg: shard.config,
+            nx: shard.nx,
+            dims: shard.dims,
+            tokenizer: shard.tokenizer,
+            metadata: shard.metadata,
+            ep: std::sync::Mutex::new(ep),
+        }
+    }
+}
+
+impl<W: tp_ring::alltoall::A2aWire + Send> InferenceModel for NemoTpRun<W> {
+    fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+    fn has_weights(&self) -> bool {
+        true
+    }
+    fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
+        let mut ep = self.ep.lock().unwrap();
+        tempura_engine::nemochonk::forward_nemochonk_tp(
+            &self.qw, &self.cfg, &self.nx, session, token_ids, &mut *ep, &self.dims,
+        )
+    }
+    fn generate(
+        &self,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        max_new_tokens: usize,
+        params: &tempura_engine::model::SampleParams,
+        eos_token: Option<u32>,
+    ) -> Vec<u32> {
+        assert!(
+            params.temperature <= 0.0,
+            "nemo TP v1 is greedy-only (sampled TP serving is the recorded follow-up)"
+        );
+        let mut out = Vec::new();
+        let mut logits = self.forward(session, token_ids);
+        for _ in 0..max_new_tokens {
+            let (am, _) = logits
+                .iter()
+                .enumerate()
+                .rev()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap();
+            if Some(am as u32) == eos_token {
+                break;
+            }
+            out.push(am as u32);
+            logits = self.forward(session, &[am as u32]);
+        }
+        out
+    }
+    fn generate_with_logprobs(
+        &self,
+        _s: &mut InferenceSession,
+        _t: &[u32],
+        _n: usize,
+        _p: &tempura_engine::model::SampleParams,
+        _e: Option<u32>,
+        _top: usize,
+    ) -> (Vec<u32>, Vec<tempura_engine::model::TokenLogprob>) {
+        (Vec::new(), Vec::new())
+    }
+    fn generate_with_callback(
+        &self,
+        s: &mut InferenceSession,
+        t: &[u32],
+        n: usize,
+        _p: &tempura_engine::model::SampleParams,
+        e: Option<u32>,
+        c: &mut dyn FnMut(u32) -> bool,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut logits = self.forward(s, t);
+        for _ in 0..n {
+            let (am, _) = logits
+                .iter()
+                .enumerate()
+                .rev()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap();
+            let tok = am as u32;
+            if !c(tok) || Some(tok) == e {
+                break;
+            }
+            out.push(tok);
+            logits = self.forward(s, &[tok]);
+        }
+        out
+    }
+    fn generate_guided(
+        &self,
+        _s: &mut InferenceSession,
+        _t: &[u32],
+        _n: usize,
+        _p: &tempura_engine::model::SampleParams,
+        _e: Option<u32>,
+        _d: &mut dyn tempura_kernels::GuidedDecoder,
+    ) -> Vec<u32> {
+        Vec::new()
+    }
+    fn sample_from_logits(
+        &self,
+        logits: &[f32],
+        _params: &tempura_engine::model::SampleParams,
+        _session: &mut InferenceSession,
+    ) -> u32 {
+        // greedy (the gate's deterministic arm)
+        let (am, _) = logits
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        am as u32
+    }
+    fn load_weights(
+        &mut self,
+        _loader: &dyn tempura_engine::loader::WeightLoader,
+    ) -> Result<(), tempura_engine::weights::WeightsError> {
+        Err(tempura_engine::weights::WeightsError::MissingTensor(
+            "the composed-TP arm loads its shard at construction".into(),
+        ))
+    }
+}
+
+fn tp_rank_stats<W: tp_ring::alltoall::A2aWire + Send>(run: &NemoTpRun<W>, tag: &str) {
+    use tempura_engine::ep::EpExchange as _;
+    let ep = run.ep.lock().unwrap();
+    let (posted, recv) = ep.wire_bytes();
+    let rank = run.dims.base.rank;
+    println!(
+        "NEMO-TP-WIRE {tag} rank={rank} posted={posted}B recv={recv}B items={} VmHWM={}KiB",
+        ep.rank_items(),
+        vm_hwm_kib()
+    );
+}
+
+/// `tp-inproc`: both ranks in ONE process over MemA2a (the debugging
+/// phase — the association-order bugs die here, no fabric).
+fn tp_inproc_main(args: &[String], corpus: &Path) {
+    let shard_paths: Vec<String> = flag(args, "--shards")
+        .expect("tp-inproc needs --shards a.gguf,b.gguf")
+        .split(',')
+        .map(|s| s.to_string())
+        .collect();
+    let seg_bytes = flag_u(args, "--seg-bytes", 256 * 1024);
+    let slots = flag_u(args, "--slots", 0); // 0 = derive from the ppl shape
+    echo_env();
+    let world = shard_paths.len() as u32;
+    assert!(world >= 2, "tp-inproc needs >= 2 shards");
+    // load every shard up front (fail closed on stamps before any wire)
+    let shards: Vec<TpShard> = shard_paths
+        .iter()
+        .map(|p| load_tp_shard(Path::new(p)))
+        .collect();
+    // stage sizing: the MoE table gather is the largest frame class
+    // (max_rows * k * latent f32); the prefill m = ctx/2 + 1.
+    let max_rows = env_usize("TEMPURA_PPL_CTX", 512) / 2 + 1;
+    let k = shards[0].nx.n_experts_used;
+    let latent = shards[0].nx.moe_latent;
+    let h = shards[0].config.hidden_size;
+    let need = (max_rows * k.max(1) * latent.max(1)).max(max_rows * h) * 4 + 4096;
+    let slots = if slots == 0 {
+        need.div_ceil(seg_bytes) + 2
+    } else {
+        slots
+    };
+    println!(
+        "NEMO-TP-INPROC world={world} max_rows={max_rows} seg_bytes={seg_bytes} slots={slots} (stage {} B)",
+        slots * seg_bytes
+    );
+    let wires = tp_ring::alltoall::MemA2aWorld::new(world).split();
+    let corpus = corpus.to_path_buf();
+    let results = std::thread::scope(|s| {
+        let handles: Vec<_> = wires
+            .into_iter()
+            .zip(shards.into_iter())
+            .enumerate()
+            .map(|(_r, (wire, shard))| {
+                let corpus = &corpus;
+                let seg_bytes = seg_bytes;
+                let slots = slots;
+                s.spawn(move || {
+                    let name = format!("tp{}", shard.dims.base.rank);
+                    let run = NemoTpRun::new(shard, wire, seg_bytes, slots);
+                    let r = ppl_arm(
+                        &run,
+                        &run.cfg.clone(),
+                        &run.tokenizer,
+                        &run.metadata,
+                        corpus,
+                        &name,
+                    );
+                    let bits = r.nll.to_bits();
+                    let count = r.count;
+                    let nan = r.nan_steps;
+                    tp_rank_stats(&run, "inproc");
+                    (bits, count, nan)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let (bits0, count0, nan0) = results[0];
+    let mut ok = nan0 == 0;
+    for (r, (bits, count, nan)) in results.iter().enumerate() {
+        if *bits != bits0 || *count != count0 {
+            println!("NEMO-TP-INPROC rank {r} nll bits {bits:016x} != rank0 {bits0:016x} — MISMATCH");
+            ok = false;
+        }
+        if *nan != 0 {
+            ok = false;
+        }
+    }
+    if ok {
+        println!(
+            "NEMO-TP-INPROC PASS world={world} nll bits {bits0:016x} count {count0} — compare vs the mono anchor"
+        );
+    } else {
+        println!("NEMO-TP-INPROC FAIL");
+        std::process::exit(1);
+    }
+}
+
+/// `tp` (uverbs feature): one rank process over the REAL wire.
+#[cfg(feature = "uverbs")]
+fn tp_wire_main(args: &[String], corpus: &Path) {
+    let rank = flag_u(args, "--rank", 0) as u32;
+    let world = flag_u(args, "--world", 2) as u32;
+    let coord = flag(args, "--coord").unwrap_or_else(|| format!("127.0.0.1:{}", flag_u(args, "--port", 29533)));
+    let seg_bytes = flag_u(args, "--seg-bytes", 256 * 1024);
+    let slots = flag_u(args, "--slots", 0);
+    echo_env();
+    // positional contract: [1] = the rank's shard, [2] = corpus, [3] = mode
+    let model_path = args[1].clone();
+    let shard = load_tp_shard(Path::new(&model_path));
+    // stage sizing: the MoE table gather is the largest frame class.
+    let max_rows = env_usize("TEMPURA_PPL_CTX", 512) / 2 + 1;
+    let k = shard.nx.n_experts_used;
+    let latent = shard.nx.moe_latent;
+    let h = shard.config.hidden_size;
+    let need = (max_rows * k.max(1) * latent.max(1)).max(max_rows * h) * 4 + 4096;
+    let slots = if slots == 0 {
+        need.div_ceil(seg_bytes) + 2
+    } else {
+        slots
+    };
+    let a2a = tp_ring::alltoall::A2aConfig {
+        rank,
+        world,
+        max_rows,
+        row_elems: h,
+        seg_bytes,
+        slots,
+    };
+    let ring = tp_ring::schedule::RingConfig {
+        rank,
+        world,
+        elems: h.max(world as usize),
+        seg_elems: 1024,
+        slots: 4,
+    };
+    println!(
+        "NEMO-TP-WIRE-BIND rank={rank} world={world} coord={coord} max_rows={max_rows} seg_bytes={seg_bytes} slots={slots} (stage {} B)",
+        slots * seg_bytes
+    );
+    let t0 = std::time::Instant::now();
+    let wire = tp_ring::uvwire::UvWire::bind_a2a(&ring, &a2a, &coord)
+        .unwrap_or_else(|e| panic!("bind a2a wire: {e}"));
+    println!("wire bound in {:.2}s", t0.elapsed().as_secs_f32());
+    // THE ENGAGEMENT ASSERTION (the ep_gate pattern): a composite bind
+    // with no live dev ptrs is a gate failure, never a fallback.
+    if std::env::var("TEMPURA_WIRE_COMPOSITE").as_deref() == Ok("1") {
+        let p = wire.composite_ptrs().unwrap_or_else(|| {
+            panic!(
+                "rank {rank}: TEMPURA_WIRE_COMPOSITE=1 but the wire carries NO composite dev ptrs"
+            )
+        });
+        println!(
+            "COMPOSITE_ENGAGED rank={} data={:#x} stage={:#x} a2a_stage_fwd={:#x} a2a_stage_rev={:#x} a2a_send_fwd={:#x} a2a_send_rev={:#x} ring_bytes={}",
+            rank, p.data, p.stage, p.a2a_stage_fwd, p.a2a_stage_rev, p.a2a_send_fwd, p.a2a_send_rev, p.ring_bytes
+        );
+    }
+    let run = NemoTpRun::new(shard, wire, seg_bytes, slots);
+    let name = format!("tp{rank}");
+    let r = ppl_arm(
+        &run,
+        &run.cfg.clone(),
+        &run.tokenizer,
+        &run.metadata,
+        corpus,
+        &name,
+    );
+    if r.nan_steps != 0 {
+        println!("FAIL: {} NaN steps", r.nan_steps);
+        std::process::exit(1);
+    }
+    tp_rank_stats(&run, "wire");
+    use tp_ring::alltoall::A2aWire as _;
+    run.ep.lock().unwrap().wire.flush_grace(2000).ok();
 }
 
 const DEFAULT_PROMPT: &str = "The quick brown fox jumps over the lazy dog. In the beginning";
@@ -75,6 +567,42 @@ fn main() {
     let model_path = Path::new(&args[1]);
     let corpus_path = args.get(2).map(|s| Path::new(s));
     let mode = args.get(3).map(|s| s.as_str()).unwrap_or("all");
+
+    // FAIL CLOSED on the vacuous-GPU-arm class (found by the R7c
+    // mono-GPU anchor re-verify: a uverbs-only build silently ignored
+    // TEMPURA_NEMO_GPU=1 and ran the CPU arm — the bits matched the CPU
+    // anchor and the vacuous pass was only caught by the missing
+    // NEMO-GPU bridge line).
+    #[cfg(not(feature = "cutile"))]
+    if std::env::var("TEMPURA_NEMO_GPU").as_deref() == Ok("1") {
+        println!(
+            "FAIL: TEMPURA_NEMO_GPU=1 but the cutile feature is not compiled in — \
+             the arm would silently run CPU (the vacuous-pass class)"
+        );
+        std::process::exit(1);
+    }
+
+    // R7c (#50): the composed-TP arms dispatch BEFORE the mono load
+    // (tp-inproc loads BOTH shards; tp loads the rank's shard + the
+    // wire). Positional contract: [1] shard ([2] ignored for
+    // tp-inproc, which reads --shards), [2] corpus, [3] mode.
+    if mode == "tp-inproc" {
+        let corpus = corpus_path.expect("tp-inproc needs the corpus as arg 2");
+        tp_inproc_main(&args, corpus);
+        return;
+    }
+    #[cfg(feature = "uverbs")]
+    if mode == "tp" {
+        let corpus = corpus_path.expect("tp needs the corpus as arg 2");
+        tp_wire_main(&args, corpus);
+        return;
+    }
+    if mode == "tp-coord" {
+        let world = flag_u(&args, "--world", 2);
+        let port = flag_u(&args, "--port", 29533) as u16;
+        tp_ring::bootstrap::coordinator(world, port).unwrap();
+        return;
+    }
 
     let t0 = std::time::Instant::now();
     let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(model_path)
@@ -151,43 +679,10 @@ fn main() {
     let run = mode == "all" || mode == "ppl" || mode == "digest";
     if run && corpus_path.is_some() {
         let corpus_path = corpus_path.unwrap();
-        let n_ctx = env_usize("TEMPURA_PPL_CTX", 512);
-        let max_chunks: Option<usize> = match std::env::var("TEMPURA_PPL_CHUNKS") {
-            Ok(v) if v == "-1" => None,
-            Ok(v) => v.parse::<i64>().ok().map(|n| n.max(0) as usize),
-            Err(_) => Some(4),
-        };
-        let add_bos = metadata
-            .get("tokenizer.ggml.add_bos_token")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let bos = if add_bos {
-            tokenizer.bos_token_id()
-        } else {
-            None
-        };
-        let corpus = std::fs::read_to_string(corpus_path)
-            .unwrap_or_else(|e| panic!("failed to read corpus: {e}"));
-        let tokens = tokenizer
-            .encode(&corpus)
-            .expect("corpus tokenization failed");
-        println!(
-            "NEMO-CORPUS {} chars -> {} tokens (ctx {n_ctx}, chunks {:?})",
-            corpus.len(),
-            tokens.len(),
-            max_chunks
-        );
-        let opts = PplOptions {
-            n_ctx,
-            max_chunks,
-            chunk_offset: 0,
-            bos,
-            progress: true,
-            collect_logprobs: true,
-        };
-        let r = perplexity(&model, &config, &tokens, &opts)
-            .expect("corpus too short for one chunk");
-        report("mono", &r);
+        // R7c: ONE protocol implementation shared with the composed-TP
+        // arms (ppl_arm) — any deviation would void the bit-exact
+        // comparison.
+        let r = ppl_arm(&model, &config, &tokenizer, &metadata, corpus_path, "mono");
         // #50 rung 3 rung 1: the GDP arm's accumulated per-step timing
         // (the exit measurement -- the ppl is ~99.6% m=1 decode, so
         // gdp_steps counts the decode-step GDP sublayer invocations).
