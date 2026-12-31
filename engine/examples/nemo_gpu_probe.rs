@@ -2220,7 +2220,7 @@ fn layout_matrix(
 
         let read_bytes = (r * k * 4) as f64;
         let launch_quant =
-            |x: &Tensor<f32>, p: &Tensor<u8>, s: &Tensor<u8>, fused: bool| -> Result<()> {
+            |x: &Tensor<f32>, p: &Tensor<u8>, s: &Tensor<u8>, fused: bool| {
                 if fused {
                     gemm.relu_clamp_sq_quantize_rows_sel_async(
                         x, p, s, &row_src_t, r, rows, k, 16.0, tb,
