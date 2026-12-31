@@ -1,5 +1,118 @@
 ---
 
+**STATUS 2026-12-31e (branch `engaged-mask-fix` @ tempura, PR #56 — #50
+THE ENGAGED-MASK SEMANTICS ROUND: THE RUNG-5 DIVERGENCE RESOLVED FROM
+THE MODEL'S OWN REFERENCE, THE CPU REFERENCE FIXED TO THE INTERSECTION,
+THE ppl LADDER RE-BASELINED. Session: subagent of the org master
+(window to 12:00 CET; repo-tempura + gb10-9b99 claimed with touch
+heartbeats; fishtank compile-checks; no GPU arm on fishtank; d33b
+untouched). The determination record: #50 issuecomment-8245142939
+(evidence-first, posted BEFORE the fix).**
+
+**THE DETERMINATION (not ambiguous — no owner call needed): the model's
+own reference says INTERSECTION — top-k-ONLY once engaged. mistral/
+Mistral5-NemoChonk-Preview (the Apache-2.0 vLLM fork, the official
+impl): `sparse_mqa.py`'s backend gathers ONLY the indexer's
+`topk_indices_buffer` rows ("the request-relative token positions to
+attend to", -1/OOB skipped — "never reading masked KV rows"), NO dense
+path; the selection (`indexer.py` → `sparse_attn_indexer.py` →
+`indexer_topk.py::deep_select_topk(logits, topk, end=row_ends,
+mask_out_of_range=True)`) is pure score-order top-k over the CAUSALLY
+VISIBLE cells with -1 padding below the threshold ("rows with end[i] <
+topk get their remaining indices filled with -1") and NO local/sliding-
+window union anywhere (unlike DeepSeek-V3.2-NSA). Config:
+`config_mistral.py:600` maps `dsa.topk → index_topk`; Flash's official
+params.json (staged fishtank) and the Nano's both say topk 2048.
+llama.cpp agrees on BOTH its paths — the composed `build_top_k_mask`
+graph (fill -inf → set_rows 0 at top-k → ggml_add causal) AND the
+default fused `ggml_top_k_mask` op (keep(p) copies the CAUSAL value,
+skips p<0). tempura's rung-1 mask was the UNION (build causal first,
+unmask top-k into it = a no-op unmask = dense-when-engaged) — the file's
+own doc described the intersection; the code did not. The rung-1
+0.15-0.26% indexer-arm match never resolved it because the band (1.10)
+absorbed the delta — the top-k captures nearly all the attention mass.**
+
+**THE FIX (`9ef2be0e`): `build_mqa_mask_row` (engine/src/nemochonk.rs) —
+the engaged row flipped to the intersection, op-for-op llama.cpp's
+composed graph (fill -inf → unmask top-k → causal re-mask; the
+-inf-scored tail selected when a token's visible set < top_k inside an
+engaged ubatch is causally re-masked = the reference's -1 padding);
+dense causal below the threshold (the top-k of a set ≤ top_k is the
+whole set). The rung-5 GPU decode consult gates on `!engage`:
+`cutile_nemo_attn` is the DENSE-WINDOW class (exact while n_kv ≤ top_k);
+engaged rows run the CPU masked reference — bit-identical to the CPU
+arm — and the kernel's top-k gather extension joins the recorded
+indexer-GPU-port follow-up. The rung-1 "within-ubatch future leak" note
+RETRACTED with the trace: neither llama.cpp path leaks (composed: the
+causal add wins; fused: the causal-value copy), the reference's
+mask_out_of_range=-1 and the fixed mask's causal re-mask all agree —
+no path leaks, the note had mis-traced the composed graph.
+`test_mqa_mask_intersection` pins the semantics (visible iff in-topk ∧
+causal; below threshold dense). Kani bill ZERO (verify-delta: nemochonk.rs
+carries no harnesses; Tier-1 reference-gated, the ppl arms are the
+empirical gate).**
+
+**THE RE-BASELINE (gx10-9b99, X925-pinned, serial under the claim; the
+GGUF md5 ddfe8a6c8162862724c1fd32e3d79d6f re-staged fishtank→9b99 +
+wiki.test.raw, the standing protocol; engaged rows = the 511 m=1 decode
+steps at pos ≥ 2048 of the ctx-2560 arm — the eval's per-chunk prefill
+is m=1281 < 2048, never engaged):**
+
+| arm | old (standing) | new (this round) | verdict |
+|---|---|---|---|
+| CPU ctx=512 ×4 | 1688.415428 / 409a61a966144dac | 1688.415428 / 409a61a966144dac | BIT-IDENTICAL |
+| GPU ctx=512 ×4 | 1682.710222 / 409a4ad744524bd2 (r6-session class) | 1682.710222 / 409a4ad744524bd2 | BIT-IDENTICAL |
+| CPU ctx=2560 ×1 | ≈2244.0636 (the union mask) | **2245.192049 / 40a18a62544055a1** | RE-BASELINED |
+| GPU ctx=2560 ×1 | 2293.832766 (ratio 1.02217) | **2253.658471 / 40a19b5123117ff5 (ratio 1.00377)** | RE-BASELINED, PASS |
+
+0 NaN every arm; counts 1020/1279 (the standing shapes); the layout
+ground-truth probes 336/0 both GPU arms; GDP 0.578/0.561 ms/step,
+MQAATTN 0.420/0.736 ms/step (the r6-session wall class — the consult
+now covers only the 768+1288 non-engaged steps; the engaged 4088
+sublayer rows ride the CPU masked attention, ~15 s of the 2560 GPU
+arm's wall). The engagement-free 512 arms are BIT-IDENTICAL to the
+standing anchors — the fix is provably inert below the threshold. The
+2560 ratio tightened 1.02217 → 1.00377 (the engaged rows now run the
+identical CPU path in both arms). The ppl-gate band stays 1.10; the
+ladder's 2560 reference values are DECLARED from this round (the prior
+records stand as the union-mask era's; the old GPU-2560 value rode the
+r5 session whose GPU-512 value did not reproduce — the routed
+GPU-conditions class — while THIS session's 512 arms reproduce the
+r6-session anchors bit-exactly, so the new 2560 pair is the
+reproducible baseline).
+
+**THE HONEST NEGATIVE (the prediction refuted): the determination
+comment predicted the fixed nll would land BELOW the union's 2244.06
+(toward llama.cpp's standing 2240.8) on the trained-pattern-preference
+argument. It landed ABOVE (+1.13 nll, +0.05%): the union's extra ~500
+cells/row — the lowest-indexer-score cells the model's own sparsity
+drops — score marginally BETTER on this corpus. Fidelity anchors to the
+model's reference, not to the lower nll: the union number was a wrong
+mask's lucky draw, and the intersection number is the model's true
+ppl at its own semantics. The residual vs llama.cpp (2245.19 vs
+2240.8 = 0.195%) is the standing SVE/exp near-tie class AMPLIFIED at
+the top-k selection boundary (the rung-1 expert-routing mechanism now
+at the cell-selection boundary: 1e-4-class score noise flips cells
+in/out of the top-2048) — the ppl-over-token-agreement law covers
+exactly this; the 1.10 band absorbs it.**
+
+**BATTERIES + CI: laptop feature-off workspace 1368/0 (the standing
+1367 + the mask test, RC=0); 9b99 kernels cutile 785/0 (serial
+--test-threads=1, 405 s — the r6-tip set incl. the kpar8 pins) and
+engine cutile 457/0 (serial, 727 s — the standing 456 + exactly the
+new mask test); the probe harness PASS (mxfp4_rows_gemm, max_rel
+6.4e-6 — the recorded band class); the engaged-context greedy smoke
+(2200-token prompt > 2048, 32 steps, TEMPURA_NEMO_GPU=1) coherent and
+sane-lp at 433 ms/step (the session wall class). PR #56 CI: cargo-deny
+green 2m27s; Kani engine shard ALL harnesses green; the kani-kernels
+shard FILL at close (the round's Kani bill is ZERO — verify-delta:
+nemochonk.rs carries no harness, the kernels file is doc-only).**
+
+NOT merged — the master integrates per the r3c/r5 handoff pattern. The
+record: #50 (this entry's thread), the determination comment
+8245142939. Follow-ups recorded: the kernel's top-k gather extension,
+the indexer scores/top-k GPU port (both stand from rung 5).
+
 **STATUS 2026-12-31d (branch `kpar8-oob-fix` @ tempura — #50 rung-6
 ROUTED ITEM: THE KPAR8 OOB READ FIXED, THE LAYOUT GATE GREEN AT THE
 FIXED INVOCATION. Session: subagent of the org master, the kernels
