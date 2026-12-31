@@ -29,6 +29,9 @@
 #      driver — scripts/tp-compose/r30-kani.sh, invoked from fishtank.
 # Grep R30-BATTERY PASS.
 set -uo pipefail
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 LOG=/tmp/opencode/r30-battery.log

@@ -15,8 +15,9 @@
 #
 # Runs ON 9b99. Env: W, MODEL, MAX_TOKENS, RUNS, PORT_BASE, KEEP=1,
 # ARM=mono|composed|both. Builds are NOT done here (run after a
-# `cargo build -p tempura --features nixl,uverbs --release` on all three
-# nodes).
+# `RUSTUP_TOOLCHAIN=nightly-2026-04-03 cargo build -p tempura
+# --features nixl,uverbs --release` on all three nodes — the aarch64
+# exception #58; the repo's rust-toolchain.toml pins stable 1.101.0).
 # STANDING BAN: no DeepSeek anywhere in this gate.
 set -uo pipefail
 PIN=${PIN:-taskset -c 5-9,15-19}

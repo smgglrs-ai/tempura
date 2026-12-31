@@ -16,6 +16,10 @@
 # Env: PROFILE (default release), SEG/SLOTS/DECODE (ring shape).
 set -euo pipefail
 
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+
 ARM=${1:?arm: f32|quant|gemma}
 MODEL=${2:?model.gguf path}
 TOKENS=${3:-128}

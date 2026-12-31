@@ -17,6 +17,9 @@
 #      64-token arm.
 # STANDING BAN: no DeepSeek anywhere in this gate.
 set -euo pipefail
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
 # big.LITTLE (verified on all three GB10s, 2026-12-11): X925 perf cores
 # = CPUs 5-9,15-19 (3.9 GHz); A725 = 0-4,10-14 (2.808 GHz). The engine
 # processes pin to the perf set (affinity changes scheduling, not
@@ -52,8 +55,8 @@ echo "== build"
 if [ -z "${SKIP_BUILD:-}" ]; then
     cargo build -q --release -p tempura-engine --features uverbs --example ep_gate 2>/dev/null \
         || cargo build --release -p tempura-engine --features uverbs --example ep_gate 2>&1 | tail -3
-    ssh $R1 "cd \"$W\" && cargo build -q --release -p tempura-engine --features uverbs --example ep_gate" 2>&1 | grep -viE "warning|^$" | tail -2 || true
-    ssh $R2 "cd \"$W\" && cargo build -q --release -p tempura-engine --features uverbs --example ep_gate" 2>&1 | grep -viE "warning|^$" | tail -2 || true
+    ssh $R1 "cd \"$W\" && RUSTUP_TOOLCHAIN=nightly-2026-04-03 cargo build -q --release -p tempura-engine --features uverbs --example ep_gate" 2>&1 | grep -viE "warning|^$" | tail -2 || true
+    ssh $R2 "cd \"$W\" && RUSTUP_TOOLCHAIN=nightly-2026-04-03 cargo build -q --release -p tempura-engine --features uverbs --example ep_gate" 2>&1 | grep -viE "warning|^$" | tail -2 || true
 fi
 
 echo "== mono arm (9b99, the reference)"

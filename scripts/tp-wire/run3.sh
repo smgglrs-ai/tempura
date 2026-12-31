@@ -15,6 +15,10 @@
 # mmaps the full GGUF and slices its shard at load).
 set -euo pipefail
 
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+
 MODEL=${1:?model.gguf path}
 TOKENS=${TOKENS_OVERRIDE:-${2:-128}}
 PROFILE=${PROFILE:-release}
@@ -33,7 +37,10 @@ mkdir -p "$WORK"
 
 ENVV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/ucx123ib/lib:$HOME/.local/nixl152/lib64 NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins"
 PINS="TEMPURA_RING_SUCC_DEV=$SUCC_DEV TEMPURA_RING_PRED_DEV=$PRED_DEV"
-BUILD_ENV="$ENVV LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
+# BUILD_ENV rides BOTH the local build and the ssh-remote peer builds;
+# RUSTUP_TOOLCHAIN=nightly-2026-04-03 is the aarch64 exception (#58) —
+# the peers are GB10s; their rust-toolchain.toml pin is stable 1.101.0.
+BUILD_ENV="$ENVV RUSTUP_TOOLCHAIN=nightly-2026-04-03 LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 
 BIN="$ROOT/target/$PROFILE/examples/tp_gate"
 BUILD_FLAGS="-p tempura-engine --features nixl --example tp_gate"

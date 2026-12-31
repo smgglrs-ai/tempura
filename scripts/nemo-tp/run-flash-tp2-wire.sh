@@ -34,6 +34,9 @@
 # The active TEMPURA_*/NEMO_* env is echoed into every log (the
 # class-pinning audit — a bisected arm must be VISIBLE).
 set -euo pipefail
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
 PIN=${PIN:-taskset -c 5-9,15-19}
 CTX=${CTX:-512}
 CHUNKS=${CHUNKS:-4}
@@ -66,7 +69,7 @@ if [ -z "${SKIP_BUILD:-}" ]; then
     cd "$W0"
     cargo build -q --release -p tempura-engine --features uverbs --example nemo_gate \
         || cargo build --release -p tempura-engine --features uverbs --example nemo_gate 2>&1 | tail -5
-    ssh "$R1" "cd '$W0' && cargo build -q --release -p tempura-engine --features uverbs --example nemo_gate" \
+    ssh "$R1" "cd '$W0' && RUSTUP_TOOLCHAIN=nightly-2026-04-03 cargo build -q --release -p tempura-engine --features uverbs --example nemo_gate" \
         || { echo "BUILD FAILED on $R1"; exit 1; }
 fi
 

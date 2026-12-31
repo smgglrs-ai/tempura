@@ -27,6 +27,10 @@
 
 set -euo pipefail
 
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+
 PEER=${1:?peer host}
 MY_IF=${2:?my fabric interface}
 PEER_IF=${3:?peer fabric interface}
@@ -35,7 +39,7 @@ WORK=/tmp/opencode/tp-fabric-smoke
 mkdir -p "$WORK"
 ENVV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/nixl152/lib64:$HOME/.local/ucx123/lib NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins"
 
-BUILD_ENV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/nixl152/lib64:$HOME/.local/ucx123/lib NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
+BUILD_ENV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/nixl152/lib64:$HOME/.local/ucx123/lib NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins RUSTUP_TOOLCHAIN=nightly-2026-04-03 LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 
 ssh "$PEER" "test -x $SMOKE_DIR/target/debug/nixl-smoke" 2>/dev/null || \
     ssh "$PEER" "cd $SMOKE_DIR && export $BUILD_ENV && cargo build -q"

@@ -1,6 +1,15 @@
-# Pinned nightly for cuda-oxide codegen backend.
-# Only used by `cargo oxide build` -- regular `cargo build` uses
-# the system toolchain via rustup override.
+# The org toolchain floor (owner ruling 2026-12-30, org #9): stable
+# 1.101.0 — the x86_64 + CI surface, matching the other org repos.
+#
+# aarch64 EXCEPTION (#58, org #9 option b): the GB10 targets keep
+# nightly-2026-04-03 — kernels' four NEON feature gates
+# (stdarch_neon_f16, stdarch_neon_dotprod, stdarch_arm_hints, f16)
+# are E0554 on stable. aarch64 builds resolve it via RUSTUP_TOOLCHAIN
+# env pins in the GB10 build scripts (rustup precedence: env wins over
+# this file; the gpu-remote.sh pattern). Retire per #58's trigger.
+#
+# The cargo-oxide flows are NOT affected: they env-pin their own
+# toolchain (RUSTC_BOOTSTRAP=1 RUSTUP_TOOLCHAIN=1.99.1 — see
+# scripts/gpu-remote.sh `oxide` + kernels/AGENTS.md).
 [toolchain]
-channel = "nightly-2026-04-03"
-components = ["rust-src", "rustc-dev"]
+channel = "1.101.0"

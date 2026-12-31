@@ -9,6 +9,10 @@
 # Env: A772/D33B/COORD_IP/PORT_BASE/PROFILE.
 set -euo pipefail
 
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+
 MODEL=${1:?model.gguf path}
 PROMPT=${2:-The capital of France is}
 MAX_TOKENS=${3:-24}
@@ -23,7 +27,10 @@ mkdir -p "$LOGDIR"
 
 ENVV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/ucx123ib/lib:$HOME/.local/nixl152/lib64 NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins"
 PINS="TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1"
-BUILD_ENV="$ENVV LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
+# BUILD_ENV rides BOTH the local build and the ssh-remote peer builds;
+# RUSTUP_TOOLCHAIN=nightly-2026-04-03 is the aarch64 exception (#58) —
+# the peers are GB10s; their rust-toolchain.toml pin is stable 1.101.0.
+BUILD_ENV="$ENVV RUSTUP_TOOLCHAIN=nightly-2026-04-03 LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 
 BUILD_FLAGS="-p tempura --features nixl"
 [ "$PROFILE" = release ] && BUILD_FLAGS="$BUILD_FLAGS --release"

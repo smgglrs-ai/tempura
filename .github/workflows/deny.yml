@@ -1,31 +1,35 @@
-name: cargo-deny
-
-# tempura's supply-chain gate (org #5's rung, adopted in the org #9
-# dependency versions sweep; updated by org #10 R2, 2026-12-30).
+# tempura's supply-chain gate — THE TURNKEY FORM since the option-b
+# round (org #9, 2026-12-31): the org reusable workflow
+# (smgglrs-ai/.github/.github/workflows/cargo-deny.yml@v6) with THIS
+# REPO'S in-tree deny.toml (config input) — tempura carries three
+# tracked advisory exceptions (RUSTSEC-2024-0436 gemm/paste,
+# RUSTSEC-2025-0119 tokenizers/number_prefix, RUSTSEC-2025-0141
+# nixl/bincode — rationale + removal conditions per entry in
+# deny.toml) plus the one license extension (Apache-2.0 WITH
+# LLVM-exception via the cuda-oxide toolchain chain), so the shared
+# default policy (empty ignore list) does not fit.
 #
-# STILL the in-tree form, NOT the shared reusable call
-# (smgglrs-ai/.github cargo-deny.yml@v5) — but for a DIFFERENT reason
-# than the one R2 queued. The original blocker (the action's container
-# mounts only the caller repo, so the RELATIVE SIBLING cuda-oxide path
-# deps could not resolve) is GONE: R2 converted the eight path deps to
-# git deps pinned to the fork tag (v2026.12-capture), and cargo now
-# fetches them from the remote during resolution — the sibling-checkout
-# scaffolding is deleted. The REMAINING blocker is the container's
-# TOOLCHAIN AGE: the pinned EmbarkStudios action (v2.1.2,
-# 70f81531115945ba6eb6b941ec9d39d063438eb9) ships rust:1.85.0-alpine,
-# and this workspace's resolve carries model-hub with rust-version
-# 1.98 — cargo metadata fails inside the container regardless of the
-# mount (the runner-side RUSTUP_TOOLCHAIN override below exists for
-# the same floor, against this repo's own toolchain pin). The
-# unblocking condition: a shared-workflow revision whose action pin
-# ships rust >= 1.98 (a .github-repo change touching all five
-# consumers — its own round). Everything else about this job matches
-# the reusable form's fail-closed contract: the same four-section
-# check, against the same in-tree deny.toml policy (shared default
-# @ v5 + tempura's tracked exceptions), run on every push/PR to main.
+# The org #10 R2 blocker chain, closed in order: (1) the mount
+# constraint died with the path-dep conversion (R2's git-tag
+# v2026.12-capture cuda-oxide deps — cargo fetches them remotely);
+# (2) the container toolchain age died with @v6's rust-version input
+# (the EmbarkStudios action's Docker base is rust:1.85.0-alpine in
+# every release — the input floors the container at 1.101.0, the org
+# floor this repo's own rust-toolchain.toml pin now matches since the
+# same round; the repo pin takes precedence in the container
+# regardless). The in-tree job this replaces papered over (2) with a
+# runner-side RUSTUP_TOOLCHAIN override — retired with the flip.
 #
-# An UNRUN gate is a vacuous pass — this job runs on every push to
-# main and every PR.
+# The --all-features default arguments gate the MAXIMAL graph (the
+# collectives precedent): the transports (nixl/uverbs/nixl-vram), the
+# NPU stack (npu-intel), telemetry (otlp), openmp, AND the GPU line
+# (cuda/cutile/oxide-gemv). cargo metadata does not build, so the
+# CUDA toolkit is not needed on the runner.
+#
+# FAIL-CLOSED: any advisory/ban/license/source violation fails the
+# job (the three tracked ignores aside). An UNRUN gate is a vacuous
+# pass — this job runs on every push to main and every PR.
+name: cargo-deny Supply-Chain Gate
 
 on:
   push:
@@ -33,55 +37,24 @@ on:
   pull_request:
     branches: [main]
 
-env:
-  CARGO_DENY_VERSION: "0.21.0"
-
 permissions:
   contents: read
 
+# The reusable workflow declares no concurrency group of its own, so
+# this caller owns it without deadlock risk (the kani-matrix @v2
+# lesson: never duplicate the callee's group name).
 concurrency:
   group: deny-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   deny:
-    name: cargo-deny (check advisories bans licenses sources)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: smgglrs-ai/tempura
-
-      - name: Install cargo-deny
-        run: cargo install --version ${CARGO_DENY_VERSION} --locked cargo-deny
-
-      - name: Check advisories, bans, licenses, sources
-        working-directory: smgglrs-ai/tempura
-        env:
-          # The repo's rust-toolchain.toml pins the cargo-oxide nightly; this
-          # job only runs cargo metadata + the deny checks, and model-hub's
-          # rust-version floor (1.98) needs a newer rustc than that pin. The
-          # env override takes precedence over the toolchain file.
-          RUSTUP_TOOLCHAIN: stable
-        run: |
-          CFG="deny.toml"
-          if [ ! -f "$CFG" ]; then
-            echo "::error::deny config '$CFG' not found (adoption misconfigured)"
-            exit 1
-          fi
-          # The graph is the MAXIMAL feature set (--all-features, the
-          # collectives precedent): the transports (nixl/uverbs/
-          # nixl-vram), the NPU stack (npu-intel), telemetry (otlp),
-          # openmp, AND the GPU line (cuda/cutile/oxide-gemv) — every
-          # feature whose dependency tree tempura controls. The GPU
-          # features' old exclusion died with the path deps (org #10
-          # R2): the fork's crates are git-sourced, versioned, and
-          # advisory/license/source-clean — the whole --all-features
-          # graph passes all four sections (validated locally,
-          # 2026-12-30). cargo metadata does not build, so the CUDA
-          # toolkit is not needed on the runner. Fail-closed on all
-          # four sections over everything tempura owns.
-          cargo deny --config "$CFG" \
-            --all-features \
-            check advisories bans licenses sources
+    uses: smgglrs-ai/.github/.github/workflows/cargo-deny.yml@v6
+    with:
+      # tempura's in-tree policy (shared-default base + the tracked
+      # exceptions above); with `config` set, policy-ref is unused.
+      config: deny.toml
+      # The org floor — matches this repo's rust-toolchain.toml pin
+      # (flipped the same round); explicit rather than default so a
+      # future shared-default change cannot silently drift the gate.
+      rust-version: "1.101.0"

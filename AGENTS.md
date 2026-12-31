@@ -2516,9 +2516,17 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # (matches CI) + rustup must be installed: the
                          # Fedora system rustc has no rustup, and cargo kani
                          # setup needs one (rustup default = 1.99.1 to match
-                         # the system toolchain; the repo's
-                         # rust-toolchain.toml nightly-2026-04-03 is for
-                         # cargo oxide only). **ABSOLUTE BAN (USER DIRECTIVE,
+                         # the system toolchain). The repo's
+                         # rust-toolchain.toml pins the ORG FLOOR stable
+                         # 1.101.0 (org #9 option b, 2026-12-31): the
+                         # x86_64/CI surface — with ONE formalized
+                         # exception, tracked debt #58: aarch64 (the GB10
+                         # targets) resolves nightly-2026-04-03 via
+                         # RUSTUP_TOOLCHAIN env pins in the GB10 build
+                         # scripts (kernels' four NEON feature gates are
+                         # E0554 on stable); the cargo-oxide flows env-pin
+                         # their own toolchain (1.99.1, RUSTC_BOOTSTRAP=1).
+                         # **ABSOLUTE BAN (USER DIRECTIVE,
                          # 2026-12-09): cargo kani / cbmc NEVER runs on the
                          # LAPTOP — not under a cap, not "just one harness",
                          # not ever. A local cargo kani OOM-killed the user's

@@ -1,7 +1,10 @@
 //! NOTE: aarch64 needs nightly feature gates for NEON f16 / dotprod intrinsics
 //! (stdarch_neon_f16, f16, stdarch_neon_dotprod) and the ARM yield hint
-//! (stdarch_arm_hints). The toolchain is already pinned to nightly via
-//! rust-toolchain.toml. x86_64 builds are unaffected.
+//! (stdarch_arm_hints). The repo toolchain pin is the org floor stable
+//! 1.101.0; aarch64 builds resolve the pinned nightly (nightly-2026-04-03)
+//! via RUSTUP_TOOLCHAIN env pins in the GB10 build scripts — a
+//! stable-channel aarch64 build fails HERE with E0554 (tracked debt #58).
+//! x86_64 builds are unaffected.
 #![cfg_attr(target_arch = "aarch64", feature(stdarch_neon_f16))]
 #![cfg_attr(target_arch = "aarch64", feature(stdarch_neon_dotprod))]
 #![cfg_attr(target_arch = "aarch64", feature(stdarch_arm_hints))]

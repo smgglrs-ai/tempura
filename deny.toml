@@ -2,7 +2,7 @@
 # smgglrs-ai/.github deny.toml @ v5) plus THIS repo's tracked exceptions,
 # each with its recorded rationale. Consumed by
 # .github/workflows/deny.yml -> smgglrs-ai/.github/.github/workflows/
-# cargo-deny.yml@v5 with `config: deny.toml`.
+# cargo-deny.yml@v6 with `config: deny.toml`.
 #
 # Protocol (the org #9 sweep, per noren's precedent): the shared default
 # ships an EMPTY advisory ignore list; a repo whose tree carries

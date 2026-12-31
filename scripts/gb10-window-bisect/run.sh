@@ -34,6 +34,9 @@
 # verifies the OUT_DIR embed md5, and runs the probe + the repro with the
 # caches fresh AND warm. FAIL-CLOSED: any unexpected cell verdict exits 1.
 set -o pipefail
+# aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
+# aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 LOG=${LOG:-/tmp/opencode/bisect}
