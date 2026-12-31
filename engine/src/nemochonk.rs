@@ -40,14 +40,19 @@
 //! FFN-family sublayer (dense, MoE, or none — 8 GDP blocks carry none,
 //! `ffn_len[i] == ffn_exp_len[i] == 0`).
 //!
-//! Upstream subtlety REPLICATED (recorded, not fixed — we match the
-//! oracle): when an m>1 ubatch crosses the top_k boundary unaligned, a
-//! token whose visible cells < top_k selects -inf (causally masked)
-//! cells into its top-k and llama.cpp's top_k_mask UNMASKS them — a
-//! within-ubatch future leak. Single-sequence 512-token chunking (the
-//! gate shape) keeps n_kv a multiple of 512, so the boundary lands
-//! exactly at 4*512 and the leak never triggers; m=1 decode never
-//! triggers it (visible == n_kv). Our gate shapes stay aligned.
+//! Upstream subtlety RESOLVED (the engaged-mask round, #50): when an
+//! m>1 ubatch crosses the top_k boundary unaligned, a token whose
+//! visible cells < top_k selects -inf-scored (causally masked) cells
+//! into its top-k tail. Every reference masks them back out — llama.cpp
+//! composed (fill -inf → set_rows → ggml_add causal: -inf wins), llama.cpp
+//! fused (the default `ggml_top_k_mask` CPU op: keep(p) copies the CAUSAL
+//! value at p and skips p < 0), the model's reference (deep_select's
+//! mask_out_of_range → -1 → never read) — and `build_mqa_mask_row` does
+//! the same (the causal re-mask). NO future leak exists in any path; the
+//! rung-1 note that claimed one mis-traced the composed graph (the
+//! unmask is real, the causal add on top of it is the mask). Gate shapes
+//! keep the boundary aligned regardless (512-token chunks; m=1 decode:
+//! visible == n_kv).
 
 use crate::config::{LayerKind, ModelConfig, NemoChonkExtras};
 use crate::deltanet_state::DeltaNetState;
@@ -585,6 +590,38 @@ fn gdp_sublayer(
     qmm(qw, &gdn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, nx.gdp_inner);
 }
 
+/// One token's MQA attention-mask row (len == n_kv_total, 0.0 = visible,
+/// -inf = masked). Engaged: the INTERSECTION — llama.cpp's
+/// `build_top_k_mask` (llama-graph.cpp: fill -inf, set_rows 0 at the
+/// top-k indices, ggml_add the causal mask) and the model's own
+/// reference agree on it (the engaged-mask round, #50: the vLLM fork's
+/// sparse MQA attends ONLY the indexer's selected rows — a cell is
+/// visible iff it is in the top-k AND at/below the query position).
+/// Cells the top-k selected past `pos` (the -inf-scored tail selected
+/// when a token's visible set < top_k inside an engaged ubatch) are
+/// re-masked by the causal add — the reference's mask_out_of_range=-1
+/// equivalent. Not engaged: plain dense causal — the top-k of a set
+/// <= top_k is the whole set, so the reference degenerates to exactly
+/// this and llama.cpp skips the indexer graph entirely
+/// (`get_n_kv() <= top_k`).
+fn build_mqa_mask_row(row: &mut [f32], pos: usize, engage: bool, unmask: &[u32]) {
+    if engage {
+        row.fill(f32::NEG_INFINITY);
+        for &cell in unmask {
+            row[cell as usize] = 0.0;
+        }
+        for (cell, mv) in row.iter_mut().enumerate() {
+            if cell > pos {
+                *mv = f32::NEG_INFINITY;
+            }
+        }
+    } else {
+        for (cell, mv) in row.iter_mut().enumerate() {
+            *mv = if cell <= pos { 0.0 } else { f32::NEG_INFINITY };
+        }
+    }
+}
+
 /// The sparse-MQA sublayer (llama.cpp build_mqa + build_indexer_top_k).
 /// NoPE: no rope on q or k. `n_kv_total` is the cache window AFTER this
 /// ubatch's append (llama.cpp's get_n_kv() at graph build time); the
@@ -777,21 +814,27 @@ fn mqa_sublayer(
         }
     }
 
-    // attention over the whole window with the (causal ∪ top-k) mask —
-    // ggml's non-flash op chain (kq, soft_max_ext with the scale inside,
-    // kqv), on the f16-cached K/V.
+    // attention over the window with the (causal ∩ top-k) mask — the
+    // INTERSECTION (the engaged-mask round, #50: the model's own
+    // reference — the vLLM fork's sparse MQA — attends ONLY the
+    // indexer's top-k rows; llama.cpp's build_top_k_mask composes the
+    // same intersection) — ggml's non-flash op chain (kq, soft_max_ext
+    // with the scale inside, kqv), on the f16-cached K/V. Dense causal
+    // below the engagement threshold.
     let kq_scale = 1.0f32 / (hd as f32).sqrt();
     let mut attn_out = vec![0.0f32; m * n_heads * hd];
     // #50 rung 5: the decode-attention consult (the flash-decoding
-    // class over the per-session device K/V mirror). The m==1 window
-    // is mask-free dense (the causal row is all-visible at decode and
-    // the top-k unmask is a no-op on it); the engaged indexer
-    // scores/top-k above stay CPU. TEMPURA_NO_MQA_ATTN_GPU bisects;
-    // fail-soft to the CPU reference below.
+    // class over the per-session device K/V mirror). The kernel is the
+    // DENSE-WINDOW class: it runs only while n_kv <= top_k, where the
+    // mask-free row is exact. Once engaged the row carries the top-k
+    // intersection mask and stays on the CPU reference below (the
+    // kernel's gather extension is the recorded follow-up); the engaged
+    // indexer scores/top-k above stay CPU either way.
+    // TEMPURA_NO_MQA_ATTN_GPU bisects; fail-soft to the CPU reference.
     #[allow(unused_mut)]
     let mut attn_done = false;
     #[cfg(feature = "cutile")]
-    if crate::nemochonk_gpu::nemo_gpu_enabled() && m == 1 {
+    if !engage && crate::nemochonk_gpu::nemo_gpu_enabled() && m == 1 {
         if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
             if let Some(o) = gpu.mqa_attn_gpu(
                 layer,
@@ -819,14 +862,9 @@ fn mqa_sublayer(
         for t in 0..m {
             let pos = pos0 + t;
             let row = &mut mask[t * n_kv_total..(t + 1) * n_kv_total];
-            for (cell, mv) in row.iter_mut().enumerate() {
-                *mv = if cell <= pos { 0.0 } else { f32::NEG_INFINITY };
-            }
-            if engage {
-                for &cell in &unmask[t] {
-                    row[cell as usize] = 0.0;
-                }
-            }
+            let empty: [u32; 0] = [];
+            let cells: &[u32] = if engage { &unmask[t] } else { &empty };
+            build_mqa_mask_row(row, pos, engage, cells);
         }
         tempura_kernels::attention::naive_attention_masked(
             &q,
@@ -1377,6 +1415,40 @@ fn dump_last(name: &str, x: &[f32], m: usize, h: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engaged-mask semantics (#50, the intersection round): the
+    /// model's own reference (the vLLM fork's sparse MQA backend) attends
+    /// ONLY the indexer's top-k rows — llama.cpp's `build_top_k_mask`
+    /// composes the same INTERSECTION. Engaged: a causally-visible cell
+    /// OUTSIDE the top-k is masked (the union would leave it visible);
+    /// a top-k cell past the query position is masked (the -inf-scored
+    /// tail selected when visible < top_k — the reference's -1 padding).
+    /// Not engaged: plain dense causal.
+    #[test]
+    fn test_mqa_mask_intersection() {
+        let n_kv = 12usize;
+        // engaged row at pos 8, top-k = {2, 5, 7, 11}: 11 is a
+        // causally-future cell (the -inf-tail class), 9/10 are visible
+        // but NOT selected.
+        let mut row = vec![0.0f32; n_kv];
+        let unmask = [2u32, 5, 11, 7];
+        build_mqa_mask_row(&mut row, 8, true, &unmask);
+        for (cell, mv) in row.iter().enumerate() {
+            let want = if cell <= 8 && unmask.contains(&(cell as u32)) {
+                0.0
+            } else {
+                f32::NEG_INFINITY
+            };
+            assert_eq!(*mv, want, "engaged cell {cell}");
+        }
+        // below the threshold: dense causal regardless of the set
+        let mut row = vec![0.0f32; n_kv];
+        build_mqa_mask_row(&mut row, 4, false, &unmask);
+        for (cell, mv) in row.iter().enumerate() {
+            let want = if cell <= 4 { 0.0 } else { f32::NEG_INFINITY };
+            assert_eq!(*mv, want, "dense cell {cell}");
+        }
+    }
 
     /// The recorded port trap: without the tanh clamp, ReLU^2 blows past
     /// f32's finite range on realistic expert activations and the logits

@@ -4,13 +4,16 @@
 //! attention over the per-session device K/V mirror, split over the
 //! kv window with a fixed-order combine.
 //!
-//! WHY DENSE: the tempura CPU reference (`naive_attention_masked` with
-//! the (causal ∪ top-k) mask) is ALL-VISIBLE at m=1 decode — the causal
-//! row covers every cache cell (pos == n_kv-1) and the indexer's top-k
-//! UNMASK is a no-op on an all-visible row. The GPU arm matches the CPU
-//! arm op-class for op-class; the llama.cpp intersection-mask
-//! divergence (build_top_k_mask adds -inf outside top-k) is a recorded
-//! #50 finding, NOT something the GPU arm may diverge on.
+//! WHY DENSE, and the CONTRACT (the engaged-mask round, #50): the model's
+//! own reference attends ONLY the indexer's top-k rows once the cache
+//! exceeds top_k (2048) — the INTERSECTION. This kernel is the
+//! DENSE-WINDOW class and runs ONLY while n_kv <= top_k, where the
+//! mask-free row is exact (every cell visible, the top-k is the whole
+//! set — llama.cpp skips its indexer graph there too). The engine gates
+//! the consult on !engage; engaged decode rows run the CPU masked
+//! reference (bit-identical to the CPU arm). The kernel's gather
+//! extension (top-k cell indirection, the qsa pattern) is the recorded
+//! follow-up alongside the indexer scores/top-k GPU port.
 //!
 //! Numerics class: the CPU arm computes per head a max-subtract softmax
 //! (`vec_soft_max_f32_inplace`, f64 sum) and a cell-order kqv
