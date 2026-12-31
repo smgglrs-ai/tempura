@@ -537,6 +537,476 @@ pub fn composed_windows(n_heads: usize, n_kv_heads: usize, world: usize) -> (usi
     (heads_loc, kv_heads_loc)
 }
 
+// -- nemochonk composed TP+EP (R7b, #50) ---------------------------------------
+//
+// The STAGING-TIME rank split for the nemochonk family (NemoChonk
+// Nano-95B / Flash-422B), frozen on #50 issuecomment-8241982887 §4.2 with
+// the rung plan's GATHER deviation (issuecomment-8249456175 §2.1). This
+// module is the SINGLE SOURCE OF TRUTH the shard exporter
+// (`engine/examples/nemo_shard_export.rs`), the loader's rank-local
+// config stamp-reading, and the R7c composed forward all consume — the
+// qwen4 `validate_qwen4_composed_tp_ep`/`stamp_rank_composed` pattern
+// applied to the nemochonk window set:
+//
+// - **EP experts**: contiguous expert-major BLOCK placement
+//   (`tp_ring::alltoall::expert_block` — 512 → 256/256 at TP=2,
+//   171/171/170 at TP=3). Each rank's blob is its OWN experts in the
+//   GGUF's NATIVE MXFP4 bytes (raw splice — no dequant/requant).
+// - **GDP blocks (kv=0)**: the state shards by GROUPS — contiguous
+//   windows with the remainder on the LAST ranks (40 → 20/20 at TP=2,
+//   13/13/14 at TP=3; 24 → 12/12 for the Nano). The per-group rows of
+//   attn_q (group-major [g][d]) and the per-group STEP-MAJOR rows of
+//   attn_k ([r][g][d]), attn_v ([r][g][vpw]), ssm_beta ([r][g]), the
+//   single-range rows of attn_gate ([g][vpw]) and ssm_alpha ([g]), the
+//   channel ranges of ssm_conv1d ([q | k(r-major) | v(r-major)]), and
+//   the per-group elements of ssm_a / ssm_dt.bias slice; the assembled
+//   rank-local tensor keeps the GLOBAL layout restricted to the window
+//   (identical per-group math at R7c).
+// - **MQA blocks (kv=1)**: attn_q slices by Q-HEAD WINDOW — the round-28
+//   UNIFORM CEIL ENVELOPE (32 → env 16 at TP=2; env 11 with real
+//   11/11/10 at TP=3), pad rows ZERO. attn_k/attn_v (ONE KV head) and
+//   ALL indexer.* tensors REPLICATE (the round-25 MQA precedent; the
+//   indexer cache rides the KV).
+// - **attn_output (o_proj) REPLICATED full-width** — the GATHER
+//   deviation: criterion 1 (TP == mono bit-exact) requires every rank
+//   to run the identical full-width output GEMM over the gathered
+//   mixer output; the freeze's 4.4 ring-allreduce changes f32
+//   association and is overridden (rung plan §2.1).
+// - **Vocab**: token_embd + output (untied lm_head) vocab-sharded, the
+//   round-27 padded uniform split (V' = ceil(V/world)*world; pad rows
+//   ZERO, never read).
+// - **Everything else REPLICATES** (the identical-input invariant —
+//   routers/indexer/latent/shared-expert/dense-FFN read the same
+//   full-width activations on every rank): hc_*, every norm (incl.
+//   ssm_norm — R7c indexes it by GLOBAL group id over the replicated
+//   vector), ffn_latent_down/up, ffn_gate_inp, exp_probs_b.bias,
+//   ffn_{up,down}_shexp, dense ffn_{up,down}, indexer q/k_norm
+//   weights+biases, indexer.proj, output_norm, hc_head_read.
+
+/// The nemochonk composed TP+EP plan. Rank-INDEPENDENT at validate time
+/// (rank 0); `stamp_rank_nemo` stamps this rank's windows.
+#[derive(Debug, Clone)]
+pub struct NemoTpDims {
+    /// The MQA q-head window + the padded vocab window in the
+    /// qwen4-composed `TpDims` shape: `heads_loc` = the padded q-head
+    /// ENVELOPE, `heads_real_loc` = this rank's real q heads (stamped),
+    /// `n_heads`/`head_dim` = the global MQA geometry, `kv_replicated` =
+    /// true (the 1-KV-head MQA replicates k/v on every rank),
+    /// `vocab_lo`/`vocab_loc`/`vocab_pad` = the round-27 padded vocab
+    /// window (stamped).
+    pub base: TpDims,
+    /// The GLOBAL expert count (routing stays global — the replicated
+    /// router reads full-width activations and routes in global expert
+    /// space on every rank).
+    pub n_experts: usize,
+    /// This rank's EP expert block (`tp_ring::alltoall::expert_block`:
+    /// contiguous, remainder-first — 171/171/170 at world 3).
+    pub ep_lo: usize,
+    pub ep_len: usize,
+    /// The global GDP group count (`ssm.group_count`).
+    pub gdp_groups: usize,
+    /// This rank's contiguous GDP group window (remainder on the LAST
+    /// ranks — the frozen 13/13/14 at world 3, 20/20 at world 2).
+    pub gdp_lo: usize,
+    pub gdp_len: usize,
+    /// GDP geometry from `NemoChonkExtras`: the square state dim `d`
+    /// (`ssm.state_size`), the per-group value width `vpw`
+    /// (`gdp_inner / groups` == 64), and the Householder step count `r`.
+    pub gdp_state: usize,
+    pub gdp_vpw: usize,
+    pub gdp_householder: usize,
+}
+
+impl NemoTpDims {
+    /// The rank's real MQA q heads within its padded envelope.
+    pub fn mqa_real(&self) -> usize {
+        self.base.heads_real_loc
+    }
+    /// The rank's padded MQA q-head envelope (uniform across ranks).
+    pub fn mqa_env(&self) -> usize {
+        self.base.heads_loc
+    }
+    /// The global MQA head count (`base.n_heads` — the loader's
+    /// `num_attention_heads` for nemochonk IS the MQA head count).
+    pub fn mqa_global(&self) -> usize {
+        self.base.n_heads
+    }
+    /// The rank's real vocab rows within its padded envelope.
+    pub fn vocab_real(&self) -> usize {
+        let hi = (self.base.vocab_lo + self.base.vocab_loc).min(self.vocab_global());
+        hi.saturating_sub(self.base.vocab_lo)
+    }
+    /// The global vocab (V; the padded V' is `vocab_loc * world`).
+    pub fn vocab_global(&self) -> usize {
+        self.base.vocab_loc * self.base.world as usize - self.base.vocab_pad
+    }
+}
+
+/// The loader's physical→engine tensor-name mapping for the nemochonk
+/// arch (the R7b shard exporter's verify pairs its kept PHYSICAL names
+/// with the ENGINE names the loader serves — single-sourced in
+/// gguf_loader.rs, exposed for the example; an unmapped name fails
+/// closed in the verify).
+pub fn nemo_engine_name(physical: &str) -> Option<String> {
+    crate::gguf_loader::map_gguf_name(physical, "nemochonk")
+}
+
+/// The GDP group window: contiguous `[lo, lo+len)` with the remainder on
+/// the LAST ranks — the freeze's 13/13/14 at (40, world 3). Pure.
+pub fn nemo_group_window(groups: usize, rank: u32, world: u32) -> (usize, usize) {
+    let n = world as usize;
+    let base = groups / n;
+    let rem = groups % n;
+    let len = base + usize::from(rank as usize + rem >= n);
+    let lo = rank as usize * base + (rank as usize).saturating_sub(n - rem);
+    (lo, len)
+}
+
+/// Validate a nemochonk config for the composed TP+EP split and derive
+/// the rank-0 plan. Fail-closed on every non-divisible/misaligned shape
+/// the split depends on.
+pub fn validate_nemochonk_composed_tp_ep(
+    config: &ModelConfig,
+    world: u32,
+) -> TpResult<NemoTpDims> {
+    let Some(nx) = &config.nemochonk else {
+        return err("nemochonk composed TP+EP requires the nemochonk extras (arch nemochonk)");
+    };
+    let Some(kinds) = &config.layer_kinds else {
+        return err("nemochonk composed TP+EP requires the per-block layer kinds");
+    };
+    if kinds.len() != config.num_layers {
+        return err(format!(
+            "layer kinds len {} != block count {}",
+            kinds.len(),
+            config.num_layers
+        ));
+    }
+    let n_mqa = kinds
+        .iter()
+        .filter(|k| **k == crate::config::LayerKind::Attention)
+        .count();
+    let n_gdp = config.num_layers - n_mqa;
+    if n_gdp == 0 {
+        return err("nemochonk composed TP+EP: no GDP blocks (kv=0) in the layer-kind map");
+    }
+    if nx.gdp_inner != 64 * nx.gdp_groups {
+        return err(format!(
+            "nemochonk composed TP+EP: ssm.inner_size {} != 64 * group_count {} \
+             (the family shape law the local config re-derives)",
+            nx.gdp_inner, nx.gdp_groups
+        ));
+    }
+    if world == 1 {
+        let heads = nx.mqa_heads;
+        return Ok(NemoTpDims {
+            base: TpDims {
+                rank: 0,
+                head_dim: nx.mqa_head_dim,
+                n_heads: heads,
+                n_kv_heads: 1,
+                heads_loc: heads,
+                kv_heads_loc: 1,
+                q_loc: heads * nx.mqa_head_dim,
+                kv_loc: nx.mqa_head_dim,
+                inter_loc: config.intermediate_size,
+                vocab_lo: 0,
+                vocab_loc: config.vocab_size,
+                vocab_pad: 0,
+                kv_replicated: true,
+                world: 1,
+                q_pad: 0,
+                kv_pad: 0,
+                inter_pad: 0,
+                heads_real_loc: heads,
+                kv_heads_real_loc: 1,
+                inter_real_loc: config.intermediate_size,
+            },
+            n_experts: nx.n_experts,
+            ep_lo: 0,
+            ep_len: nx.n_experts,
+            gdp_groups: nx.gdp_groups,
+            gdp_lo: 0,
+            gdp_len: nx.gdp_groups,
+            gdp_state: nx.gdp_state,
+            gdp_vpw: nx.gdp_inner / nx.gdp_groups,
+            gdp_householder: nx.gdp_householder,
+        });
+    }
+    let worldu = world as usize;
+    if nx.n_experts == 0 {
+        return err("nemochonk composed TP+EP requires a MoE config (expert_count == 0)");
+    }
+    if nx.n_experts < worldu {
+        return err(format!(
+            "nemochonk composed TP+EP: expert_count {} < world {world} leaves empty expert blocks",
+            nx.n_experts
+        ));
+    }
+    if nx.gdp_groups < worldu {
+        return err(format!(
+            "nemochonk composed TP+EP: ssm.group_count {} < world {world} leaves empty GDP group windows",
+            nx.gdp_groups
+        ));
+    }
+    // The MQA q-head envelope: the round-28 uniform ceil window. An EMPTY
+    // window (heads < world) is legal composed-only (the qwen4 precedent
+    // — the rank's expert block and GDP groups are its work).
+    let heads_loc = nx.mqa_heads.div_ceil(worldu);
+    // The round-27 padded vocab: V' = ceil(V/world)*world uniform.
+    let vocab_pad = (worldu - config.vocab_size % worldu) % worldu;
+    let vocab_loc = (config.vocab_size + vocab_pad) / worldu;
+    Ok(NemoTpDims {
+        base: TpDims {
+            rank: 0,
+            head_dim: nx.mqa_head_dim,
+            n_heads: nx.mqa_heads,
+            n_kv_heads: 1,
+            heads_loc,
+            kv_heads_loc: 1,
+            q_loc: heads_loc * nx.mqa_head_dim,
+            kv_loc: nx.mqa_head_dim,
+            inter_loc: config.intermediate_size,
+            vocab_lo: 0,
+            vocab_loc,
+            vocab_pad,
+            kv_replicated: true,
+            world,
+            q_pad: heads_loc * worldu - nx.mqa_heads,
+            kv_pad: 0,
+            inter_pad: 0,
+            heads_real_loc: heads_loc,
+            kv_heads_real_loc: 1,
+            inter_real_loc: config.intermediate_size,
+        },
+        n_experts: nx.n_experts,
+        ep_lo: 0,
+        ep_len: nx.n_experts,
+        gdp_groups: nx.gdp_groups,
+        gdp_lo: 0,
+        gdp_len: nx.gdp_groups,
+        gdp_state: nx.gdp_state,
+        gdp_vpw: nx.gdp_inner / nx.gdp_groups,
+        gdp_householder: nx.gdp_householder,
+    })
+}
+
+/// The nemo twin of [`stamp_rank_composed`]: stamps this rank's EP block,
+/// GDP group window, real MQA q-head occupancy, and vocab range into the
+/// plan. The EMPTY MQA window is legal (real 0 — the rank's expert block
+/// and GDP groups are its work; the qwen4 composed precedent).
+pub fn stamp_rank_nemo(
+    mut dims: NemoTpDims,
+    _config: &ModelConfig,
+    shard: TpShard,
+) -> TpResult<NemoTpDims> {
+    let r = shard.rank as usize;
+    dims.base.world = shard.world;
+    dims.base.rank = shard.rank;
+    let (elo, ehi) = tp_ring::alltoall::expert_block(dims.n_experts, shard.rank, shard.world);
+    dims.ep_lo = elo;
+    dims.ep_len = ehi - elo;
+    let (glo, glen) = nemo_group_window(dims.gdp_groups, shard.rank, shard.world);
+    if glen == 0 {
+        return err(format!(
+            "rank {r}: empty GDP group window (group_count {} < world {})",
+            dims.gdp_groups, shard.world
+        ));
+    }
+    dims.gdp_lo = glo;
+    dims.gdp_len = glen;
+    // The base TpDims carries the MQA heads in n_heads (validate) —
+    // stamp the real occupancy against the GLOBAL head count.
+    let heads_global = dims.base.n_heads;
+    dims.base.heads_real_loc = real_extent(heads_global, dims.base.heads_loc, r).unwrap_or(0);
+    dims.base.vocab_lo = r * dims.base.vocab_loc;
+    Ok(dims)
+}
+
+/// The rank-local nemochonk config (the loader's stamp-reading target and
+/// the R7c composed forward's config): the GDP group count / inner size /
+/// dt rank and the MQA head count shrink to the rank's windows (matching
+/// the shard's rank-local tensor shapes); routing stays GLOBAL (the
+/// replicated router), vocab stays GLOBAL (the embedding_sliced stamp),
+/// and the FFN-family per-block lengths stay (the dense/shexp/latent
+/// tensors replicate full-width).
+pub fn local_config_nemo(config: &ModelConfig, dims: &NemoTpDims) -> ModelConfig {
+    let mut c = config.clone();
+    c.num_attention_heads = dims.base.heads_loc;
+    let Some(nx) = c.nemochonk.as_mut() else {
+        return c;
+    };
+    nx.gdp_groups = dims.gdp_len;
+    nx.gdp_inner = 64 * dims.gdp_len;
+    nx.gdp_dt_rank = dims.gdp_len;
+    nx.mqa_heads = dims.base.heads_loc;
+    c
+}
+
+/// The slice plan for ONE nemochonk tensor: contiguous ranges of the
+/// source's sliced dim (ne1 rows, or ne0 elements when `flat`),
+/// assembled in order, plus the zero-padded envelope suffix. `None` from
+/// [`NemoTpDims::slice`] = REPLICATED.
+#[derive(Debug, Clone)]
+pub struct NemoSlice {
+    /// `(lo, len)` per contiguous source range, in assembly order.
+    pub ranges: Vec<(usize, usize)>,
+    /// The assembled output length along the sliced dim.
+    pub out_len: usize,
+    /// Zero-padded envelope rows beyond the ranges (MQA q-head / vocab
+    /// pads — all-zero rows whose outputs are never read).
+    pub pad_rows: usize,
+    /// The sliced dim is ne0 (the 1-D per-group vectors ssm_a /
+    /// ssm_dt.bias).
+    pub flat: bool,
+}
+
+impl NemoTpDims {
+    /// The slice plan for a tensor name — BOTH namespaces (the physical
+    /// GGUF `blk.N.<suffix>` and the engine `model.layers.N.<mapped>`),
+    /// so the exporter (physical) and the loader-path verify (engine)
+    /// cannot drift. `kinds` is the per-block layer-kind map (DeltaNet =
+    /// GDP, Attention = MQA). `None` = replicate.
+    pub fn slice(&self, name: &str, kinds: &[crate::config::LayerKind]) -> Option<NemoSlice> {
+        // global vocab tables (both namespaces)
+        let vocab = |real: usize, env: usize| NemoSlice {
+            ranges: vec![(self.base.vocab_lo, real)],
+            out_len: env,
+            pad_rows: env - real,
+            flat: false,
+        };
+        if name == "token_embd.weight" || name == "model.embed_tokens.weight" {
+            return Some(vocab(self.vocab_real(), self.base.vocab_loc));
+        }
+        if name == "output.weight" || name == "lm_head.weight" {
+            return Some(vocab(self.vocab_real(), self.base.vocab_loc));
+        }
+        // per-block tensors: parse blk.N / model.layers.N + normalize the
+        // suffix to the physical form
+        let (blk, suffix) = if let Some(rest) = name.strip_prefix("blk.") {
+            let dot = rest.find('.')?;
+            (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..])
+        } else if let Some(rest) = name.strip_prefix("model.layers.") {
+            let dot = rest.find('.')?;
+            (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..])
+        } else {
+            return None;
+        };
+        let suffix = match suffix {
+            "self_attn.q_proj.weight" => "attn_q.weight",
+            "self_attn.k_proj.weight" => "attn_k.weight",
+            "self_attn.v_proj.weight" => "attn_v.weight",
+            "ssm.gate_proj.weight" => "attn_gate.weight",
+            "ssm.conv1d.weight" => "ssm_conv1d.weight",
+            "ssm.A_log.weight" => "ssm_a.weight",
+            "ssm.dt_proj.bias" => "ssm_dt.bias",
+            "ssm.alpha.weight" => "ssm_alpha.weight",
+            "ssm.beta.weight" => "ssm_beta.weight",
+            _ => suffix,
+        };
+        let is_gdp = kinds
+            .get(blk)
+            .map(|k| *k == crate::config::LayerKind::DeltaNet)
+            .unwrap_or(false);
+        if !is_gdp {
+            // MQA block: only attn_q window-slices (envelope-padded);
+            // k/v (ONE kv head), indexer.*, o_proj replicate.
+            if suffix != "attn_q.weight" {
+                return None;
+            }
+            let env = self.base.heads_loc * self.base.head_dim;
+            let real = self.base.heads_real_loc * self.base.head_dim;
+            let lo = self.base.rank as usize * env;
+            return Some(NemoSlice {
+                ranges: vec![(lo, real)],
+                out_len: env,
+                pad_rows: env - real,
+                flat: false,
+            });
+        }
+        // GDP block: group-window slices. Layouts (nemochonk.cpp, op-for-
+        // op): q [g][d] group-major; k [r][g][d] step-major; v [r][g][vpw]
+        // step-major; beta [r][g] step-major; conv1d channels
+        // [q | k(r-major) | v(r-major)] with per-segment group-major rows.
+        let (lo, len) = (self.gdp_lo, self.gdp_len);
+        let (d, vpw, r) = (self.gdp_state, self.gdp_vpw, self.gdp_householder);
+        let g = self.gdp_groups;
+        let qd = g * d; // global q rows
+        let kd = g * d * r; // global k rows
+        let one = NemoSlice {
+            ranges: vec![],
+            out_len: 0,
+            pad_rows: 0,
+            flat: false,
+        };
+        let mut s = match suffix {
+            "attn_q.weight" => NemoSlice {
+                ranges: vec![(lo * d, len * d)],
+                out_len: len * d,
+                ..one
+            },
+            "attn_k.weight" => NemoSlice {
+                ranges: (0..r)
+                    .map(|j| (j * qd + lo * d, len * d))
+                    .collect(),
+                out_len: len * d * r,
+                ..one
+            },
+            "attn_v.weight" => NemoSlice {
+                ranges: (0..r)
+                    .map(|j| (j * g * vpw + lo * vpw, len * vpw))
+                    .collect(),
+                out_len: len * vpw * r,
+                ..one
+            },
+            "attn_gate.weight" => NemoSlice {
+                ranges: vec![(lo * vpw, len * vpw)],
+                out_len: len * vpw,
+                ..one
+            },
+            "ssm_alpha.weight" => NemoSlice {
+                ranges: vec![(lo, len)],
+                out_len: len,
+                ..one
+            },
+            "ssm_beta.weight" => NemoSlice {
+                ranges: (0..r).map(|j| (j * g + lo, len)).collect(),
+                out_len: len * r,
+                ..one
+            },
+            "ssm_conv1d.weight" => {
+                // channels: [q (qd) | k_0..k_{r-1} (qd each) | v_0..v_{r-1}
+                // (g*vpw each)], per-segment group-major
+                let mut ranges = Vec::with_capacity(1 + 2 * r);
+                ranges.push((lo * d, len * d));
+                for j in 0..r {
+                    ranges.push((qd + j * qd + lo * d, len * d));
+                }
+                for j in 0..r {
+                    ranges.push((qd + kd + j * g * vpw + lo * vpw, len * vpw));
+                }
+                NemoSlice {
+                    ranges,
+                    out_len: len * (d + r * (d + vpw)),
+                    ..one
+                }
+            }
+            "ssm_a.weight" | "ssm_dt.bias" => NemoSlice {
+                ranges: vec![(lo, len)],
+                out_len: len,
+                flat: true,
+                pad_rows: 0,
+            },
+            // ssm_norm REPLICATES (the mandate's list) — R7c indexes it
+            // by GLOBAL group id; o_proj replicates (the gather
+            // pattern); norms/hc_* replicate.
+            _ => return None,
+        };
+        s.pad_rows = 0; // group windows are exact — no envelope pads
+        Some(s)
+    }
+}
+
 /// A projection/embedding weight as this rank holds it: f32 rows, or a
 /// raw ggml-quantized blob (round 25's quantized family — the shard
 /// stays QUANTIZED, so per-rank weight memory genuinely scales down).
@@ -3332,6 +3802,373 @@ mod tests {
             assert!(dist[0].iter().all(|x| x.is_finite()));
         }
     }
+    // -- nemochonk composed TP+EP (R7b, #50) --------------------------------
+
+    /// A nemochonk-family test config (the Flash at `blocks=52 /
+    /// groups=40 / heads=32`, the Nano at `blocks=40 / groups=24 /
+    /// heads=16`). `kv_blocks` lists the MQA (kv=1) block indices.
+    fn nemo_test_config(
+        blocks: usize,
+        kv_blocks: &[usize],
+        groups: usize,
+        mqa_heads: usize,
+        experts: usize,
+        vocab: usize,
+    ) -> ModelConfig {
+        let mut c = llama_test_config(3072, mqa_heads, 1, 12288, blocks, false);
+        c.vocab_size = vocab;
+        c.n_experts = experts;
+        c.n_experts_used = 10;
+        c.layer_kinds = Some(
+            (0..blocks)
+                .map(|b| {
+                    if kv_blocks.contains(&b) {
+                        LayerKind::Attention
+                    } else {
+                        LayerKind::DeltaNet
+                    }
+                })
+                .collect(),
+        );
+        c.nemochonk = Some(crate::config::NemoChonkExtras {
+            hc: 3,
+            gdp_groups: groups,
+            gdp_state: 128,
+            gdp_inner: 64 * groups,
+            gdp_conv: 4,
+            gdp_householder: 3,
+            gdp_dt_rank: groups,
+            mqa_heads,
+            mqa_head_dim: 256,
+            idx_heads: 4,
+            idx_head_dim: 128,
+            idx_top_k: 2048,
+            norm_eps: 1e-6,
+            rms_eps: 1e-6,
+            n_experts: experts,
+            n_experts_used: 10,
+            n_experts_shared: 1,
+            moe_latent: 768,
+            routed_scale: 3.16,
+            weights_norm: true,
+            router_bias_on_logits: false,
+            relu_clamp: 16.0,
+            ffn_len: vec![0; blocks],
+            ffn_exp_len: vec![0; blocks],
+        });
+        c
+    }
+
+    fn flash_kv_blocks() -> Vec<usize> {
+        vec![3, 7, 11, 15, 19, 23, 27, 32, 36, 40, 44, 48]
+    }
+
+    fn nano_kv_blocks() -> Vec<usize> {
+        vec![3, 7, 12, 17, 22, 27, 32, 36]
+    }
+
+    /// The frozen Flash split at TP=2 (the #50 freeze §4.2 + the ladder
+    /// pairing): experts 256/256, groups 20/20, q-heads 16/16, vocab
+    /// 131,072/131,072 exact.
+    #[test]
+    fn test_nemo_flash_tp2_windows() {
+        let cfg = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
+        for (rank, elo, elen, glo, glen, env, real, vlo) in [
+            (0u32, 0usize, 256usize, 0usize, 20usize, 16usize, 16usize, 0usize),
+            (1, 256, 256, 20, 20, 16, 16, 131072),
+        ] {
+            let d = stamp_rank_nemo(
+                validate_nemochonk_composed_tp_ep(&cfg, 2).unwrap(),
+                &cfg,
+                TpShard::new(rank, 2),
+            )
+            .unwrap();
+            assert_eq!((d.ep_lo, d.ep_len), (elo, elen), "rank {rank} EP block");
+            assert_eq!((d.gdp_lo, d.gdp_len), (glo, glen), "rank {rank} GDP window");
+            assert_eq!(d.mqa_env(), env, "rank {rank} MQA envelope");
+            assert_eq!(d.mqa_real(), real, "rank {rank} MQA real");
+            assert_eq!(d.base.q_pad, 0, "rank {rank} no q pads at TP=2");
+            assert_eq!((d.base.vocab_lo, d.base.vocab_loc, d.base.vocab_pad), (vlo, 131072, 0));
+            assert_eq!(d.vocab_global(), 262144);
+            assert_eq!(d.vocab_real(), 131072);
+        }
+    }
+
+    /// The frozen Flash split at TP=3: experts 171/171/170
+    /// (expert_block), groups 13/13/14 (remainder LAST), q-head
+    /// envelope 11 with real 11/11/10 (one pad head on rank 2), vocab
+    /// V'=262,146 padded uniform 87,382 (rank 2 real 87,380, 2 pad rows).
+    #[test]
+    fn test_nemo_flash_tp3_windows() {
+        let cfg = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
+        for (rank, elo, elen, glo, glen, real, vreal) in [
+            (0u32, 0usize, 171usize, 0usize, 13usize, 11usize, 87382usize),
+            (1, 171, 171, 13, 13, 11, 87382),
+            (2, 342, 170, 26, 14, 10, 87380),
+        ] {
+            let d = stamp_rank_nemo(
+                validate_nemochonk_composed_tp_ep(&cfg, 3).unwrap(),
+                &cfg,
+                TpShard::new(rank, 3),
+            )
+            .unwrap();
+            assert_eq!((d.ep_lo, d.ep_len), (elo, elen), "rank {rank} EP block");
+            assert_eq!((d.gdp_lo, d.gdp_len), (glo, glen), "rank {rank} GDP window");
+            assert_eq!(d.mqa_env(), 11, "rank {rank} envelope");
+            assert_eq!(d.mqa_real(), real, "rank {rank} real q heads");
+            assert_eq!(d.base.q_pad, 1, "one global pad head slot");
+            assert_eq!(d.base.vocab_loc, 87382, "rank {rank} vocab envelope");
+            assert_eq!(d.base.vocab_pad, 2, "V' - V");
+            assert_eq!(d.vocab_global(), 262144);
+            assert_eq!(d.vocab_real(), vreal, "rank {rank} real vocab rows");
+        }
+        // V' itself: ceil(262144/3)*3 = 262146
+        let d0 = validate_nemochonk_composed_tp_ep(&cfg, 3).unwrap();
+        assert_eq!(d0.base.vocab_loc * 3, 262146);
+    }
+
+    /// The Nano split at TP=2: groups 24 → 12/12, q-heads 16 → 8/8.
+    #[test]
+    fn test_nemo_nano_tp2_windows() {
+        let cfg = nemo_test_config(40, &nano_kv_blocks(), 24, 16, 512, 262144);
+        for (rank, glo, glen, env, vlo) in [
+            (0u32, 0usize, 12usize, 8usize, 0usize),
+            (1, 12, 12, 8, 131072),
+        ] {
+            let d = stamp_rank_nemo(
+                validate_nemochonk_composed_tp_ep(&cfg, 2).unwrap(),
+                &cfg,
+                TpShard::new(rank, 2),
+            )
+            .unwrap();
+            assert_eq!((d.gdp_lo, d.gdp_len), (glo, glen));
+            assert_eq!((d.mqa_env(), d.mqa_real()), (env, env));
+            assert_eq!(d.base.vocab_lo, vlo);
+            assert_eq!(d.gdp_vpw, 64);
+            assert_eq!(d.gdp_state, 128);
+            assert_eq!(d.gdp_householder, 3);
+        }
+    }
+
+    /// The group-window discipline: contiguous, covering, remainder on
+    /// the LAST ranks — the frozen 13/13/14 at (40,3), and the balanced
+    /// tail for larger remainders.
+    #[test]
+    fn test_nemo_group_window_table() {
+        let cases: Vec<(usize, u32, Vec<(usize, usize)>)> = vec![
+            (40, 2, vec![(0, 20), (20, 20)]),
+            (40, 3, vec![(0, 13), (13, 13), (26, 14)]),
+            (24, 2, vec![(0, 12), (12, 12)]),
+            (24, 3, vec![(0, 8), (8, 8), (16, 8)]),
+            (41, 3, vec![(0, 13), (13, 14), (27, 14)]),
+            (7, 3, vec![(0, 2), (2, 2), (4, 3)]),
+        ];
+        for (g, w, want) in cases {
+            let mut cover: Vec<(usize, usize)> = Vec::new();
+            for r in 0..w {
+                let (lo, len) = nemo_group_window(g, r, w);
+                assert_eq!(
+                    (lo, len),
+                    want[r as usize],
+                    "group window ({g}, world {w}, rank {r})"
+                );
+                cover.push((lo, len));
+            }
+            // disjoint + covering
+            let mut sorted = cover.clone();
+            sorted.sort();
+            assert_eq!(sorted.first().unwrap().0, 0);
+            let mut hi = 0usize;
+            for (lo, len) in &sorted {
+                assert_eq!(*lo, hi, "contiguous cover at ({g},{w})");
+                hi = lo + len;
+            }
+            assert_eq!(hi, g, "covering at ({g},{w})");
+        }
+    }
+
+    /// The GDP slice ranges at the Nano geometry (24 groups, d=128,
+    /// vpw=64, r=3) at TP=2 rank 1: the step-major layouts slice per
+    /// Householder step, the assembled output keeps the global layout
+    /// restricted to the window.
+    #[test]
+    fn test_nemo_gdp_slice_ranges() {
+        let cfg = nemo_test_config(40, &nano_kv_blocks(), 24, 16, 512, 262144);
+        let d = stamp_rank_nemo(
+            validate_nemochonk_composed_tp_ep(&cfg, 2).unwrap(),
+            &cfg,
+            TpShard::new(1, 2),
+        )
+        .unwrap();
+        let kinds = cfg.layer_kinds.as_ref().unwrap();
+        let g = 24usize;
+        let (d_, vpw, r) = (128usize, 64usize, 3usize);
+        let qd = g * d_; // 3072
+        let kd = g * d_ * r; // 9216
+
+        // blk.0 is a GDP block (kv=0)
+        let sq = d.slice("blk.0.attn_q.weight", kinds).unwrap();
+        assert_eq!(sq.ranges, vec![(12 * 128, 12 * 128)]);
+        assert_eq!(sq.out_len, 12 * 128);
+        assert!(!sq.flat);
+
+        let sk = d.slice("blk.0.attn_k.weight", kinds).unwrap();
+        assert_eq!(
+            sk.ranges,
+            (0..r).map(|j| (j * qd + 12 * d_, 12 * d_)).collect::<Vec<_>>()
+        );
+        assert_eq!(sk.out_len, 12 * d_ * r);
+
+        let sv = d.slice("blk.0.attn_v.weight", kinds).unwrap();
+        assert_eq!(
+            sv.ranges,
+            (0..r).map(|j| (j * g * vpw + 12 * vpw, 12 * vpw)).collect::<Vec<_>>()
+        );
+        assert_eq!(sv.out_len, 12 * vpw * r);
+
+        let sb = d.slice("blk.0.ssm_beta.weight", kinds).unwrap();
+        assert_eq!(sb.ranges, (0..r).map(|j| (j * g + 12, 12)).collect::<Vec<_>>());
+        assert_eq!(sb.out_len, 12 * r);
+
+        let sc = d.slice("blk.0.ssm_conv1d.weight", kinds).unwrap();
+        // q segment then r k-segments then r v-segments
+        let mut want = vec![(12 * d_, 12 * d_)];
+        for j in 0..r {
+            want.push((qd + j * qd + 12 * d_, 12 * d_));
+        }
+        for j in 0..r {
+            want.push((qd + kd + j * g * vpw + 12 * vpw, 12 * vpw));
+        }
+        assert_eq!(sc.ranges, want);
+        assert_eq!(sc.out_len, 12 * (d_ + r * (d_ + vpw)));
+
+        // the 1-D per-group vectors slice along ne0
+        let sa = d.slice("blk.0.ssm_a.weight", kinds).unwrap();
+        assert_eq!(sa.ranges, vec![(12, 12)]);
+        assert_eq!(sa.out_len, 12);
+        assert!(sa.flat);
+        let sdt = d.slice("blk.0.ssm_dt.bias", kinds).unwrap();
+        assert_eq!(sdt.ranges, vec![(12, 12)]);
+        assert!(sdt.flat);
+
+        // ssm_norm replicates (the mandate) — R7c indexes it globally
+        assert!(d.slice("blk.0.ssm_norm.weight", kinds).is_none());
+        // o_proj replicates (the gather deviation)
+        assert!(d.slice("blk.0.attn_output.weight", kinds).is_none());
+        // engine namespace agrees with the physical one
+        assert_eq!(
+            d.slice("model.layers.0.self_attn.k_proj.weight", kinds).unwrap().ranges,
+            sk.ranges
+        );
+        assert_eq!(
+            d.slice("model.layers.0.ssm.A_log.weight", kinds).unwrap().ranges,
+            sa.ranges
+        );
+
+        // blk.3 is an MQA block: attn_q windows, k/v replicate
+        let mq = d.slice("blk.3.attn_q.weight", kinds).unwrap();
+        assert_eq!(mq.ranges, vec![(8 * 256, 8 * 256)]);
+        assert_eq!(mq.out_len, 8 * 256);
+        assert_eq!(mq.pad_rows, 0);
+        assert!(d.slice("blk.3.attn_k.weight", kinds).is_none());
+        assert!(d.slice("blk.3.indexer.attn_k.weight", kinds).is_none());
+        assert!(d.slice("blk.3.attn_output.weight", kinds).is_none());
+
+        // vocab tables
+        let st = d.slice("token_embd.weight", kinds).unwrap();
+        assert_eq!(st.ranges, vec![(131072, 131072)]);
+        assert_eq!(st.out_len, 131072);
+        assert_eq!(st.pad_rows, 0);
+        let so = d.slice("lm_head.weight", kinds).unwrap();
+        assert_eq!(so.ranges, st.ranges);
+    }
+
+    /// The MQA padded envelope at world 3 (Flash): rank 2's window holds
+    /// ONE pad head — zero rows, never read; the empty window (heads <
+    /// world) is legal composed-only.
+    #[test]
+    fn test_nemo_mqa_envelope_pad_and_empty() {
+        let cfg = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
+        let kinds = cfg.layer_kinds.as_ref().unwrap();
+        let d2 = stamp_rank_nemo(
+            validate_nemochonk_composed_tp_ep(&cfg, 3).unwrap(),
+            &cfg,
+            TpShard::new(2, 3),
+        )
+        .unwrap();
+        let s = d2.slice("blk.3.attn_q.weight", kinds).unwrap();
+        assert_eq!(s.ranges, vec![(2 * 11 * 256, 10 * 256)]);
+        assert_eq!(s.out_len, 11 * 256);
+        assert_eq!(s.pad_rows, 256);
+
+        // heads < world: rank 2 owns an EMPTY attention window (legal —
+        // its expert block and GDP groups are its work)
+        let tiny = nemo_test_config(4, &[3], 6, 2, 8, 64);
+        let d = stamp_rank_nemo(
+            validate_nemochonk_composed_tp_ep(&tiny, 3).unwrap(),
+            &tiny,
+            TpShard::new(2, 3),
+        )
+        .unwrap();
+        assert_eq!(d.mqa_env(), 1);
+        assert_eq!(d.mqa_real(), 0);
+        let s = d.slice("blk.3.attn_q.weight", tiny.layer_kinds.as_ref().unwrap()).unwrap();
+        assert_eq!(s.ranges, vec![(2 * 256, 0)]);
+        assert_eq!(s.pad_rows, 256);
+    }
+
+    /// Fail-closed: no nemochonk extras, no layer kinds, experts <
+    /// world, groups < world, and the family shape law.
+    #[test]
+    fn test_nemo_fail_closed() {
+        let mut cfg = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
+        assert!(validate_nemochonk_composed_tp_ep(&cfg, 2).is_ok());
+        cfg.nemochonk = None;
+        assert!(validate_nemochonk_composed_tp_ep(&cfg, 2).is_err());
+        let mut cfg = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
+        cfg.layer_kinds = None;
+        assert!(validate_nemochonk_composed_tp_ep(&cfg, 2).is_err());
+        // experts < world
+        let few = nemo_test_config(8, &[3], 24, 16, 2, 4096);
+        assert!(validate_nemochonk_composed_tp_ep(&few, 3).is_err());
+        // groups < world
+        let thin = nemo_test_config(8, &[3], 2, 16, 512, 4096);
+        assert!(validate_nemochonk_composed_tp_ep(&thin, 3).is_err());
+        // the family shape law (gdp_inner == 64 * groups)
+        let mut bad = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
+        bad.nemochonk.as_mut().unwrap().gdp_inner = 2560 + 64;
+        assert!(validate_nemochonk_composed_tp_ep(&bad, 2).is_err());
+    }
+
+    /// The rank-local config: the GDP group count / inner size / dt rank
+    /// and the MQA head count shrink to the rank's windows (matching the
+    /// shard's rank-local tensor shapes); routing stays GLOBAL (the
+    /// replicated router), vocab stays GLOBAL (the embedding_sliced
+    /// stamp).
+    #[test]
+    fn test_nemo_local_config() {
+        let cfg = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
+        let d = stamp_rank_nemo(
+            validate_nemochonk_composed_tp_ep(&cfg, 2).unwrap(),
+            &cfg,
+            TpShard::new(1, 2),
+        )
+        .unwrap();
+        let lc = local_config_nemo(&cfg, &d);
+        let nx = lc.nemochonk.as_ref().unwrap();
+        assert_eq!(nx.gdp_groups, 20);
+        assert_eq!(nx.gdp_inner, 64 * 20);
+        assert_eq!(nx.gdp_dt_rank, 20);
+        assert_eq!(nx.mqa_heads, 16);
+        assert_eq!(lc.num_attention_heads, 16);
+        // global routing + vocab stay
+        assert_eq!(nx.n_experts, 512);
+        assert_eq!(lc.vocab_size, 262144);
+        assert_eq!(lc.n_experts, 512);
+        // num_kv_heads stays 1 (the MQA KV replicates)
+        assert_eq!(lc.num_kv_heads, 1);
+    }
+
 }
 
 /// Round 28: the head-padding window schedule is pure integer arithmetic
@@ -3475,6 +4312,41 @@ mod kani_proofs {
                 maxreal = maxreal.max(vp.min(v.saturating_sub(r * vp)));
             }
             assert!(maxreal == vp); // at least one full window
+        }
+    }
+
+    /// R7b (#50): the GDP group window (the frozen remainder-LAST
+    /// split — 13/13/14 at world 3) is contiguous, non-empty, and
+    /// covering. Concrete world sweep + symbolic groups (the
+    /// `composed_vocab_pad_split_conserves` pattern — a symbolic loop
+    /// bound is the documented unwinding wall).
+    #[kani::proof]
+    fn nemo_group_window_covers() {
+        let groups: usize = kani::any_where(|g| *g >= 1 && *g <= 128);
+        for world in [2u32, 3, 4, 5] {
+            if (groups as u32) < world {
+                continue; // validate rejects groups < world fail-closed
+            }
+            let mut hi = 0usize;
+            for r in 0..world {
+                let (lo, len) = nemo_group_window(groups, r, world);
+                assert!(lo == hi, "contiguous");
+                assert!(len >= 1, "no empty window");
+                assert!(lo + len <= groups, "in bounds");
+                hi = lo + len;
+            }
+            assert!(hi == groups, "covering");
+            // the remainder lands on the LAST ranks: lengths are
+            // non-decreasing and base or base+1
+            let base = groups / world as usize;
+            for r in 0..world {
+                let (_, len) = nemo_group_window(groups, r, world);
+                assert!(len == base || len == base + 1);
+                if r + 1 < world {
+                    let (_, next) = nemo_group_window(groups, r + 1, world);
+                    assert!(next >= len, "remainder LAST");
+                }
+            }
         }
     }
 }

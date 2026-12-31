@@ -1126,7 +1126,10 @@ fn split_fused_ffn_up(
     ])
 }
 
-fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
+// pub(crate): the R7b nemo shard exporter's loader-path verify maps its
+// kept PHYSICAL tensor names to the ENGINE names the loader serves
+// (single-sourced here — a drifted table fails closed in the verify).
+pub(crate) fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
     match gguf_name {
         "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
         "output_norm.weight" => return Some("model.norm.weight".into()),
@@ -3257,6 +3260,31 @@ impl GgufLoader {
             if let Some(vs) = vocab_size_from_embed {
                 if vs > 0 && !tp_embedding_sliced {
                     config.vocab_size = vs;
+                }
+            }
+            // R7b (#50): a nemochonk TP shard stamps
+            // `tempura.tp.{rank,world}`; the loader derives the
+            // RANK-LOCAL config through the SAME validate+stamp pair the
+            // exporter used (tp.rs — the single source of truth). The
+            // shard's tensor shapes are rank-local (GDP group windows,
+            // MQA q-head envelopes, the EP expert block); routing and
+            // vocab stay GLOBAL (the replicated router + the
+            // embedding_sliced stamp above). Unstamped files (the full
+            // models) are untouched.
+            if arch == "nemochonk" {
+                let tp_rank = metadata
+                    .get("tempura.tp.rank")
+                    .and_then(|v| v.as_u32());
+                let tp_world = metadata
+                    .get("tempura.tp.world")
+                    .and_then(|v| v.as_u32());
+                if let (Some(rank), Some(world)) = (tp_rank, tp_world) {
+                    let dims = crate::tp::validate_nemochonk_composed_tp_ep(&config, world)
+                        .map_err(|e| LoadError::GgufParse(e.0))?;
+                    let shard = crate::tp::TpShard::new(rank, world);
+                    let dims = crate::tp::stamp_rank_nemo(dims, &config, shard)
+                        .map_err(|e| LoadError::GgufParse(e.0))?;
+                    config = crate::tp::local_config_nemo(&config, &dims);
                 }
             }
         }
