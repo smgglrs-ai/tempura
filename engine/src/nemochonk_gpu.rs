@@ -1593,8 +1593,17 @@ impl NemoGpuModel {
         if m > max_m || m == 0 {
             return None;
         }
-        let h = nx.gdp_groups * nx.gdp_state; // concat k == hidden (checked at build)
-        debug_assert_eq!(h, x.len() / m);
+        // The BLOCK INPUT width is the FULL hidden — NOT the window's
+        // groups*state (that identity (h == groups*state) holds only on
+        // mono; a shard's group window halves nx.gdp_groups and the
+        // derivation fed the concat GEMV HALF the input, every dot
+        // product truncated, a deterministic ~10x nll — the bisect's
+        // find at CHUNKS=1: GDP-off 378.65 vs GDP-on 4206.94). The
+        // blob was BUILT at cfg.hidden_size; the consult must agree.
+        let h = x.len() / m;
+        if h % 256 != 0 {
+            return None;
+        }
         let g = nx.gdp_groups;
         let d = nx.gdp_state;
         let r = nx.gdp_householder;
@@ -1604,6 +1613,7 @@ impl NemoGpuModel {
         let kd = g * d * r;
         let vd = g * vpw * r;
         let channels = g * (d + r * (d + vpw));
+        let n_concat = qd + kd + vd + nx.gdp_inner + g * r + g;
 
         // -- the state epoch: session token + host_dirty upload --------
         // (ptr, generation): the generation kills the ABA case where a
@@ -1666,7 +1676,6 @@ impl NemoGpuModel {
             self.gdp_host_dirty.set(false);
         }
 
-        let n_concat = qd + kd + vd + nx.gdp_inner + g * r + g;
         let hist_rows = ks - 1;
         let m_pad = 1usize; // m==1 (the max_m gate is 1; larger m is a follow-up)
         let C = 128usize;
@@ -1711,6 +1720,13 @@ impl NemoGpuModel {
         let mut gdg = gd;
         let L = &self.gdp_layers[dn_idx];
         debug_assert!(dn_idx < self.gdp_layers.len());
+        // FAIL-CLOSED IN RELEASE TOO: the blob was BUILT at the hidden
+        // width (cfg.hidden_size); a geometry mismatch here means the
+        // kpar would read the wrong block count — the vacuous class the
+        // windowed-shard h-derivation bug produced before this check.
+        if L.blob.size() != n_concat * (h / 256) * 53 {
+            return None;
+        }
 
         // -- 1. the concat GEMV (kpar8_db: the 203 GB/s class) ----------
         let k_blocks = h / 256; // Q6K_QK
