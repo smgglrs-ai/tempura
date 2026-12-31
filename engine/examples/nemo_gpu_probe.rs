@@ -1980,7 +1980,7 @@ fn layout_matrix(
     #[cfg(feature = "uverbs")]
     let mut uv_hold: Vec<tp_ring::uverbs::UvContext> = Vec::new();
     #[cfg(feature = "uverbs")]
-    let mk_comp_pool = |len: usize| -> usize {
+    let mut mk_comp_pool = |len: usize| -> usize {
         let reg_len = len.div_ceil(4096) * 4096;
         let raw = unsafe {
             libc::mmap(
@@ -2011,8 +2011,6 @@ fn layout_matrix(
         uv_hold.push(uv);
         base
     };
-    #[cfg(feature = "uverbs")]
-    let _ = &uv_hold;
 
     let flat_u32 = |p: u64, len: usize| -> Arc<Tensor<u32>> {
         Arc::new(unsafe {
@@ -2219,16 +2217,15 @@ fn layout_matrix(
         }
 
         let read_bytes = (r * k * 4) as f64;
-        let launch_quant =
-            |x: &Tensor<f32>, p: &Tensor<u8>, s: &Tensor<u8>, fused: bool| {
-                if fused {
-                    gemm.relu_clamp_sq_quantize_rows_sel_async(
-                        x, p, s, &row_src_t, r, rows, k, 16.0, tb,
-                    )
-                } else {
-                    gemm.quantize_rows_sel_async(x, p, s, &row_src_t, r, rows, k, tb)
-                }
-            };
+        let launch_quant = |x: &Tensor<f32>, p: &Tensor<u8>, s: &Tensor<u8>, fused: bool| {
+            if fused {
+                gemm.relu_clamp_sq_quantize_rows_sel_async(
+                    x, p, s, &row_src_t, r, rows, k, 16.0, tb,
+                )
+            } else {
+                gemm.quantize_rows_sel_async(x, p, s, &row_src_t, r, rows, k, tb)
+            }
+        };
         for (tag, x, p, s) in &arms {
             for _ in 0..warmup {
                 launch_quant(x, p, s, fused).expect("warm");
