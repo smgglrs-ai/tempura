@@ -111,6 +111,13 @@ struct Roles {
     mask: usize,
     past: Vec<(usize, usize)>,
     present: Vec<(usize, usize)>,
+    /// LFM2.5-class conv cache (#52 rung 3 / LLM Compressor campaign):
+    /// `cache_params.past.conv.N` inputs, indexed by conv-block index.
+    /// Empty on attention-only blobs (the Qwen class).
+    conv_past: Vec<usize>,
+    /// The conv present outputs (`.../conv/aten::copy_/Broadcast`),
+    /// parallel to `conv_past`.
+    conv_present: Vec<usize>,
     past_slots: usize,
     window: usize,
     kv_heads: usize,
@@ -133,6 +140,10 @@ struct BlobRuntime {
     mask: usize,
     past: Vec<(usize, usize)>,
     present: Vec<(usize, usize)>,
+    /// LFM2.5 conv cache (see Roles::conv_past); empty on Qwen-class
+    /// blobs.
+    conv_past: Vec<usize>,
+    conv_present: Vec<usize>,
     past_slots: usize,
     window: usize,
     kv_heads: usize,
@@ -213,7 +224,9 @@ impl BlobRuntime {
         }
     }
 
-    /// Zero every past-KV input buffer (fresh context).
+    /// Zero every past-KV input buffer (fresh context) and, on
+    /// LFM2.5-class blobs, every conv cache input (the conv state is
+    /// part of the carried context).
     fn reset_kv(&mut self) {
         for &(k, v) in &self.past {
             for i in [k, v] {
@@ -221,11 +234,16 @@ impl BlobRuntime {
                 unsafe { std::ptr::write_bytes(a.ptr as *mut u8, 0, a.size) };
             }
         }
+        for &i in &self.conv_past {
+            let a = &self.bufs[i];
+            unsafe { std::ptr::write_bytes(a.ptr as *mut u8, 0, a.size) };
+        }
         self.position = 0;
     }
 
     /// Save the live carried window (the past-KV input buffers, in
-    /// layer-major K-then-V order) as the parked state of session `sid`
+    /// layer-major K-then-V order, then the conv cache buffers in
+    /// conv-block order) as the parked state of session `sid`
     /// -- a session switch-out. FIFO-capped.
     fn park(&mut self, sid: u64) {
         let mut state = Vec::new();
@@ -236,6 +254,12 @@ impl BlobRuntime {
                     unsafe { std::slice::from_raw_parts(a.ptr as *const u8, a.size) };
                 state.extend_from_slice(bytes);
             }
+        }
+        for &i in &self.conv_past {
+            let a = &self.bufs[i];
+            let bytes =
+                unsafe { std::slice::from_raw_parts(a.ptr as *const u8, a.size) };
+            state.extend_from_slice(bytes);
         }
         if self.parked.len() >= 16 {
             self.parked.remove(0);
@@ -266,6 +290,23 @@ impl BlobRuntime {
                 }
                 off = end;
             }
+        }
+        for &i in &self.conv_past {
+            let a = &self.bufs[i];
+            let end = off + a.size;
+            assert!(
+                end <= state.len(),
+                "npu: parked state too short at conv arg[{i}] ({end} > {})",
+                state.len()
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    state[off..end].as_ptr(),
+                    a.ptr as *mut u8,
+                    a.size,
+                );
+            }
+            off = end;
         }
         assert_eq!(off, state.len(), "npu: parked state has trailing bytes");
     }
@@ -388,6 +429,20 @@ impl BlobRuntime {
         }
 
         self.roll_kv();
+        // LFM2.5 conv cache: present -> past, verbatim (both sides are
+        // [1, C, L_cache] -- the raw last-L-positions window, no roll;
+        // buffer-size equality was validated at bind time).
+        for (&p, &q) in self.conv_present.iter().zip(self.conv_past.iter()) {
+            let (src, dst) = (&self.bufs[p], &self.bufs[q]);
+            debug_assert_eq!(src.size, dst.size);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.ptr as *const u8,
+                    dst.ptr as *mut u8,
+                    src.size,
+                );
+            }
+        }
         self.position += 1;
         self.steps += 1;
         logits
@@ -549,6 +604,8 @@ impl ZeoliteBlobModel {
             mask: roles.mask,
             past: roles.past,
             present: roles.present,
+            conv_past: roles.conv_past,
+            conv_present: roles.conv_present,
             past_slots: roles.past_slots,
             window: roles.window,
             kv_heads: roles.kv_heads,
@@ -638,6 +695,8 @@ impl ZeoliteBlobModel {
         let mut logits: Option<usize> = None;
         let mut past: Vec<(usize, usize)> = Vec::new();
         let mut present: Vec<(usize, usize)> = Vec::new();
+        let mut conv_past: Vec<usize> = Vec::new();
+        let mut conv_present: Vec<usize> = Vec::new();
 
         let mut set_kv = |table: &mut Vec<(usize, usize)>, layer: usize, is_key: bool, i: usize| {
             while table.len() <= layer {
@@ -671,16 +730,30 @@ impl ZeoliteBlobModel {
                     .parse()
                     .map_err(|_| format!("npu: bad layer index in '{name}'"))?;
                 set_kv(&mut past, layer, parts[2] == "key", i);
+            } else if name.starts_with("cache_params.past.conv.") {
+                // LFM2.5 conv cache input: cache_params.past.conv.N
+                let idx: usize = name
+                    .rsplit('.')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| format!("npu: bad conv index in '{name}'"))?;
+                while conv_past.len() <= idx {
+                    conv_past.push(usize::MAX);
+                }
+                conv_past[idx] = i;
             }
         }
 
         // The compiled blob renames the xml's present.N.{key,value} results
-        // to the fused cat-layer names
-        // '__module.model.layers.N.self_attn/aten::cat/Concat*'.  K/V is
-        // pinned per layer by ARG ORDER (K first -- the xml's Result order),
-        // cross-checked against the Concat_2(K)/Concat_3(V) suffix where
-        // both are present (the last layer's V lost its suffix to a
-        // compiler fusion).
+        // to the fused cat-layer names '__module.model.layers.N.self_attn/
+        // aten::cat/Concat*' (Qwen) or '__module.model.model.layers.N.
+        // self_attn/aten::to/Convert_{1,3}' (LFM2.5).  K/V is pinned per
+        // layer by ARG ORDER (K first -- the xml's Result order) for BOTH
+        // classes: the LFM Convert_{1,3} suffix INVERTS at one layer
+        // (layer 14: K=Convert_3, V=Convert_1), so only the Qwen
+        // Concat_2(K)/Concat_3(V) suffix is a cross-check (27 of 28
+        // layers; the last layer's V lost its suffix to a compiler
+        // fusion).
         let mut present_by_layer: Vec<Vec<(usize, String)>> = Vec::new();
         for (i, prop) in props.iter().enumerate() {
             if prop.type_ != ZeGraphArgumentType::Output {
@@ -696,11 +769,17 @@ impl ZeoliteBlobModel {
                     .parse()
                     .map_err(|_| format!("npu: bad layer index in '{name}'"))?;
                 set_kv(&mut present, layer, parts[2] == "key", i);
-            } else if name.starts_with("__module.model.layers.") && name.contains("self_attn") {
+            } else if (name.starts_with("__module.model.layers.")
+                // LFM2.5: the module path carries one extra level
+                // (__module.model.model.layers.N...)
+                || name.starts_with("__module.model.model.layers."))
+                && name.contains("self_attn")
+            {
                 let d = dims_of(prop);
                 if d.len() == 4 && d[3] != 0 {
                     let layer: usize = name
                         .strip_prefix("__module.model.layers.")
+                        .or_else(|| name.strip_prefix("__module.model.model.layers."))
                         .and_then(|r| r.split('.').next())
                         .and_then(|n| n.parse().ok())
                         .ok_or_else(|| format!("npu: bad layer index in '{name}'"))?;
@@ -709,6 +788,21 @@ impl ZeoliteBlobModel {
                     }
                     present_by_layer[layer].push((i, name));
                 }
+            } else if name.starts_with("__module.model.model.layers.")
+                && name.contains("conv/aten::copy_/Broadcast")
+            {
+                // LFM2.5 conv present state: pair by the conv-block index
+                // (the xml's cache_params.present.conv.N result, renamed
+                // by the compiler to the copy_/Broadcast producer).
+                let idx: usize = name
+                    .strip_prefix("__module.model.model.layers.")
+                    .and_then(|r| r.split('.').next())
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| format!("npu: bad conv layer index in '{name}'"))?;
+                while conv_present.len() <= idx {
+                    conv_present.push(usize::MAX);
+                }
+                conv_present[idx] = i;
             } else {
                 // the logits result: the widest non-KV output (vocab-class
                 // last dim)
@@ -748,6 +842,32 @@ impl ZeoliteBlobModel {
             set_kv(&mut present, layer, true, *k);
             set_kv(&mut present, layer, false, *v);
         }
+        // LFM2.5: the conv blocks punch holes into the model-layer
+        // numbering, so the present outputs above are keyed by MODEL
+        // layer (2,5,8,10,12,14) while the past_key_values.N inputs are
+        // keyed by ATTENTION-layer ordinal (0..5 -- the xml's own
+        // naming). On all-attention models (Qwen) the two keyings
+        // coincide and this remap is the identity. Re-key the present
+        // table onto the attention ordinals so past[p] pairs with
+        // present[p].
+        let attn_layers: Vec<usize> = present_by_layer
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_empty())
+            .map(|(l, _)| l)
+            .collect();
+        if attn_layers.len() != past.len() {
+            return Err(format!(
+                "npu: {} attention layers with present outputs vs {} past_key_values inputs",
+                attn_layers.len(),
+                past.len()
+            ));
+        }
+        let remapped: Vec<(usize, usize)> = attn_layers
+            .iter()
+            .map(|&l| present[l])
+            .collect();
+        present = remapped;
 
         let ids = ids.ok_or("npu: no input_ids argument in the blob")?;
         let pos = pos.ok_or("npu: no position_ids argument in the blob")?;
@@ -824,12 +944,59 @@ impl ZeoliteBlobModel {
             return Err("npu: position_ids is not [1,1]".into());
         }
 
+        // LFM2.5 conv cache: both sides present and paired (a half-bound
+        // conv cache is a silent-corruption class -- the state would
+        // never accumulate). Attention-only blobs carry NEITHER side.
+        // The present side is keyed by MODEL layer (holes at the
+        // attention layers); the past side by CONV ordinal (0..9) --
+        // remap like the KV table above.
+        if conv_past.is_empty() != conv_present.is_empty() {
+            return Err(format!(
+                "npu: half-bound conv cache ({} past, {} present)",
+                conv_past.len(),
+                conv_present.len()
+            ));
+        }
+        if !conv_past.is_empty() {
+            let conv_layers: Vec<usize> = conv_present
+                .iter()
+                .enumerate()
+                .filter(|(_, &i)| i != usize::MAX)
+                .map(|(l, _)| l)
+                .collect();
+            if conv_layers.len() != conv_past.len() {
+                return Err(format!(
+                    "npu: {} conv layers with present outputs vs {} cache_params past inputs",
+                    conv_layers.len(),
+                    conv_past.len()
+                ));
+            }
+            let remapped: Vec<usize> =
+                conv_layers.iter().map(|&l| conv_present[l]).collect();
+            conv_present = remapped;
+            if conv_past.iter().any(|&i| i == usize::MAX)
+                || conv_present.iter().any(|&i| i == usize::MAX)
+            {
+                return Err("npu: sparse conv cache binding".into());
+            }
+            for (idx, (&p, &q)) in conv_past.iter().zip(conv_present.iter()).enumerate() {
+                if bufs[p].size != bufs[q].size {
+                    return Err(format!(
+                        "npu: conv {idx} past/present size mismatch ({} vs {})",
+                        bufs[p].size, bufs[q].size
+                    ));
+                }
+            }
+        }
+
         Ok(Roles {
             ids,
             pos,
             mask,
             past,
             present,
+            conv_past,
+            conv_present,
             past_slots,
             window,
             kv_heads,
