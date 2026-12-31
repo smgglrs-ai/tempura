@@ -1676,7 +1676,6 @@ fn run_gates(
     // serve probes of every dtype class through the mmap path
     let qw = g.to_quantized_weights();
     let probes_q6k = [
-        "model.embed_tokens.weight",
         "lm_head.weight",
         "model.layers.0.self_attn.q_proj.weight",
         "model.layers.3.self_attn.q_proj.weight",
@@ -1686,6 +1685,15 @@ fn run_gates(
     for name in probes_q6k {
         let w = qw.get_q6k(name).unwrap_or_else(|| panic!("GATE-E: {name} not served (q6k)"));
         assert!(!w.is_empty(), "{name}: empty q6k serve");
+    }
+    // token_embd: the loader's keep_raw gate EXCLUDES embed_tokens from the
+    // raw path (the f32-map embedding — 505/506 repacked, the embed is the
+    // one) — it serves the dequantized f32 via get_f32 (dequant_q6k).
+    {
+        let w = qw
+            .get_f32("model.embed_tokens.weight")
+            .expect("GATE-E: embed_tokens not served (f32-map)");
+        assert_eq!(w.len(), 262144 * 5632, "embed_tokens f32 serve size");
     }
     let (dt, w) = qw
         .get_typed("model.layers.3.mlp.experts.0.up_proj.weight")
