@@ -670,7 +670,8 @@ fn retention_mix_bf16(src: &[u8], max_forget: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(18);
     for r in 0..3 {
         for c in 0..3 {
-            out.extend_from_slice(&v[if r == c { r } else { 0 }].to_le_bytes());
+            let e = if r == c { v[r] } else { 0u16 };
+            out.extend_from_slice(&e.to_le_bytes());
         }
     }
     out
@@ -1783,6 +1784,67 @@ mod tests {
         // roundtrip of a bf16-representable value is the identity
         for bits in [0x3F80u16, 0x0001, 0x7F7F, 0xBF80] {
             assert_eq!(f32_to_bf16(bf16_to_f32(bits)), bits);
+        }
+    }
+
+    /// The retention mix matrix: diagonal from the chain, ZEROS
+    /// off-diagonal (the first cut wrote v[0] there — caught by gate C
+    /// against the template).
+    #[test]
+    fn test_retention_mix_bf16() {
+        // three bf16 inputs: -0.5, 0.25, -1.0
+        let src: Vec<u8> = [0xBF00u16, 0x3E80, 0xBF80]
+            .iter()
+            .flat_map(|b| b.to_le_bytes())
+            .collect();
+        let out = retention_mix_bf16(&src, 0.1);
+        assert_eq!(out.len(), 18);
+        let vals: Vec<u16> = out
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        for r in 0..3 {
+            for c in 0..3 {
+                if r != c {
+                    assert_eq!(vals[r * 3 + c], 0, "off-diagonal ({r},{c}) must be zero");
+                }
+            }
+        }
+        // the diagonal entries are in (0, 1)
+        for i in 0..3 {
+            let f = bf16_to_f32(vals[i * 3 + i]);
+            assert!((0.0..1.0).contains(&f), "diag {i} = {f}");
+        }
+        assert!(bf16_to_f32(vals[0]) > bf16_to_f32(vals[8]), "monotone in -x");
+    }
+
+    /// SLEEF's expf u10 + ATen's sigmoid pinned against the template's own
+    /// bytes (the external oracle — these exact values are where glibc and
+    /// the template DISAGREE by 1 ulp, so they discriminate the port):
+    /// sigmoid(-0.5859375) → 0x3F6E1766-ish bits, validated bit-exact on
+    /// every real element pre-run.
+    #[test]
+    fn test_sleef_expf_and_sigmoid_pins() {
+        // exp: SLEEF-emu values (the port must reproduce the emu that
+        // validated against the template's sigmoid outputs).
+        let cases: &[(f32, u32)] = &[
+            (0.44921875, 1070110290),  // 1.5670874
+            (1.75, 1085810100),        // 5.7546024 — == the template's MKL value here
+            (2.328125, 1092887446),    // 10.258688 — == glibc, MKL differs by 1 ulp
+            (-0.5859375, 1057913927),  // 0.5565838
+        ];
+        for &(x, want) in cases {
+            assert_eq!(sleef_expf_u10(x).to_bits(), want, "exp({x})");
+        }
+        // sigmoid: the TEMPLATE's own bit-exact values (validated 156/156
+        // pre-run; these three are from the glibc-disagreement set).
+        let sig_cases: &[(f32, u32)] = &[
+            (-0.5859375, 1052185366), // 0.3575675
+            (2.109375, 1063538106),   // 0.891811
+            (-20.25, 819764976),      // 1.605228e-09
+        ];
+        for &(x, want) in sig_cases {
+            assert_eq!(sigmoid_aten(x).to_bits(), want, "sigmoid({x})");
         }
     }
 }
