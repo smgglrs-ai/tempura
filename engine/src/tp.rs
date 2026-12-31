@@ -3802,152 +3802,6 @@ mod tests {
             assert!(dist[0].iter().all(|x| x.is_finite()));
         }
     }
-}
-
-/// Round 28: the head-padding window schedule is pure integer arithmetic
-/// (the fixed-dims + no-symbolic-heap class). Bounded Kani harnesses for
-/// `real_count` and the group-preserving window construction.
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    /// The real occupancy of a padded window (the pure `real_extent`
-    /// core — `real_count`'s error arm builds a symbolic String, the
-    /// documented out-of-class heap shape): no panics, real in
-    /// [1, loc], prefix containment (lo + real <= dim), and pad-only
-    /// (lo >= dim) is None exactly. Mirrors the Verus
-    /// padded_real_range lemma.
-    #[kani::proof]
-    fn real_count_bounded_prefix() {
-        let dim: usize = kani::any();
-        let loc: usize = kani::any();
-        let rank: usize = kani::any();
-        kani::assume(dim >= 1 && dim <= 512);
-        kani::assume(loc >= 1 && loc <= 256);
-        kani::assume(rank <= 7);
-        kani::assume(rank * loc <= 512);
-        match real_extent(dim, loc, rank) {
-            Some(real) => {
-                let lo = rank * loc;
-                assert!(lo < dim);
-                assert!(real >= 1 && real <= loc);
-                assert!(lo + real <= dim);
-            }
-            None => {
-                assert!(rank * loc >= dim);
-            }
-        }
-    }
-
-    /// The group-preserving construction (kv_loc = ceil(KV/world),
-    /// heads_loc = group * kv_loc): windows cover the real heads, the
-    /// padded count is a world-multiple, distinct ranks' windows are
-    /// disjoint, and rank 0 is never pad-only.
-    #[kani::proof]
-    fn padded_window_construction_bounded() {
-        let kv: usize = kani::any();
-        let group: usize = kani::any();
-        let world: usize = kani::any();
-        kani::assume(kv >= 1 && kv <= 32);
-        kani::assume(group >= 1 && group <= 8);
-        kani::assume(world >= 2 && world <= 8);
-        let h = group * kv;
-        let kv_loc = kv.div_ceil(world);
-        let heads_loc = group * kv_loc;
-        assert!(heads_loc * world >= h);
-        assert!(kv_loc * world >= kv);
-        // the global pad is the group-granular window slack:
-        // w*ceil(kv/w) - kv <= w-1, so the pad <= group*(world-1)
-        // (it can EXCEED one window when kv rounds up hard — the
-        // engine handles that via the per-rank stamp: pad-only ranks
-        // reject at load, real ranks pass the GQA landing check)
-        assert!(heads_loc * world - h <= group * (world - 1));
-        let r1: usize = kani::any();
-        let r2: usize = kani::any();
-        kani::assume(r1 < world && r2 < world && r1 != r2);
-        assert!(r1 * heads_loc + heads_loc <= r2 * heads_loc
-            || r2 * heads_loc + heads_loc <= r1 * heads_loc);
-        assert!(real_extent(h, heads_loc, 0) == Some(heads_loc));
-    }
-
-    /// ROUND 30 (composed TP+EP) — the STAMP over the EMPTY attention
-    /// window (the composed-only relaxation: KV < world leaves a rank
-    /// with no attention work). PURE math only ([`composed_windows`] +
-    /// [`real_extent`]) — the full validate's format!-String error arms
-    /// are the documented out-of-class heap shape (the round-28
-    /// `real_count` precedent). Head geometry pinned to the 35B's 16/2
-    /// (kv < world 3 gives the empty window on rank 2 exactly),
-    /// symbolic rank + symbolic small geometries.
-    #[kani::proof]
-    fn composed_stamp_empty_window_legal() {
-        let n_heads: usize = kani::any();
-        let n_kv: usize = kani::any();
-        kani::assume(n_kv >= 1 && n_kv <= 8);
-        kani::assume(n_heads == 8 * n_kv); // integral GQA group, the 35B class at kv=2
-        let rank: usize = kani::any();
-        // CONCRETE world sweep (a symbolic trip count on the conservation
-        // loop is the same fold wall; unrolled per-world here)
-        for world in [2usize, 3, 4, 5] {
-            kani::assume(rank < world);
-            let (heads_loc, kv_heads_loc) = composed_windows(n_heads, n_kv, world);
-            let group = heads_loc / kv_heads_loc;
-            // the group-preserving construction holds at every world
-            assert!(heads_loc % kv_heads_loc == 0);
-            assert!(heads_loc * world >= n_heads);
-            assert!(kv_heads_loc * world >= n_kv);
-            assert!(heads_loc * world - n_heads <= group * (world - 1));
-            let heads_real = real_extent(n_heads, heads_loc, rank).unwrap_or(0);
-            let kv_real = real_extent(n_kv, kv_heads_loc, rank).unwrap_or(0);
-            let lo = rank * heads_loc;
-            if lo >= n_heads {
-                // the EMPTY window (the 35B's rank 2 at world 3)
-                assert_eq!(heads_real, 0);
-                assert_eq!(kv_real, 0);
-            } else {
-                assert!(heads_real >= 1 && heads_real <= heads_loc);
-                assert!(kv_real >= 1 && kv_real <= kv_heads_loc);
-                // the GQA landing: real q heads fit the real kv window
-                assert!(heads_real.div_ceil(group) <= kv_real);
-            }
-            // window conservation: the per-rank real extents sum to the dims
-            let mut h_total = 0usize;
-            let mut kv_total = 0usize;
-            for rr in 0..world {
-                h_total += real_extent(n_heads, heads_loc, rr).unwrap_or(0);
-                kv_total += real_extent(n_kv, kv_heads_loc, rr).unwrap_or(0);
-            }
-            assert_eq!(h_total, n_heads);
-            assert_eq!(kv_total, n_kv);
-        }
-    }
-
-    /// ROUND 30 — the composed vocab window (padded uniform split:
-    /// V' = ceil(V/w)*w): uniform vocab_loc, per-rank real prefix,
-    /// real-row conservation across ranks, pads only past V. Concrete
-    /// world sweep (a symbolic-range fold is the documented wall);
-    /// symbolic v per world.
-    #[kani::proof]
-    fn composed_vocab_pad_split_conserves() {
-        let v: usize = kani::any();
-        kani::assume(v >= 1 && v <= 4096);
-        for world in [2usize, 3, 4, 5] {
-            let pad = (world - v % world) % world;
-            let vp = (v + pad) / world;
-            assert!(vp * world >= v);
-            assert!(vp * world - v < world);
-            let mut total = 0usize;
-            for r in 0..world {
-                total += vp.min(v.saturating_sub(r * vp));
-            }
-            assert_eq!(total, v); // real rows conserved across ranks
-            let mut maxreal = 0usize;
-            for r in 0..world {
-                maxreal = maxreal.max(vp.min(v.saturating_sub(r * vp)));
-            }
-            assert!(maxreal == vp); // at least one full window
-        }
-    }
-
     // -- nemochonk composed TP+EP (R7b, #50) --------------------------------
 
     /// A nemochonk-family test config (the Flash at `blocks=52 /
@@ -4313,5 +4167,151 @@ mod kani_proofs {
         assert_eq!(lc.n_experts, 512);
         // num_kv_heads stays 1 (the MQA KV replicates)
         assert_eq!(lc.num_kv_heads, 1);
+    }
+
+}
+
+/// Round 28: the head-padding window schedule is pure integer arithmetic
+/// (the fixed-dims + no-symbolic-heap class). Bounded Kani harnesses for
+/// `real_count` and the group-preserving window construction.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// The real occupancy of a padded window (the pure `real_extent`
+    /// core — `real_count`'s error arm builds a symbolic String, the
+    /// documented out-of-class heap shape): no panics, real in
+    /// [1, loc], prefix containment (lo + real <= dim), and pad-only
+    /// (lo >= dim) is None exactly. Mirrors the Verus
+    /// padded_real_range lemma.
+    #[kani::proof]
+    fn real_count_bounded_prefix() {
+        let dim: usize = kani::any();
+        let loc: usize = kani::any();
+        let rank: usize = kani::any();
+        kani::assume(dim >= 1 && dim <= 512);
+        kani::assume(loc >= 1 && loc <= 256);
+        kani::assume(rank <= 7);
+        kani::assume(rank * loc <= 512);
+        match real_extent(dim, loc, rank) {
+            Some(real) => {
+                let lo = rank * loc;
+                assert!(lo < dim);
+                assert!(real >= 1 && real <= loc);
+                assert!(lo + real <= dim);
+            }
+            None => {
+                assert!(rank * loc >= dim);
+            }
+        }
+    }
+
+    /// The group-preserving construction (kv_loc = ceil(KV/world),
+    /// heads_loc = group * kv_loc): windows cover the real heads, the
+    /// padded count is a world-multiple, distinct ranks' windows are
+    /// disjoint, and rank 0 is never pad-only.
+    #[kani::proof]
+    fn padded_window_construction_bounded() {
+        let kv: usize = kani::any();
+        let group: usize = kani::any();
+        let world: usize = kani::any();
+        kani::assume(kv >= 1 && kv <= 32);
+        kani::assume(group >= 1 && group <= 8);
+        kani::assume(world >= 2 && world <= 8);
+        let h = group * kv;
+        let kv_loc = kv.div_ceil(world);
+        let heads_loc = group * kv_loc;
+        assert!(heads_loc * world >= h);
+        assert!(kv_loc * world >= kv);
+        // the global pad is the group-granular window slack:
+        // w*ceil(kv/w) - kv <= w-1, so the pad <= group*(world-1)
+        // (it can EXCEED one window when kv rounds up hard — the
+        // engine handles that via the per-rank stamp: pad-only ranks
+        // reject at load, real ranks pass the GQA landing check)
+        assert!(heads_loc * world - h <= group * (world - 1));
+        let r1: usize = kani::any();
+        let r2: usize = kani::any();
+        kani::assume(r1 < world && r2 < world && r1 != r2);
+        assert!(r1 * heads_loc + heads_loc <= r2 * heads_loc
+            || r2 * heads_loc + heads_loc <= r1 * heads_loc);
+        assert!(real_extent(h, heads_loc, 0) == Some(heads_loc));
+    }
+
+    /// ROUND 30 (composed TP+EP) — the STAMP over the EMPTY attention
+    /// window (the composed-only relaxation: KV < world leaves a rank
+    /// with no attention work). PURE math only ([`composed_windows`] +
+    /// [`real_extent`]) — the full validate's format!-String error arms
+    /// are the documented out-of-class heap shape (the round-28
+    /// `real_count` precedent). Head geometry pinned to the 35B's 16/2
+    /// (kv < world 3 gives the empty window on rank 2 exactly),
+    /// symbolic rank + symbolic small geometries.
+    #[kani::proof]
+    fn composed_stamp_empty_window_legal() {
+        let n_heads: usize = kani::any();
+        let n_kv: usize = kani::any();
+        kani::assume(n_kv >= 1 && n_kv <= 8);
+        kani::assume(n_heads == 8 * n_kv); // integral GQA group, the 35B class at kv=2
+        let rank: usize = kani::any();
+        // CONCRETE world sweep (a symbolic trip count on the conservation
+        // loop is the same fold wall; unrolled per-world here)
+        for world in [2usize, 3, 4, 5] {
+            kani::assume(rank < world);
+            let (heads_loc, kv_heads_loc) = composed_windows(n_heads, n_kv, world);
+            let group = heads_loc / kv_heads_loc;
+            // the group-preserving construction holds at every world
+            assert!(heads_loc % kv_heads_loc == 0);
+            assert!(heads_loc * world >= n_heads);
+            assert!(kv_heads_loc * world >= n_kv);
+            assert!(heads_loc * world - n_heads <= group * (world - 1));
+            let heads_real = real_extent(n_heads, heads_loc, rank).unwrap_or(0);
+            let kv_real = real_extent(n_kv, kv_heads_loc, rank).unwrap_or(0);
+            let lo = rank * heads_loc;
+            if lo >= n_heads {
+                // the EMPTY window (the 35B's rank 2 at world 3)
+                assert_eq!(heads_real, 0);
+                assert_eq!(kv_real, 0);
+            } else {
+                assert!(heads_real >= 1 && heads_real <= heads_loc);
+                assert!(kv_real >= 1 && kv_real <= kv_heads_loc);
+                // the GQA landing: real q heads fit the real kv window
+                assert!(heads_real.div_ceil(group) <= kv_real);
+            }
+            // window conservation: the per-rank real extents sum to the dims
+            let mut h_total = 0usize;
+            let mut kv_total = 0usize;
+            for rr in 0..world {
+                h_total += real_extent(n_heads, heads_loc, rr).unwrap_or(0);
+                kv_total += real_extent(n_kv, kv_heads_loc, rr).unwrap_or(0);
+            }
+            assert_eq!(h_total, n_heads);
+            assert_eq!(kv_total, n_kv);
+        }
+    }
+
+    /// ROUND 30 — the composed vocab window (padded uniform split:
+    /// V' = ceil(V/w)*w): uniform vocab_loc, per-rank real prefix,
+    /// real-row conservation across ranks, pads only past V. Concrete
+    /// world sweep (a symbolic-range fold is the documented wall);
+    /// symbolic v per world.
+    #[kani::proof]
+    fn composed_vocab_pad_split_conserves() {
+        let v: usize = kani::any();
+        kani::assume(v >= 1 && v <= 4096);
+        for world in [2usize, 3, 4, 5] {
+            let pad = (world - v % world) % world;
+            let vp = (v + pad) / world;
+            assert!(vp * world >= v);
+            assert!(vp * world - v < world);
+            let mut total = 0usize;
+            for r in 0..world {
+                total += vp.min(v.saturating_sub(r * vp));
+            }
+            assert_eq!(total, v); // real rows conserved across ranks
+            let mut maxreal = 0usize;
+            for r in 0..world {
+                maxreal = maxreal.max(vp.min(v.saturating_sub(r * vp)));
+            }
+            assert!(maxreal == vp); // at least one full window
+        }
     }
 }
