@@ -85,6 +85,7 @@ impl<'a> ToolCallParser<'a> {
             "hermes" => Box::new(HermesParser),
             "mistral" => Box::new(MistralParser),
             "llama3" | "llama-3" => Box::new(Llama3Parser),
+            "qwen4" => Box::new(Qwen4Parser),
             _ => Box::new(GenericParser),
         };
         Self { tools, parser }
@@ -163,6 +164,67 @@ impl ToolCallParserTrait for MistralParser {
             }
         }
         GenericParser.parse(text, tools)
+    }
+}
+
+// --- Qwen4 Parser (<function=name><parameter=…> XML-ish blocks) ---
+
+struct Qwen4Parser;
+
+impl ToolCallParserTrait for Qwen4Parser {
+    fn parse(&self, text: &str, tools: &[ToolDefinition]) -> Option<Vec<ToolCall>> {
+        let mut calls = Vec::new();
+        let mut search = text;
+
+        while let Some(start) = search.find("<function=") {
+            let after = &search[start + 10..];
+            let Some(name_end) = after.find('>') else {
+                break;
+            };
+            let name = &after[..name_end];
+            let body_start = name_end + 1;
+            let Some(body_end_rel) = after[body_start..].find("</function>") else {
+                break;
+            };
+            let body = &after[body_start..body_start + body_end_rel];
+
+            let mut arguments = serde_json::Map::new();
+            let mut param_search = body;
+            while let Some(p_start) = param_search.find("<parameter=") {
+                let p_after = &param_search[p_start + 11..];
+                let Some(key_end) = p_after.find('>') else {
+                    break;
+                };
+                let key = p_after[..key_end].to_string();
+                let val_start = key_end + 1;
+                let Some(val_end_rel) = p_after[val_start..].find("</parameter>") else {
+                    break;
+                };
+                let val = p_after[val_start..val_start + val_end_rel]
+                    .trim()
+                    .to_string();
+                arguments.insert(key, serde_json::Value::String(val));
+                param_search = &p_after[val_start + val_end_rel + 12..];
+            }
+
+            if tools.iter().any(|t| t.function.name == name) {
+                calls.push(ToolCall {
+                    id: format!("call_{}", calls.len()),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: name.to_string(),
+                        arguments: serde_json::to_string(&arguments).unwrap_or_default(),
+                    },
+                });
+            }
+            search = &after[body_start + body_end_rel + 11..];
+        }
+
+        if calls.is_empty() {
+            GenericParser.parse(text, tools)
+        } else {
+            Some(calls)
+        }
     }
 }
 

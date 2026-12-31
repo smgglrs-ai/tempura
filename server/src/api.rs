@@ -127,6 +127,10 @@ pub struct ChatCompletionRequest {
     pub dry_base: Option<f32>,
     #[serde(default)]
     pub dry_allowed_length: Option<usize>,
+    /// Qwen4-style reasoning effort (xhigh/high/low/off); forwarded to the
+    /// chat template. `off` disables thinking (and the thinking-tag filter).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -163,6 +167,8 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<tempura_engine::tool_call::ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -393,11 +399,28 @@ async fn chat_completions(
         .map(|m| tempura_engine::ChatMessageInput {
             role: m.role.clone(),
             content: m.content_str(),
+            tool_calls: m
+                .tool_calls
+                .as_ref()
+                .map(|tc| serde_json::to_value(tc).unwrap_or(serde_json::Value::Null)),
+            tool_call_id: m.tool_call_id.clone(),
         })
         .collect();
 
+    let tool_schemas: Vec<serde_json::Value> = req
+        .tools
+        .iter()
+        .flatten()
+        .filter_map(|t| serde_json::to_value(t).ok())
+        .collect();
+
     let prompt = tokenizer
-        .apply_chat_template(&chat_messages, true)
+        .apply_chat_template_with(
+            &chat_messages,
+            true,
+            &tool_schemas,
+            req.reasoning_effort.as_deref(),
+        )
         .unwrap_or_else(|e| {
             eprintln!("[chat] template render error: {e}, using fallback");
             req.messages
@@ -669,9 +692,7 @@ async fn chat_completions(
             }
 
             let (msg, fr) = if let Some(ref tools) = req.tools {
-                if !tools.is_empty()
-                    && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
-                {
+                if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none()) {
                     let parser = tempura_engine::tool_call::ToolCallParser::new(tools);
                     if let Some(tool_calls) = parser.parse(text) {
                         (
@@ -680,6 +701,7 @@ async fn chat_completions(
                                 content: None,
                                 tool_calls: Some(tool_calls),
                                 tool_call_id: None,
+                                reasoning_content: None,
                             },
                             "tool_calls".to_string(),
                         )
@@ -690,6 +712,7 @@ async fn chat_completions(
                                 content: Some(text.to_string()),
                                 tool_calls: None,
                                 tool_call_id: None,
+                                reasoning_content: None,
                             },
                             finish_reason.to_string(),
                         )
@@ -701,6 +724,7 @@ async fn chat_completions(
                             content: Some(text.to_string()),
                             tool_calls: None,
                             tool_call_id: None,
+                            reasoning_content: None,
                         },
                         finish_reason.to_string(),
                     )
@@ -712,6 +736,7 @@ async fn chat_completions(
                         content: Some(text.to_string()),
                         tool_calls: None,
                         tool_call_id: None,
+                        reasoning_content: None,
                     },
                     finish_reason.to_string(),
                 )
@@ -841,6 +866,7 @@ async fn chat_completions(
                                     content: None,
                                     tool_calls: Some(tool_calls),
                                     tool_call_id: None,
+                                    reasoning_content: None,
                                 },
                                 "tool_calls".to_string(),
                             )
@@ -851,6 +877,7 @@ async fn chat_completions(
                                     content: Some(text.to_string()),
                                     tool_calls: None,
                                     tool_call_id: None,
+                                    reasoning_content: None,
                                 },
                                 finish_reason.to_string(),
                             )
@@ -862,6 +889,7 @@ async fn chat_completions(
                                 content: Some(text.to_string()),
                                 tool_calls: None,
                                 tool_call_id: None,
+                                reasoning_content: None,
                             },
                             finish_reason.to_string(),
                         )
@@ -873,6 +901,7 @@ async fn chat_completions(
                             content: Some(text.to_string()),
                             tool_calls: None,
                             tool_call_id: None,
+                            reasoning_content: None,
                         },
                         finish_reason.to_string(),
                     )
@@ -1425,6 +1454,8 @@ async fn responses(
         messages.push(tempura_engine::ChatMessageInput {
             role: "system".to_string(),
             content: instructions.clone(),
+            tool_calls: None,
+            tool_call_id: None,
         });
     }
 
@@ -1433,6 +1464,8 @@ async fn responses(
             messages.push(tempura_engine::ChatMessageInput {
                 role: "user".to_string(),
                 content: text.clone(),
+                tool_calls: None,
+                tool_call_id: None,
             });
         }
         ResponsesInput::Messages(msgs) => {
@@ -1440,6 +1473,8 @@ async fn responses(
                 messages.push(tempura_engine::ChatMessageInput {
                     role: m.role.clone(),
                     content: m.content.clone(),
+                    tool_calls: None,
+                    tool_call_id: None,
                 });
             }
         }
@@ -1642,6 +1677,104 @@ fn build_sampler_chain(
     }
 
     chain
+}
+
+/// Qwen4 thinking close tag (the model emits reasoning, then this marker,
+/// then the answer; the open tag `<think ...` is part of the rendered
+/// prompt, never the generated stream).
+const QWEN4_THINK_CLOSE: &str = "</think ...";
+
+/// True when the generated stream is expected to open with a reasoning block
+/// that must be split out of `content` (Qwen4 thinking mode; the template's
+/// `reasoning_effort=off` pre-closes the tags in the prompt, so the stream
+/// starts directly with the answer).
+fn thinking_expected(tool_family: &str, reasoning_effort: Option<&str>) -> bool {
+    tool_family == "qwen4" && reasoning_effort != Some("off")
+}
+
+/// Whole-text form of the thinking split (non-streaming paths).
+fn split_thinking(text: &str, expected: bool) -> (Option<String>, String) {
+    if !expected {
+        return (None, text.to_string());
+    }
+    match text.find(QWEN4_THINK_CLOSE) {
+        Some(pos) => {
+            let reasoning = text[..pos].trim().to_string();
+            let mut answer = text[pos + QWEN4_THINK_CLOSE.len()..].to_string();
+            if answer.starts_with('\n') {
+                answer.remove(0);
+            }
+            (
+                if reasoning.is_empty() { None } else { Some(reasoning) },
+                answer,
+            )
+        }
+        // No close tag within the budget: the model never finished thinking;
+        // surface the raw text as content rather than dropping it.
+        None => (None, text.to_string()),
+    }
+}
+
+/// Incremental thinking split for token-by-token streaming: suppresses
+/// `content` deltas until the close tag is seen (reasoning is emitted as
+/// `reasoning_content` deltas), keeping only a marker-length suffix buffered
+/// while searching across chunk boundaries.
+struct ThinkFilter {
+    active: bool,
+    pending: String,
+}
+
+impl ThinkFilter {
+    fn new(expected: bool) -> Self {
+        Self {
+            active: expected,
+            pending: String::new(),
+        }
+    }
+
+    /// Returns (reasoning_delta, content_delta).
+    fn push(&mut self, text: &str) -> (Option<String>, Option<String>) {
+        if !self.active {
+            return (None, Some(text.to_string()));
+        }
+        self.pending.push_str(text);
+        if let Some(pos) = self.pending.find(QWEN4_THINK_CLOSE) {
+            let reasoning = self.pending[..pos].to_string();
+            let mut rest = self.pending[pos + QWEN4_THINK_CLOSE.len()..].to_string();
+            self.pending.clear();
+            self.active = false;
+            if rest.starts_with('\n') {
+                rest.remove(0);
+            }
+            (
+                if reasoning.is_empty() { None } else { Some(reasoning) },
+                if rest.is_empty() { None } else { Some(rest) },
+            )
+        } else {
+            let keep = QWEN4_THINK_CLOSE.len().saturating_sub(1).min(self.pending.len());
+            let split_at = self.pending.len() - keep;
+            let reasoning = self.pending[..split_at].to_string();
+            self.pending.drain(..split_at);
+            (if reasoning.is_empty() { None } else { Some(reasoning) }, None)
+        }
+    }
+
+    /// End of generation: if the close tag never arrived, everything buffered
+    /// is trailing reasoning (the whole-text form surfaces it as content
+    /// instead -- kept consistent by only emitting it as reasoning here when
+    /// some reasoning was already streamed).
+    fn finish(&mut self) -> Option<String> {
+        if !self.active {
+            return None;
+        }
+        let leftover = std::mem::take(&mut self.pending);
+        self.active = false;
+        if leftover.is_empty() {
+            None
+        } else {
+            Some(leftover)
+        }
+    }
 }
 
 pub(crate) fn check_stop_sequences<'a>(

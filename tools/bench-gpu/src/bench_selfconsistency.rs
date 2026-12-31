@@ -140,6 +140,8 @@ fn run_side(
                     &[ChatMessageInput {
                         role: "user".to_string(),
                         content: p.prompt.clone(),
+                    tool_calls: None,
+                    tool_call_id: None,
                     }],
                     true,
                 )

@@ -35,6 +35,8 @@ pub struct ChunkDelta {
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ChunkToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +87,7 @@ mod tests {
                     role: None,
                     content: content.map(|s| s.to_string()),
                     tool_calls: None,
+                    reasoning_content: None,
                 },
                 finish_reason: finish_reason.map(|s| s.to_string()),
             }],
@@ -118,6 +121,7 @@ mod tests {
                     role: Some("assistant".to_string()),
                     content: None,
                     tool_calls: None,
+                    reasoning_content: None,
                 },
                 finish_reason: None,
             }],

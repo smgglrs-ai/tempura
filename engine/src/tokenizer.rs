@@ -97,18 +97,48 @@ impl ChatTemplate {
         messages: &[ChatMessageInput],
         add_generation_prompt: bool,
     ) -> Result<String, TokenizerError> {
+        self.apply_with(messages, add_generation_prompt, &[], None)
+    }
+
+    /// Full render: tool schemas (`tools` in the Jinja context — Qwen4, Hermes
+    /// and friends branch on it) and an optional `reasoning_effort` override
+    /// (the Qwen4 template's xhigh/high/low/off knob).
+    pub fn apply_with(
+        &self,
+        messages: &[ChatMessageInput],
+        add_generation_prompt: bool,
+        tools: &[serde_json::Value],
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, TokenizerError> {
         let msgs: Vec<hf_chat_template::Message> = messages
             .iter()
-            .map(|m| hf_chat_template::Message::new(&m.role, &m.content))
+            .map(|m| {
+                let mut msg = hf_chat_template::Message::new(&m.role, &m.content);
+                if let Some(tc) = &m.tool_calls {
+                    msg.tool_calls = tc.as_array().cloned().unwrap_or_default();
+                }
+                if let Some(id) = &m.tool_call_id {
+                    msg.extra
+                        .insert("tool_call_id".into(), serde_json::Value::String(id.clone()));
+                }
+                msg
+            })
             .collect();
         let mut input = hf_chat_template::RenderInput {
             messages: msgs,
             add_generation_prompt,
+            tools: tools.to_vec(),
             ..Default::default()
         };
         input
             .extra
             .insert("enable_thinking".into(), serde_json::Value::Bool(true));
+        if let Some(effort) = reasoning_effort {
+            input.extra.insert(
+                "reasoning_effort".into(),
+                serde_json::Value::String(effort.to_string()),
+            );
+        }
         self.inner
             .render(&input)
             .map_err(|e| TokenizerError::Template(e.to_string()))
@@ -119,6 +149,24 @@ impl ChatTemplate {
 pub struct ChatMessageInput {
     pub role: String,
     pub content: String,
+    /// OpenAI-style assistant tool_calls (raw JSON array of
+    /// `{id, type, function: {name, arguments}}`), passed through to the
+    /// template for multi-turn tool conversations.
+    pub tool_calls: Option<serde_json::Value>,
+    /// The tool message's tool_call_id (used by templates that reorder tool
+    /// results against the assistant's calls, e.g. Qwen4).
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessageInput {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
 }
 
 pub struct Tokenizer {
@@ -128,6 +176,9 @@ pub struct Tokenizer {
     inner: Option<tokenizers::Tokenizer>,
     spm: Option<crate::spm_tokenizer::SpmModel>,
     chat_template: ChatTemplate,
+    /// Tool-call wire format family for `ToolCallParser::for_model`
+    /// (derived from the selected template source).
+    tool_family: &'static str,
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     add_bos: bool,
@@ -153,6 +204,7 @@ impl Tokenizer {
             inner: Some(inner),
             spm: None,
             chat_template,
+            tool_family: "generic",
             bos_token_id: None,
             eos_token_id: None,
             add_bos: false,
@@ -254,9 +306,7 @@ impl Tokenizer {
                 .vocab_and_merges(vocab, merge_pairs)
                 .byte_fallback(true)
                 .build()
-                .map_err(|e| {
-                    TokenizerError::Load(format!("failed to build BPE from GGUF: {e}"))
-                })?;
+                .map_err(|e| TokenizerError::Load(format!("failed to build BPE from GGUF: {e}")))?;
 
             Some(tokenizers::Tokenizer::new(bpe))
         };
@@ -367,6 +417,13 @@ impl Tokenizer {
                 )
             }
         };
+        let arch = metadata
+            .get("general.architecture")
+            .and_then(|v| match v {
+                GgufValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
 
         let gguf_template = metadata
             .get("tokenizer.chat_template")
@@ -382,19 +439,34 @@ impl Tokenizer {
                 .any(|(id, tok)| *tok == "<think>" && id < types.len() && types[id] != 1)
         });
 
+        // qwen4exp GGUFs (Qwen4-35B-A3B class, unsloth UD conversions) carry
+        // no tokenizer.chat_template -- fall back to the bundled HF compat
+        // template rather than the generic ChatML guess (the recorded
+        // chat-integration follow-up, 2026-12-06).
+        let is_qwen4 = arch == "qwen4exp";
         let template_str = gguf_template.unwrap_or_else(|| {
-            if is_thinking {
+            if is_qwen4 {
+                crate::qwen4_template::QWEN4_CHAT_TEMPLATE.to_string()
+            } else if is_thinking {
                 CHATML_TEMPLATE.to_string()
             } else {
                 CHATML_TEMPLATE_PLAIN.to_string()
             }
         });
+        let tool_family = if gguf_template.is_none() && is_qwen4 {
+            "qwen4"
+        } else {
+            crate::tool_call::detect_model_family(Some(&serde_json::json!({
+                "chat_template": template_str,
+            })))
+        };
         let chat_template = ChatTemplate::new(template_str, bos_token, eos_token);
 
         Ok(Self {
             inner,
             spm,
             chat_template,
+            tool_family,
             bos_token_id,
             eos_token_id,
             add_bos,
@@ -485,12 +557,30 @@ impl Tokenizer {
         &self.chat_template
     }
 
+    /// Tool-call wire-format family (`ToolCallParser::for_model` key):
+    /// "qwen4" for the bundled Qwen4 template, else the marker-based
+    /// detection over the template source.
+    pub fn tool_family(&self) -> &'static str {
+        self.tool_family
+    }
+
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessageInput],
         add_generation_prompt: bool,
     ) -> Result<String, TokenizerError> {
         self.chat_template.apply(messages, add_generation_prompt)
+    }
+
+    pub fn apply_chat_template_with(
+        &self,
+        messages: &[ChatMessageInput],
+        add_generation_prompt: bool,
+        tools: &[serde_json::Value],
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, TokenizerError> {
+        self.chat_template
+            .apply_with(messages, add_generation_prompt, tools, reasoning_effort)
     }
 }
 
@@ -504,6 +594,8 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "Hello".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
         }];
         let result = tmpl.apply(&messages, true).unwrap();
         assert!(result.contains("<|im_start|>user"));
@@ -518,18 +610,26 @@ mod tests {
             ChatMessageInput {
                 role: "system".to_string(),
                 content: "You are helpful.".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "Hi".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
             },
             ChatMessageInput {
                 role: "assistant".to_string(),
                 content: "Hello!".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "How are you?".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
             },
         ];
         let result = tmpl.apply(&messages, true).unwrap();
@@ -545,6 +645,8 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "Hello".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
         }];
         let result = tmpl.apply(&messages, false).unwrap();
         assert!(!result.ends_with("<|im_start|>assistant\n"));
@@ -579,10 +681,14 @@ mod tests {
             ChatMessageInput {
                 role: "system".to_string(),
                 content: "Be concise.".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "Hello".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
             },
         ];
         let result = tmpl.apply(&messages, true).unwrap();
@@ -602,6 +708,8 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "test".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
         }];
         let result = tmpl.apply(&messages, false).unwrap();
         assert_eq!(result, "<s>test</s>");
