@@ -38,10 +38,22 @@ git bundle create "$BUNDLE" "$BASE..$BRANCH"
 BUNDLE_TIP=$(git rev-parse "$BRANCH")
 echo "bundle tip: $BUNDLE_TIP ($(du -h "$BUNDLE" | cut -f1))"
 
+# The nodes' main-checkout paths differ (9b99: tempura; a772: the
+# tempura-tp-gpu checkout hosts the worktrees; d33b: cloned fresh
+# node-to-node from 9b99).
+repo_of() {
+    case "$1" in
+        gx10-9b99) echo ~/Code/github.com/smgglrs-ai/tempura ;;
+        gx10-a772) echo ~/Code/github.com/smgglrs-ai/tempura-tp-gpu ;;
+        *) echo ~/Code/github.com/smgglrs-ai/tempura ;;
+    esac
+}
+
 for N in $N0 $N1; do
     echo "== $N: fetch bundle + refresh the worktree"
     scp -q "$BUNDLE" "$N:/tmp/opencode/nemo-tp3.bundle"
-    ssh $N "cd ~/Code/github.com/smgglrs-ai/tempura && \
+    REPO=$(repo_of $N)
+    ssh $N "cd $REPO && \
         git fetch /tmp/opencode/nemo-tp3.bundle $BRANCH:$BRANCH --force && \
         (git worktree list | grep -q tempura-nemo-tp3 || git worktree add ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 $BRANCH) && \
         git -C ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 checkout --force $BRANCH && \
