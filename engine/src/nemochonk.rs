@@ -2503,7 +2503,16 @@ mod tests {
                         lm.iter().all(|v| v.is_finite()),
                         "TP rank {r} step {step}: NaN/Inf"
                     );
-                    if step == 0 || cfg!(target_arch = "aarch64") {
+                    // THE F32-m=1 CROSS-ARCH SCOPE (the qwen4 composed-test
+                    // precedent): pulp's f32 gemm at m==1 is n-SLICE-UNSTABLE
+                    // on x86 — and the vocab-parallel lm_head is an m=1 GEMM
+                    // at EVERY step (the last row), so unlike qwen4 this
+                    // test's step 0 pays it too. aarch64 (the deployment
+                    // arch, the real gate) asserts bits; x86 asserts the
+                    // tight band. The REAL-model gates are quantized
+                    // (mul_mat_q — per-row n-stable) and assert bits on
+                    // BOTH arches.
+                    if cfg!(target_arch = "aarch64") {
                         assert_eq!(
                             lm, &mono_logits[step],
                             "nemo TP world {world} rank {r} step {step} must be BIT-EXACT vs mono"
@@ -2516,7 +2525,7 @@ mod tests {
                             .fold(0.0f32, f32::max);
                         assert!(
                             max_abs <= 5e-6,
-                            "nemo TP world {world} rank {r} step {step}: x86 f32-m1 drift {max_abs} beyond the ulp band"
+                            "nemo TP world {world} rank {r} step {step}: x86 f32-m1 n-slice drift {max_abs} beyond the ulp band"
                         );
                     }
                 }
