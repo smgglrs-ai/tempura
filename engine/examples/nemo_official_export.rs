@@ -402,9 +402,11 @@ impl Source {
 /// Resolve a template tensor to its checkpoint source(s). Fails closed on
 /// any unmapped name — the name map must be COMPLETE (gate b).
 fn resolve(name: &str, bid: Option<usize>, blocks: &[Block]) -> Source {
-    if let Some(rest) = name.strip_prefix("blk.") {
+    if let Some(after_blk) = name.strip_prefix("blk.") {
         let bid = bid.expect("blk tensor without bid");
         let b = &blocks[bid];
+        // strip the block index: "3.ffn_up_exps.weight" -> "ffn_up_exps.weight"
+        let rest = after_blk.split_once('.').map_or(after_blk, |(_, r)| r);
         let m = b.mixer_layer;
         // The dense-FFN side: M- blocks keep it in the SECOND checkpoint
         // slot; E blocks carry everything (router, ffn_connection,
