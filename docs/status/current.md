@@ -1,3 +1,114 @@
+**STATUS 2026-12-31h (branch `nemochonk-tp-c` @ `c545e505` — #50 R7d: THE
+FLASH TP=2 COMPOSED RUN ON THE 9b99+a772 PAIR — THE FIRST REAL
+MULTI-NODE RUN OF THE 217-GiB CLASS MODEL, riding the R7c composed
+machinery UNCHANGED at 2× widths. The three verdicts: (1) the composed
+Flash ppl vs the R7a external anchor nll 784.542026 vs 787.731760 =
+−0.4049% (WITHIN the ±0.5% arch-class band; ppl 2.1580 = 1.0372×
+llama's 2.0807, TIGHTER than the mono x86 arm's 1.0404×; the per-chunk
+profile TRACKS the mono's recorded pattern — no chunk-local blow-up);
+(2) the memory fit — VmHWM 105.13 / 105.66 GiB per rank, UNDER the
+~123-GB budget but SWAP-ASSISTED: the GGUF-class shard (111.73 GiB) +
+the platform reserve does NOT fit RAM-resident, and 16-32 GiB of the
+cold expert tail rode the 32-GB swap at a negligible paging cost
+(~30 MB/s amortized); (3) the rank agreement — BOTH ranks' NEMO-PPL
+lines BIT-IDENTICAL (nll 784.542026 / bits 4088845611ad2f68 / count
+1020 / 4 chunks / 0 NaN) — the wire + fold consistency holds at the
+real model's widths. Wall 793 s/rank = 3.38× the composed NANO's 235 s
+at ~4.4× the compute (the Flash amortizes the replicated trunk
+better); a2a 5,925,237,504 B posted+recv per rank = 2.23× the NANO's
+2.65 GB (the mandate's ~2× expectation). Session: subagent of the org
+master (window to ~16:45 CET; gb10-9b99 + gb10-a772 + repo-tempura
+held under the master's claims with touch heartbeats).)**
+
+- **(1) THE BRING-UP + THE SWAPPINESS WALL (the load-bearing find,
+  inherited by every >RAM-sized GB10 staging):** 9b99's /dev/shm
+  drained of the stale 49.8-GiB NANO GGUF (holder-scan clean; used RAM
+  71.1→20.3 GB); /dev/shm remounted 62G→118G on BOTH nodes (recorded,
+  reversible). The shards relayed fishtank→each node DIRECTLY at
+  ~1.6 GB/s (~75 s/node — the 10 GbE path; the "10-20 min" estimate
+  was for a slower relay shape), md5 verified BOTH ends against
+  fishtank (`1437ed7bf8d5478d5b9e17746ab847c5` /
+  `f0e82b39a41da31be386d355735569fd`). THE FIRST LAUNCH OOM-KILLED
+  BOTH RANKS AT LOAD — with the 32-GB swap COMPLETELY IDLE. Root
+  cause: **the GB10s ship `vm.swappiness=0`** — tmpfs pages sit on
+  the anon LRU, which a zero swappiness kernel never scans, so
+  reclaim finds NOTHING swappable and an order-0 GFP_ZERO allocation
+  dies (the OOM record: shmem-rss 117 GB mapped + 850 MB anon, swap
+  0 B used). The fix, recorded as reversible system changes alongside
+  the remount: `vm.swappiness=60` + `vm.watermark_scale_factor=500`
+  (the kswapd cushion — background swap-out instead of
+  direct-reclaim storms) on both nodes. THE RULE: any >RAM-sized
+  tmpfs staging on a GB10 needs this sysctl pair FIRST. Artifacts of
+  the failed attempt: 9b99 `/tmp/opencode/nemo-tp2-flash.2D3M`.
+- **(2) THE GATE** (scripts/nemo-tp/run-flash-tp2-wire.sh — the R7c
+  protocol at 2× widths; `NEMO-TP2-FLASH PASS`): load geometry
+  exactly R7b's plan (rank0 groups [0,20) experts [0,256) mqa 16/32
+  vocab [0,131072), 62.2 s; rank1 groups [20,40) experts [256,512)
+  mqa 16/32 vocab [131072,262144), 40.9 s); corpus tokenized to the
+  SAME 292,922 tokens as R7a (the protocol holds); stage 63 slots ×
+  256 KiB at 512 (16.5 MB); the device pinning per-node (9b99
+  mlx5_0 ↔ a772 mlx5_1) unchanged from R7c; X925-pinned; both arms
+  pure-CPU (TEMPURA_NEMO_GPU unset; the 86f1eabf fail-closed guard
+  in the binary). Per-chunk nll (composed / llama-derived / the mono
+  x86 recorded ratios): chunk1 200.6582 (1.057× vs mono's 1.0606×),
+  chunk2 395.46 (1.086× vs 1.0877×), chunk3 110.85 (0.964× vs
+  0.9732×), chunk4 77.57 (0.992× vs 0.9999×) — the composed arm
+  REPRODUCES the mono's margin-dependence profile with a small
+  uniform shift in the aarch64 direction (the NANO arch precedent:
+  x86 +0.023% vs aarch64; here −0.40% — larger because the Flash's
+  sigmoid-routing near-tie density amplifies the vec_dot
+  reassociation class, the r1 mechanism). No mono-GPU/CPU-GB10 Flash
+  arm exists anywhere — the NANO carries the machinery's bit-exact
+  bar (R7c), the Flash anchors externally + cross-arch (the rung
+  plan §2.2 reinterpretation).
+- **(3) THE MEMORY VERDICT (criterion 2's early signal):** the
+  GGUF-class TP=2 shard is 111.73 GiB vs 123.84 GiB RAM with ~4-12
+  GiB platform-reserve — the fit sits AT the wall; the run is
+  swap-assisted (peak swap: 26 GB on 9b99, ~32 GB on a772 — the
+  device nearly exhausted there; watch it on the next arms). VmHWM
+  understates the true footprint (the kernel swaps the cold tail
+  DURING the load populate): total = the full shard + a ~1-2-GB
+  working set ≈ 113-116 GiB. The R8 official-class staging (the
+  MXFP8→Q6K trunk requant, ~80-GiB-class/rank) is the RAM-resident
+  path — this run is the empirical case for it.
+- **(4) THE ctx=2560 ×1 INDEXER ARM** (the window comfortably allowed
+  it): **BOTH ranks BIT-IDENTICAL — nll 454.783050 / bits
+  407c6c875f628c34 / ppl 1.4270 / count 1279 / 1 chunk / 0 NaN /
+  1427.8 s/rank** (3.30× the composed NANO's 432 s at this shape —
+  the same ~3.3× class as the 512 arm's 3.38×). a2a 7,419,198,656 B
+  posted+recv per rank = 2.232× the NANO's 2560 arm (3,325,290,304 B)
+  — the SAME ratio as the 512 arm's: the MoE dense table dominates
+  both shapes. VmHWM 105.25 / 104.38 GiB. NO mono/llama anchor
+  exists at this shape for the Flash (R7a ran 512×4 only) — the
+  arm's gate is rank-agreement + the wall, per the rung plan. NOTE:
+  the gate script's first invocation MISFIRED its verdict line —
+  `ANCHOR_NLL=` (set-but-empty) is defeated by bash's `:-` default,
+  so it ran the 512-protocol band check against the 2560 nll and
+  printed FAIL; the ranks themselves are bit-identical, and the
+  empty-override fix (`${ANCHOR_NLL-…}`) is verified against the
+  captured logs (rank agreement PASS, band check correctly
+  skipped).
+- **(5) WHAT THE GPU ARM INHERITS:** the shards staged + md5-verified
+  in the RESIZED /dev/shm on both nodes (r0 on 9b99, r1 on a772 —
+  LEFT IN PLACE for the GPU arm; re-staging costs ~75 s/node from
+  fishtank if drained); the 118G remount + the sysctl pair LEFT
+  (runtime-only — re-apply after any node reboot); the corpus already
+  on both nodes; the binaries fresh at the R7d tip (uverbs build, the
+  GPU arm adds cutile); the three bridge extensions are ENGINE work
+  per R7c's plan (the blob build over the EP block, the
+  moe_experts_cells consult, the twin wiring) — no staging beyond
+  the above.
+
+Raw artifacts: 9b99 `/tmp/opencode/r7d-flash-512-work/` (rank logs +
+the gate verdict) + `/tmp/opencode/r7d-flash-2560-work/` +
+`/tmp/opencode/nemo-tp2-flash.2D3M` (the OOM attempt) +
+`/tmp/opencode/r7d-flash-512.log`; a772's rank-1 state captured via
+9b99's `$WORK/rank-1.log`; the laptop-side watcher trace
+`/tmp/opencode/r7d-flash-512-work/watch.log` (the swap trajectory).
+The board record: #50 (R7d comment), cross-ref #53.
+
+---
+
 **STATUS 2026-12-31g (branch `nemochonk-tp-c` @ `455cff189` — #50 R7c: THE
 COMPOSED-TP NEMOCHONK ENGINE, CPU ARM GATED BIT-EXACT ON THE NANO AT
 TP=2 OVER THE 9b99+a772 FABRIC. Criterion 1 at ctx=512 ×4 PASSES:
