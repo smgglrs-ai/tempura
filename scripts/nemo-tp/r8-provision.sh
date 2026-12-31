@@ -84,7 +84,7 @@ for N in $N0 $N1 $N2; do
 done
 
 echo "== build (uverbs,cutile) on $N1 — efficiency cores, X925 kept free"
-ssh $N1 "cd $W0 && taskset -c 0-4,10-14 cargo build -q --release -p tempura-engine --features uverbs,cutile --examples nemo_gate,nemo_gpu_probe" \
+ssh $N1 "cd $W0 && taskset -c 0-4,10-14 cargo build -q --release -p tempura-engine --features uverbs,cutile --example nemo_gate --example nemo_gpu_probe" \
     || { echo "BUILD FAILED on $N1"; exit 1; }
 BIN_MD5=$(ssh $N1 "md5sum $W0/$BIN_REL | cut -d' ' -f1")
 echo "a772 nemo_gate md5: $BIN_MD5"
