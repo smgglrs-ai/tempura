@@ -1,5 +1,134 @@
 ---
 
+**STATUS 2026-12-31f (branch `nemochonk-tp-b` @ tempura, worktree
+`tempura-nemo-tpb` — #50 R7b: THE STAGING-TIME RANK SPLIT FOR
+NEMOCHONK. Session: subagent of the org master (window to ~16:45 CET;
+repo-tempura held by the master session; fishtank-cpu claimed for the
+export/verify/Kani runs, released at close; d33b + the GB10s
+untouched). The full record on #50 (issuecomment pending the master's
+post); the frozen split: #50 issuecomment-8241982887 §4.2 + the rung
+plan's GATHER deviation issuecomment-8249456175 §2.1.)**
+
+**THE TP PLAN SURFACE (engine/src/tp.rs — the single source of truth
+the exporter, the loader's stamp-reading, and R7c's composed forward
+all consume):** `NemoTpDims` + `validate_nemochonk_composed_tp_ep` +
+`stamp_rank_nemo` + `local_config_nemo` + `NemoTpDims::slice`. EP
+experts: `tp_ring::alltoall::expert_block` (512 → 256/256 at TP=2,
+171/171/170 at TP=3); GDP groups: contiguous windows with the
+remainder on the LAST ranks (`nemo_group_window` — the frozen
+13/13/14 at world 3); MQA q-heads: the round-28 uniform ceil envelope
+(32 → env 16 at TP=2; env 11 real 11/11/10 at TP=3, zero pads, the
+empty window legal composed-only); vocab: the round-27 padded uniform
+split (V'=ceil(V/world)*world — 262,144 splits 131,072 exact at TP=2;
+V'=262,146 envelope at TP=3 with real 87,382/87,382/87,380, the
+freeze's numbers). `slice()` speaks BOTH namespaces (physical
+`blk.N.*` + engine `model.layers.N.*`) with the step-major GDP layouts
+derived per tensor: attn_q [g][d] single-range; attn_k [r][g][d],
+attn_v [r][g][vpw], ssm_beta [r][g] per-Householder-step ranges;
+ssm_conv1d's [q | k(r-major) | v(r-major)] channel ranges (7 segments);
+ssm_a/ssm_dt.bias 1-D element slices; attn_gate/ssm_alpha group-major
+rows. o_proj REPLICATED full-width (the gather deviation — criterion 1
+overrides the freeze's 4.4 allreduce); ssm_norm REPLICATED (R7c indexes
+it by GLOBAL group id); kv/indexer/routers/latent/shared-expert/
+dense-FFN replicate (the identical-input invariant). 8 unit tests pin
+512→256/256 + 171/171/170, 40→20/20 + 13/13/14, 32→16/16 +
+11/11/10-envelope, 262144→V'=262146, the Nano's 24→12/12 + 16→8/8, the
+range tables, and the fail-closed shapes (experts<world, groups<world,
+the gdp_inner==64*groups family law). Kani:
+`nemo_group_window_covers` (concrete world sweep [2,5] + symbolic
+groups 1..=128 — a symbolic loop bound is the unwinding wall, the
+first form killed at 14 min mid-unwind) — contiguous/non-empty/
+in-bounds/covering/remainder-LAST, **VERIFICATION SUCCESSFUL 0/145
+(1 unreachable), 1.05 s, fishtank Kani 0.69.0 under the 32G cap**;
+manifest row seeded. Battery at the tip: tp:: 22/22, gguf_loader
+32/32, nemochonk 5/5 (fishtank).
+
+**THE EXPORTER (`engine/examples/nemo_shard_export.rs`, the
+q4_shard_export template):** the raw-file splice (metadata verbatim
+minus the stale `split.*` keys, fresh offsets, extent-for-extent
+copies — NO dequant/requant: the experts ride the GGUF's native MXFP4
+bytes). The fused 3-D `blk.N.ffn_{up,down}_exps.weight` ([k,n,E,1]
+normalized like the loader's split) expands to per-expert pre-split
+names with GLOBAL ids in the rank's block. Stamps:
+`tempura.tp.embedding_sliced` + `tempura.tp.rank` +
+`tempura.tp.world` (+`{arch}.vocab_size` when absent — the nemochonk
+converts carry it). The per-class byte accounting prints against the
+#53 ladder line on every export. THREE bugs the gate caught on the
+way: the hand-rolled architecture KV entry (value written as the key
+name — the loader walked off the header), the F32-map serving split
+(the loader's keep_raw puts F32/Q8_0-embedding tensors in the heap
+f32 map, not mmap-typed), and the coverage walk (the fused tensor's
+per-expert kept names).
+
+**THE LOADER SEAM (minimal, documented):** gguf_loader.rs reads the
+`tempura.tp.{rank,world}` stamps right after the round-30
+embedding_sliced guard and derives the RANK-LOCAL config through the
+SAME validate+stamp pair (gdp_groups/gdp_inner/gdp_dt_rank +
+mqa_heads shrink to the rank's windows; routing + vocab stay GLOBAL);
+`map_gguf_name` made pub(crate) so tp.rs can expose `nemo_engine_name`
+for the verify (fail-closed on drift). Unstamped files untouched —
+the full models load unchanged.
+
+**THE NANO TP=2 GATE (BOTH RANKS, all three verify stages):** source
+`/data/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`
+(49.70 GiB, single file). rank 0: experts [0,256), groups [0,12),
+q-env 8, vocab [0,131072) — 25.63 GiB data (EP 22.31 + GDP 0.91 +
+MQA 0.05 + vocab 0.80 + replicated 1.57), 25.65 GiB file, 15,328
+tensors (694 replicated + 298 windowed + 14,336 EP). rank 1 mirrored.
+RAW: 27.52 GB compared per rank, bit-exact at every window, 0 foreign
+experts, pads zero; LOADER PATH: the ordinary load + the rank-local
+config + 15,328 served; BOTH SIDES: the full model's loader path
+cross-checked loader-vs-loader on 15,328 tensors. **PASS ×2.** Ladder:
+25.65 vs the ~26.5 class line = −3.20% (BELOW the line — the even
+split is 24.85 + 0.78 replication; the 26.5 was a class estimate).
+
+**THE FLASH TP=2 GATE (BOTH RANKS, stages 1+2; stage 3 RAM-skipped,
+recorded):** source `/data/models/nemochonk-flash/mxfp4_gguf_ggmlorg/
+NemoChonk-Flash-422B-A24B-Preview-MXFP4-0000{1,2,3}-of-00003.gguf`
+(217.30 GiB, 3 shards — 33+33 giant expert tensors + 1,282 trunk;
+shard 1 carries the config). rank 0: experts [0,256), groups [0,20),
+q-env 16, vocab [0,131072) — **111.71 GiB data (EP 100.41 + GDP 3.45 +
+MQA 0.27 + vocab 1.46 + replicated 6.12), 111.73 GiB file**, 19,708
+tensors (902 + 374 + 18,432). rank 1 mirrored, byte-symmetric. RAW:
+119.95 GB compared per rank, bit-exact, 0 foreign experts; LOADER
+PATH green. Stage 3 (the full-model loader load) is impossible at
+125 GB RAM for a 217-GiB split source — the shard side carried the
+loader path, the source side the raw-file comparison (the stage-3
+SKIP is printed in the verify output). **PASS ×2 (stages 1+2).**
+
+**THE BYTE GATE vs THE #53 LADDER — THE HONEST FAIL, ROOT-CAUSED:**
+the Flash rank lands **+2.79% over the 108.7 GiB line — OUTSIDE ±2%**
+(Nano −3.20% under its line, the safe side). Root cause: the #53
+per-rank column is the NAIVE even split (217.33/2 — its own sharding
+note prices embedding replication at "≤1 GiB/rank"); the frozen
+replication set (o_projs ×52, shared experts ×36, dense FFNs ×4,
+routers/latent ×36, indexer/KV ×12 = 6.12 GiB) costs +3.06 GiB/rank at
+TP=2. The per-class even-split check PASSES exactly (EP 100.41 ==
+200.81/2, GDP 3.45 == 6.90/2, MQA 0.27, vocab 1.46 — every sharded
+class at its even share to the byte): the overage is 100% itemized
+replication, zero split defect. The alternative that lands inside
+±2% (Megatron column/row-parallel dense-FFN + shexp, the freeze §4.2's
+original wording: 109.62 GiB = +0.85%) is FORBIDDEN — criterion 1
+(TP == mono bit-exact) overrides: row-parallel output projections
+change f32 association, and the rung plan's §2.1 gather deviation
+replicates o_proj/shexp/dense-FFN by design. Derived: at TP=3 the
+same replication set prices +6.0% over the 72.4 line (76.76 GiB/rank)
+— the price grows with world; the freeze's own §4.2 sharding would
+land +0.8%. Fit verdicts UNCHANGED: 111.73 GiB ≪ ~123 GB usable.
+
+**Artifacts:** fishtank `/data/nemo-tp2/` — `nano-r{0,1}.gguf`
+(27.54 GB each), `flash-r{0,1}.gguf` (119.97 GB each), the export
+logs `nano-r{0,1}.log` + `flash-r{0,1}.log`. Branch
+`nemochonk-tp-b` @ `94d0b60a`, NOT merged — the master integrates
+(the sibling R7c branch `nemochonk-tp-c` already consumes the surface).
+Next for R7c: consume `validate_nemochonk_composed_tp_ep` +
+`stamp_rank_nemo` + `NemoTpDims::slice` EXACTLY (the stamp keys
+tempura.tp.{embedding_sliced,rank,world}); the composed forward
+indexes replicated ssm_norm by GLOBAL group id; the vocab pads are
+zero rows never read; the Flash shards are loader-ready per-rank
+GGUFs (each loads through `GgufLoader::from_file_quantized` into a
+rank-local config).
+
 **STATUS 2026-12-31e (branch `engaged-mask-fix` @ tempura, PR #56 — #50
 THE ENGAGED-MASK SEMANTICS ROUND: THE RUNG-5 DIVERGENCE RESOLVED FROM
 THE MODEL'S OWN REFERENCE, THE CPU REFERENCE FIXED TO THE INTERSECTION,
