@@ -1,5 +1,95 @@
 ---
 
+**STATUS 2026-12-31d (branch `kpar8-oob-fix` @ tempura — #50 rung-6
+ROUTED ITEM: THE KPAR8 OOB READ FIXED, THE LAYOUT GATE GREEN AT THE
+FIXED INVOCATION. Session: subagent of the org master, the kernels
+line (window to 12:00 CET; repo-tempura + gb10-9b99 claimed with touch
+heartbeats, fishtank compile-checks + unit tests only, d33b
+untouched). Baseline main `c5a34dc7` verified first: Deploy Docs +
+cargo-deny + Kani ALL green — the rung-6 record's kani-kernels anomaly
+resolved, the run completed SUCCESS at 8m57s.)**
+
+**ROOT CAUSE (the probe's own invocation — NOT an engine defect): the
+kpar8_db contract is `x.len() >= k_blocks*256` (the Lean-verified
+twin's `requires`; every kpar8 kernel reads ALL kb*256 activation
+elements regardless of n — Q6K_QK=256/block; the bench_decode_ops
+2026-11-17 note documented the same class). The nemo_gpu_probe kpar8
+arms (part-0b + the rung-6 layout matrix, since rung 1) passed
+`kb = 24 // k=3072 / 128` — divided by the WRONG constant — against a
+3072-element x: the kernel read x[3072..6144), 3072 elements past the
+allocation into the adjacent out buffer racing the kernel's own writes
+= the per-run-varying NaN/~1e38 garbage at the first resident wave
+(rows 0-287, bucket 0) the rung-6 gate caught. The ENGINE is
+contract-conforming at every kpar site (kb = k/256 with x of k
+elements; the production GDP concat is [18528, 12, 53] at hidden 3072,
+the rung-1 47.1 MB/layer blob — the probe's 94.3 MB blob was 2x the
+real shape, kept so the rung-6 numbers reproduce). The rung-6 record's
+"engine carries the same UB class" inference is CORRECTED on #50.**
+
+**THE FIX (`4fcdc8b5`): (1) the probe's x pinned at kb*256=6144 (ramp
+over the engine's real k=3072, zero-pad tail per encode_q6k_padded's
+own k_store contract; the 94.3 MB rung-6 shape kept 1:1); (2) the m=1
+launch contract (out >= n, x >= k_blocks*256, packed >= n*kb*53)
+ENFORCED FAIL-CLOSED at every kpar host seam in
+oxide_q6k_gemv_host (launch_kpar_on, launch, launch_on,
+forward_db_forced_d2d — the raw-PTX twins sit outside the #[verify]
+grammar, so the invocation bug class dies at the host; zero kernel
+cost); (3) five unit tests pinning the boundary shape (fishtank
+cutile, 5/5).**
+
+**THE GATES (gx10-9b99, X925-pinned, serial under the claim):**
+- **The tripwire: the kpar8 layout gates 0/18528 PASS on reg AND comp
+  (before: reg 80/18528 FAIL, comp unreached — the strict gate exited
+  at the reg leg); the full matrix `LAYOUT DONE`, zero FAILs (rowsel
+  gates 0-mismatch). The bandwidth class REPRODUCES at the fixed
+  invocation (3 runs): dev 183.3-191.1 (r6: 188.4-203.0) / reg
+  142.2-156.0 (r6: 148.0-158.6) / comp 141.7-156.0 (r6: 151.5-155.2)
+  GB/s — the −20…−25% host-page tax verdict HOLDS; the rung-6 numbers
+  stand (the OOB was 12 KB of x reads against a 94.3 MB blob).**
+- **The ppl spot-arm: the fix is BIT-INVISIBLE — GPU-arm nll/bits
+  EXACTLY equal at the baseline `c5a34dc7` and the fix
+  (1682.710222 / 409a4ad744524bd2 both, ctx 512 x 4 chunks, the GGUF
+  md5 ddfe8a6c… + wiki.test.raw, TEMPURA_NEMO_GPU=1, all bridge arms
+  engaged: GDP 0.577 ms/step, MQAATTN 0.421). The CPU arm reproduces
+  the standing cross-tree anchor EXACTLY (1688.415428 /
+  409a61a966144dac). NOTE (recorded, follow-up): the r5 session's
+  GPU-arm value (1700.413561 / 409a91a77c763c60) does NOT reproduce
+  in this session while its CPU anchor does — a GPU-path conditions
+  class of that session (same family as the r5 round's own rung-2
+  conditions note), NOT a tree effect (engine+kernels byte-identical
+  r5-tip→c5a34dc7) and NOT this round's fix (baseline==fix
+  bit-identical); the r5-GPU-conditions question is routed with the
+  evidence.**
+- **bench-probe-q6k-batch (the wrapper-change gate): the clean full run
+  completed through every REAL comparison — 322 arms OK, ZERO
+  mismatches (every m=1 kpar dispatch × 5 shapes bit-identical — the
+  guarded seam, hundreds of launches; db_batch/moe/mmq at every m incl.
+  128). The probe's rc=1 "FAIL" verdict is STRUCTURAL on the GB10:
+  exact_v/exact_m initialize from has_verified_db()/has_mbar_db() =
+  false (the oxide twins' arch-dependent load gap, the documented
+  mir-importer class) and set any_fail with no MISMATCH line — the
+  baseline tree reproduces the identical zero-mismatch pattern (305
+  OK to the same point). The intermittent m=64 forced-arm stall hit
+  run-1 (concurrent with the 53 GB model staging into /dev/shm — the
+  d33b-class memory-pressure window) AND the baseline re-run (clean
+  box), and skipped run-2: pre-existing, host-conditional, the routed
+  m>=32 GEMM-stall open item — NOT this round's change.**
+- **compute-sanitizer memcheck over the FIXED layout matrix (iters=1):
+  ERROR SUMMARY 0 errors, all gates PASS — the OOB is dead at the
+  byte level.**
+- Kani delta: none (verify-delta: the changed file holds no
+  manifest-covered harness).
+
+**Follow-ups:** the r5-GPU-arm conditions question (above); the
+kpar8_moe twin's per-slot x contract (same guard treatment when next
+touched); the m>=32 stall (already routed, unchanged by this round).
+Batteries: fishtank kernels cutile **789/0** (784 + the 5 new contract
+tests); fishtank unit 5/5 at the boundary shape. Raw:
+`/tmp/opencode/kpar8fix-{layout-9b99,ppl-gpu,ppl-baseline,ppl-cpu,q6kbatch2,q6kbatch-baseline,memcheck}.log`
+(9b99). NOT merged — the master integrates per the r3c/r5 handoff pattern.
+
+---
+
 **STATUS 2026-12-31c (branches `nemochonk-r6` @ tempura + `tp-uv-composite-probe`
 @ collectives — #50 rung 6 OPENING: THE REG-VS-DEV RE-MEASURE AT THE
 RUNG-2/5 KERNEL CLASSES + THE TP=2/3 PAIRING DESIGN FREEZE. Session:
