@@ -753,13 +753,26 @@ fn main() {
     }
 }
 
-/// The loader-path shard-vs-full gate. The shard loads through the
-/// ORDINARY `GgufLoader::from_file_quantized` path (config + stamps +
-/// name mapping + typed mmap); every loader-served tensor is bit-exact
-/// against the SOURCE FILES' raw bytes at the plan's windows. Single-file
-/// sources additionally cross-check the full model's loader path against
-/// the same raw bytes (the Nano's both-sides gate; the Flash's split
-/// source exceeds RAM — honestly recorded in the round's report).
+/// The shard-vs-full gate, three stages:
+///
+/// 1. **RAW byte-equality (the split oracle)**: the shard FILE's raw
+///    tensor bytes vs the SOURCE FILES' raw bytes at the plan's windows
+///    (physical names both sides — replicated bit-identical, windowed ==
+///    the correct slice, EP == the source's expert part, pads zero,
+///    nothing dropped, nothing foreign). No dequant anywhere — the
+///    quantized bytes are the ground truth.
+/// 2. **LOADER PATH**: the shard loads through the ordinary
+///    `GgufLoader::from_file_quantized` path; the rank-local config
+///    comes out of the stamps; every kept physical name maps to an
+///    engine name the loader SERVES (typed/bf16/f16/f32 maps) with a
+///    compatible logical size; no foreign expert is served.
+/// 3. **BOTH SIDES (single-file source — the Nano)**: the FULL model
+///    loads through the same loader path; every kept tensor's
+///    loader-served form matches the shard's loader-served form at the
+///    window — loader-vs-loader, so the loader's own dequantizations
+///    (the f32-map embedding) cancel. The Flash's split source exceeds
+///    RAM for the full-model load — its stage-3 is honestly skipped and
+///    stages 1+2 carry the gate.
 #[allow(clippy::too_many_arguments)]
 fn verify(
     src_path: &str,
@@ -771,12 +784,181 @@ fn verify(
     n_experts_global: usize,
 ) {
     use tempura_engine::gguf_loader::GgufLoader;
+    use tempura_engine::weights::QuantizedWeights;
 
-    // -- 1. the shard through the ordinary loader path ------------------
+    // The served BYTES of a tensor (f32 values as LE bits — the
+    // dequantized classes compare bit-for-bit against each other).
+    fn sq_bytes(qw: &QuantizedWeights, engine: &str) -> Vec<u8> {
+        qw.get_typed(engine)
+            .map(|(_dt, b)| b.to_vec())
+            .or_else(|| qw.get_bf16(engine).map(|b| b.to_vec()))
+            .or_else(|| qw.get_f16(engine).map(|b| b.to_vec()))
+            .or_else(|| {
+                qw.get_f32(engine).map(|v| {
+                    let mut b = Vec::with_capacity(v.len() * 4);
+                    for x in v {
+                        b.extend_from_slice(&x.to_bits().to_le_bytes());
+                    }
+                    b
+                })
+            })
+            .unwrap_or_else(|| panic!("unserved tensor {engine}"))
+    }
+
+    // -- 1. RAW byte-equality: shard file vs source files --------------
+    let files = split_shards(src_path);
+    let files: Vec<String> = if files.is_empty() { vec![src_path.to_string()] } else { files };
+    let mut src_shards: Vec<ParsedShard> = Vec::with_capacity(files.len());
+    let mut src_idx: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::new();
+    for (si, f) in files.iter().enumerate() {
+        let file = std::fs::File::open(f).unwrap();
+        let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        let p = parse_shard(mm);
+        for (ti, t) in p.infos.iter().enumerate() {
+            src_idx.insert(t.name.clone(), (si, ti));
+        }
+        src_shards.push(p);
+    }
+    // The source tensor behind a kept output: per-expert kept names map
+    // back to the FUSED source tensor (the official convert fuses).
+    let src_key_of = |name: &str| -> String {
+        if let Some(i) = name.find("_exps.") {
+            format!("{}_exps.weight", &name[..i])
+        } else {
+            name.to_string()
+        }
+    };
+
+    let shard_file = std::fs::File::open(shard).unwrap();
+    let shard_mm = unsafe { memmap2::Mmap::map(&shard_file) }.unwrap();
+    let shard_parsed = parse_shard(shard_mm);
+    let mut shard_by_name: std::collections::HashMap<&str, &ShardInfo> =
+        shard_parsed.infos.iter().map(|t| (t.name.as_str(), t)).collect();
+
+    let (elo, ehi) = (plan.ep_lo, plan.ep_lo + plan.ep_len);
+    let mut n_repl = 0usize;
+    let mut n_sliced = 0usize;
+    let mut n_ep = 0usize;
+    let mut cmp_bytes = 0u64;
+    for out in kept {
+        let (ssi, sti) = src_idx[&src_key_of(&out.name)];
+        let st = &src_shards[ssi].infos[sti];
+        let src: &[u8] = &src_shards[ssi].bytes[st.src.1..st.src.1 + st.bytes];
+        let st_info = shard_by_name
+            .remove(out.name.as_str())
+            .unwrap_or_else(|| panic!("shard missing tensor {}", out.name));
+        let sb_full: &[u8] = &shard_parsed.bytes
+            [st_info.src.1..st_info.src.1 + st_info.bytes];
+        let logical = logical_bytes(&out.dims, out.dtype);
+        assert!(
+            sb_full.len() >= logical,
+            "{}: shard extent {} < logical {}",
+            out.name,
+            sb_full.len(),
+            logical
+        );
+        let sb = &sb_full[..logical];
+        assert_eq!(st_info.dtype, st.dtype, "{}: dtype", out.name);
+        assert_eq!(st_info.dims, out.dims, "{}: dims", out.name);
+
+        let engine = nemo_engine(out);
+        if let Some(exp) = expert_id_of(&engine) {
+            // EP: the whole per-expert tensor == the source's expert part
+            assert!(exp >= elo && exp < ehi, "FOREIGN expert {}", out.name);
+            let part = st.bytes / n_experts_global;
+            assert_eq!(sb.len(), part, "{}: expert part size", out.name);
+            assert_eq!(
+                sb,
+                &src[exp * part..(exp + 1) * part],
+                "{}: EP bytes must be bit-exact",
+                out.name
+            );
+            n_ep += 1;
+            cmp_bytes += sb.len() as u64;
+            continue;
+        }
+        match plan.slice(&out.name, kinds) {
+            None => {
+                let src_logical = logical_bytes(&st.dims, st.dtype);
+                assert_eq!(
+                    sb,
+                    &src[..src_logical],
+                    "{}: replicated bytes must be bit-exact",
+                    out.name
+                );
+                n_repl += 1;
+                cmp_bytes += sb.len() as u64;
+            }
+            Some(sl) => {
+                let dim_idx = if sl.flat { 0 } else { 1 };
+                let src_len = st.dims[dim_idx] as usize;
+                assert!(st.bytes % src_len == 0, "{}: source not divisible", out.name);
+                let unit = st.bytes / src_len;
+                assert_eq!(logical, sl.out_len * unit, "{}: assembled size", out.name);
+                let mut off = 0usize;
+                for (lo, rows) in &sl.ranges {
+                    let len = rows * unit;
+                    if len == 0 {
+                        continue; // the empty-window case
+                    }
+                    assert_eq!(
+                        &sb[off..off + len],
+                        &src[lo * unit..lo * unit + len],
+                        "{}: window range ({lo}, {rows}) must be bit-exact",
+                        out.name
+                    );
+                    off += len;
+                }
+                assert!(
+                    sb[off..].iter().all(|&b| b == 0),
+                    "{}: pad suffix must be all-zero",
+                    out.name
+                );
+                assert_eq!(off + sl.pad_rows * unit, logical, "{}: pad extent", out.name);
+                n_sliced += 1;
+                cmp_bytes += sb.len() as u64;
+            }
+        }
+    }
+    // nothing foreign, nothing dropped: every shard tensor was consumed,
+    // and every source tensor is accounted for
+    assert!(
+        shard_by_name.is_empty(),
+        "shard carries EXTRA tensors: {:?}",
+        shard_by_name.keys().take(4).collect::<Vec<_>>()
+    );
+    let mut kept_names: std::collections::HashSet<&str> =
+        kept.iter().map(|o| o.name.as_str()).collect();
+    let mut n_foreign = 0usize;
+    for p in src_shards.iter() {
+        for t in p.infos.iter() {
+            if kept_names.remove(t.name.as_str()) {
+                continue;
+            }
+            if fused_experts_nemo(&t.name, &t.dims).is_some() {
+                continue; // its kept parts carry per-expert names
+            }
+            if expert_id_of(&t.name).is_some() {
+                n_foreign += 1; // a pre-split foreign expert (defensive arm)
+                continue;
+            }
+            panic!("source tensor {} missing from the shard", t.name);
+        }
+    }
+    assert!(kept_names.is_empty(), "kept tensors absent from the source");
+    println!(
+        "EXPORT-VERIFY rank {rank}: RAW — {n_repl} replicated + {n_sliced} windowed + {n_ep} EP \
+         tensors bit-exact vs the source ({cmp} B compared, {n_foreign} foreign experts skipped)",
+        rank = plan.base.rank,
+        cmp = cmp_bytes,
+    );
+    drop(shard_parsed); // release the raw-shard mmap before the loader's
+
+    // -- 2. LOADER PATH: the ordinary load + the rank-local config -----
     let sh = GgufLoader::from_file_quantized(Path::new(shard))
         .expect("shard loads through the ordinary path");
     {
-        // The rank-local config (the stamp reading, R7b task 3).
         let nx = sh.config.nemochonk.as_ref().expect("shard config nemochonk");
         assert_eq!(nx.gdp_groups, plan.gdp_len, "rank-local gdp_groups");
         assert_eq!(nx.gdp_inner, 64 * plan.gdp_len, "rank-local gdp_inner");
@@ -788,237 +970,108 @@ fn verify(
         assert_eq!(sh.config.num_layers, cfg.num_layers);
     }
     let sq = sh.to_quantized_weights();
-    let (elo, ehi) = (plan.ep_lo, plan.ep_lo + plan.ep_len);
-
-    // -- 2. the source side: raw mmap parse ----------------------------
-    let files = split_shards(src_path);
-    let files: Vec<String> = if files.is_empty() { vec![src_path.to_string()] } else { files };
-    let mut src_shards: Vec<ParsedShard> = Vec::with_capacity(files.len());
-    let mut src_by_name: std::collections::HashMap<String, (usize, usize)> =
-        std::collections::HashMap::new();
-    for (si, f) in files.iter().enumerate() {
-        let file = std::fs::File::open(f).unwrap();
-        let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
-        let p = parse_shard(mm);
-        for (ti, t) in p.infos.iter().enumerate() {
-            src_by_name.insert(t.name.clone(), (si, ti));
-        }
-        src_shards.push(p);
-    }
-    // The source tensor behind a kept output: per-expert kept names map
-    // back to the FUSED source tensor (the official convert fuses).
-    let src_key_of = |out: &Out| -> String {
-        if let Some(i) = out.name.find("_exps.") {
-            format!("{}_exps.weight", &out.name[..i])
-        } else {
-            out.name.clone()
-        }
-    };
-    let src_t = |out: &Out| -> &ShardInfo {
-        let key = src_key_of(out);
-        let &(si, ti) = src_by_name
-            .get(&key)
-            .unwrap_or_else(|| panic!("source missing tensor {key}"));
-        &src_shards[si].infos[ti]
-    };
-
-    // -- 3. per kept tensor: the loader must serve it, bit-exact --------
-    let mut n_repl = 0usize;
-    let mut n_sliced = 0usize;
-    let mut n_ep = 0usize;
-    let mut cmp_bytes = 0u64;
+    let mut n_served = 0usize;
     for out in kept {
-        let engine = tempura_engine::tp::nemo_engine_name(&out.name)
-            .unwrap_or_else(|| panic!("unmapped physical name {} (drift — fail closed)", out.name));
-        let served: Vec<u8> = sq
-            .get_typed(&engine)
-            .map(|(_dt, b)| b.to_vec())
-            .or_else(|| sq.get_bf16(&engine).map(|b| b.to_vec()))
-            .or_else(|| sq.get_f16(&engine).map(|b| b.to_vec()))
-            // F32 tensors dequant into the heap f32 map (the loader's
-            // keep_raw excludes F32 from the mmap-typed path) — compare
-            // the BITS (NaN-safe, sign-of-zero-safe).
-            .or_else(|| {
-                sq.get_f32(&engine).map(|v| {
-                    let mut b = Vec::with_capacity(v.len() * 4);
-                    for x in v {
-                        b.extend_from_slice(&x.to_bits().to_le_bytes());
-                    }
-                    b
-                })
-            })
-            .unwrap_or_else(|| panic!("shard missing served tensor {engine} ({})", out.name));
+        let engine = nemo_engine(out);
         let logical = logical_bytes(&out.dims, out.dtype);
-        assert!(
-            served.len() >= logical,
-            "{engine}: served {} < logical {}",
-            served.len(),
-            logical
-        );
-        let sb = &served[..logical];
-
-        let st = src_t(out);
-        let (si, ti) = src_by_name
-            .get(&src_key_of(out))
-            .copied()
-            .unwrap_or_else(|| panic!("source missing {}", src_key_of(out)));
-        let _ = ti;
-        let src: &[u8] = &src_shards[si].bytes[st.src.1..st.src.1 + st.bytes];
-
-        if let Some(exp) = expert_id_of(&engine) {
-            // EP: the whole per-expert tensor must be the source's expert
-            // part, and the id must be in the rank's block.
-            assert!(exp >= elo && exp < ehi, "FOREIGN expert {engine}");
-            let part = st.bytes / n_experts_global;
-            assert_eq!(sb.len(), part, "{engine}: expert part size");
-            assert_eq!(
-                sb,
-                &src[exp * part..(exp + 1) * part],
-                "{engine}: EP bytes must be bit-exact"
-            );
-            n_ep += 1;
-            cmp_bytes += sb.len() as u64;
-            continue;
-        }
-        match plan.slice(&out.name, kinds) {
-            None => {
-                // replicated: bit-identical to the source (logical prefix)
-                let src_logical = logical_bytes(&st.dims, st.dtype);
-                assert_eq!(out.dims, st.dims, "{}: replicated dims", out.name);
-                assert_eq!(
-                    sb,
-                    &src[..src_logical],
-                    "{engine}: replicated bytes must be bit-exact"
-                );
-                n_repl += 1;
-                cmp_bytes += sb.len() as u64;
-            }
-            Some(sl) => {
-                // windowed: each range == the source slice; the pad suffix
-                // zero; the assembled shape == the plan.
-                let dim_idx = if sl.flat { 0 } else { 1 };
-                let src_len = st.dims[dim_idx] as usize;
-                assert!(
-                    st.bytes % src_len == 0,
-                    "{engine}: source not divisible"
-                );
-                let unit = st.bytes / src_len;
-                assert_eq!(logical, sl.out_len * unit, "{engine}: assembled size");
-                let mut off = 0usize;
-                for (lo, rows) in &sl.ranges {
-                    let len = rows * unit;
-                    if len == 0 {
-                        continue; // the empty-window case
-                    }
-                    assert_eq!(
-                        &sb[off..off + len],
-                        &src[lo * unit..lo * unit + len],
-                        "{engine}: window range ({lo}, {rows}) must be bit-exact"
-                    );
-                    off += len;
-                }
-                assert!(
-                    sb[off..].iter().all(|&b| b == 0),
-                    "{engine}: pad suffix must be all-zero"
-                );
-                assert_eq!(off + sl.pad_rows * unit, logical);
-                n_sliced += 1;
-                cmp_bytes += sb.len() as u64;
-            }
-        }
+        let served_len = sq
+            .get_typed(&engine)
+            .map(|(_dt, b)| b.len())
+            .or_else(|| sq.get_bf16(&engine).map(|b| b.len()))
+            .or_else(|| sq.get_f16(&engine).map(|b| b.len()))
+            .or_else(|| sq.get_f32(&engine).map(|v| v.len() * 4))
+            .unwrap_or_else(|| panic!("shard missing served tensor {engine} ({})", out.name));
+        assert!(served_len >= logical, "{engine}: served {served_len} < logical {logical}");
+        n_served += 1;
     }
-
-    // -- 4. no foreign experts and no extras on the served side ---------
     for name in sq.all_typed_names() {
         if let Some(exp) = expert_id_of(&name) {
-            assert!(
-                exp >= elo && exp < ehi,
-                "shard serves FOREIGN expert tensor {name}"
-            );
+            assert!(exp >= elo && exp < ehi, "shard serves FOREIGN expert tensor {name}");
         }
     }
+    println!(
+        "EXPORT-VERIFY rank {rank}: LOADER PATH — ordinary load OK, rank-local config OK, \
+         {n_served} tensors served, no foreign experts",
+        rank = plan.base.rank,
+    );
 
-    // -- 5. coverage: every source tensor is kept, sliced, or foreign ---
-    let mut kept_names: std::collections::HashSet<&str> =
-        kept.iter().map(|o| o.name.as_str()).collect();
-    let mut n_foreign = 0usize;
-    for p in src_shards.iter() {
-        for t in p.infos.iter() {
-            if kept_names.remove(t.name.as_str()) {
-                continue;
-            }
-            // not kept: must be a fused expert tensor (its kept parts
-            // carry per-expert names) — anything else was DROPPED.
-            if fused_experts_nemo(&t.name, &t.dims).is_some() {
-                continue;
-            }
-            if let Some(_e) = expert_id_of(&t.name) {
-                n_foreign += 1; // a pre-split foreign expert (defensive arm)
-                continue;
-            }
-            panic!("source tensor {} missing from the shard", t.name);
-        }
-    }
-    assert!(kept_names.is_empty(), "kept tensors absent from the source");
-
-    // -- 6. single-file source: the full model's loader path too --------
-    let mut full_loader_ok = false;
+    // -- 3. BOTH SIDES (single-file source): loader-vs-loader -----------
     if files.len() == 1 {
         let full = GgufLoader::from_file_quantized(Path::new(&files[0]))
             .expect("full loads through the ordinary path");
         let fq = full.to_quantized_weights();
         let mut n_full = 0usize;
         for out in kept {
-            let engine = tempura_engine::tp::nemo_engine_name(&out.name).unwrap();
-            let st = src_t(out);
-            let fb: Vec<u8> = fq
-                .get_typed(&engine)
-                .map(|(_dt, b)| b.to_vec())
-                .or_else(|| fq.get_bf16(&engine).map(|b| b.to_vec()))
-                .or_else(|| fq.get_f16(&engine).map(|b| b.to_vec()))
-                .or_else(|| {
-                    fq.get_f32(&engine).map(|v| {
-                        let mut b = Vec::with_capacity(v.len() * 4);
-                        for x in v {
-                            b.extend_from_slice(&x.to_bits().to_le_bytes());
-                        }
-                        b
-                    })
-                })
-                .unwrap_or_else(|| panic!("full model missing {engine}"));
-            let (si, _ti) = src_by_name.get(&src_key_of(out)).copied().unwrap();
-            let src: &[u8] = &src_shards[si].bytes[st.src.1..st.src.1 + st.bytes];
-            if let Some(exp) = expert_id_of(&engine) {
-                // the full model's own fused split serves the same
-                // per-expert part — pin it
-                let part = st.bytes / n_experts_global;
-                assert_eq!(&fb[..part], &src[exp * part..(exp + 1) * part], "{engine}: full EP");
-            } else {
-                // replicated + windowed: the full model serves the FULL
-                // tensor — pin the logical prefix against the raw source
-                let logical_full = logical_bytes(&st.dims, st.dtype);
+            let engine = nemo_engine(out);
+            let fbytes = sq_bytes(&fq, &engine);
+            let sbytes = sq_bytes(&sq, &engine);
+            if expert_id_of(&engine).is_some() {
+                // per-expert: both loaders serve the source's expert part
+                // (the full model's own fused split produces the same
+                // pre-split names the shard carries)
+                assert_eq!(sbytes, fbytes, "{engine}: EP loader-vs-loader");
+            } else if let Some(sl) = plan.slice(&out.name, kinds) {
+                // windowed: the full model's served form sliced to the
+                // window == the shard's served form (loader-vs-loader,
+                // dequants cancel)
+                let (ssi, sti) = src_idx[&src_key_of(&out.name)];
+                let st = &src_shards[ssi].infos[sti];
+                let dim_idx = if sl.flat { 0 } else { 1 };
+                let src_len = st.dims[dim_idx] as usize;
+                assert!(
+                    fbytes.len() % src_len == 0,
+                    "{engine}: full served form not divisible"
+                );
+                let unit = fbytes.len() / src_len;
                 assert_eq!(
-                    &fb[..logical_full],
-                    &src[..logical_full],
-                    "{engine}: full-model loader bytes vs the raw source"
+                    sbytes.len(),
+                    sl.out_len * unit,
+                    "{engine}: shard served form vs the plan"
+                );
+                let mut off = 0usize;
+                for (lo, rows) in &sl.ranges {
+                    let len = rows * unit;
+                    if len == 0 {
+                        continue;
+                    }
+                    assert_eq!(
+                        &sbytes[off..off + len],
+                        &fbytes[lo * unit..lo * unit + len],
+                        "{engine}: window range ({lo}, {rows}) loader-vs-loader"
+                    );
+                    off += len;
+                }
+                assert!(
+                    sbytes[off..].iter().all(|&b| b == 0),
+                    "{engine}: pads zero (loader)"
+                );
+            } else {
+                // replicated: full equality of the served forms
+                assert_eq!(
+                    sbytes, fbytes,
+                    "{engine}: replicated loader-vs-loader"
                 );
             }
             n_full += 1;
         }
         println!(
-            "EXPORT-VERIFY rank {}: full-model loader path cross-checked on {n_full} tensors",
-            plan.base.rank
+            "EXPORT-VERIFY rank {rank}: BOTH SIDES — the full model's loader path cross-checked \
+             on {n_full} tensors (loader-vs-loader)",
+            rank = plan.base.rank,
         );
-        full_loader_ok = true;
+    } else {
+        println!(
+            "EXPORT-VERIFY rank {rank}: full-model loader load SKIPPED — the split source \
+             ({n} shards) exceeds RAM for a merged load; stages 1+2 carry the gate",
+            rank = plan.base.rank,
+            n = files.len(),
+        );
     }
+}
 
-    println!(
-        "EXPORT-VERIFY rank {rank}: {n_repl} replicated + {n_sliced} windowed + {n_ep} EP \
-         tensors bit-exact vs the source on the LOADER PATH ({cmp} B compared); \
-         foreign experts absent ({n_foreign} skipped); \
-         full-model loader path: {full}",
-        rank = plan.base.rank,
-        cmp = cmp_bytes,
-        full = if full_loader_ok { "BOTH SIDES (single-file source)" } else { "shard side (split source — raw-side full, RAM-forced)" },
-    );
+/// The engine name for a kept physical tensor (the loader's own mapping,
+/// exposed through tp::nemo_engine_name — fail-closed on drift).
+fn nemo_engine(out: &Out) -> String {
+    tempura_engine::tp::nemo_engine_name(&out.name)
+        .unwrap_or_else(|| panic!("unmapped physical name {} (drift — fail closed)", out.name))
 }
