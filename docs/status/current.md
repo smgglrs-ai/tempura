@@ -193,10 +193,14 @@ arm's.
      matrix GREEN — kpar8_db_q6k dev/reg/comp gates **0/18528
      mismatches PASS**, rowsel k=768 + k=4096 fused reg/comp **0
      mismatches PASS** (a772 AND 9b99); the BW ladder's fat128
-     composite class **221 GB/s hot** (a772) — the healthy r6 class
-     (214-219 recorded). The gate's raw artifacts: 9b99
-     /tmp/opencode/r7g/{mono-512,mono-2560,wire-512c,wire-2560}.log +
-     the gate $WORK dirs; a772 the probe logs.
+     composite class **221 GB/s hot** (a772) and **216.2-216.5 GB/s
+     hot** (9b99) — the healthy r6 class (214-219 recorded). (The
+     9b99 ladder's tail was cut at 61 min — the ssh pipe's buffering
+     hid the completed legs and the run was killed as apparently
+     hung; the recorded legs carry the class. The gate's raw
+     artifacts: 9b99 /tmp/opencode/r7g/{mono-512,mono-2560,
+     wire-512c,wire-2560}.log + the gate $WORK dirs; a772 the probe
+     logs.)
 
 ---
 
