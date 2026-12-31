@@ -1191,10 +1191,14 @@ per-class (lm_head / the MoE host / the MQA projections / the dense
 FFN; per-class TEMPURA_NO_* bisects, m==1 gates keep prefill on the
 CPU forward). Since rung 5 the MQA DECODE ATTENTION rides the
 flash-decoding pair over a per-session device K/V mirror
-(`cutile_nemo_attn`, the Qwen4SessionQsa pattern; the m==1 window is
-MASK-FREE dense — tempura's engaged mask is the causal UNION while
-llama.cpp's build_top_k_mask is the top-k INTERSECTION, the recorded
-#50 divergence; TEMPURA_NO_MQA_ATTN_GPU, online-softmax band ~4e-7
+(`cutile_nemo_attn`, the Qwen4SessionQsa pattern; the kernel is the
+DENSE-WINDOW class — it runs only while n_kv <= top_k, where the
+mask-free row is exact; engaged rows carry the (causal ∩ top-k)
+INTERSECTION mask per the model's own reference — the rung-5
+union-vs-intersection divergence RESOLVED 2026-12-31, the rung-1
+union mask was wrong — and stay on the CPU masked reference, the
+kernel's top-k gather extension the recorded follow-up;
+TEMPURA_NO_MQA_ATTN_GPU, online-softmax band ~4e-7
 rel-of-abs_acc CPU-anchored) and the bridge's quantizers are
 ROW-SELECTIVE — only the r valid rows of the g16 padding are walked,
 the clamp fused inline (`relu_clamp_sq_quantize_rows_sel`;
