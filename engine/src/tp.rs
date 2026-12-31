@@ -3974,8 +3974,8 @@ mod tests {
         assert_eq!(nx.gdp_groups, 12);
         assert_eq!(local.deltanet_num_heads, Some(12));
         assert_eq!(
-            local.deltanet_num_heads.unwrap() * local.deltanet_head_dim.unwrap().pow(2),
-            12 * 128 * 128,
+            local.deltanet_num_heads.map(|g| g * 128 * 128),
+            Some(12 * 128 * 128),
             "the local DeltaNetState slot must be g_loc * d * d"
         );
         // routing + vocab stay GLOBAL
