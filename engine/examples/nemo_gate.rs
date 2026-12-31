@@ -391,6 +391,18 @@ fn tp_rank_stats<W: tp_ring::alltoall::A2aWire + Send>(run: &NemoTpRun<W>, tag: 
 /// `tp-inproc`: both ranks in ONE process over MemA2a (the debugging
 /// phase — the association-order bugs die here, no fabric).
 fn tp_inproc_main(args: &[String], corpus: &Path) {
+    // FAIL CLOSED on the GPU arm (the R7g vacuous-arm class): the GPU
+    // bridge is PROCESS-GLOBAL (the OnceLock model) — two ranks' EP
+    // blocks cannot coexist in one process, and the second init would
+    // silently return rank 0's blobs. The WIRE arm (one process per
+    // rank) is the composed-GPU gate; refuse here instead of lying.
+    if std::env::var("TEMPURA_NEMO_GPU").as_deref() == Ok("1") {
+        println!(
+            "FAIL: TEMPURA_NEMO_GPU=1 with tp-inproc — the GPU bridge is process-global \
+             (one EP block per process); run the `tp` wire arm (one rank per process)"
+        );
+        std::process::exit(1);
+    }
     let shard_paths: Vec<String> = flag(args, "--shards")
         .expect("tp-inproc needs --shards a.gguf,b.gguf")
         .split(',')
@@ -539,6 +551,37 @@ fn tp_wire_main(args: &[String], corpus: &Path) {
     }
     let run = NemoTpRun::new(shard, wire, seg_bytes, slots);
     let name = format!("tp{rank}");
+    // #50 R7g (the composed-GPU arm): the bridge init over the RANK'S
+    // SHARD — the EP block, group window, q-head envelope, and vocab
+    // window through the stamped dims. Fail LOUDLY (the vacuous-arm
+    // class: a silent CPU fall-back would produce the CPU arm's bits
+    // and a vacuous pass).
+    #[cfg(feature = "cutile")]
+    if std::env::var("TEMPURA_NEMO_GPU").as_deref() == Ok("1") {
+        let t_gpu = std::time::Instant::now();
+        match tempura_engine::nemochonk_gpu::init_nemo_gpu_tp(
+            &run.qw,
+            &run.cfg,
+            Some(&run.dims),
+        ) {
+            Ok(_) => println!(
+                "NEMO-TP-GPU rank={rank} bridge ready in {:.1}s: ep=[{},{}) groups=[{},{}) mqa={}/{} vocab=[{},{})",
+                t_gpu.elapsed().as_secs_f32(),
+                run.dims.ep_lo,
+                run.dims.ep_lo + run.dims.ep_len,
+                run.dims.gdp_lo,
+                run.dims.gdp_lo + run.dims.gdp_len,
+                run.dims.mqa_real(),
+                run.dims.mqa_global(),
+                run.dims.base.vocab_lo,
+                run.dims.base.vocab_lo + run.dims.base.vocab_loc,
+            ),
+            Err(e) => {
+                println!("FAIL: nemo tp gpu bridge: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let r = ppl_arm(
         &run,
         &run.cfg.clone(),
@@ -550,6 +593,11 @@ fn tp_wire_main(args: &[String], corpus: &Path) {
     if r.nan_steps != 0 {
         println!("FAIL: {} NaN steps", r.nan_steps);
         std::process::exit(1);
+    }
+    // the per-rank step-budget decomposition (criterion 3's early read)
+    #[cfg(feature = "cutile")]
+    if let Some(gpu) = tempura_engine::nemochonk_gpu::nemo_gpu() {
+        print_gpu_stats(&gpu);
     }
     tp_rank_stats(&run, "wire");
     use tp_ring::alltoall::A2aWire as _;
@@ -683,86 +731,10 @@ fn main() {
         // arms (ppl_arm) — any deviation would void the bit-exact
         // comparison.
         let r = ppl_arm(&model, &config, &tokenizer, &metadata, corpus_path, "mono");
-        // #50 rung 3 rung 1: the GDP arm's accumulated per-step timing
-        // (the exit measurement -- the ppl is ~99.6% m=1 decode, so
-        // gdp_steps counts the decode-step GDP sublayer invocations).
+        // #50 R7g: the consult-arm timing lines (shared with the TP ranks)
         #[cfg(feature = "cutile")]
         if let Some(gpu) = tempura_engine::nemochonk_gpu::nemo_gpu() {
-            let (micros, steps) = gpu.gdp_stats();
-            if steps > 0 {
-                println!(
-                    "NEMO-GDP {} steps, total {:.3}s, {:.3} ms/step (all GDP sublayers)",
-                    steps,
-                    micros as f64 / 1e6,
-                    micros as f64 / 1e3 / steps as f64
-                );
-            }
-            // #50 rung 4: the lm_head arm's timing line
-            let (lm_us, lm_steps) = gpu.lm_stats();
-            if lm_steps > 0 {
-                println!(
-                    "NEMO-LM {} steps, {:.3} ms/step (lm_head)",
-                    lm_steps,
-                    lm_us as f64 / 1e3 / lm_steps as f64
-                );
-            }
-            // #50 rung 4 class 2: the MoE-host arm's timing lines
-            let ((pre_us, pre_steps), (post_us, post_steps)) = gpu.moe_host_stats();
-            if pre_steps > 0 {
-                println!(
-                    "NEMO-MOEHOST pre {} steps, {:.3} ms/step; post {} steps, {:.3} ms/step",
-                    pre_steps,
-                    pre_us as f64 / 1e3 / pre_steps as f64,
-                    post_steps,
-                    post_us as f64 / 1e3 / post_steps as f64
-                );
-            }
-            // #50 rung 4 class 3: the MQA arm's timing line
-            let (mqa_us, mqa_steps) = gpu.mqa_stats();
-            if mqa_steps > 0 {
-                println!(
-                    "NEMO-MQA {} steps, {:.3} ms/step (projections)",
-                    mqa_steps,
-                    mqa_us as f64 / 1e3 / mqa_steps as f64
-                );
-            }
-            // #50 rung 5: the decode-attention arm's timing line
-            let (attn_us, attn_steps) = gpu.attn_stats();
-            if attn_steps > 0 {
-                println!(
-                    "NEMO-MQAATTN {} steps, {:.3} ms/step (attention+softmax, all MQA sublayers)",
-                    attn_steps,
-                    attn_us as f64 / 1e3 / attn_steps as f64
-                );
-            }
-            // #50 rung 5 lever 2: the bridge-chain decomposition (the
-            // NEMO_BRIDGE_PROF sync-per-op protocol)
-            let (h2d, qx, up, clamp, qa, down, gather, d2h) = gpu.bridge_stats();
-            if h2d.1 > 0 {
-                let ms = |x: &(u64, u64)| x.0 as f64 / 1e3 / x.1 as f64;
-                println!(
-                    "NEMO-MOEEXP {} layer-calls: h2d {:.3} | quant_x {:.3} | mma_up {:.3} | clamp {:.3} | quant_act {:.3} | mma_down {:.3} | gather {:.3} | d2h {:.3} ms/layer-call (sum {:.3})",
-                    h2d.1,
-                    ms(&h2d),
-                    ms(&qx),
-                    ms(&up),
-                    ms(&clamp),
-                    ms(&qa),
-                    ms(&down),
-                    ms(&gather),
-                    ms(&d2h),
-                    ms(&h2d) + ms(&qx) + ms(&up) + ms(&clamp) + ms(&qa) + ms(&down) + ms(&gather) + ms(&d2h),
-                );
-            }
-            // #50 rung 4 class 4: the dense arm's timing line
-            let (dense_us, dense_steps) = gpu.dense_stats();
-            if dense_steps > 0 {
-                println!(
-                    "NEMO-DENSE {} steps, {:.3} ms/step",
-                    dense_steps,
-                    dense_us as f64 / 1e3 / dense_steps as f64
-                );
-            }
+            print_gpu_stats(&gpu);
         }
         if mode == "digest" || mode == "all" {
             // per-position logprob ladder (the TD-ladder class): prints the
@@ -785,6 +757,88 @@ fn main() {
     if mode == "u1probe" || mode == "all" {
         u1_probe(model.quantized_weights.as_ref().expect("weights"));
     }
+}
+
+/// #50: the consult-arm timing lines (the step-budget decomposition
+/// — criterion 3's early read). Shared by the mono path and the
+/// composed-TP ranks (printed per rank).
+#[cfg(feature = "cutile")]
+fn print_gpu_stats(gpu: &std::sync::Arc<tempura_engine::nemochonk_gpu::NemoGpuModel>) {
+        let (micros, steps) = gpu.gdp_stats();
+        if steps > 0 {
+            println!(
+                "NEMO-GDP {} steps, total {:.3}s, {:.3} ms/step (all GDP sublayers)",
+                steps,
+                micros as f64 / 1e6,
+                micros as f64 / 1e3 / steps as f64
+            );
+        }
+        // #50 rung 4: the lm_head arm's timing line
+        let (lm_us, lm_steps) = gpu.lm_stats();
+        if lm_steps > 0 {
+            println!(
+                "NEMO-LM {} steps, {:.3} ms/step (lm_head)",
+                lm_steps,
+                lm_us as f64 / 1e3 / lm_steps as f64
+            );
+        }
+        // #50 rung 4 class 2: the MoE-host arm's timing lines
+        let ((pre_us, pre_steps), (post_us, post_steps)) = gpu.moe_host_stats();
+        if pre_steps > 0 {
+            println!(
+                "NEMO-MOEHOST pre {} steps, {:.3} ms/step; post {} steps, {:.3} ms/step",
+                pre_steps,
+                pre_us as f64 / 1e3 / pre_steps as f64,
+                post_steps,
+                post_us as f64 / 1e3 / post_steps as f64
+            );
+        }
+        // #50 rung 4 class 3: the MQA arm's timing line
+        let (mqa_us, mqa_steps) = gpu.mqa_stats();
+        if mqa_steps > 0 {
+            println!(
+                "NEMO-MQA {} steps, {:.3} ms/step (projections)",
+                mqa_steps,
+                mqa_us as f64 / 1e3 / mqa_steps as f64
+            );
+        }
+        // #50 rung 5: the decode-attention arm's timing line
+        let (attn_us, attn_steps) = gpu.attn_stats();
+        if attn_steps > 0 {
+            println!(
+                "NEMO-MQAATTN {} steps, {:.3} ms/step (attention+softmax, all MQA sublayers)",
+                attn_steps,
+                attn_us as f64 / 1e3 / attn_steps as f64
+            );
+        }
+        // #50 rung 5 lever 2: the bridge-chain decomposition (the
+        // NEMO_BRIDGE_PROF sync-per-op protocol)
+        let (h2d, qx, up, clamp, qa, down, gather, d2h) = gpu.bridge_stats();
+        if h2d.1 > 0 {
+            let ms = |x: &(u64, u64)| x.0 as f64 / 1e3 / x.1 as f64;
+            println!(
+                "NEMO-MOEEXP {} layer-calls: h2d {:.3} | quant_x {:.3} | mma_up {:.3} | clamp {:.3} | quant_act {:.3} | mma_down {:.3} | gather {:.3} | d2h {:.3} ms/layer-call (sum {:.3})",
+                h2d.1,
+                ms(&h2d),
+                ms(&qx),
+                ms(&up),
+                ms(&clamp),
+                ms(&qa),
+                ms(&down),
+                ms(&gather),
+                ms(&d2h),
+                ms(&h2d) + ms(&qx) + ms(&up) + ms(&clamp) + ms(&qa) + ms(&down) + ms(&gather) + ms(&d2h),
+            );
+        }
+        // #50 rung 4 class 4: the dense arm's timing line
+        let (dense_us, dense_steps) = gpu.dense_stats();
+        if dense_steps > 0 {
+            println!(
+                "NEMO-DENSE {} steps, {:.3} ms/step",
+                dense_steps,
+                dense_us as f64 / 1e3 / dense_steps as f64
+            );
+        }
 }
 
 fn greedy_arm<M: tempura_engine::model::InferenceModel>(
