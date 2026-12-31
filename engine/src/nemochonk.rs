@@ -2186,7 +2186,7 @@ mod tests {
                     .collect(),
             ),
             deltanet_num_heads: Some(groups),
-            deltanet_head_dim: Some(8),
+            deltanet_head_dim: Some(64),
             ssm_a: None,
             dt_bias: None,
             rope_dim: None,
@@ -2209,7 +2209,10 @@ mod tests {
             nemochonk: Some(crate::config::NemoChonkExtras {
                 hc: 2,
                 gdp_groups: groups,
-                gdp_state: 8,
+                // vpw is pinned 64 by the family's 64*groups inner law,
+                // and the forward's v_pad requires d >= vpw (both real
+                // models run d=128).
+                gdp_state: 64,
                 gdp_inner: 64 * groups,
                 gdp_conv: 3,
                 gdp_householder: 2,
