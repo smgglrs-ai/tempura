@@ -2556,7 +2556,16 @@ impl VirtualConcat {
             .iter()
             .map(|f| Ok(f.metadata()?.len() as usize))
             .collect::<Result<_, LoadError>>()?;
-        let total: usize = lens.iter().sum();
+        // Each shard's slot must be page-aligned: GGUF shard files are
+        // arbitrary byte lengths and a MAP_FIXED mapping demands an
+        // aligned address (EINVAL otherwise). The slot is rounded up; the
+        // slice stays the file's own length, and the kernel zero-fills the
+        // tail of the last partial page (never read — the parser bounds
+        // itself against the slice).
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let page = if page == 0 { 4096 } else { page };
+        let slots: Vec<usize> = lens.iter().map(|&l| l.div_ceil(page) * page).collect();
+        let total: usize = slots.iter().sum();
         // Reserve the whole span PROT_NONE first: the MAP_FIXED mapping
         // below then only ever replaces pages we own — it cannot clobber
         // any other mapping in the process.
@@ -2592,7 +2601,7 @@ impl VirtualConcat {
                 return Err(LoadError::Io(e));
             }
             spans.push((off, len));
-            off += len;
+            off += slots[spans.len() - 1];
         }
         // Same treatment the single-file loader gives its mapping (the
         // GB10 minor-fault cost); a no-op elsewhere.
