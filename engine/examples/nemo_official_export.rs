@@ -1040,12 +1040,16 @@ fn main() {
                             );
                         }
                     } else {
-                        // 1-D / small: torch shape == reversed gguf dims
-                        let expect: Vec<usize> = if t.dims.len() == 1 {
-                            vec![t.dims[0] as usize]
-                        } else {
-                            t.dims[..2].iter().rev().map(|d| *d as usize).collect()
-                        };
+                        // torch shape == the gguf dims reversed, with the
+                        // 4-entry padding's trailing 1s stripped
+                        // ([40,1,1,1] -> (40,); [5632,5120,1,1] -> (5120,5632))
+                        let mut sig: Vec<u64> = t.dims.clone();
+                        while sig.len() > 1 && sig.last() == Some(&1) {
+                            sig.pop();
+                        }
+                        sig.reverse();
+                        let expect: Vec<usize> =
+                            sig.iter().map(|d| *d as usize).collect();
                         assert_eq!(ct.shape, expect, "{name}: shape vs template dims");
                     }
                     assert!(
