@@ -66,7 +66,9 @@ d33b untouched; the R7b shards consumed verbatim — no re-export).)**
   (a772, NEMO_PROBE_LAYOUT + the comp arm): kpar8_db_q6k dev/reg/comp
   gates all **0/18528 mismatches PASS**, rowsel k=768 + k=4096 fused
   PASS, the fat128 BW ladder healthy (214-219 GB/s hot — the r6
-  class); [9b99 PENDING].
+  class); 9b99 the same — kpar8 dev/reg/comp + rowsel reg/comp all
+  **0-mismatch PASS** (both gate nodes at the tip, criterion 4's
+  regression coverage).
 - **(5) HONEST WALLS + FOLLOW-UPS**: (a) the MoE exchange is the
   DENSE-table gather (2× the compact dispatch volume at TP=2 — the
   (t,s)-id dispatch form is the R7d lever if the Flash fabric bill
