@@ -1628,17 +1628,32 @@ fn gdp_sublayer_tp(
                 .unwrap();
         }
     }
-    // the gather: per-rank group windows are CONTIGUOUS and rank-ordered,
-    // so rank-major envelope assembly IS global group-major order.
-    let inner_loc = nx.gdp_inner; // dims.gdp_len * dims.gdp_vpw
-    let envelope = tp_gather(ep, &gdn_out, &format!("gdp L{layer}"));
+    // the gather: the GROUP WINDOWS ARE NON-UNIFORM at world 3 (the
+    // remainder lands on the LAST ranks — the frozen 13/13/14), so the
+    // segment is zero-padded to the MAX window width (a uniform
+    // envelope — the gather protocol's row width is one number) and the
+    // assembly places each rank's real extent at its GLOBAL group
+    // offset. Pad groups are never read. At TP=2 (12/12) the padding is
+    // a no-op.
+    let inner_loc = nx.gdp_inner; // dims.gdp_len * vpw
+    let world = dims.base.world as usize;
+    let g_all = dims.gdp_groups;
+    let max_len = g_all / world + usize::from(g_all % world > 0);
+    let seg_width = max_len * vpw;
+    let mut seg = vec![0.0f32; m * seg_width];
+    for t in 0..m {
+        seg[t * seg_width..t * seg_width + inner_loc]
+            .copy_from_slice(&gdn_out[t * inner_loc..(t + 1) * inner_loc]);
+    }
+    let envelope = tp_gather(ep, &seg, &format!("gdp L{layer}"));
     let inner_global = dims.gdp_groups * dims.gdp_vpw;
     let mut full = vec![0.0f32; m * inner_global];
     for t in 0..m {
-        for r_ in 0..dims.base.world as usize {
-            let src = r_ * m * inner_loc + t * inner_loc;
-            let dst = t * inner_global + r_ * inner_loc;
-            full[dst..dst + inner_loc].copy_from_slice(&envelope[src..src + inner_loc]);
+        for r_ in 0..world {
+            let (lo_r, len_r) = crate::tp::nemo_group_window(g_all, r_ as u32, dims.base.world);
+            let src = r_ * m * seg_width + t * seg_width;
+            let dst = t * inner_global + lo_r * vpw;
+            full[dst..dst + len_r * vpw].copy_from_slice(&envelope[src..src + len_r * vpw]);
         }
     }
     qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, inner_global);
