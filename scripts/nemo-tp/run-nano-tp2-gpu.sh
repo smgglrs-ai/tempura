@@ -31,7 +31,7 @@ CHUNKS=${CHUNKS:-4}
 R1=${R1:-gx10-a772.local}
 FISHTANK=${FISHTANK:-fishtank.home.local}
 COORD_IP=${COORD_IP:-192.168.1.91}
-PORT=${PORT:-29579}
+PORT=${PORT:-29581}
 W0=${W0:-$HOME/Code/github.com/smgglrs-ai/tempura-nemo-tpg}
 BIN="$W0/target/release/examples/nemo_gate"
 SHARD0=${SHARD0:-/dev/shm/nano-r0.gguf}
@@ -52,13 +52,18 @@ ssh -o ConnectTimeout=8 "$R1" "[ -f '$SHARD1' ]" 2>/dev/null \
 if [ -n "${STAGE:-}" ]; then
     echo "== staging the shards + the mono GGUF from fishtank (/dev/shm = RAM)"
     rsync -a --inplace "$FISHTANK:/data/nemo-tp2/nano-r0.gguf" "$SHARD0"
-    rsync -a --inplace "$FISHTANK:/data/nemo-tp2/nano-r1.gguf" "/tmp/opencode/nano-r1.gguf"
-    rsync -a --inplace /tmp/opencode/nano-r1.gguf "$R1:$SHARD1" && rm -f /tmp/opencode/nano-r1.gguf
+    # shard1 streams fishtank->9b99->a772 (no tmpfs/disk staging on 9b99:
+    # /tmp is RAM-backed and /home is 99% full)
+    ssh "$FISHTANK" 'cat /data/nemo-tp2/nano-r1.gguf' | ssh "$R1" "cat > '$SHARD1'"
     if [ -n "${MONO:-}" ]; then
         rsync -a --inplace "$FISHTANK:/data/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" "$MONO_GGUF"
     fi
     md5sum "$MONO_GGUF" 2>/dev/null | grep -q ddfe8a6c8162862724c1fd32e3d79d6f \
         || { echo "mono GGUF md5 MISMATCH"; exit 1; }
+    md5sum "$SHARD0" | grep -q "$(ssh "$FISHTANK" md5sum /data/nemo-tp2/nano-r0.gguf | cut -d" " -f1)" \
+        || { echo "shard0 md5 MISMATCH"; exit 1; }
+    ssh "$R1" "md5sum '$SHARD1'" | grep -q "$(ssh "$FISHTANK" md5sum /data/nemo-tp2/nano-r1.gguf | cut -d" " -f1)" \
+        || { echo "shard1 md5 MISMATCH"; exit 1; }
 fi
 
 echo "== build (uverbs,cutile on both nodes)"
