@@ -1,3 +1,74 @@
+**STATUS 2026-12-31g (branch `nemochonk-tp-c` @ `455cff189` — #50 R7c: THE
+COMPOSED-TP NEMOCHONK ENGINE, CPU ARM GATED BIT-EXACT ON THE NANO AT
+TP=2 OVER THE 9b99+a772 FABRIC. Criterion 1 at ctx=512 ×4 PASSES:
+the composed TP=2 ppl equals the mono ladder BIT-EXACTLY — nll
+1688.415428 / bits 409a61a966144dac, the standing re-baselined
+anchor, reproduced by the composed ranks on BOTH nodes; AND the ctx=2560
+indexer arm gates BIT-EXACTLY TOO — nll 2245.192049 / 40a18a62544055a1
+(432 s/rank = 1.56× mono's 673 s, count 1279, 0 NaN). Session: subagent of the org master
+(window to ~17:00 CET; repo-tempura + gb10-9b99 + gb10-a772 held,
+d33b untouched; the R7b shards consumed verbatim — no re-export).)**
+
+- **(1) THE FORWARD** (`forward_nemochonk_tp`, engine/src/nemochonk.rs):
+  `forward_qwen4_ep_tp`'s pattern applied to the nemochonk sublayer
+  classes, consuming R7b's plan surface EXACTLY. GDP: the rank runs
+  its group window through the recurrence (sliced layouts from the
+  SAME `NemoSlice` plan the exporter used); `ssm_norm` REPLICATES
+  indexed by GLOBAL group id; gdn_out COPY-GATHERS (padded to the MAX
+  window width — the world-3 windows are non-uniform); replicated
+  full-width o_proj per rank. MQA: the q-head window over REPLICATED
+  KV+indexer; attn_out copy-gather; replicated full-width o_proj; the
+  engaged top-k rows stay on the CPU masked reference. MoE:
+  router/latent_down/shared/routed_norm/latent_up replicate; the EP
+  block's (token,slot) cells gather as a fixed-size dense table and
+  every rank folds in mono's EXACT ascending-slot order (slot-0 SET) —
+  a recorded deviation from the qwen4 chain-combine form: mono
+  `latent_moe` folds SLOT-major, which the rank-major chain cannot
+  reproduce; the gather pattern (criterion 1) overrides. Embedding +
+  lm_head vocab-parallel (131,072/rank exact at TP=2).
+- **(2) MACHINERY**: `local_config_nemo` stamps `deltanet_num_heads`
+  (the local DeltaNetState sizes g_loc·d²; a global-sized state fails
+  the local forward's release-enforced assert); `GgufLoader` exposes
+  the stamped `nemo_tp_dims`; `nemo_gate` gains tp/tp-inproc/tp-coord
+  modes with ONE shared ppl implementation (`ppl_arm`), the env echo,
+  and the COMPOSITE_ENGAGED assertion. The launch script:
+  scripts/nemo-tp/run-nano-tp2-wire.sh (the fabric3-gpu protocol,
+  ppl-shaped; the per-node device pinning — the pair rides 9b99
+  mlx5_0 ↔ a772 mlx5_1, and at N=2 every post rides SUCC: the
+  symmetric-name pinning was a `modify_qp: 110` timeout on a772).
+- **(3) THE GATES** (all vs the re-verified mono anchors on THIS
+  tree): tiny composed test worlds 2+3 PASS (uneven blocks, 1/1/2
+  group windows, an EMPTY MQA window; bit-exact on aarch64, the x86
+  f32-m1 n-slice ulp band per the qwen4 precedent); unit battery tp
+  23/0 + loader 32/0 + nemochonk 6/0; the mono x86 anchor
+  1688.810161 / 409a633d9af30436 BIT-EXACT (319 s); the IN-PROCESS
+  rehearsal (both shards, one process, MemA2a) 1688.810161 /
+  409a633d9af30436 on BOTH ranks — BIT-EXACT vs mono x86 (584 s,
+  2.65 GB/rank exchanged, VmHWM 56.6 GB for the pair); the mono
+  aarch64 anchor on 9b99 1688.415428 / 409a61a966144dac BIT-EXACT
+  (370 s, X925-pinned — the R7a value); **THE WIRE GATES: ctx=512 ×4 → 1688.415428 / 409a61a966144dac on
+  BOTH ranks (235 s/rank = 1.57× mono's 370 s; 2,655,231,232 B
+  posted+recv per rank; VmHWM 38.0 GB rank0 / 31.5 GB rank1; 0 NaN,
+  count 1020) and ctx=2560 ×1 → 2245.192049 / 40a18a62544055a1 on
+  BOTH ranks (432 s/rank; 3,325,290,304 B posted+recv per rank;
+  VmHWM 43.4 GB rank0 / 35.2 GB rank1; 0 NaN, count 1279) — BOTH
+  BIT-EXACT vs the standing ladder over the real uverbs fabric.**
+- **(4) HONEST WALLS + FOLLOW-UPS**: (a) the MoE exchange is the
+  DENSE-table gather (2× the compact dispatch volume at TP=2 — the
+  (t,s)-id dispatch form is the R7d lever if the Flash fabric bill
+  matters); (b) the in-process MemA2a recv spins forever on a dead
+  peer (found by the world-3 hang; the panic cascade should break the
+  spin — routed to tp-ring); (c) the GPU-composed arm (the window's
+  stretch goal) needs three bridge extensions (the MQA concat GEMV at
+  the local window width, the grouped-MoE consult filtered to the EP
+  block, the lm_head GEMV at the vocab window) — recorded as the next
+  round's entry, the R7d Flash TP=2 rides this machinery unchanged.
+
+Raw artifacts: fishtank /tmp/opencode/r7c-{mono-x86,inproc}.log; 9b99
+/tmp/opencode/r7c-{mono-aarch64,wire-512,wire-2560}.log + the gate's
+$WORK dirs; the board record #50 issuecomment-8252899871 (+ the wire
+record).
+
 ---
 
 **STATUS 2026-12-31e (branch `engaged-mask-fix` @ tempura, PR #56 — #50
