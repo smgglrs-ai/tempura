@@ -3873,7 +3873,7 @@ mod tests {
     #[test]
     fn test_nemo_flash_tp2_windows() {
         let cfg = nemo_test_config(52, &flash_kv_blocks(), 40, 32, 512, 262144);
-        for (rank, (elo, elen, glo, glen, env, real, vlo)) in [
+        for (rank, elo, elen, glo, glen, env, real, vlo) in [
             (0u32, 0usize, 256usize, 0usize, 20usize, 16usize, 16usize, 0usize),
             (1, 256, 256, 20, 20, 16, 16, 131072),
         ] {
