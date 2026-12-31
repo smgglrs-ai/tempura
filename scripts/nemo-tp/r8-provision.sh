@@ -54,9 +54,9 @@ for N in $N0 $N1; do
     scp -q "$BUNDLE" "$N:/tmp/opencode/nemo-tp3.bundle"
     REPO=$(repo_of $N)
     ssh $N "cd $REPO && \
-        git fetch /tmp/opencode/nemo-tp3.bundle $BRANCH:$BRANCH --force && \
-        (git worktree list | grep -q tempura-nemo-tp3 || git worktree add ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 $BRANCH) && \
-        git -C ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 checkout --force $BRANCH && \
+        git fetch /tmp/opencode/nemo-tp3.bundle $BRANCH:refs/remotes/bundle/$BRANCH && \
+        (git worktree list | grep -q tempura-nemo-tp3 || git worktree add -b $BRANCH ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 refs/remotes/bundle/$BRANCH) && \
+        git -C ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 checkout --force -B $BRANCH refs/remotes/bundle/$BRANCH && \
         git -C ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 log --oneline -1"
 done
 
@@ -65,9 +65,9 @@ ssh $N2 "[ -d ~/Code/github.com/smgglrs-ai/tempura/.git ] || \
     git clone -q ${N0}.local:Code/github.com/smgglrs-ai/tempura ~/Code/github.com/smgglrs-ai/tempura"
 scp -q "$BUNDLE" "$N2:/tmp/opencode/nemo-tp3.bundle"
 ssh $N2 "cd ~/Code/github.com/smgglrs-ai/tempura && \
-    git fetch /tmp/opencode/nemo-tp3.bundle $BRANCH:$BRANCH --force && \
-    (git worktree list | grep -q tempura-nemo-tp3 || git worktree add ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 $BRANCH) && \
-    git -C ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 checkout --force $BRANCH && \
+    git fetch /tmp/opencode/nemo-tp3.bundle $BRANCH:refs/remotes/bundle/$BRANCH && \
+    (git worktree list | grep -q tempura-nemo-tp3 || git worktree add -b $BRANCH ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 refs/remotes/bundle/$BRANCH) && \
+    git -C ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 checkout --force -B $BRANCH refs/remotes/bundle/$BRANCH && \
     git -C ~/Code/github.com/smgglrs-ai/tempura-nemo-tp3 log --oneline -1"
 
 echo "== the PTX + the corpus on every node"
