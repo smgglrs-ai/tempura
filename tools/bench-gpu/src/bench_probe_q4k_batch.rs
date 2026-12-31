@@ -24,13 +24,13 @@
 //
 // Run: scripts/gpu-remote.sh bench probe-q4k-batch
 
-use std::sync::Arc;
 use cuda_core::Stream;
 use cutile::api;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
-use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
+use std::sync::Arc;
 use tempura_kernels::cutile_elementwise::CutileElementwise;
+use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
 
 /// Deterministic xorshift RNG (no external crates).
 struct Rng(u64);
@@ -99,17 +99,12 @@ fn build_block(rng: &mut Rng, out: &mut [u32]) {
     }
 }
 
-fn upload<T: cutile::DType + Default + Clone>(
-    host: &[T],
-    stream: &Arc<Stream>,
-) -> Arc<Tensor<T>> {
+fn upload<T: cutile::DType + Default + Clone>(host: &[T], stream: &Arc<Stream>) -> Arc<Tensor<T>> {
     api::copy_host_vec_to_device(&Arc::new(host.to_vec()))
         .sync_on(stream)
         .expect("host->device upload")
         .into()
 }
-
-
 
 /// EXACT copy of the oxide quantize kernel's f32_to_f16_bits (tools/
 /// oxide-gemv-q4k/src/main.rs) -- the GPU's Q8_1 d8 conversion: TRUNCATES
@@ -145,7 +140,6 @@ fn oxide_f32_to_f16_bits(v: f32) -> u16 {
     }
     (sign | ((exp16 as u32) << 10) | (mant >> 13)) as u16
 }
-
 
 /// RNE f32 -> f16 bits (the semantics of the kernel's `mul.f16`, which
 /// rounds the exact product to nearest-even; tempura's shared
@@ -274,43 +268,43 @@ fn mmq_cpu_mirror_split(
                     let kb_hi = (z + 1) * k_blocks / splits;
                     let mut acc = 0f32;
                     for kb in kb_lo..kb_hi {
-                    let base = (ne * k_blocks + kb) * 36;
-                    let d = tempura_kernels::ggml::helpers::f16_to_f32(packed[base] as u16);
-                    let dmin =
-                        tempura_kernels::ggml::helpers::f16_to_f32((packed[base] >> 16) as u16);
-                    let mut q = [0u8; 12];
-                    for b in 0..12 {
-                        q[b] = (packed[base + 1 + b / 4] >> (8 * (b % 4))) as u8;
-                    }
-                    let mut sc = [0f32; 8];
-                    let mut mv = [0f32; 8];
-                    for j in 0..4 {
-                        sc[j] = (q[j] & 63) as f32;
-                        mv[j] = (q[4 + j] & 63) as f32;
-                        sc[4 + j] = ((q[8 + j] & 0x0F) | ((q[j] >> 6) << 4)) as f32;
-                        mv[4 + j] = ((q[8 + j] >> 4) | ((q[4 + j] >> 6) << 4)) as f32;
-                    }
-                    for g in 0..8 {
-                        let j = g / 2;
-                        let hi = g % 2;
-                        let mut c = 0i32;
-                        for e in 0..32usize {
-                            let bidx = j * 32 + e;
-                            let byte = (packed[base + 4 + bidx / 4] >> (8 * (bidx % 4))) as u8;
-                            let nib = ((byte >> (4 * hi)) & 0xF) as i32;
-                            c += nib * q8[t * k + kb * 256 + g * 32 + e] as i32;
+                        let base = (ne * k_blocks + kb) * 36;
+                        let d = tempura_kernels::ggml::helpers::f16_to_f32(packed[base] as u16);
+                        let dmin =
+                            tempura_kernels::ggml::helpers::f16_to_f32((packed[base] >> 16) as u16);
+                        let mut q = [0u8; 12];
+                        for b in 0..12 {
+                            q[b] = (packed[base + 1 + b / 4] >> (8 * (b % 4))) as u8;
                         }
-                        let ax = f16_to_f32(rne_f16_bits(d * sc[g]));
-                        let ay = -f16_to_f32(rne_f16_bits(dmin * mv[g]));
-                        let d8g = d8[t * gpr + kb * 8 + g];
-                        let rsg = rs[t * gpr + kb * 8 + g] as f32;
-                        let pos = ax * d8g;
-                        let tb = d8g * rsg;
-                        let min = ay * tb;
-                        let dv = c as f32;
-                        acc = dv.mul_add(pos, acc);
-                        acc = acc + min;
-                    }
+                        let mut sc = [0f32; 8];
+                        let mut mv = [0f32; 8];
+                        for j in 0..4 {
+                            sc[j] = (q[j] & 63) as f32;
+                            mv[j] = (q[4 + j] & 63) as f32;
+                            sc[4 + j] = ((q[8 + j] & 0x0F) | ((q[j] >> 6) << 4)) as f32;
+                            mv[4 + j] = ((q[8 + j] >> 4) | ((q[4 + j] >> 6) << 4)) as f32;
+                        }
+                        for g in 0..8 {
+                            let j = g / 2;
+                            let hi = g % 2;
+                            let mut c = 0i32;
+                            for e in 0..32usize {
+                                let bidx = j * 32 + e;
+                                let byte = (packed[base + 4 + bidx / 4] >> (8 * (bidx % 4))) as u8;
+                                let nib = ((byte >> (4 * hi)) & 0xF) as i32;
+                                c += nib * q8[t * k + kb * 256 + g * 32 + e] as i32;
+                            }
+                            let ax = f16_to_f32(rne_f16_bits(d * sc[g]));
+                            let ay = -f16_to_f32(rne_f16_bits(dmin * mv[g]));
+                            let d8g = d8[t * gpr + kb * 8 + g];
+                            let rsg = rs[t * gpr + kb * 8 + g] as f32;
+                            let pos = ax * d8g;
+                            let tb = d8g * rsg;
+                            let min = ay * tb;
+                            let dv = c as f32;
+                            acc = dv.mul_add(pos, acc);
+                            acc = acc + min;
+                        }
                     }
                     *part = acc;
                 }
@@ -367,7 +361,10 @@ fn main() {
     );
     assert!(oxide.has_mma_batch(), "mma_batch PTX not loaded");
     assert!(oxide.has_streamk_batch(), "streamk_batch PTX not loaded");
-    assert!(oxide.uses_raw_gguf, "expected native-GGUF upload format (sm120 active)");
+    assert!(
+        oxide.uses_raw_gguf,
+        "expected native-GGUF upload format (sm120 active)"
+    );
     // The kpar per-row ground truth needs the pre-allocated KV-stream Q8_1
     // scratch (see submit_sm120_kpar_kv_into_slot).
     oxide
@@ -412,7 +409,9 @@ fn main() {
             for r in 0..m {
                 let row = upload(&x_host[r * k..(r + 1) * k], &stream);
                 let out = Arc::new(
-                    api::zeros::<f32>(&[n]).sync_on(&stream).expect("kpar out alloc"),
+                    api::zeros::<f32>(&[n])
+                        .sync_on(&stream)
+                        .expect("kpar out alloc"),
                 );
                 let res = unsafe {
                     oxide.submit_sm120_kpar_kv_into_slot(
@@ -430,10 +429,14 @@ fn main() {
 
             // Scratch for the batch kernels.
             let x_qs = Arc::new(
-                api::zeros::<u32>(&[m * k / 4]).sync_on(&stream).expect("qs alloc"),
+                api::zeros::<u32>(&[m * k / 4])
+                    .sync_on(&stream)
+                    .expect("qs alloc"),
             );
             let x_ds = Arc::new(
-                api::zeros::<u32>(&[m * k.div_ceil(32)]).sync_on(&stream).expect("ds alloc"),
+                api::zeros::<u32>(&[m * k.div_ceil(32)])
+                    .sync_on(&stream)
+                    .expect("ds alloc"),
             );
 
             // 1) The batch kpar8 kernel: MUST be bit-identical to the
@@ -441,7 +444,9 @@ fn main() {
             //    verbatim). This is the gate for the no-graph batch path.
             {
                 let out = Arc::new(
-                    api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                    api::zeros::<f32>(&[m * n])
+                        .sync_on(&stream)
+                        .expect("out alloc"),
                 );
                 let mut row = 0usize;
                 while row < m {
@@ -477,7 +482,9 @@ fn main() {
             //     This is the gate for the default no-graph batch dispatch.
             {
                 let out = Arc::new(
-                    api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                    api::zeros::<f32>(&[m * n])
+                        .sync_on(&stream)
+                        .expect("out alloc"),
                 );
                 let mut launch_err = None;
                 let mut row = 0usize;
@@ -526,7 +533,9 @@ fn main() {
             //    streamk arm self-skipped here with a loud note).
             for (kernel, is_mma) in [("mma", true), ("streamk", false)] {
                 let out = Arc::new(
-                    api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                    api::zeros::<f32>(&[m * n])
+                        .sync_on(&stream)
+                        .expect("out alloc"),
                 );
                 // Both kernels cap at 16 rows per launch: larger m runs as
                 // chunked row windows (the engine's prefill chunking).
@@ -591,7 +600,9 @@ fn main() {
             //       fragment mapping + accumulation order by construction).
             if oxide.has_mma128_batch() {
                 let out = Arc::new(
-                    api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                    api::zeros::<f32>(&[m * n])
+                        .sync_on(&stream)
+                        .expect("out alloc"),
                 );
                 let res = oxide.forward_mma128_batch_d2d_rows(
                     &x, 0, &packed, &out, 0, m, n, k_blocks, &x_qs, &x_ds,
@@ -625,7 +636,9 @@ fn main() {
                         }
                         // (b) bitwise vs chunked mma_batch
                         let out16 = Arc::new(
-                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                            api::zeros::<f32>(&[m * n])
+                                .sync_on(&stream)
+                                .expect("out alloc"),
                         );
                         let mut row = 0usize;
                         while row < m {
@@ -661,7 +674,9 @@ fn main() {
             if n % 64 == 0 {
                 if oxide.has_mma128w_batch() {
                     let out = Arc::new(
-                        api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                        api::zeros::<f32>(&[m * n])
+                            .sync_on(&stream)
+                            .expect("out alloc"),
                     );
                     let res = oxide.forward_mma128w_batch_d2d_rows(
                         &x, 0, &packed, &out, 0, m, n, k_blocks, &x_qs, &x_ds,
@@ -717,7 +732,9 @@ fn main() {
             if n % 128 == 0 {
                 if oxide.has_mmq_batch() {
                     let out = Arc::new(
-                        api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                        api::zeros::<f32>(&[m * n])
+                            .sync_on(&stream)
+                            .expect("out alloc"),
                     );
                     let res = oxide.forward_mmq_batch_d2d_rows(
                         &x, 0, &packed, &out, 0, m, n, k_blocks, &x_qs, &x_ds, 32,
@@ -738,8 +755,7 @@ fn main() {
                             // produce >= 1e-3 errors and still fail hard.
                             let mut mirror_max = 0f64;
                             for i in 0..m * n {
-                                let d = (got[i] - mirror[i]).abs()
-                                    / mirror[i].abs().max(1.0);
+                                let d = (got[i] - mirror[i]).abs() / mirror[i].abs().max(1.0);
                                 mirror_max = mirror_max.max(d as f64);
                             }
                             let bitwise = got == mirror;
@@ -789,7 +805,9 @@ fn main() {
                         continue;
                     }
                     let out = Arc::new(
-                        api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                        api::zeros::<f32>(&[m * n])
+                            .sync_on(&stream)
+                            .expect("out alloc"),
                     );
                     let partials = Arc::new(
                         api::zeros::<f32>(&[splits * m * n])
@@ -858,7 +876,9 @@ fn main() {
                             continue;
                         }
                         let out = Arc::new(
-                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                            api::zeros::<f32>(&[m * n])
+                                .sync_on(&stream)
+                                .expect("out alloc"),
                         );
                         let partials = Arc::new(
                             api::zeros::<f32>(&[splits * m * n])
@@ -881,13 +901,17 @@ fn main() {
                                     mmq_cpu_mirror(&x_host, &packed_host, m, n, k_blocks)
                                 } else {
                                     mmq_cpu_mirror_split(
-                                        &x_host, &packed_host, m, n, k_blocks, splits,
+                                        &x_host,
+                                        &packed_host,
+                                        m,
+                                        n,
+                                        k_blocks,
+                                        splits,
                                     )
                                 };
                                 let mut mirror_max = 0f64;
                                 for i in 0..m * n {
-                                    let d = (got[i] - mirror[i]).abs()
-                                        / mirror[i].abs().max(1.0);
+                                    let d = (got[i] - mirror[i]).abs() / mirror[i].abs().max(1.0);
                                     mirror_max = mirror_max.max(d as f64);
                                 }
                                 if mirror_max > 1e-5 {
@@ -951,10 +975,14 @@ fn main() {
                         }
                         // Unfused reference: the engine's exact sequence.
                         let g_out = Arc::new(
-                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("g alloc"),
+                            api::zeros::<f32>(&[m * n])
+                                .sync_on(&stream)
+                                .expect("g alloc"),
                         );
                         let u_out = Arc::new(
-                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("u alloc"),
+                            api::zeros::<f32>(&[m * n])
+                                .sync_on(&stream)
+                                .expect("u alloc"),
                         );
                         let partials = Arc::new(
                             api::zeros::<f32>(&[splits * m * n])
@@ -969,8 +997,7 @@ fn main() {
                                 .expect("ref gate mmq");
                             oxide
                                 .forward_mmq_batch_d2d_rows(
-                                    &x, 0, &packed_up, &u_out, 0, m, n, k_blocks, &x_qs, &x_ds,
-                                    32,
+                                    &x, 0, &packed_up, &u_out, 0, m, n, k_blocks, &x_qs, &x_ds, 32,
                                 )
                                 .expect("ref up mmq");
                         } else {
@@ -992,7 +1019,9 @@ fn main() {
                             .expect("ref silu_mul");
                         // Fused launch.
                         let out = Arc::new(
-                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                            api::zeros::<f32>(&[m * n])
+                                .sync_on(&stream)
+                                .expect("out alloc"),
                         );
                         let pg = Arc::new(
                             api::zeros::<f32>(&[splits * m * n])
@@ -1015,8 +1044,7 @@ fn main() {
                                 println!("  {label} m={m} {tag}: FAIL (launch error: {e})");
                             }
                             Ok(()) => {
-                                let got =
-                                    out.to_host_vec().sync_on(&stream).expect("out download");
+                                let got = out.to_host_vec().sync_on(&stream).expect("out download");
                                 let want = silu_ref
                                     .to_host_vec()
                                     .sync_on(&stream)
@@ -1044,9 +1072,8 @@ fn main() {
                                             );
                                         }
                                     }
-                                    let d = ((got[i] - want[i]).abs()
-                                        / want[i].abs().max(1.0))
-                                        as f64;
+                                    let d =
+                                        ((got[i] - want[i]).abs() / want[i].abs().max(1.0)) as f64;
                                     max_band = max_band.max(d);
                                     max_abs = max_abs.max((got[i] - want[i]).abs() as f64);
                                 }
@@ -1098,7 +1125,10 @@ fn main() {
         let mut ref_packed: Vec<Arc<Tensor<u32>>> = Vec::new();
         for e in 0..experts {
             let start = e * n_moe * kb_moe * 36;
-            ref_packed.push(upload(&blob_host[start..start + n_moe * kb_moe * 36], &stream));
+            ref_packed.push(upload(
+                &blob_host[start..start + n_moe * kb_moe * 36],
+                &stream,
+            ));
         }
         let x_qs = Arc::new(
             api::zeros::<u32>(&[slots * k_moe / 4])
@@ -1110,7 +1140,10 @@ fn main() {
                 .sync_on(&stream)
                 .expect("ds alloc"),
         );
-        for (stride, tag) in [(0usize, "shared-row (gate/up)"), (1usize, "per-slot rows (down)")] {
+        for (stride, tag) in [
+            (0usize, "shared-row (gate/up)"),
+            (1usize, "per-slot rows (down)"),
+        ] {
             let mut want: Vec<f32> = Vec::with_capacity(slots * n_moe);
             for s in 0..slots {
                 let e = sel_host[s] as usize;
@@ -1141,18 +1174,7 @@ fn main() {
             );
             oxide
                 .forward_moe_grouped_rows(
-                    &x,
-                    0,
-                    &blob,
-                    &sel,
-                    &out,
-                    0,
-                    slots,
-                    n_moe,
-                    kb_moe,
-                    stride,
-                    &x_qs,
-                    &x_ds,
+                    &x, 0, &blob, &sel, &out, 0, slots, n_moe, kb_moe, stride, &x_qs, &x_ds,
                 )
                 .expect("moe grouped launch");
             let got = out.to_host_vec().sync_on(&stream).expect("moe download");

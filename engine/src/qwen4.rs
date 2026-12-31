@@ -81,8 +81,8 @@ pub(crate) mod q4prof {
     pub fn report(m: usize) {
         let mut line = format!("[q4pp] m={m}");
         for (i, name) in [
-            "embed", "ple", "hc_mix", "hc_comb", "qsa_host", "qsa_attn", "qsa_kvh",
-            "gdn_host", "gdn_rec", "moe_host", "head", "bridge",
+            "embed", "ple", "hc_mix", "hc_comb", "qsa_host", "qsa_attn", "qsa_kvh", "gdn_host",
+            "gdn_rec", "moe_host", "head", "bridge",
         ]
         .iter()
         .enumerate()
@@ -297,7 +297,11 @@ fn rms_norm_row(x: &mut [f32], w: &[f32], eps: f32) {
 /// tokens see position 0 there). Shared by `imrope_text` and the GPU
 /// path's rope-table builder.
 pub(crate) fn imrope_uses_p(sections: &[u32; 4], pairs: usize) -> Vec<bool> {
-    let (s0, s1, s2) = (sections[0] as usize, sections[1] as usize, sections[2] as usize);
+    let (s0, s1, s2) = (
+        sections[0] as usize,
+        sections[1] as usize,
+        sections[2] as usize,
+    );
     (0..pairs)
         .map(|j| {
             if j % 3 == 0 && j < 3 * s0 {
@@ -437,8 +441,7 @@ fn hc_mix(
         }
         for t in 0..m {
             lo[t * lr..(t + 1) * lr].copy_from_slice(&lo_inject[t * n_lo..t * n_lo + lr]);
-            inject[t * hc..(t + 1) * hc]
-                .copy_from_slice(&lo_inject[t * n_lo + lr..(t + 1) * n_lo]);
+            inject[t * hc..(t + 1) * hc].copy_from_slice(&lo_inject[t * n_lo + lr..(t + 1) * n_lo]);
         }
         let _ = inject_name;
     }
@@ -476,7 +479,14 @@ fn hc_mix(
 }
 
 /// hc combine (build_hc_combine): res_hc[s] += block_out * 2*sigmoid(inject[s]).
-fn hc_combine(res_hc: &mut [f32], block_out: &[f32], inject: &[f32], m: usize, h: usize, hc: usize) {
+fn hc_combine(
+    res_hc: &mut [f32],
+    block_out: &[f32],
+    inject: &[f32],
+    m: usize,
+    h: usize,
+    hc: usize,
+) {
     let hc_dim = h * hc;
     for t in 0..m {
         for s in 0..hc {
@@ -545,7 +555,8 @@ fn gdn_sublayer_qwen4(
         let mut buf = vec![0.0f32; m * full];
         exec.qmm(qw, input, &qkvz_name, &mut buf, m, full, h);
         for t in 0..m {
-            qkv[t * qkv_cols..(t + 1) * qkv_cols].copy_from_slice(&buf[t * full..t * full + qkv_cols]);
+            qkv[t * qkv_cols..(t + 1) * qkv_cols]
+                .copy_from_slice(&buf[t * full..t * full + qkv_cols]);
             z_gate[t * dn_dim..(t + 1) * dn_dim]
                 .copy_from_slice(&buf[t * full + qkv_cols..(t + 1) * full]);
         }
@@ -569,13 +580,28 @@ fn gdn_sublayer_qwen4(
         for t in 0..m {
             beta[t * dn_heads..(t + 1) * dn_heads]
                 .copy_from_slice(&ba[t * 2 * dn_heads..t * 2 * dn_heads + dn_heads]);
-            alpha[t * dn_heads..(t + 1) * dn_heads].copy_from_slice(
-                &ba[t * 2 * dn_heads + dn_heads..(t + 1) * 2 * dn_heads],
-            );
+            alpha[t * dn_heads..(t + 1) * dn_heads]
+                .copy_from_slice(&ba[t * 2 * dn_heads + dn_heads..(t + 1) * 2 * dn_heads]);
         }
     } else {
-        exec.qmm(qw, input, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, dn_heads, h);
-        exec.qmm(qw, input, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, dn_heads, h);
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.ssm.beta.weight"),
+            &mut beta,
+            m,
+            dn_heads,
+            h,
+        );
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.ssm.alpha.weight"),
+            &mut alpha,
+            m,
+            dn_heads,
+            h,
+        );
     }
 
     // beta = sigmoid(beta); gate = softplus(alpha + dt_bias) * ssm_a
@@ -664,11 +690,21 @@ fn gdn_sublayer_qwen4(
     for t in 0..m {
         for hd in 0..dn_heads {
             let off = t * dn_dim + hd * dn_head_dim;
-            let nq: f32 = q_dn[off..off + dn_head_dim].iter().map(|x| x * x).sum::<f32>().sqrt().max(eps);
+            let nq: f32 = q_dn[off..off + dn_head_dim]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt()
+                .max(eps);
             for v in &mut q_dn[off..off + dn_head_dim] {
                 *v /= nq;
             }
-            let nk: f32 = k_dn[off..off + dn_head_dim].iter().map(|x| x * x).sum::<f32>().sqrt().max(eps);
+            let nk: f32 = k_dn[off..off + dn_head_dim]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt()
+                .max(eps);
             for v in &mut k_dn[off..off + dn_head_dim] {
                 *v /= nk;
             }
@@ -685,11 +721,34 @@ fn gdn_sublayer_qwen4(
     let dk = tempura_kernels::deltanet::CpuDeltaNet;
     let trec = std::time::Instant::now();
     if m == 1 {
-        dk.forward_recurrent(&q_dn, &k_dn, &v_dn, &alpha, &beta, state, &mut dn_out, dn_heads, dn_head_dim, 1.0)
-            .unwrap();
+        dk.forward_recurrent(
+            &q_dn,
+            &k_dn,
+            &v_dn,
+            &alpha,
+            &beta,
+            state,
+            &mut dn_out,
+            dn_heads,
+            dn_head_dim,
+            1.0,
+        )
+        .unwrap();
     } else {
-        dk.forward_chunk(&q_dn, &k_dn, &v_dn, &alpha, &beta, state, &mut dn_out, m, dn_heads, dn_head_dim, 1.0)
-            .unwrap();
+        dk.forward_chunk(
+            &q_dn,
+            &k_dn,
+            &v_dn,
+            &alpha,
+            &beta,
+            state,
+            &mut dn_out,
+            m,
+            dn_heads,
+            dn_head_dim,
+            1.0,
+        )
+        .unwrap();
     }
     if q4prof::enabled() {
         q4prof::add(q4prof::GDN_REC, trec);
@@ -701,7 +760,12 @@ fn gdn_sublayer_qwen4(
             for head in 0..dn_heads {
                 let off = t * dn_dim + head * dn_head_dim;
                 CpuRMSNorm
-                    .forward(&mut dn_out[off..off + dn_head_dim], norm_w, dn_head_dim, eps)
+                    .forward(
+                        &mut dn_out[off..off + dn_head_dim],
+                        norm_w,
+                        dn_head_dim,
+                        eps,
+                    )
                     .unwrap();
             }
         }
@@ -718,7 +782,15 @@ fn gdn_sublayer_qwen4(
     if td_num(layer) {
         td_dump("dn_out-0", &dn_out);
     }
-    exec.qmm(qw, &dn_out, &format!("{prefix}.ssm.out_proj.weight"), out, m, h, dn_dim);
+    exec.qmm(
+        qw,
+        &dn_out,
+        &format!("{prefix}.ssm.out_proj.weight"),
+        out,
+        m,
+        h,
+        dn_dim,
+    );
     if td_num(layer) {
         td_dump("linear_attn_out-0", out);
     }
@@ -733,7 +805,8 @@ pub(crate) fn qsa_select_cells(
     kpool: usize,
     top_pools: usize,
     rank: usize, // 0-based cell rank of the query (inclusive)
-) -> Vec<usize> {    let n_top = top_pools.min(n_visible);
+) -> Vec<usize> {
+    let n_top = top_pools.min(n_visible);
     // top-k over the visible pools (descending score; ties -> lower index,
     // matching partial_sort with data[a] > data[b])
     let mut order: Vec<usize> = (0..n_visible).collect();
@@ -805,7 +878,17 @@ pub(crate) fn qsa_pool_rows(
         }
         rms_norm_row(&mut row, iknw, eps);
         let pos = [(j * kpool) as u32];
-        imrope_text(&mut row, 1, 1, idx_dim, idx_rope_dim, sections, &pos, theta, attn_factor);
+        imrope_text(
+            &mut row,
+            1,
+            1,
+            idx_dim,
+            idx_rope_dim,
+            sections,
+            &pos,
+            theta,
+            attn_factor,
+        );
         q4state.idx_pooled[attn_idx][j * idx_dim..(j + 1) * idx_dim].copy_from_slice(&row);
         out.extend_from_slice(&row);
     }
@@ -833,7 +916,11 @@ pub(crate) fn qsa_timing_add(tag: &str, ns: u64) {
     let idx = TAGS.iter().position(|t| *t == tag).unwrap_or(7);
     TOTALS[idx].fetch_add(ns, Ordering::Relaxed);
     // COUNT ticks LAYERS (the "oproj" tag fires exactly once per layer)
-    let n = if tag == "oproj" { COUNT.fetch_add(1, Ordering::Relaxed) } else { COUNT.load(Ordering::Relaxed) };
+    let n = if tag == "oproj" {
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    } else {
+        COUNT.load(Ordering::Relaxed)
+    };
     if tag == "oproj" && n % 20 == 19 {
         let layers = n as f64 + 1.0;
         let parts: Vec<String> = TAGS
@@ -877,7 +964,11 @@ pub(crate) fn ple_row_indices(ple: &Qwen4Ple, ctx: &[i64]) -> Vec<u32> {
 fn ple_ctx(ple: &Qwen4Ple, tokens: &[u32], pos: usize) -> Vec<i64> {
     let eos = ple.eos_token as i64;
     let mut ctx = vec![eos; ple.ngram_size];
-    ctx[0] = if pos < tokens.len() { tokens[pos] as i64 } else { eos };
+    ctx[0] = if pos < tokens.len() {
+        tokens[pos] as i64
+    } else {
+        eos
+    };
     let mut cut = false;
     for s in 1..ple.ngram_size {
         if !cut {
@@ -1015,7 +1106,10 @@ pub(crate) fn ple_gather_tp(
         use tempura_kernels::ggml::GgmlType;
         let bs = dtype.block_size();
         let tsz = dtype.type_size();
-        assert!(w % bs == 0, "ple_gather_tp: the sharded PLE table must be row-block aligned");
+        assert!(
+            w % bs == 0,
+            "ple_gather_tp: the sharded PLE table must be row-block aligned"
+        );
         let row_bytes = (w / bs) * tsz;
         rows_loc = bytes.len() / row_bytes;
         ple_lo = dims.rank as usize * rows_loc;
@@ -1119,7 +1213,16 @@ pub fn forward_qwen4_ep(
     token_ids: &[u32],
     ep: &mut dyn crate::ep::EpExchange,
 ) -> Vec<f32> {
-    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep), None)
+    forward_qwen4_exec(
+        &Q4Exec::cpu(),
+        qw,
+        cfg,
+        q4,
+        session,
+        token_ids,
+        Some(ep),
+        None,
+    )
 }
 
 /// ROUND 33 (GPU phase round 2) — the composed GPU forward, stage-1
@@ -1158,9 +1261,7 @@ pub fn forward_qwen4_ep_tp_on_gpu(
         "forward_qwen4_ep_tp_on_gpu: build the session with the LOCAL config"
     );
     forward_qwen4_exec(
-        &Q4Exec {
-            gpu: Some(gpu),
-        },
+        &Q4Exec { gpu: Some(gpu) },
         qw,
         cfg,
         q4,
@@ -1199,7 +1300,16 @@ pub fn forward_qwen4_ep_tp(
         cfg.num_attention_heads == dims.heads_loc && cfg.num_kv_heads == dims.kv_heads_loc,
         "forward_qwen4_ep_tp: build the session with the LOCAL config"
     );
-    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep), Some(dims))
+    forward_qwen4_exec(
+        &Q4Exec::cpu(),
+        qw,
+        cfg,
+        q4,
+        session,
+        token_ids,
+        Some(ep),
+        Some(dims),
+    )
 }
 
 /// ignition-loop #23 discriminator (a): the prefill-exit A/B checksum.
@@ -1315,8 +1425,7 @@ fn q4_kv_cksum_f32(pre: u64, m: usize, name: &str, s: &[f32]) {
         return;
     }
     // SAFETY: f32 is 4-byte aligned; the word view covers the same bytes.
-    let words =
-        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u32, s.len()) };
+    let words = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u32, s.len()) };
     q4_kv_cksum_words(pre, m, name, words);
 }
 
@@ -1326,17 +1435,10 @@ fn q4_kv_cksum_u32(pre: u64, m: usize, name: &str, s: &[u32]) {
 }
 
 #[cfg(feature = "cutile")]
-fn q4_kv_cksum_snapshot(
-    cfg: &ModelConfig,
-    session: &InferenceSession,
-    logits: &[f32],
-    m: usize,
-) {
+fn q4_kv_cksum_snapshot(cfg: &ModelConfig, session: &InferenceSession, logits: &[f32], m: usize) {
     let pre = q4_kv_cksum_current();
     let seq_len = session.cache.seq_len;
-    eprintln!(
-        "[kv-cksum] pre={pre} m={m} nm=st:header n={seq_len} ck=0 (live kv prefix rows)"
-    );
+    eprintln!("[kv-cksum] pre={pre} m={m} nm=st:header n={seq_len} ck=0 (live kv prefix rows)");
     q4_kv_cksum_f32(pre, m, "logits", logits);
     let kinds = match cfg.layer_kinds.as_ref() {
         Some(k) => k.clone(),
@@ -1396,7 +1498,12 @@ fn q4_kv_cksum_snapshot(
                 }
                 if let Some(q4s) = session.qwen4_state.as_ref() {
                     if qsa_idx < q4s.idx_raw.len() {
-                        q4_kv_cksum_f32(pre, m, &format!("L{layer}:idx_raw"), &q4s.idx_raw[qsa_idx]);
+                        q4_kv_cksum_f32(
+                            pre,
+                            m,
+                            &format!("L{layer}:idx_raw"),
+                            &q4s.idx_raw[qsa_idx],
+                        );
                     }
                     if qsa_idx < q4s.idx_pooled.len() {
                         q4_kv_cksum_f32(
@@ -1466,9 +1573,7 @@ pub fn forward_qwen4_on_gpu(
     gpu.q4_flush_session_gdn(session);
     gpu.q4_flush_session_ple(session);
     let logits = forward_qwen4_exec(
-        &Q4Exec {
-            gpu: Some(gpu),
-        },
+        &Q4Exec { gpu: Some(gpu) },
         qw,
         cfg,
         q4,
@@ -1582,7 +1687,11 @@ fn forward_qwen4_exec(
         for (t, &tok) in token_ids.iter().enumerate() {
             let tok = tok as usize;
             if tok >= dims.vocab_lo && tok < dims.vocab_lo + dims.vocab_loc {
-                qw.embed_token((tok - dims.vocab_lo) as u32, h, &mut seg[t * h..(t + 1) * h]);
+                qw.embed_token(
+                    (tok - dims.vocab_lo) as u32,
+                    h,
+                    &mut seg[t * h..(t + 1) * h],
+                );
             }
         }
         let mut envelope = vec![0.0f32; world * m * h];
@@ -1654,10 +1763,7 @@ fn forward_qwen4_exec(
     // GDN device-prefill eligibility (all-or-nothing, see the layer loop)
     // + the ran-flag for the end-of-forward staleness direction.
     #[cfg(feature = "cutile")]
-    let gdn_pf = exec
-        .gpu
-        .map(|g| g.q4_gdn_prefill_ok(m))
-        .unwrap_or(false);
+    let gdn_pf = exec.gpu.map(|g| g.q4_gdn_prefill_ok(m)).unwrap_or(false);
     #[cfg(not(feature = "cutile"))]
     let gdn_pf = false;
     let mut gdn_dev_ran = false;
@@ -1672,7 +1778,18 @@ fn forward_qwen4_exec(
             if ple.layer == layer {
                 let emb = ple_emb.as_ref().unwrap();
                 let t0 = std::time::Instant::now();
-                apply_ple(exec, qw, cfg, q4, ple, layer, emb, &mut res_hc, m, &mut q4state);
+                apply_ple(
+                    exec,
+                    qw,
+                    cfg,
+                    q4,
+                    ple,
+                    layer,
+                    emb,
+                    &mut res_hc,
+                    m,
+                    &mut q4state,
+                );
                 if q4prof::enabled() {
                     q4prof::add(q4prof::PLE, t0);
                 }
@@ -1847,7 +1964,16 @@ fn forward_qwen4_exec(
             q4_kv_cksum_f32(pre, m, &format!("L{layer}:hc_f:inj"), &finject);
         }
         let t0 = std::time::Instant::now();
-        moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out, ep.as_deref_mut());
+        moe_ffn(
+            exec,
+            qw,
+            cfg,
+            layer,
+            &fcur,
+            m,
+            &mut block_out,
+            ep.as_deref_mut(),
+        );
         if q4prof::enabled() {
             q4prof::add(q4prof::MOE_HOST, t0);
         }
@@ -1944,7 +2070,10 @@ fn forward_qwen4_exec(
                 v.truncate(3);
                 eprintln!(
                     "[TQ] lm_mono top3 {}",
-                    v.iter().map(|(i, x)| format!("id{i}={x:.9e}")).collect::<Vec<_>>().join(" ")
+                    v.iter()
+                        .map(|(i, x)| format!("id{i}={x:.9e}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 );
             }
         }
@@ -1992,11 +2121,8 @@ fn forward_qwen4_exec(
                 // the near-tie flip hunt: this rank's LOCAL slice max vs
                 // the assembled row's winner + its source rank
                 let top3 = |xs: &[f32]| -> Vec<(usize, f32)> {
-                    let mut v: Vec<(usize, f32)> = xs
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &x)| (i, x))
-                        .collect();
+                    let mut v: Vec<(usize, f32)> =
+                        xs.iter().enumerate().map(|(i, &x)| (i, x)).collect();
                     v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
                     v.truncate(3);
                     v
@@ -2005,13 +2131,19 @@ fn forward_qwen4_exec(
                 eprintln!(
                     "[TQ] lm_local r{} top3 {}",
                     dims.rank,
-                    loc.iter().map(|(i, v)| format!("id{}={:.9e}", dims.vocab_lo + i, v)).collect::<Vec<_>>().join(" ")
+                    loc.iter()
+                        .map(|(i, v)| format!("id{}={:.9e}", dims.vocab_lo + i, v))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 );
                 let tot = top3(&logits[..cfg.vocab_size]);
                 eprintln!(
                     "[TQ] lm_total r{} top3 {}",
                     dims.rank,
-                    tot.iter().map(|(i, v)| format!("id{}(r{})={:.9e}", i, i / vocab_loc, v)).collect::<Vec<_>>().join(" ")
+                    tot.iter()
+                        .map(|(i, v)| format!("id{}(r{})={:.9e}", i, i / vocab_loc, v))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 );
             }
         }
@@ -2093,27 +2225,83 @@ pub(crate) fn qsa_sublayer(
     }
     let mut k = vec![0.0f32; m * kv_dim];
     let mut v = vec![0.0f32; m * kv_dim];
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_dim, h);
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_dim, h);
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.k_proj.weight"),
+        &mut k,
+        m,
+        kv_dim,
+        h,
+    );
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.v_proj.weight"),
+        &mut v,
+        m,
+        kv_dim,
+        h,
+    );
 
     if td_num3(layer) {
         td_dump("qfull-3", &qfull);
     }
     // -- per-head QK-norm ---------------------------------------------------
-    let qnw = qw.get_f32(&format!("{prefix}.self_attn.q_norm.weight")).unwrap();
-    let knw = qw.get_f32(&format!("{prefix}.self_attn.k_norm.weight")).unwrap();
+    let qnw = qw
+        .get_f32(&format!("{prefix}.self_attn.q_norm.weight"))
+        .unwrap();
+    let knw = qw
+        .get_f32(&format!("{prefix}.self_attn.k_norm.weight"))
+        .unwrap();
     apply_head_rmsnorm(&mut q, qnw, m, n_heads, head_dim, eps);
     apply_head_rmsnorm(&mut k, knw, m, n_kv_heads, head_dim, eps);
 
     // -- partial IMROPE over the first rope_dim channels --------------------
-    imrope_text(&mut q, m, n_heads, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
-    imrope_text(&mut k, m, n_kv_heads, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(
+        &mut q,
+        m,
+        n_heads,
+        head_dim,
+        rope_dim,
+        &q4.rope_sections,
+        positions,
+        cfg.rope_theta,
+        cfg.rope_attn_factor,
+    );
+    imrope_text(
+        &mut k,
+        m,
+        n_kv_heads,
+        head_dim,
+        rope_dim,
+        &q4.rope_sections,
+        positions,
+        cfg.rope_theta,
+        cfg.rope_attn_factor,
+    );
 
     // -- indexer: raw keys (no norm, no rope) + normed/roped queries --------
     let mut k_raw = vec![0.0f32; m * idx_dim];
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_k_proj.weight"), &mut k_raw, m, idx_dim, h);
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.indexer_k_proj.weight"),
+        &mut k_raw,
+        m,
+        idx_dim,
+        h,
+    );
     let mut q_idx = vec![0.0f32; m * n_idx_h * idx_dim];
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_q_proj.weight"), &mut q_idx, m, n_idx_h * idx_dim, h);
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.indexer_q_proj.weight"),
+        &mut q_idx,
+        m,
+        n_idx_h * idx_dim,
+        h,
+    );
     let iqnw = qw
         .get_f32(&format!("{prefix}.self_attn.indexer_q_norm.weight"))
         .unwrap();
@@ -2122,7 +2310,17 @@ pub(crate) fn qsa_sublayer(
         td_dump("indexer_q-3", &q_idx);
         td_dump("indexer_k_raw-3", &k_raw);
     }
-    imrope_text(&mut q_idx, m, n_idx_h, idx_dim, idx_rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(
+        &mut q_idx,
+        m,
+        n_idx_h,
+        idx_dim,
+        idx_rope_dim,
+        &q4.rope_sections,
+        positions,
+        cfg.rope_theta,
+        cfg.rope_attn_factor,
+    );
 
     // store raw keys at their cells
     {
@@ -2171,20 +2369,19 @@ pub(crate) fn qsa_sublayer(
     #[cfg(feature = "cutile")]
     if let Some(attn) = exec.gpu.and_then(|g| {
         g.q4_qsa_prefill_gpu(
-            session,
-            q4state,
-            layer,
-            attn_idx,
-            &q,
-            &q_idx,
-            &qfull,
-            m,
-            p0,
-            has_q_gate,
+            session, q4state, layer, attn_idx, &q, &q_idx, &qfull, m, p0, has_q_gate,
         )
     }) {
         debug_assert_eq!(attn.len(), m * q_dim);
-        exec.qmm(qw, &attn, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
+        exec.qmm(
+            qw,
+            &attn,
+            &format!("{prefix}.self_attn.o_proj.weight"),
+            out,
+            m,
+            h,
+            q_dim,
+        );
         if td_num3(layer) {
             td_dump("attn_output-3", out);
         }
@@ -2278,7 +2475,15 @@ pub(crate) fn qsa_sublayer(
             }
         }
     }
-    exec.qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
+    exec.qmm(
+        qw,
+        &attn_out,
+        &format!("{prefix}.self_attn.o_proj.weight"),
+        out,
+        m,
+        h,
+        q_dim,
+    );
     if td_num3(layer) {
         td_dump("attn_output-3", out);
     }
@@ -2378,8 +2583,24 @@ pub(crate) fn qsa_sublayer_tp(
     }
     let mut k = vec![0.0f32; m * kv_env_dim];
     let mut v = vec![0.0f32; m * kv_env_dim];
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_env_dim, h);
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_env_dim, h);
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.k_proj.weight"),
+        &mut k,
+        m,
+        kv_env_dim,
+        h,
+    );
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.v_proj.weight"),
+        &mut v,
+        m,
+        kv_env_dim,
+        h,
+    );
     if td_num3(layer) {
         td_dump(&format!("tp_qfull-3 r{}", dims.rank), &qfull);
         td_dump(&format!("tp_q-3 r{}", dims.rank), &q);
@@ -2387,24 +2608,74 @@ pub(crate) fn qsa_sublayer_tp(
     }
 
     // -- per-head QK-norm + partial IMROPE (identical per head) --------
-    let qnw = qw.get_f32(&format!("{prefix}.self_attn.q_norm.weight")).unwrap();
-    let knw = qw.get_f32(&format!("{prefix}.self_attn.k_norm.weight")).unwrap();
+    let qnw = qw
+        .get_f32(&format!("{prefix}.self_attn.q_norm.weight"))
+        .unwrap();
+    let knw = qw
+        .get_f32(&format!("{prefix}.self_attn.k_norm.weight"))
+        .unwrap();
     apply_head_rmsnorm(&mut q, qnw, m, heads_env, head_dim, eps);
     apply_head_rmsnorm(&mut k, knw, m, kv_env, head_dim, eps);
-    imrope_text(&mut q, m, heads_env, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
-    imrope_text(&mut k, m, kv_env, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(
+        &mut q,
+        m,
+        heads_env,
+        head_dim,
+        rope_dim,
+        &q4.rope_sections,
+        positions,
+        cfg.rope_theta,
+        cfg.rope_attn_factor,
+    );
+    imrope_text(
+        &mut k,
+        m,
+        kv_env,
+        head_dim,
+        rope_dim,
+        &q4.rope_sections,
+        positions,
+        cfg.rope_theta,
+        cfg.rope_attn_factor,
+    );
 
     // -- indexer: REPLICATED (its tensors are in every shard; the
     //    identical input makes the pools identical on all ranks) ------
     let mut k_raw = vec![0.0f32; m * idx_dim];
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_k_proj.weight"), &mut k_raw, m, idx_dim, h);
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.indexer_k_proj.weight"),
+        &mut k_raw,
+        m,
+        idx_dim,
+        h,
+    );
     let mut q_idx = vec![0.0f32; m * n_idx_h * idx_dim];
-    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_q_proj.weight"), &mut q_idx, m, n_idx_h * idx_dim, h);
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.self_attn.indexer_q_proj.weight"),
+        &mut q_idx,
+        m,
+        n_idx_h * idx_dim,
+        h,
+    );
     let iqnw = qw
         .get_f32(&format!("{prefix}.self_attn.indexer_q_norm.weight"))
         .unwrap();
     apply_head_rmsnorm(&mut q_idx, iqnw, m, n_idx_h, idx_dim, eps);
-    imrope_text(&mut q_idx, m, n_idx_h, idx_dim, idx_rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(
+        &mut q_idx,
+        m,
+        n_idx_h,
+        idx_dim,
+        idx_rope_dim,
+        &q4.rope_sections,
+        positions,
+        cfg.rope_theta,
+        cfg.rope_attn_factor,
+    );
     {
         let raw = &mut q4state.idx_raw[attn_idx];
         if raw.len() < (p0 + m) * idx_dim {
@@ -2537,7 +2808,15 @@ pub(crate) fn qsa_sublayer_tp(
             full[dst..dst + real_ch].copy_from_slice(&envelope[src..src + real_ch]);
         }
     }
-    exec.qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_global);
+    exec.qmm(
+        qw,
+        &full,
+        &format!("{prefix}.self_attn.o_proj.weight"),
+        out,
+        m,
+        h,
+        q_global,
+    );
     if td_num3(layer) {
         td_dump(&format!("tp_attn_full-3 r{}", dims.rank), &full);
     }
@@ -2560,7 +2839,8 @@ pub(crate) fn moe_ffn(
     m: usize,
     out: &mut [f32],
     ep: Option<&mut (dyn crate::ep::EpExchange + '_)>,
-) {    let h = cfg.hidden_size;
+) {
+    let h = cfg.hidden_size;
     let prefix = format!("model.layers.{layer}");
     let n_experts = cfg.n_experts;
     let n_used = cfg.n_experts_used.max(1);
@@ -2587,12 +2867,36 @@ pub(crate) fn moe_ffn(
         let mut gate = vec![0.0f32; m * e_inter];
         let mut up = vec![0.0f32; m * e_inter];
         let mut mid = vec![0.0f32; m * e_inter];
-        exec.qmm(qw, input, &format!("{prefix}.mlp.gate_proj.weight"), &mut gate, m, e_inter, h);
-        exec.qmm(qw, input, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, e_inter, h);
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.mlp.gate_proj.weight"),
+            &mut gate,
+            m,
+            e_inter,
+            h,
+        );
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.mlp.up_proj.weight"),
+            &mut up,
+            m,
+            e_inter,
+            h,
+        );
         for i in 0..mid.len() {
             mid[i] = silu(gate[i]) * up[i];
         }
-        exec.qmm(qw, &mid, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, e_inter);
+        exec.qmm(
+            qw,
+            &mid,
+            &format!("{prefix}.mlp.down_proj.weight"),
+            out,
+            m,
+            h,
+            e_inter,
+        );
         return;
     }
     let e_inter = e_inter.unwrap();
@@ -2680,15 +2984,7 @@ pub(crate) fn moe_ffn(
                 )
                 .or_else(|| {
                     g.qwen4_moe_grouped_prefill(
-                        input,
-                        &router,
-                        m,
-                        layer,
-                        h,
-                        n_experts,
-                        n_used,
-                        e_inter,
-                        w_scale,
+                        input, &router, m, layer, h, n_experts, n_used, e_inter, w_scale,
                     )
                 });
             if let Some(routed) = res {
@@ -2705,7 +3001,15 @@ pub(crate) fn moe_ffn(
     // router: softmax over all experts, top-k, renormalize
     if !grouped {
         let mut router = vec![0.0f32; m * n_experts];
-        exec.qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.mlp.gate.weight"),
+            &mut router,
+            m,
+            n_experts,
+            h,
+        );
         if td_num(layer) {
             td_dump("ffn_moe_logits-0", &router);
             let mut mx = f32::NEG_INFINITY;
@@ -2782,8 +3086,24 @@ pub(crate) fn moe_ffn(
             let mut mid = vec![0.0f32; toks.len() * e_inter];
             let mut eout = vec![0.0f32; toks.len() * h];
             let td_this = td_num(layer) && e == td_e;
-            exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
-            exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
+            exec.qmm(
+                qw,
+                &xin,
+                &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"),
+                &mut gate,
+                toks.len(),
+                e_inter,
+                h,
+            );
+            exec.qmm(
+                qw,
+                &xin,
+                &format!("{prefix}.mlp.experts.{e}.up_proj.weight"),
+                &mut up,
+                toks.len(),
+                e_inter,
+                h,
+            );
             if td_this {
                 td_dump("moe_e164_gate", &gate);
                 td_dump("moe_e164_up", &up);
@@ -2794,7 +3114,15 @@ pub(crate) fn moe_ffn(
             if td_this {
                 td_dump("moe_e164_swiglu", &mid);
             }
-            exec.qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
+            exec.qmm(
+                qw,
+                &mid,
+                &format!("{prefix}.mlp.experts.{e}.down_proj.weight"),
+                &mut eout,
+                toks.len(),
+                h,
+                e_inter,
+            );
             if td_this {
                 td_dump("moe_e164_down", &eout);
             }
@@ -2804,7 +3132,11 @@ pub(crate) fn moe_ffn(
                 }
             }
             if td_num(layer) {
-                let n2: f64 = eout.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+                let n2: f64 = eout
+                    .iter()
+                    .map(|v| (*v as f64) * (*v as f64))
+                    .sum::<f64>()
+                    .sqrt();
                 eprintln!("[TQ] moe_e{e}_unweighted_norm={n2:.6} w={}", sel[e][0].1);
             }
         }
@@ -2827,12 +3159,36 @@ pub(crate) fn moe_ffn(
         let mut s_mid = vec![0.0f32; m * s_inter];
         let mut s_out = vec![0.0f32; m * h];
         let mut shared_gate = vec![0.0f32; m];
-        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.gate_proj.weight"), &mut s_gate, m, s_inter, h);
-        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, s_inter, h);
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.mlp.shared_experts.gate_proj.weight"),
+            &mut s_gate,
+            m,
+            s_inter,
+            h,
+        );
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.mlp.shared_experts.up_proj.weight"),
+            &mut s_up,
+            m,
+            s_inter,
+            h,
+        );
         for i in 0..s_mid.len() {
             s_mid[i] = silu(s_gate[i]) * s_up[i];
         }
-        exec.qmm(qw, &s_mid, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut s_out, m, h, s_inter);
+        exec.qmm(
+            qw,
+            &s_mid,
+            &format!("{prefix}.mlp.shared_experts.down_proj.weight"),
+            &mut s_out,
+            m,
+            h,
+            s_inter,
+        );
         exec.qmm(qw, input, &sh_gate_name, &mut shared_gate, m, 1, h);
         for t in 0..m {
             let g = sigmoid(shared_gate[t]);
@@ -2882,7 +3238,15 @@ fn moe_ffn_ep(
 
     // -- routing (the mono `!grouped` math, verbatim) ----------------------
     let mut router = vec![0.0f32; m * n_experts];
-    exec.qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
+    exec.qmm(
+        qw,
+        input,
+        &format!("{prefix}.mlp.gate.weight"),
+        &mut router,
+        m,
+        n_experts,
+        h,
+    );
     let mut sel: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
     let mut selected: Vec<Vec<usize>> = vec![Vec::new(); m];
     for t in 0..m {
@@ -2944,12 +3308,36 @@ fn moe_ffn_ep(
         let mut up = vec![0.0f32; toks.len() * e_inter];
         let mut mid = vec![0.0f32; toks.len() * e_inter];
         let mut eout = vec![0.0f32; toks.len() * h];
-        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
-        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
+        exec.qmm(
+            qw,
+            &xin,
+            &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"),
+            &mut gate,
+            toks.len(),
+            e_inter,
+            h,
+        );
+        exec.qmm(
+            qw,
+            &xin,
+            &format!("{prefix}.mlp.experts.{e}.up_proj.weight"),
+            &mut up,
+            toks.len(),
+            e_inter,
+            h,
+        );
         for i in 0..mid.len() {
             mid[i] = silu(gate[i]) * up[i];
         }
-        exec.qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
+        exec.qmm(
+            qw,
+            &mid,
+            &format!("{prefix}.mlp.experts.{e}.down_proj.weight"),
+            &mut eout,
+            toks.len(),
+            h,
+            e_inter,
+        );
         for (i, &(t, w)) in sel[e].iter().enumerate() {
             let row: Vec<f32> = eout[i * h..(i + 1) * h].iter().map(|v| w * *v).collect();
             items.push((t, row));
@@ -2975,12 +3363,36 @@ fn moe_ffn_ep(
         let mut s_mid = vec![0.0f32; m * s_inter];
         let mut s_out = vec![0.0f32; m * h];
         let mut shared_gate = vec![0.0f32; m];
-        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.gate_proj.weight"), &mut s_gate, m, s_inter, h);
-        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, s_inter, h);
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.mlp.shared_experts.gate_proj.weight"),
+            &mut s_gate,
+            m,
+            s_inter,
+            h,
+        );
+        exec.qmm(
+            qw,
+            input,
+            &format!("{prefix}.mlp.shared_experts.up_proj.weight"),
+            &mut s_up,
+            m,
+            s_inter,
+            h,
+        );
         for i in 0..s_mid.len() {
             s_mid[i] = silu(s_gate[i]) * s_up[i];
         }
-        exec.qmm(qw, &s_mid, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut s_out, m, h, s_inter);
+        exec.qmm(
+            qw,
+            &s_mid,
+            &format!("{prefix}.mlp.shared_experts.down_proj.weight"),
+            &mut s_out,
+            m,
+            h,
+            s_inter,
+        );
         exec.qmm(qw, input, &sh_gate_name, &mut shared_gate, m, 1, h);
         for t in 0..m {
             let g = sigmoid(shared_gate[t]);
@@ -3017,8 +3429,24 @@ pub(crate) fn apply_ple(
     // key [m, hc_dim], value [m, h]
     let mut key = vec![0.0f32; m * hc_dim];
     let mut value = vec![0.0f32; m * h];
-    exec.qmm(qw, emb, &format!("{prefix}.ple.key.weight"), &mut key, m, hc_dim, emb_dim);
-    exec.qmm(qw, emb, &format!("{prefix}.ple.value.weight"), &mut value, m, h, emb_dim);
+    exec.qmm(
+        qw,
+        emb,
+        &format!("{prefix}.ple.key.weight"),
+        &mut key,
+        m,
+        hc_dim,
+        emb_dim,
+    );
+    exec.qmm(
+        qw,
+        emb,
+        &format!("{prefix}.ple.value.weight"),
+        &mut value,
+        m,
+        h,
+        emb_dim,
+    );
 
     let grouped_norm = |x: &mut [f32], w: &[f32]| {
         for t in 0..m {
@@ -3033,14 +3461,18 @@ pub(crate) fn apply_ple(
         td_dump("ple_value-1", &value);
         td_dump("ple_key_raw-1", &key);
     }
-    let nkw = qw.get_f32(&format!("{prefix}.ple.norm_key.weight")).unwrap();
+    let nkw = qw
+        .get_f32(&format!("{prefix}.ple.norm_key.weight"))
+        .unwrap();
     grouped_norm(&mut key, nkw);
     let mut query = vec![0.0f32; m * hc_dim];
     query.copy_from_slice(res_hc);
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("ple_key_normed-1", &key);
     }
-    let nqw = qw.get_f32(&format!("{prefix}.ple.norm_query.weight")).unwrap();
+    let nqw = qw
+        .get_f32(&format!("{prefix}.ple.norm_query.weight"))
+        .unwrap();
     grouped_norm(&mut query, nqw);
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("ple_query_normed-1", &query);
@@ -3074,7 +3506,9 @@ pub(crate) fn apply_ple(
     // group norm + dilated causal depthwise conv over the hc_dim channels
     // (the RESIDUAL adds the RAW gated value; only the conv input is
     // normed -- llama.cpp build_ple keeps the two apart)
-    let ncw = qw.get_f32(&format!("{prefix}.ple.norm_conv.weight")).unwrap();
+    let ncw = qw
+        .get_f32(&format!("{prefix}.ple.norm_conv.weight"))
+        .unwrap();
     let mut gated_normed = gated.clone();
     grouped_norm(&mut gated_normed, ncw);
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
@@ -3189,12 +3623,12 @@ mod tests {
         assert_eq!(ctx[0], 4);
         assert_eq!(ctx[1], 11); // eos
         assert_eq!(ctx[2], 11); // cut propagates
-        // pos 1: prev exists, no eos in window
+                                // pos 1: prev exists, no eos in window
         let ctx = ple_ctx(&ple, &tokens, 1);
         assert_eq!(ctx[0], 2);
         assert_eq!(ctx[1], 1);
         assert_eq!(ctx[2], 11); // missing (before start) -> eos
-        // pos 2 (the eos itself): its own value is NOT cut
+                                // pos 2 (the eos itself): its own value is NOT cut
         let ctx = ple_ctx(&ple, &tokens, 2);
         assert_eq!(ctx[0], 11);
     }

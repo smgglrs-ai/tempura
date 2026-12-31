@@ -370,12 +370,7 @@ impl CutileQwen4 {
     #[track_caller]
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         let class = n.next_power_of_two();
-        let (owner, kind) = match self
-            .bufs
-            .borrow_mut()
-            .get_mut(&class)
-            .and_then(|v| v.pop())
-        {
+        let (owner, kind) = match self.bufs.borrow_mut().get_mut(&class).and_then(|v| v.pop()) {
             Some(t) => {
                 let p = t.device_pointer().cu_deviceptr() as usize;
                 if self.in_use.borrow().contains_key(&p) {
@@ -420,12 +415,7 @@ impl CutileQwen4 {
         let ptr = owner.device_pointer().cu_deviceptr();
         crate::pool_poison::poison_fill("q4", kind, n, ptr, stream);
         let view = unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                ptr,
-                owner.context().clone(),
-                vec![n as i32],
-                vec![1],
-            )
+            Tensor::<f32>::borrow_raw_parts(ptr, owner.context().clone(), vec![n as i32], vec![1])
         };
         {
             let mut iu = self.in_use.borrow_mut();
@@ -447,13 +437,7 @@ impl CutileQwen4 {
             }
             iu.insert(ptr as usize, owner);
         }
-        crate::pool_dbg::log(
-            "q4",
-            kind,
-            ptr as usize,
-            n,
-            std::panic::Location::caller(),
-        );
+        crate::pool_dbg::log("q4", kind, ptr as usize, n, std::panic::Location::caller());
         Ok(view)
     }
 

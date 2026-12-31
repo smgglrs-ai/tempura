@@ -26,9 +26,7 @@
 //! the recorded follow-up.
 
 use crate::tp::TpError;
-use tp_ring::alltoall::{
-    self as a2a, A2aCtx, A2aWire, DispatchGroup,
-};
+use tp_ring::alltoall::{self as a2a, A2aCtx, A2aWire, DispatchGroup};
 
 /// The MoE-side surface of an EP run (object-safe; `moe_ffn_ep` calls it).
 pub trait EpExchange {
@@ -205,7 +203,10 @@ impl<W: A2aWire> EpExchange for EpRun<W> {
             .map(|(dst, ids)| DispatchGroup {
                 dst: *dst,
                 ids,
-                rows: a2a::RowsSource::Gather { input, row_elems: h },
+                rows: a2a::RowsSource::Gather {
+                    input,
+                    row_elems: h,
+                },
             })
             .collect();
         let arrived =
@@ -224,7 +225,12 @@ impl<W: A2aWire> EpExchange for EpRun<W> {
         Ok(())
     }
 
-    fn combine(&mut self, m: usize, items: &[(usize, Vec<f32>)], out: &mut [f32]) -> Result<(), TpError> {
+    fn combine(
+        &mut self,
+        m: usize,
+        items: &[(usize, Vec<f32>)],
+        out: &mut [f32],
+    ) -> Result<(), TpError> {
         let h = self.row_elems;
         let cfg = self.cfg_for(m);
         self.rank_items += items.len() as u64;
@@ -267,7 +273,11 @@ impl<W: A2aWire> EpExchange for EpRun<W> {
     fn gather(&mut self, segment: &[f32], envelope: &mut [f32]) -> Result<(), TpError> {
         let seg = segment.len();
         let world = self.world as usize;
-        debug_assert_eq!(envelope.len(), world * seg, "gather envelope is world * segment");
+        debug_assert_eq!(
+            envelope.len(),
+            world * seg,
+            "gather envelope is world * segment"
+        );
         if world == 1 {
             envelope.copy_from_slice(segment);
             return Ok(());
@@ -309,8 +319,7 @@ impl<W: A2aWire> EpExchange for EpRun<W> {
         self.bytes_posted += self.ctx.bytes_posted;
         self.ctx.bytes_posted = 0;
         // assemble in RANK order: my slot, then each peer's by src
-        envelope[self.rank as usize * seg..(self.rank as usize + 1) * seg]
-            .copy_from_slice(segment);
+        envelope[self.rank as usize * seg..(self.rank as usize + 1) * seg].copy_from_slice(segment);
         let mut recv = 0u64;
         for m in &arrived {
             recv += a2a::frame_len(m.ids.len(), m.row_elems) as u64;

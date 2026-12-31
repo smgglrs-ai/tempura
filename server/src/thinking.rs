@@ -121,7 +121,10 @@ mod tests {
         assert_eq!(f.feed("let me "), Delta::Reasoning("let me ".into()));
         assert_eq!(f.feed("think"), Delta::Reasoning("think".into()));
         // boundary tag split across two chunks
-        assert_eq!(f.feed(concat!("</", "thi")), Delta::Reasoning(String::new()));
+        assert_eq!(
+            f.feed(concat!("</", "thi")),
+            Delta::Reasoning(String::new())
+        );
         let d = f.feed(concat!("nk", ">", "Answer!"));
         assert_eq!(d, Delta::Content("Answer!".into()));
         assert_eq!(f.feed(" More."), Delta::Content(" More.".into()));

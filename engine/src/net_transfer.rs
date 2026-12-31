@@ -72,8 +72,7 @@ impl SessionHeader {
     }
 
     pub fn expected_pages(&self) -> usize {
-        self.blocks_per_layer() as usize * self.num_layers as usize
-            + self.state_pages as usize
+        self.blocks_per_layer() as usize * self.num_layers as usize + self.state_pages as usize
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -274,11 +273,7 @@ fn copy_f32_le(dst: &mut [u8], vals: &[f32]) {
     // (u8 has no invalid bit patterns and alignment 1); the LE host
     // makes the byte order the wire's LE by definition.
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            vals.as_ptr() as *const u8,
-            dst.as_mut_ptr(),
-            vals.len() * 4,
-        );
+        std::ptr::copy_nonoverlapping(vals.as_ptr() as *const u8, dst.as_mut_ptr(), vals.len() * 4);
     }
 }
 
@@ -395,9 +390,7 @@ pub trait TransferEndpoint: Send {
 /// The session's extra-state wire page (round 20): ONE page carrying the
 /// [`crate::session::ExtraSessionState`] words in `k` (`v` empty,
 /// `valid_tokens` 0). `None` when the transfer carries no extra state.
-pub fn state_page_for(
-    transfer: &crate::session::SessionTransfer,
-) -> Option<ShippedPage> {
+pub fn state_page_for(transfer: &crate::session::SessionTransfer) -> Option<ShippedPage> {
     let extra = transfer.extra.as_ref()?;
     Some(ShippedPage {
         id: PageId {
@@ -858,7 +851,10 @@ pub fn session_stream_bytes_with_state(
     }
     let blocks = seq_len.div_ceil(block_size);
     // k + v payloads: seq_len tokens x kv_slots layers x kv_row elems x 2 x 4 B
-    let payload = seq_len.checked_mul(kv_slots)?.checked_mul(kv_row)?.checked_mul(8)?;
+    let payload = seq_len
+        .checked_mul(kv_slots)?
+        .checked_mul(kv_row)?
+        .checked_mul(8)?;
     // per-page framing: 1 tag + 20 fixed bytes, one page per (layer, block)
     let framing = kv_slots.checked_mul(blocks)?.checked_mul(21)?;
     // header framing: 1 tag + 52 fixed + 4 B per logit (+ 4 B state word
@@ -1102,7 +1098,9 @@ impl<A: SessionPageSink> MultiSessionAssembler<A> {
                 Ok(None)
             }
             Arrived::Page(p) => {
-                let sid = self.current.ok_or(TransferError::UnexpectedPage { id: p.id })?;
+                let sid = self
+                    .current
+                    .ok_or(TransferError::UnexpectedPage { id: p.id })?;
                 let idx = self
                     .find(sid)
                     .ok_or(TransferError::UnknownSession { id: sid })?;
@@ -1178,7 +1176,6 @@ impl MultiSessionAssembler<PageAssembler> {
         self.apply_with(ev, |h| Ok(PageAssembler::new(h)))
     }
 }
-
 
 pub fn header_from_session(
     transfer: &SessionTransfer,
@@ -1369,8 +1366,12 @@ impl PagedSession {
     pub fn into_transfer(self) -> SessionTransfer {
         let n_layers = self.cache.num_layers();
         let seq = self.cache.seq_len;
-        let k_data = (0..n_layers).map(|l| self.cache.k_contiguous(l, seq)).collect();
-        let v_data = (0..n_layers).map(|l| self.cache.v_contiguous(l, seq)).collect();
+        let k_data = (0..n_layers)
+            .map(|l| self.cache.k_contiguous(l, seq))
+            .collect();
+        let v_data = (0..n_layers)
+            .map(|l| self.cache.v_contiguous(l, seq))
+            .collect();
         SessionTransfer {
             cache: crate::kv_cache::KvCacheTransfer {
                 k_data,
@@ -1508,8 +1509,11 @@ impl PagedSessionReceiver {
             match ev {
                 Arrived::Header(h) => {
                     if self.assembler.is_none() {
-                        self.assembler =
-                            Some(PagedPageAssembler::new(h, self.total_pages, self.max_seq_len)?);
+                        self.assembler = Some(PagedPageAssembler::new(
+                            h,
+                            self.total_pages,
+                            self.max_seq_len,
+                        )?);
                     }
                 }
                 Arrived::Page(p) => {
@@ -1541,12 +1545,9 @@ impl PagedSessionReceiver {
     }
 
     pub fn into_paged(self) -> Result<PagedSession, TransferError> {
-        self.assembler
-            .ok_or(TransferError::BadHeader)?
-            .into_paged()
+        self.assembler.ok_or(TransferError::BadHeader)?.into_paged()
     }
 }
-
 
 /// Outcome of observing a sequenced arrival (see [`SeqTracker`]).
 #[derive(Debug)]
@@ -2024,8 +2025,7 @@ mod kani_proofs {
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
-        let mut asm =
-            PagedPageAssembler::new(header.clone(), total_pages, max_seq_len).unwrap();
+        let mut asm = PagedPageAssembler::new(header.clone(), total_pages, max_seq_len).unwrap();
         let stride = block_size;
         let mk = |layer: usize, block: usize| ShippedPage {
             id: PageId {
@@ -2646,10 +2646,14 @@ mod tests {
         let mut v_data = Vec::new();
         for layer in 0..num_layers {
             k_data.push(
-                (0..seq_len * stride).map(|i| (i + layer * 100 + off) as f32).collect(),
+                (0..seq_len * stride)
+                    .map(|i| (i + layer * 100 + off) as f32)
+                    .collect(),
             );
             v_data.push(
-                (0..seq_len * stride).map(|i| -((i + layer * 100 + off) as f32)).collect(),
+                (0..seq_len * stride)
+                    .map(|i| -((i + layer * 100 + off) as f32))
+                    .collect(),
             );
         }
         SessionTransfer {
@@ -2691,7 +2695,11 @@ mod tests {
         });
         let h = header_from_session(&t, 4, 42);
         assert_eq!(h.state_pages, 1);
-        assert_eq!(h.expected_pages(), 6 + 1, "state pages count toward hydration");
+        assert_eq!(
+            h.expected_pages(),
+            6 + 1,
+            "state pages count toward hydration"
+        );
         let bytes = h.to_bytes();
         assert_eq!(SessionHeader::from_bytes(&bytes).unwrap(), h);
         // the dual-shape split must land the same frame boundary
@@ -2990,10 +2998,7 @@ mod tests {
         assert!(matches!(&events[0], Arrived::Header(h) if *h == header));
         assert!(matches!(&events[1], Arrived::Page(p) if *p == pages[0]));
         // the strict twin rejects the same stream outright
-        assert!(matches!(
-            parse_framed(&stream),
-            Err(TransferError::BadPage)
-        ));
+        assert!(matches!(parse_framed(&stream), Err(TransferError::BadPage)));
         // a clean stream parses identically through both twins
         let mut clean = vec![0xFFu8];
         clean.extend(header.to_bytes());
@@ -3001,7 +3006,10 @@ mod tests {
             clean.push(0x00);
             clean.extend(p.to_bytes());
         }
-        assert_eq!(parse_framed(&clean).unwrap(), parse_framed_partial(&clean).0);
+        assert_eq!(
+            parse_framed(&clean).unwrap(),
+            parse_framed_partial(&clean).0
+        );
     }
 
     #[test]
@@ -3028,7 +3036,9 @@ mod tests {
         let stride = 3 * 4;
         for layer in 0..2 {
             let k: Vec<f32> = (0..10 * stride).map(|i| (i + layer * 100) as f32).collect();
-            let v: Vec<f32> = (0..10 * stride).map(|i| -((i + layer * 100) as f32)).collect();
+            let v: Vec<f32> = (0..10 * stride)
+                .map(|i| -((i + layer * 100) as f32))
+                .collect();
             cache.append_kv(layer, &k, &v, 10);
         }
         cache.advance(10);
@@ -3303,10 +3313,22 @@ mod tests {
         let cache_b = {
             let seq = cache_b.seq_len;
             let k: Vec<Vec<f32>> = (0..cache_b.num_layers())
-                .map(|l| cache_b.k_contiguous(l, seq).iter().map(|x| x + 1000.0).collect())
+                .map(|l| {
+                    cache_b
+                        .k_contiguous(l, seq)
+                        .iter()
+                        .map(|x| x + 1000.0)
+                        .collect()
+                })
                 .collect();
             let v: Vec<Vec<f32>> = (0..cache_b.num_layers())
-                .map(|l| cache_b.v_contiguous(l, seq).iter().map(|x| x - 1000.0).collect())
+                .map(|l| {
+                    cache_b
+                        .v_contiguous(l, seq)
+                        .iter()
+                        .map(|x| x - 1000.0)
+                        .collect()
+                })
                 .collect();
             let mut c = PagedKvCache::with_dims(
                 cache_b.num_layers(),

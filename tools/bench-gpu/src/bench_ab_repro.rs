@@ -51,14 +51,20 @@ fn resolve_model_path(arg: Option<String>) -> PathBuf {
     match arg {
         Some(p) => {
             let pb = PathBuf::from(&p);
-            if pb.exists() { pb } else { store.join(&p) }
+            if pb.exists() {
+                pb
+            } else {
+                store.join(&p)
+            }
         }
         None => store.join(DEFAULT_MODEL),
     }
 }
 
 fn cs(logits: &[f32]) -> u64 {
-    logits.iter().fold(0u64, |a, v| a.wrapping_add(v.to_bits() as u64))
+    logits
+        .iter()
+        .fold(0u64, |a, v| a.wrapping_add(v.to_bits() as u64))
 }
 
 fn argmax(logits: &[f32]) -> usize {
@@ -80,7 +86,11 @@ fn prefill(
     pool: &std::sync::Arc<std::sync::Mutex<tempura_engine::cutile_kv_cache::GpuKvPagePool>>,
     config: &tempura_engine::config::ModelConfig,
     tokens: &[u32],
-) -> (InferenceSession, tempura_engine::cutile_kv_cache::CutileKvCache, Vec<f32>) {
+) -> (
+    InferenceSession,
+    tempura_engine::cutile_kv_cache::CutileKvCache,
+    Vec<f32>,
+) {
     let mut session = InferenceSession::new(config, TraceLevel::Off, 0);
     let mut kv = model
         .new_session_kv_cache(pool, tokens.len() + 64)
@@ -135,14 +145,16 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--out" => out_path = Some(PathBuf::from(
-                args.next().unwrap_or_else(|| {
+            "--out" => {
+                out_path = Some(PathBuf::from(args.next().unwrap_or_else(|| {
                     eprintln!("--out needs a path");
                     std::process::exit(2);
-                }),
-            )),
+                })))
+            }
             p if p.starts_with('-') => {
-                eprintln!("unknown flag {p} (usage: bench-ab-repro [model.gguf] [--out record.json])");
+                eprintln!(
+                    "unknown flag {p} (usage: bench-ab-repro [model.gguf] [--out record.json])"
+                );
                 std::process::exit(2);
             }
             p => model_arg = Some(p.to_string()),
@@ -180,7 +192,11 @@ fn main() {
     };
     let tok_a = enc(PROMPT_A);
     let tok_b = enc(PROMPT_B);
-    println!("  prompt A: {} tokens, prompt B: {} tokens", tok_a.len(), tok_b.len());
+    println!(
+        "  prompt A: {} tokens, prompt B: {} tokens",
+        tok_a.len(),
+        tok_b.len()
+    );
 
     // -- S0: baseline (no interleave) --------------------------------------
     let (mut s0, kv0, logits0) = prefill(&model, &pool, &config, &tok_a);
@@ -249,8 +265,7 @@ fn main() {
     // composition-dependent -- the serving A/B gate requires invariance.
     for m in [2usize, 3usize] {
         let mut sessions: Vec<InferenceSession> = Vec::with_capacity(m);
-        let mut kvs: Vec<tempura_engine::cutile_kv_cache::CutileKvCache> =
-            Vec::with_capacity(m);
+        let mut kvs: Vec<tempura_engine::cutile_kv_cache::CutileKvCache> = Vec::with_capacity(m);
         let mut toks: Vec<u32> = Vec::with_capacity(m);
         // A first (index 0) -- its checksums are the comparison target.
         let (sa, kva, la) = prefill(&model, &pool, &config, &tok_a);
@@ -316,12 +331,15 @@ fn main() {
     if let Some(out) = out_path {
         use tempura_bench_gpu::bench_record::{self, BenchRecord};
         if !model_path.is_file() {
-            eprintln!("--out requires a GGUF FILE for the model sha256 (got '{}')", model_path.display());
+            eprintln!(
+                "--out requires a GGUF FILE for the model sha256 (got '{}')",
+                model_path.display()
+            );
             std::process::exit(2);
         }
         println!("  Hashing model (sha256) for the record...");
-        let model_sha256 = bench_record::sha256_file(&model_path)
-            .expect("failed to hash model for the record");
+        let model_sha256 =
+            bench_record::sha256_file(&model_path).expect("failed to hash model for the record");
         let record = BenchRecord {
             schema: bench_record::SCHEMA_VERSION,
             git_sha: bench_record::git_sha(),
@@ -362,7 +380,11 @@ fn main() {
             "  Record written to {} (bench ab-repro, {} scenarios, verdict {})",
             out.display(),
             record.ab_scenarios.len(),
-            if any_diverged { "DIVERGED" } else { "IDENTICAL" },
+            if any_diverged {
+                "DIVERGED"
+            } else {
+                "IDENTICAL"
+            },
         );
         if any_diverged {
             std::process::exit(1);
@@ -383,4 +405,3 @@ fn report(name: &str, cs0: &[u64], other: &[u64]) -> (bool, Option<usize>) {
         (false, first)
     }
 }
-

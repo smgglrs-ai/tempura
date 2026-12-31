@@ -610,7 +610,10 @@ impl CutileKvCache {
                     let r = match self.k_device.kv_dtype() {
                         KvDtype::F16 => unsafe {
                             cuda_core::memcpy_dtod_async::<half::f16>(
-                                dst, src, live_elems, &self.stream,
+                                dst,
+                                src,
+                                live_elems,
+                                &self.stream,
                             )
                         },
                         KvDtype::E4M3 => unsafe {
@@ -663,8 +666,8 @@ impl CutileKvCache {
         }
         self.base_page = target.start;
         self.run_pages = target.pages;
-        self.gpu_max_seq_len = target.pages
-            * tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+        self.gpu_max_seq_len =
+            target.pages * tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
         self.capacity_gen += 1;
         // Same transitions as the growth realloc arm: the block table
         // contents changed (new base) and captured graphs must
@@ -1407,7 +1410,10 @@ impl CutileKvCache {
         }
         for layer in 0..self.n_layers {
             let (k_src, v_src) = self.kv_device_base_ptrs(layer);
-            for (ti, src) in [(2 * layer, k_src + src_off), (2 * layer + 1, v_src + src_off)] {
+            for (ti, src) in [
+                (2 * layer, k_src + src_off),
+                (2 * layer + 1, v_src + src_off),
+            ] {
                 unsafe {
                     let rc = cuda_core::sys::cuMemcpyDtoDAsync_v2(
                         dst + (ti * tensor_bytes) as cuda_core::sys::CUdeviceptr,
@@ -2079,8 +2085,8 @@ mod tests {
         let config = ModelConfig::tiny_test();
         let stream = make_stream();
         let kv_dim = config.num_kv_heads * config.head_dim;
-        let pool = GpuKvPagePool::new_with_dims(config.num_layers, kv_dim, 256, stream.clone())
-            .unwrap();
+        let pool =
+            GpuKvPagePool::new_with_dims(config.num_layers, kv_dim, 256, stream.clone()).unwrap();
         let pool = Arc::new(std::sync::Mutex::new(pool));
         let mut cache = CutileKvCache::new_pooled(&config, pool.clone(), 64, stream).unwrap();
         // The initial run: pages_for(64)=4 pages + 16 margin = 20 at
@@ -2108,11 +2114,11 @@ mod tests {
         {
             let mut p = pool.lock().unwrap();
             let k1 = p.alloc_pages_exact(36, 20).unwrap(); // keeper [36,56)
-            // (the carve leaves the [20,36) sliver free naturally)
+                                                           // (the carve leaves the [20,36) sliver free naturally)
             let r2 = p.alloc_pages_exact(56, 20).unwrap(); // (will be freed: hole)
             let k2 = p.alloc_pages_exact(76, 168).unwrap(); // keeper [76,244)
             p.free_pages_alloc(r2); // free the [56,76) hole -> 16+20+12 free
-            // k1/k2 stay allocated (the other sessions' runs).
+                                    // k1/k2 stay allocated (the other sessions' runs).
             assert!(k1.pages == 20 && k2.pages == 168);
             let free = p.free_pages();
             let largest = p.largest_free_run();
@@ -2132,7 +2138,13 @@ mod tests {
             p.plan_compaction(&[victim], 32).expect("plan exists")
         };
         assert_eq!(v, victim);
-        assert_eq!(target, Run { start: 56, pages: 20 });
+        assert_eq!(
+            target,
+            Run {
+                start: 56,
+                pages: 20
+            }
+        );
         // Execute exactly as the engine does.
         let reserved = pool
             .lock()
@@ -2175,8 +2187,7 @@ mod tests {
             let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
             // The victim run new_pooled carves: tokens rounded to pages
             // + the +16-page growth margin.
-            let v_pages =
-                tokens.div_ceil(block_size) + CutileKvCache::GROWTH_HEADROOM_PAGES;
+            let v_pages = tokens.div_ceil(block_size) + CutileKvCache::GROWTH_HEADROOM_PAGES;
             // Universe: victim run + a 16-page keeper + an equal hole.
             let total = 2 * v_pages + 16;
             let pool = GpuKvPagePool::new_with_dims_dtype(
@@ -2188,8 +2199,9 @@ mod tests {
             )
             .unwrap();
             let pool = Arc::new(std::sync::Mutex::new(pool));
-            let mut cache = CutileKvCache::new_pooled(&config, pool.clone(), tokens, stream.clone())
-                .expect("victim run");
+            let mut cache =
+                CutileKvCache::new_pooled(&config, pool.clone(), tokens, stream.clone())
+                    .expect("victim run");
             assert_eq!(cache.run_pages(), v_pages);
             // Fill the live prefix and upload (the bytes actually moved).
             for layer in 0..n_layers {

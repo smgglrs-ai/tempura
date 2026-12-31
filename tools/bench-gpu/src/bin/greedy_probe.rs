@@ -19,11 +19,11 @@ use tempura_engine::tokenizer::Tokenizer;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model_path = PathBuf::from(&args[1]);
-    let prompt = args.get(2).cloned().unwrap_or_else(|| "The capital of France is".into());
-    let n_tokens: usize = args
-        .get(3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(12);
+    let prompt = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| "The capital of France is".into());
+    let n_tokens: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(12);
 
     let loader = GgufLoader::from_file_quantized(&model_path).expect("gguf open failed");
     let config = loader.config.clone();
@@ -78,5 +78,8 @@ fn main() {
             .unwrap_or(0);
         generated.push(argmax as u32);
     }
-    println!("greedy continuation: {}", tokenizer.decode(&generated).unwrap_or_default());
+    println!(
+        "greedy continuation: {}",
+        tokenizer.decode(&generated).unwrap_or_default()
+    );
 }

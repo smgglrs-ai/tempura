@@ -29,13 +29,18 @@ const N_TOKENS: usize = 48;
 const SEEDS: u64 = 8;
 const K: usize = 4;
 
-fn build(path: &Path) -> (tempura_engine::config::ModelConfig, TransformerModel<
-    tempura_kernels::attention::CpuAttentionPrefillTwin,
-    tempura_kernels::rmsnorm::CpuRMSNorm,
-    tempura_kernels::rope::CpuRoPE,
-    tempura_kernels::matmul::CpuMatMul,
-    tempura_kernels::sampling::CpuSampler,
->) {
+fn build(
+    path: &Path,
+) -> (
+    tempura_engine::config::ModelConfig,
+    TransformerModel<
+        tempura_kernels::attention::CpuAttentionPrefillTwin,
+        tempura_kernels::rmsnorm::CpuRMSNorm,
+        tempura_kernels::rope::CpuRoPE,
+        tempura_kernels::matmul::CpuMatMul,
+        tempura_kernels::sampling::CpuSampler,
+    >,
+) {
     let loader = GgufLoader::from_file_quantized(path).expect("gguf open failed");
     let config = loader.config.clone();
     let qw = loader.to_quantized_weights();
@@ -90,7 +95,11 @@ fn main() {
     let prompt_tokens = tokenizer.encode(PROMPT).expect("encode");
     println!(
         "target vocab={} layers={} | draft vocab={} layers={} | prompt {} tokens",
-        tcfg.vocab_size, tcfg.num_layers, dcfg.vocab_size, dcfg.num_layers, prompt_tokens.len()
+        tcfg.vocab_size,
+        tcfg.num_layers,
+        dcfg.vocab_size,
+        dcfg.num_layers,
+        prompt_tokens.len()
     );
 
     let params = SamplingParams {
@@ -111,7 +120,10 @@ fn main() {
     let b = run_spec(7);
     assert_eq!(a, b, "same-seed spec runs diverged");
     println!("determinism: PASS ({} tokens identical)", a.len());
-    println!("spec sample: {:?}", tokenizer.decode(&a[..16.min(a.len())]).unwrap_or_default());
+    println!(
+        "spec sample: {:?}",
+        tokenizer.decode(&a[..16.min(a.len())]).unwrap_or_default()
+    );
 
     // --- 2. Likelihood comparison over seeds ---
     let mut plain_sum = 0.0f64;

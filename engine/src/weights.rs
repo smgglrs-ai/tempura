@@ -629,7 +629,8 @@ impl QuantizedWeights {
             if v.len() == n_rows * k {
                 let mut dst = vec![0.0f32; v.len()];
                 for j in 0..n_rows {
-                    dst[j * k..(j + 1) * k].copy_from_slice(&v[old_row(j) * k..(old_row(j) + 1) * k]);
+                    dst[j * k..(j + 1) * k]
+                        .copy_from_slice(&v[old_row(j) * k..(old_row(j) + 1) * k]);
                 }
                 self.f32_tensors.insert(name.to_string(), dst);
             }
@@ -745,8 +746,6 @@ impl QuantizedWeights {
             .and_then(|&(off, len)| self.mmap.as_ref().map(|m| &m[off..off + len]))
     }
 
-
-
     pub fn get_i2s(&self, name: &str) -> Option<&[u8]> {
         self.i2s_tensors
             .get(name)
@@ -860,7 +859,6 @@ impl QuantizedWeights {
         v
     }
 
-
     pub fn mmap_q4k_names(&self) -> Vec<String> {
         self.mmap_q4k.keys().cloned().collect()
     }
@@ -911,8 +909,7 @@ impl QuantizedWeights {
         self.q2_i2s.retain(|k, _| keep(k));
         self.q2x4.retain(|k, _| keep(k));
         self.q2_tiled.retain(|k, _| keep(k));
-        self.q2_row_corrections
-            .retain(|k, _| keep(k));
+        self.q2_row_corrections.retain(|k, _| keep(k));
         self.q4k_repacked.retain(|k, _| keep(k));
         self.q6k_repacked.retain(|k, _| keep(k));
     }
@@ -967,12 +964,7 @@ impl QuantizedWeights {
             let row_off = token_id as usize * row_bytes;
             let row = &w[row_off..row_off + row_bytes];
             let mut tmp = vec![0.0f32; hidden_size];
-            tempura_kernels::ggml::dequantize::dequantize_row(
-                row,
-                &mut tmp,
-                dtype,
-                hidden_size,
-            );
+            tempura_kernels::ggml::dequantize::dequantize_row(row, &mut tmp, dtype, hidden_size);
             output.copy_from_slice(&tmp);
         } else {
             panic!("no embedding weights found");
@@ -1156,9 +1148,9 @@ impl QuantizedWeights {
         if let Some((t, d)) = self.typed_tensors.get(name) {
             return Some((*t, d.as_slice()));
         }
-        self.mmap_typed.get(name).and_then(|&(off, len, t)| {
-            self.mmap.as_ref().map(|m| (t, &m[off..off + len]))
-        })
+        self.mmap_typed
+            .get(name)
+            .and_then(|&(off, len, t)| self.mmap.as_ref().map(|m| (t, &m[off..off + len])))
     }
 
     pub fn tensor_type(&self, name: &str) -> Option<tempura_kernels::ggml::GgmlType> {

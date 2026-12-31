@@ -221,7 +221,11 @@ pub fn dequantize_row_q3_k(blocks: &[BlockQ3K], output: &mut [f32]) {
                             q3_k_elem_map(half, pass, sub, l);
                         let qv = (blk.qs[qs_idx] >> shift) & 3;
                         let qv = qv as i32
-                            - if blk.hmask[hm_idx] & (1u8 << hm_bit) != 0 { 0 } else { 4 };
+                            - if blk.hmask[hm_idx] & (1u8 << hm_bit) != 0 {
+                                0
+                            } else {
+                                4
+                            };
                         y[yi] = dl * qv as f32;
                     }
                 }
@@ -1385,7 +1389,9 @@ mod tests {
 
     #[test]
     fn ggml_crossval_q4_0_dequantize() {
-        let Some(q4_data) = require_vector("q4_0_quantized.bin") else { return; };
+        let Some(q4_data) = require_vector("q4_0_quantized.bin") else {
+            return;
+        };
         let ggml_deq = load_f32_vector("q4_0_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1406,7 +1412,9 @@ mod tests {
 
     #[test]
     fn ggml_crossval_q4k_dequantize() {
-        let Some(q4k_data) = require_vector("q4k_quantized.bin") else { return; };
+        let Some(q4k_data) = require_vector("q4k_quantized.bin") else {
+            return;
+        };
         let ggml_deq = load_f32_vector("q4k_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1427,7 +1435,9 @@ mod tests {
 
     #[test]
     fn ggml_crossval_q6k_dequantize() {
-        let Some(q6k_data) = require_vector("q6k_quantized.bin") else { return; };
+        let Some(q6k_data) = require_vector("q6k_quantized.bin") else {
+            return;
+        };
         let ggml_deq = load_f32_vector("q6k_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1514,7 +1524,9 @@ mod tests {
 
     #[test]
     fn ggml_crossval_q4k_quantize_q8k() {
-        let Some(src_data) = require_vector_f32("q4k_src.bin") else { return; };
+        let Some(src_data) = require_vector_f32("q4k_src.bin") else {
+            return;
+        };
         let ggml_q8k = load_test_vector("q4k_q8k_activations.bin").unwrap();
         let k = src_data.len();
         let nb = k / 256;
@@ -1544,7 +1556,9 @@ mod tests {
 
     #[test]
     fn ggml_crossval_iq4nl_dequantize() {
-        let Some(iq4nl_data) = require_vector("iq4nl_quantized.bin") else { return; };
+        let Some(iq4nl_data) = require_vector("iq4nl_quantized.bin") else {
+            return;
+        };
         let ggml_deq = load_f32_vector("iq4nl_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1566,7 +1580,9 @@ mod tests {
 
     #[test]
     fn ggml_crossval_iq4xs_dequantize() {
-        let Some(iq4xs_data) = require_vector("iq4xs_quantized.bin") else { return; };
+        let Some(iq4xs_data) = require_vector("iq4xs_quantized.bin") else {
+            return;
+        };
         let ggml_deq = load_f32_vector("iq4xs_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1602,9 +1618,7 @@ mod tests {
                 exact += 1;
             }
         }
-        eprintln!(
-            "Q5_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)"
-        );
+        eprintln!("Q5_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
         assert_eq!(
             exact, k,
             "scalar dequantize_row_q5_K must be bit-exact vs ggml dequantize_row_q5_K"
@@ -1627,9 +1641,7 @@ mod tests {
                 exact += 1;
             }
         }
-        eprintln!(
-            "Q2_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)"
-        );
+        eprintln!("Q2_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
         assert_eq!(
             exact, k,
             "scalar dequantize_row_q2_K must be bit-exact vs ggml dequantize_row_q2_K \
@@ -1653,9 +1665,7 @@ mod tests {
                 exact += 1;
             }
         }
-        eprintln!(
-            "Q3_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)"
-        );
+        eprintln!("Q3_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
         assert_eq!(
             exact, k,
             "scalar dequantize_row_q3_K must be bit-exact vs ggml dequantize_row_q3_K \
@@ -1882,7 +1892,10 @@ mod tests {
                 diffs += 1;
             }
         }
-        eprintln!("NVFP4 quantize cross-val: {diffs} differing bytes across {} (byte-exact gate)", our_q.len());
+        eprintln!(
+            "NVFP4 quantize cross-val: {diffs} differing bytes across {} (byte-exact gate)",
+            our_q.len()
+        );
         assert_eq!(
             diffs, 0,
             "quantize_row_nvfp4 must be byte-exact vs ggml quantize_row_nvfp4_ref"

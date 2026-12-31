@@ -146,7 +146,12 @@ fn vm_hwm_kib() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
-            return rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            return rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap_or(0);
         }
     }
     0
@@ -242,8 +247,12 @@ fn main() {
                 (0..a.world)
                     .map(|r| {
                         Box::new(
-                            ShardedWeights::load(gguf.as_ref().unwrap(), &config, TpShard::new(r, a.world))
-                                .unwrap(),
+                            ShardedWeights::load(
+                                gguf.as_ref().unwrap(),
+                                &config,
+                                TpShard::new(r, a.world),
+                            )
+                            .unwrap(),
                         ) as Box<dyn TpWeights>
                     })
                     .collect()
@@ -261,11 +270,17 @@ fn main() {
             let shard: Box<dyn TpWeights> = if a.quant {
                 let qw = quant_weights(&a.model);
                 Box::new(
-                    ShardedQuantWeights::load(&qw, &config, TpShard::new(a.rank, a.world))
-                        .unwrap(),
+                    ShardedQuantWeights::load(&qw, &config, TpShard::new(a.rank, a.world)).unwrap(),
                 )
             } else {
-                Box::new(ShardedWeights::load(gguf.as_ref().unwrap(), &config, TpShard::new(a.rank, a.world)).unwrap())
+                Box::new(
+                    ShardedWeights::load(
+                        gguf.as_ref().unwrap(),
+                        &config,
+                        TpShard::new(a.rank, a.world),
+                    )
+                    .unwrap(),
+                )
             };
             let lcfg = local_config(&config, &dims, a.world);
             let mut session = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
@@ -276,10 +291,10 @@ fn main() {
             // allreduces (seq*hidden) and the argmax collective
             // (2*world) sit below it. The lm_head gather is the PADDED
             // vocab (round 27): world * ceil(vocab/world).
-            let vocab_padded = a.world as usize
-                * (config.vocab_size + a.world as usize - 1) / a.world as usize;
-            let max_elems = a.world as usize
-                * (a.tokens.max(1) * config.hidden_size).max(vocab_padded);
+            let vocab_padded =
+                a.world as usize * (config.vocab_size + a.world as usize - 1) / a.world as usize;
+            let max_elems =
+                a.world as usize * (a.tokens.max(1) * config.hidden_size).max(vocab_padded);
             let cfg = tp_ring::schedule::RingConfig {
                 rank: a.rank,
                 world: a.world,
@@ -383,9 +398,10 @@ fn main() {
             tp_ring::prof::dump(&format!("rank{}", a.rank));
         }
         "mono" => {
-            let mut model =
-                tempura_engine::model::TransformerModel::new(config.clone(),
-                    tempura_engine::pipeline::KernelPipeline::cpu_verified());
+            let mut model = tempura_engine::model::TransformerModel::new(
+                config.clone(),
+                tempura_engine::pipeline::KernelPipeline::cpu_verified(),
+            );
             if a.quant {
                 // the real mono serving path for quantized GGUFs
                 let qw = quant_weights(&a.model);
@@ -394,8 +410,7 @@ fn main() {
                     .iter()
                     .filter_map(|n| qw.get_typed(n).map(|(_, d)| d.len()))
                     .sum::<usize>()
-                    + qw
-                        .f32_tensor_names()
+                    + qw.f32_tensor_names()
                         .iter()
                         .filter_map(|n| qw.get_f32(n).map(|d| d.len() * 4))
                         .sum::<usize>();
@@ -450,7 +465,9 @@ fn main() {
                 }
                 return;
             }
-            model.load_weights(gguf.as_ref().unwrap()).expect("load full weights");
+            model
+                .load_weights(gguf.as_ref().unwrap())
+                .expect("load full weights");
             let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
             let t0 = Instant::now();
             let logits = model.forward(&mut session, &tokens);

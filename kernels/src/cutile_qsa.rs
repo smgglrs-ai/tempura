@@ -388,12 +388,7 @@ impl CutileQsa {
     #[track_caller]
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         let class = n.next_power_of_two();
-        let (owner, kind) = match self
-            .bufs
-            .borrow_mut()
-            .get_mut(&class)
-            .and_then(|v| v.pop())
-        {
+        let (owner, kind) = match self.bufs.borrow_mut().get_mut(&class).and_then(|v| v.pop()) {
             Some(t) => {
                 let p = t.device_pointer().cu_deviceptr() as usize;
                 if self.in_use.borrow().contains_key(&p) {
@@ -478,12 +473,7 @@ impl CutileQsa {
             (l.file(), l.line())
         });
         let view = unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                ptr,
-                owner.context().clone(),
-                vec![n as i32],
-                vec![1],
-            )
+            Tensor::<f32>::borrow_raw_parts(ptr, owner.context().clone(), vec![n as i32], vec![1])
         };
         {
             let mut iu = self.in_use.borrow_mut();
@@ -505,13 +495,7 @@ impl CutileQsa {
             }
             iu.insert(ptr as usize, owner);
         }
-        crate::pool_dbg::log(
-            "qsa",
-            kind,
-            ptr as usize,
-            n,
-            std::panic::Location::caller(),
-        );
+        crate::pool_dbg::log("qsa", kind, ptr as usize, n, std::panic::Location::caller());
         Ok(view)
     }
 
@@ -1566,8 +1550,6 @@ mod tests {
         assert!(max <= 1e-5, "sigmoid_mul max diff {max:.3e}");
     }
 
-
-
     /// ignition2 (#23): the scores+topk chain must be stale-scratch
     /// insensitive: pool_scores_cap's output buffer is pooled (cap
     /// class) and the topk's cells output feeds the gather. Dirty the
@@ -1609,12 +1591,17 @@ mod tests {
             let scores = qa
                 .pool_scores_cap(&stream, &qi_t, &pooled_t, cap, n_idx_h, idx_dim)
                 .unwrap();
-            topk
-                .topk(
-                    &stream, &cells_t, &scores, &meta_t, n_visible, top_pools, kpool,
-                    n_cells_fixed,
-                )
-                .unwrap();
+            topk.topk(
+                &stream,
+                &cells_t,
+                &scores,
+                &meta_t,
+                n_visible,
+                top_pools,
+                kpool,
+                n_cells_fixed,
+            )
+            .unwrap();
             qa.ret_arc(scores);
             let cells = cells_t
                 .clone()
@@ -1645,7 +1632,6 @@ mod tests {
             );
         }
     }
-
 
     /// ignition2 (#23): pooled scratch handed out by take_buf must be
     /// write-before-read for EVERY consumer. Dirty the pool's buffers
@@ -1699,8 +1685,7 @@ mod tests {
         let run = || -> Vec<f32> {
             let out = qa
                 .gather_attn(
-                    &stream, &q_t, &k_t, &v_t, &cells_t, n_fixed, n_heads, hd, kv_dim, n_kv,
-                    scale,
+                    &stream, &q_t, &k_t, &v_t, &cells_t, n_fixed, n_heads, hd, kv_dim, n_kv, scale,
                 )
                 .unwrap();
             down(&stream, &out)

@@ -228,8 +228,17 @@ fn attention_layer_decode(
             k_rope[hh * rope_dim..(hh + 1) * rope_dim]
                 .copy_from_slice(&k[hh * head_dim..hh * head_dim + rope_dim]);
         }
-        rope.forward(&mut q_rope, 1, 1, n_heads, rope_dim, positions, rope_theta, 1.0)
-            .unwrap();
+        rope.forward(
+            &mut q_rope,
+            1,
+            1,
+            n_heads,
+            rope_dim,
+            positions,
+            rope_theta,
+            1.0,
+        )
+        .unwrap();
         rope.forward(
             &mut k_rope,
             1,
@@ -588,18 +597,14 @@ pub trait InferenceModel: Send + Sync {
     #[cfg(feature = "cutile")]
     fn eagle_new_kv_pool(
         &self,
-    ) -> Option<
-        std::sync::Arc<std::sync::Mutex<crate::cutile_kv_cache::GpuKvPagePool>>,
-    > {
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::cutile_kv_cache::GpuKvPagePool>>> {
         None
     }
     /// New head session: (KV run, raw-3-layer carry buffer [3*h]).
     #[cfg(feature = "cutile")]
     fn eagle_new_session(
         &self,
-        _pool: &std::sync::Arc<
-            std::sync::Mutex<crate::cutile_kv_cache::GpuKvPagePool>,
-        >,
+        _pool: &std::sync::Arc<std::sync::Mutex<crate::cutile_kv_cache::GpuKvPagePool>>,
         _initial_tokens: usize,
     ) -> Option<(
         crate::cutile_kv_cache::CutileKvCache,
@@ -1295,7 +1300,7 @@ where
                         head_dim,
                         &positions,
                         layer_theta,
-                                    cfg.rope_attn_factor,
+                        cfg.rope_attn_factor,
                     )
                     .unwrap();
                 self.pipeline
@@ -1307,7 +1312,7 @@ where
                         head_dim,
                         &positions,
                         layer_theta,
-                                    cfg.rope_attn_factor,
+                        cfg.rope_attn_factor,
                     )
                     .unwrap();
 
@@ -1809,8 +1814,7 @@ where
                 n2
             );
         };
-        let mut imx: std::collections::HashMap<String, Vec<f32>> =
-            std::collections::HashMap::new();
+        let mut imx: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
         let imat_acc = |imx: &mut std::collections::HashMap<String, Vec<f32>>,
                         name: &str,
                         x: &[f32],
@@ -1837,8 +1841,8 @@ where
             std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
         > = std::cell::RefCell::new(std::collections::HashMap::new());
         let get_weight_f32 = |cache: &std::cell::RefCell<
-                                  std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
-                              >,
+            std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
+        >,
                               name: &str,
                               n: usize,
                               k: usize|
@@ -1873,12 +1877,7 @@ where
             cache.borrow_mut().insert(name.to_string(), arc.clone());
             arc
         };
-        let mut mm = |name: &str,
-                  a: &[f32],
-                  out: &mut [f32],
-                  m: usize,
-                  n: usize,
-                  k: usize| {
+        let mut mm = |name: &str, a: &[f32], out: &mut [f32], m: usize, n: usize, k: usize| {
             use tempura_kernels::ggml::GgmlType as GT;
             if f32mm {
                 let w = get_weight_f32(&f32_weight_cache, name, n, k);
@@ -1907,7 +1906,8 @@ where
             }
         };
         let get_f32 = |name: &str| -> &[f32] {
-            qw.get_f32(name).unwrap_or_else(|| panic!("gemma4: missing f32 tensor {name}"))
+            qw.get_f32(name)
+                .unwrap_or_else(|| panic!("gemma4: missing f32 tensor {name}"))
         };
         let rms_into = |x: &[f32], w: &[f32], out: &mut [f32], len: usize| {
             self.pipeline
@@ -2007,7 +2007,12 @@ where
         let mut v = vec![0.0f32; seq_len * n_kv_heads * g4.head_dim_full];
         let mut attn_out = vec![0.0f32; seq_len * q_max];
         let mut o_proj = vec![0.0f32; seq_len * h];
-        let inter_max = g4.ffn_sizes.iter().copied().max().unwrap_or(cfg.intermediate_size);
+        let inter_max = g4
+            .ffn_sizes
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(cfg.intermediate_size);
         let mut gate = vec![0.0f32; seq_len * inter_max];
         let mut up = vec![0.0f32; seq_len * inter_max];
         let mut down_out = vec![0.0f32; seq_len * h];
@@ -2035,7 +2040,13 @@ where
 
             // --- Q (+ per-head q_norm) ---
             if imatrix_path.is_some() {
-                imat_acc(&mut imx, &format!("blk.{layer}.attn_q.weight"), &normed, seq_len, h);
+                imat_acc(
+                    &mut imx,
+                    &format!("blk.{layer}.attn_q.weight"),
+                    &normed,
+                    seq_len,
+                    h,
+                );
             }
             mm(
                 &format!("{prefix}.self_attn.q_proj.weight"),
@@ -2064,7 +2075,13 @@ where
             // --- K/V on layers that own a cache slot ---
             if has_kv {
                 if imatrix_path.is_some() {
-                    imat_acc(&mut imx, &format!("blk.{layer}.attn_k.weight"), &normed, seq_len, h);
+                    imat_acc(
+                        &mut imx,
+                        &format!("blk.{layer}.attn_k.weight"),
+                        &normed,
+                        seq_len,
+                        h,
+                    );
                 }
                 mm(
                     &format!("{prefix}.self_attn.k_proj.weight"),
@@ -2084,7 +2101,13 @@ where
                 };
                 if has_v_proj {
                     if imatrix_path.is_some() {
-                        imat_acc(&mut imx, &format!("blk.{layer}.attn_v.weight"), &normed, seq_len, h);
+                        imat_acc(
+                            &mut imx,
+                            &format!("blk.{layer}.attn_v.weight"),
+                            &normed,
+                            seq_len,
+                            h,
+                        );
                     }
                     mm(
                         &format!("{prefix}.self_attn.v_proj.weight"),
@@ -2117,17 +2140,17 @@ where
                 // Gemma-4: unweighted per-head RMSNorm on V before the
                 // cache write (llama.cpp ggml_rms_norm over the head dim).
                 if std::env::var("TEMPURA_G4_NO_VNORM").is_err() {
-                for t in 0..seq_len {
-                    for hh in 0..n_kv_heads {
-                        let s = (t * n_kv_heads + hh) * head_dim;
-                        let head = &mut v[s..s + head_dim];
-                        let mean = head.iter().map(|x| x * x).sum::<f32>() / head_dim as f32;
-                        let inv = 1.0 / (mean + eps).sqrt();
-                        for x in head.iter_mut() {
-                            *x *= inv;
+                    for t in 0..seq_len {
+                        for hh in 0..n_kv_heads {
+                            let s = (t * n_kv_heads + hh) * head_dim;
+                            let head = &mut v[s..s + head_dim];
+                            let mean = head.iter().map(|x| x * x).sum::<f32>() / head_dim as f32;
+                            let inv = 1.0 / (mean + eps).sqrt();
+                            for x in head.iter_mut() {
+                                *x *= inv;
+                            }
                         }
                     }
-                }
                 }
                 if layer == 0 {
                     if let Some(ref path) = dump_path {
@@ -2294,7 +2317,8 @@ where
                 h,
                 q_dim,
             );
-            let attn_post_norm_w = get_f32(&format!("{prefix}.self_attn.post_attention_norm.weight"));
+            let attn_post_norm_w =
+                get_f32(&format!("{prefix}.self_attn.post_attention_norm.weight"));
             for t in 0..seq_len {
                 rms_into(
                     &o_proj[t * h..(t + 1) * h],
@@ -2328,8 +2352,20 @@ where
                 );
             }
             if imatrix_path.is_some() {
-                imat_acc(&mut imx, &format!("blk.{layer}.ffn_gate.weight"), &normed, seq_len, h);
-                imat_acc(&mut imx, &format!("blk.{layer}.ffn_up.weight"), &normed, seq_len, h);
+                imat_acc(
+                    &mut imx,
+                    &format!("blk.{layer}.ffn_gate.weight"),
+                    &normed,
+                    seq_len,
+                    h,
+                );
+                imat_acc(
+                    &mut imx,
+                    &format!("blk.{layer}.ffn_up.weight"),
+                    &normed,
+                    seq_len,
+                    h,
+                );
             }
             if layer == 0 {
                 if let Some(ref path) = dump_path {
@@ -2402,7 +2438,13 @@ where
             // --- PLE per-layer block ---
             if ple > 0 {
                 if imatrix_path.is_some() {
-                    imat_acc(&mut imx, &format!("blk.{layer}.inp_gate.weight"), &hidden, seq_len, h);
+                    imat_acc(
+                        &mut imx,
+                        &format!("blk.{layer}.inp_gate.weight"),
+                        &hidden,
+                        seq_len,
+                        h,
+                    );
                 }
                 mm(
                     &format!("{prefix}.ple.inp_gate.weight"),
@@ -2414,7 +2456,8 @@ where
                 );
                 for t in 0..seq_len {
                     let g = &mut ple_buf[t * ple..(t + 1) * ple];
-                    let inp = &inp_per_layer[t * ple_total + layer * ple..t * ple_total + (layer + 1) * ple];
+                    let inp = &inp_per_layer
+                        [t * ple_total + layer * ple..t * ple_total + (layer + 1) * ple];
                     for i in 0..ple {
                         g[i] = tempura_kernels::ggml::ops_llama::gelu_f32(g[i]) * inp[i];
                     }
@@ -2503,7 +2546,10 @@ where
                 writeln!(
                     f,
                     "{}",
-                    v.iter().map(|x| format!("{x:.6e}")).collect::<Vec<_>>().join(" ")
+                    v.iter()
+                        .map(|x| format!("{x:.6e}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 )
                 .unwrap();
             }
@@ -2551,7 +2597,8 @@ where
         logits
     }
 
-    pub fn forward_quantized(        &self,
+    pub fn forward_quantized(
+        &self,
         session: &mut InferenceSession,
         token_ids: &[u32],
         qweights: &crate::weights::QuantizedWeights,
@@ -2771,8 +2818,7 @@ where
                 // Bonsai decode divergence is band amplification, 2026-11-29).
                 // Bitnet I2S bytes have no ggml f32-dequant (transport tag):
                 // they fall through to their dedicated arm below.
-                if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1")
-                    && dtype != GgmlType::I2S
+                if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1") && dtype != GgmlType::I2S
                 {
                     let n_elems = w.len() / dtype.type_size() * dtype.block_size();
                     let w_f32 =
@@ -3064,7 +3110,8 @@ where
                                 Some(b) => b.as_slice(),
                                 None => a_f32,
                             };
-                            let mut f = std::fs::File::create("/tmp/ffndmp_cpu_transformed.bin").unwrap();
+                            let mut f =
+                                std::fs::File::create("/tmp/ffndmp_cpu_transformed.bin").unwrap();
                             for &v in d {
                                 f.write_all(&v.to_le_bytes()).unwrap();
                             }
@@ -3081,8 +3128,9 @@ where
             if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1") {
                 if let PreIndexedWeight::Typed(dtype, bytes) = w {
                     let n_elems = bytes.len() / dtype.type_size() * dtype.block_size();
-                    let w_f32 =
-                        tempura_kernels::ggml::dequantize::dequantize_to_f32(*dtype, bytes, n_elems);
+                    let w_f32 = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        *dtype, bytes, n_elems,
+                    );
                     self.pipeline
                         .matmul_bt(a_f32, &w_f32, out, m, n, k)
                         .unwrap();
@@ -3907,10 +3955,11 @@ where
                                         k_sl,
                                         head_dim_cap,
                                     );
-                                    v_sl_sim = tempura_kernels::kv_quant_sim::kv_sim_roundtrip_owned(
-                                        v_sl,
-                                        head_dim_cap,
-                                    );
+                                    v_sl_sim =
+                                        tempura_kernels::kv_quant_sim::kv_sim_roundtrip_owned(
+                                            v_sl,
+                                            head_dim_cap,
+                                        );
                                     &v_sl_sim
                                 } else {
                                     v_sl
@@ -4873,10 +4922,11 @@ where
                                         k_sl,
                                         head_dim_cap,
                                     );
-                                    v_sl_sim = tempura_kernels::kv_quant_sim::kv_sim_roundtrip_owned(
-                                        v_sl,
-                                        head_dim_cap,
-                                    );
+                                    v_sl_sim =
+                                        tempura_kernels::kv_quant_sim::kv_sim_roundtrip_owned(
+                                            v_sl,
+                                            head_dim_cap,
+                                        );
                                     &v_sl_sim
                                 } else {
                                     v_sl
@@ -5346,7 +5396,7 @@ where
             }
 
             for layer in 0..cfg.num_layers {
-            let layer_theta = cfg.layer_rope_theta(layer);
+                let layer_theta = cfg.layer_rope_theta(layer);
                 let layer_kind = cfg
                     .layer_kinds
                     .as_ref()
@@ -5520,14 +5570,12 @@ where
                             normed[0],
                             normed[1]
                         );
-                        let qkv_name_dbg =
-                            format!("model.layers.{layer}.ssm.qkv_proj.weight");
+                        let qkv_name_dbg = format!("model.layers.{layer}.ssm.qkv_proj.weight");
                         if let Some(rt) = &qweights.hadamard {
                             if let Some(t) =
                                 rt.prepare(&normed[..seq_len * h], &qkv_name_dbg, seq_len, h)
                             {
-                                let s2: f64 =
-                                    t.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                                let s2: f64 = t.iter().map(|v| (*v as f64) * (*v as f64)).sum();
                                 eprintln!(
                                     "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
                                     "hd_transformed",
@@ -5610,8 +5658,7 @@ where
                         let mut qkv_buf = vec![0.0f32; seq_len * qkv_cols];
                         qmm(None, &normed, &qkv_name, &mut qkv_buf, seq_len, qkv_cols, h);
                         if std::env::var("TEMPURA_TRACE_CMP").is_ok() && layer == 0 {
-                            let s2: f64 =
-                                qkv_buf.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                            let s2: f64 = qkv_buf.iter().map(|v| (*v as f64) * (*v as f64)).sum();
                             eprintln!(
                                 "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
                                 "linear_attn_qkv_mixed",
@@ -5748,7 +5795,9 @@ where
                         tt_stats("conv_output_silu-0", &conv_out);
                         if std::env::var("TEMPURA_TRACE_CMP").is_ok() && layer == 0 {
                             let qs: Vec<f32> = (0..seq_len)
-                                .flat_map(|t| conv_out[t * conv_dim..t * conv_dim + key_dim].to_vec())
+                                .flat_map(|t| {
+                                    conv_out[t * conv_dim..t * conv_dim + key_dim].to_vec()
+                                })
                                 .collect();
                             let ks: Vec<f32> = (0..seq_len)
                                 .flat_map(|t| {
@@ -5822,14 +5871,21 @@ where
                             std::sync::atomic::AtomicUsize::new(0);
                         let _di = CPU_DEC_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if seq_len > 1 || _di == 0 {
-                        use std::io::Write;
-                        let pfx = format!("/tmp/dndmp_cpu_m{seq_len}_l{layer:03}");
-                        let mut wr = |name: &str, d: &[f32]| {
-                            let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
-                            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
-                        };
-                        wr("q", &q_dn); wr("k", &k_dn); wr("v", &v_dn);
-                        wr("alpha", &alpha); wr("beta", &beta); wr("z", &z_gate);
+                            use std::io::Write;
+                            let pfx = format!("/tmp/dndmp_cpu_m{seq_len}_l{layer:03}");
+                            let mut wr = |name: &str, d: &[f32]| {
+                                let mut f =
+                                    std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+                                for &v in d {
+                                    f.write_all(&v.to_le_bytes()).unwrap();
+                                }
+                            };
+                            wr("q", &q_dn);
+                            wr("k", &k_dn);
+                            wr("v", &v_dn);
+                            wr("alpha", &alpha);
+                            wr("beta", &beta);
+                            wr("z", &z_gate);
                         }
                     }
                     let dn_state = session.deltanet_state.as_mut().unwrap();
@@ -5898,8 +5954,13 @@ where
 
                     if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len > 1 {
                         use std::io::Write;
-                        let mut f = std::fs::File::create(format!("/tmp/dndmp_cpu_m{seq_len}_l{layer:03}_dnout.bin")).unwrap();
-                        for &v in &dn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
+                        let mut f = std::fs::File::create(format!(
+                            "/tmp/dndmp_cpu_m{seq_len}_l{layer:03}_dnout.bin"
+                        ))
+                        .unwrap();
+                        for &v in &dn_out {
+                            f.write_all(&v.to_le_bytes()).unwrap();
+                        }
                     }
                     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
                     let mut o_proj_dn = vec![0.0f32; seq_len * h];
@@ -5928,8 +5989,9 @@ where
                     // [c_kv (kv_lora) || k_pe (rope)]; V is the latent prefix.
                     let prefix = format!("model.layers.{layer}");
                     normed.copy_from_slice(&hidden);
-                    let input_ln_w =
-                        qweights.get_f32(&format!("{prefix}.input_layernorm.weight")).unwrap();
+                    let input_ln_w = qweights
+                        .get_f32(&format!("{prefix}.input_layernorm.weight"))
+                        .unwrap();
                     tempura_kernels::rmsnorm::CpuRMSNormGgml
                         .forward_into(&hidden, input_ln_w, &mut normed, h, cfg.layer_norm_eps)
                         .unwrap();
@@ -6005,9 +6067,8 @@ where
                         for t in 0..seq_len {
                             latent[t * kv_lora..(t + 1) * kv_lora]
                                 .copy_from_slice(&kv_a[t * cache_d..t * cache_d + kv_lora]);
-                            k_rows[t * cache_d + kv_lora..(t + 1) * cache_d].copy_from_slice(
-                                &kv_a[t * cache_d + kv_lora..(t + 1) * cache_d],
-                            );
+                            k_rows[t * cache_d + kv_lora..(t + 1) * cache_d]
+                                .copy_from_slice(&kv_a[t * cache_d + kv_lora..(t + 1) * cache_d]);
                         }
                         tempura_kernels::rmsnorm::CpuRMSNormGgml
                             .forward(&mut latent, kvan_w, kv_lora, cfg.layer_norm_eps)
@@ -6032,21 +6093,19 @@ where
                     // per-head weight blob: typed (Q8_0/F16/...), mmap Q4K/
                     // Q6K, or f32 (unit tests). NOT the repacked x8 forms --
                     // their block layout cannot be sliced per head.
-                    let get_blob = |name: &str| -> Option<(
-                        tempura_kernels::ggml::GgmlType,
-                        &[u8],
-                    )> {
-                        if let Some((d, b)) = qweights.get_typed(name) {
-                            return Some((d, b));
-                        }
-                        if let Some(b) = qweights.get_q4k(name) {
-                            return Some((tempura_kernels::ggml::GgmlType::Q4K, b));
-                        }
-                        if let Some(b) = qweights.get_q6k(name) {
-                            return Some((tempura_kernels::ggml::GgmlType::Q6K, b));
-                        }
-                        None
-                    };
+                    let get_blob =
+                        |name: &str| -> Option<(tempura_kernels::ggml::GgmlType, &[u8])> {
+                            if let Some((d, b)) = qweights.get_typed(name) {
+                                return Some((d, b));
+                            }
+                            if let Some(b) = qweights.get_q4k(name) {
+                                return Some((tempura_kernels::ggml::GgmlType::Q4K, b));
+                            }
+                            if let Some(b) = qweights.get_q6k(name) {
+                                return Some((tempura_kernels::ggml::GgmlType::Q6K, b));
+                            }
+                            None
+                        };
                     // F16 blobs dequantize to f32 for the fallback path
                     // (mul_mat_q has no F16 activation-quantize route)
                     let get_f32like = |name: &str| -> Option<Vec<f32>> {
@@ -6056,8 +6115,7 @@ where
                         qweights.get_f16(name).map(|b| {
                             (0..b.len() / 2)
                                 .map(|i| {
-                                    let bits =
-                                        u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                                    let bits = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
                                     tempura_kernels::ggml::helpers::f16_to_f32(bits)
                                 })
                                 .collect()
@@ -6184,11 +6242,7 @@ where
                             dump("k_b_f32", &w);
                         }
                         if let Some((dtype, bytes)) = get_blob(&vb_name) {
-                            std::fs::write(
-                                "/tmp/mla-dump-v_b_raw.bin",
-                                bytes,
-                            )
-                            .unwrap();
+                            std::fs::write("/tmp/mla-dump-v_b_raw.bin", bytes).unwrap();
                             eprintln!("[MLA DUMP] v_b dtype={dtype:?} len={}", bytes.len());
                         }
                         eprintln!("[MLA DUMP] layer 0 tensors written to /tmp/mla-dump-*.bin");
@@ -6949,7 +7003,7 @@ where
                                         rope_hd,
                                         &positions,
                                         layer_theta,
-                                    cfg.rope_attn_factor,
+                                        cfg.rope_attn_factor,
                                     )
                                     .unwrap();
                                 self.pipeline
@@ -6961,7 +7015,7 @@ where
                                         rope_hd,
                                         &positions,
                                         layer_theta,
-                                    cfg.rope_attn_factor,
+                                        cfg.rope_attn_factor,
                                     )
                                     .unwrap();
                             }
@@ -6989,7 +7043,7 @@ where
                                     head_dim,
                                     &positions,
                                     layer_theta,
-                                        cfg.rope_attn_factor,
+                                    cfg.rope_attn_factor,
                                 )
                                 .unwrap();
                             rope_table
@@ -7001,7 +7055,7 @@ where
                                     head_dim,
                                     &positions,
                                     layer_theta,
-                                        cfg.rope_attn_factor,
+                                    cfg.rope_attn_factor,
                                 )
                                 .unwrap();
                         } else {
@@ -7048,10 +7102,16 @@ where
                         let pfx = format!("/tmp/attdmp_cpu_l{layer:03}");
                         let mut wr = |name: &str, d: &[f32]| {
                             let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
-                            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                            for &v in d {
+                                f.write_all(&v.to_le_bytes()).unwrap();
+                            }
                         };
-                        wr("q", &q[..q_dim]); wr("k", &k[..kv_dim]); wr("v", &v[..kv_dim]);
-                        if has_q_gate { wr("qgate", &q_gate_buf[..actual_q_cols]); }
+                        wr("q", &q[..q_dim]);
+                        wr("k", &k[..kv_dim]);
+                        wr("v", &v[..kv_dim]);
+                        if has_q_gate {
+                            wr("qgate", &q_gate_buf[..actual_q_cols]);
+                        }
                     }
                     // Paged-resident arm (branch pd-paged-decode): the
                     // hydrated PagedKvCache is consumed DIRECTLY — no
@@ -7080,12 +7140,8 @@ where
                         // values or decode diverges from step 1 (found
                         // via pd-server-equivalence on gemma-3-1b).
                         if session.cache.use_f16 {
-                            crate::kv_cache::f16_storage_roundtrip(
-                                &mut k[..seq_len * kv_dim],
-                            );
-                            crate::kv_cache::f16_storage_roundtrip(
-                                &mut v[..seq_len * kv_dim],
-                            );
+                            crate::kv_cache::f16_storage_roundtrip(&mut k[..seq_len * kv_dim]);
+                            crate::kv_cache::f16_storage_roundtrip(&mut v[..seq_len * kv_dim]);
                         }
                         paged.append_kv(
                             cl_q,
@@ -7096,8 +7152,7 @@ where
                         if seq_len == 1
                             && alibi_attn.is_none()
                             && softcap_attn.is_none()
-                            && self.config.hidden_act
-                                != crate::config::HiddenAct::SquaredRelu
+                            && self.config.hidden_act != crate::config::HiddenAct::SquaredRelu
                             && std::env::var("TEMPURA_USE_FLASH_ATTN").is_err()
                         {
                             paged_fast = true;
@@ -7127,11 +7182,24 @@ where
                         use std::io::Write;
                         let kc: &[f32] = &k_cache;
                         let vc: &[f32] = &v_cache;
-                        let mut f = std::fs::File::create(format!("/tmp/attdmp_cpu_l{layer:03}_kcache.bin")).unwrap();
-                        for &v in kc { f.write_all(&v.to_le_bytes()).unwrap(); }
-                        let mut f = std::fs::File::create(format!("/tmp/attdmp_cpu_l{layer:03}_vcache.bin")).unwrap();
-                        for &v in vc { f.write_all(&v.to_le_bytes()).unwrap(); }
-                        eprintln!("[ATTD] cpu L{layer} m=1 kv_len={kv_len} cl={cl_q} kcache.len={}", kc.len());
+                        let mut f = std::fs::File::create(format!(
+                            "/tmp/attdmp_cpu_l{layer:03}_kcache.bin"
+                        ))
+                        .unwrap();
+                        for &v in kc {
+                            f.write_all(&v.to_le_bytes()).unwrap();
+                        }
+                        let mut f = std::fs::File::create(format!(
+                            "/tmp/attdmp_cpu_l{layer:03}_vcache.bin"
+                        ))
+                        .unwrap();
+                        for &v in vc {
+                            f.write_all(&v.to_le_bytes()).unwrap();
+                        }
+                        eprintln!(
+                            "[ATTD] cpu L{layer} m=1 kv_len={kv_len} cl={cl_q} kcache.len={}",
+                            kc.len()
+                        );
                     }
 
                     if std::env::var("TEMPURA_TRACE_LAYERS").is_ok() && seq_len == 1 && layer == 3 {
@@ -7159,9 +7227,7 @@ where
                         // at kv_len > window this is a class change. At
                         // window >= kv_len (kv_start=0) the bits are the
                         // standing full-cache class exactly.
-                        let kv_start = layer_window
-                            .map(|w| kv_len.saturating_sub(w))
-                            .unwrap_or(0);
+                        let kv_start = layer_window.map(|w| kv_len.saturating_sub(w)).unwrap_or(0);
                         let paged = session.paged_cache.as_ref().unwrap();
                         tempura_kernels::attention::par_attention_decode_paged(
                             &q,
@@ -7275,12 +7341,12 @@ where
                             let attend_up_to = kv_prev + i; // inclusive
                             let window_start = swa_window_start(attend_up_to, layer_window);
                             for j in 0..kv_len {
-                                mask_f16[i * kv_len + j] =
-                                    if j <= attend_up_to && j >= window_start {
-                                        f16_zero
-                                    } else {
-                                        f16_neg_inf
-                                    };
+                                mask_f16[i * kv_len + j] = if j <= attend_up_to && j >= window_start
+                                {
+                                    f16_zero
+                                } else {
+                                    f16_neg_inf
+                                };
                             }
                         }
                         let k_f16 = session.cache.k_data_f16(cl_q, kv_len);
@@ -7393,8 +7459,13 @@ where
 
                     if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len == 1 {
                         use std::io::Write;
-                        let mut f = std::fs::File::create(format!("/tmp/attdmp_cpu_l{layer:03}_attnout.bin")).unwrap();
-                        for &v in &attn_out[..q_dim] { f.write_all(&v.to_le_bytes()).unwrap(); }
+                        let mut f = std::fs::File::create(format!(
+                            "/tmp/attdmp_cpu_l{layer:03}_attnout.bin"
+                        ))
+                        .unwrap();
+                        for &v in &attn_out[..q_dim] {
+                            f.write_all(&v.to_le_bytes()).unwrap();
+                        }
                     }
                     // Qwen3.5 softmax layers: sigmoid gate on attention output
                     // Gate is interleaved: q_gate_buf[h*2*hd + hd .. h*2*hd + 2*hd] per head
@@ -7721,8 +7792,7 @@ where
                                         &mut None,
                                     )
                                     .unwrap();
-                                o_proj[..seq_len * h]
-                                    .copy_from_slice(&normed[..seq_len * h]);
+                                o_proj[..seq_len * h].copy_from_slice(&normed[..seq_len * h]);
                             }
                             tempura_kernels::fused::residual_add(
                                 &mut hidden[..seq_len * h],
@@ -7835,141 +7905,234 @@ where
                             // gate/up/down with cfg.intermediate_size
                             let mut g = vec![0.0f32; seq_len * inter];
                             let mut u = vec![0.0f32; seq_len * inter];
-                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.gate_proj.weight"), &mut g, seq_len, inter, h);
-                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.up_proj.weight"), &mut u, seq_len, inter, h);
+                            qmm(
+                                None,
+                                ffn_input,
+                                &format!("model.layers.{layer}.mlp.gate_proj.weight"),
+                                &mut g,
+                                seq_len,
+                                inter,
+                                h,
+                            );
+                            qmm(
+                                None,
+                                ffn_input,
+                                &format!("model.layers.{layer}.mlp.up_proj.weight"),
+                                &mut u,
+                                seq_len,
+                                inter,
+                                h,
+                            );
                             for i in 0..seq_len * inter {
                                 g[i] = tempura_kernels::portable_math::portable_silu(g[i]) * u[i];
                             }
                             let mut d = vec![0.0f32; seq_len * h];
-                            qmm(None, &g, &format!("model.layers.{layer}.mlp.down_proj.weight"), &mut d, seq_len, h, inter);
+                            qmm(
+                                None,
+                                &g,
+                                &format!("model.layers.{layer}.mlp.down_proj.weight"),
+                                &mut d,
+                                seq_len,
+                                h,
+                                inter,
+                            );
                             for i in 0..seq_len * h {
                                 hidden[i] += d[i];
                             }
                         } else {
-                        let e_inter = ds.expert_intermediate_size;
-                        let mut router_logits = vec![0.0f32; seq_len * cfg.n_experts];
-                        qmm(
-                            None,
-                            ffn_input,
-                            &router_name,
-                            &mut router_logits,
-                            seq_len,
-                            cfg.n_experts,
-                            h,
-                        );
-                        // V3 selection bias (e_score_correction_bias): biases
-                        // SELECTION only, weights stay unbiased
-                        let bias: Option<Vec<f32>> = if ds.sigmoid_gating {
-                            qweights
-                                .get_f32(&format!("model.layers.{layer}.mlp.exp_probs_bias.weight"))
-                                .map(|b| b.to_vec())
-                        } else {
-                            None
-                        };
-                        let scale = ds.routed_scaling_factor.unwrap_or(1.0);
-                        down_out[..seq_len * h].fill(0.0);
-                        let dbg_moe = std::env::var("TEMPURA_MLA_TRACE").is_ok() && layer == 1;
-                        for t in 0..seq_len {
-                            let logits = &router_logits[t * cfg.n_experts..(t + 1) * cfg.n_experts];
-                            let scores: Vec<f32> = if ds.sigmoid_gating {
-                                logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect()
+                            let e_inter = ds.expert_intermediate_size;
+                            let mut router_logits = vec![0.0f32; seq_len * cfg.n_experts];
+                            qmm(
+                                None,
+                                ffn_input,
+                                &router_name,
+                                &mut router_logits,
+                                seq_len,
+                                cfg.n_experts,
+                                h,
+                            );
+                            // V3 selection bias (e_score_correction_bias): biases
+                            // SELECTION only, weights stay unbiased
+                            let bias: Option<Vec<f32>> = if ds.sigmoid_gating {
+                                qweights
+                                    .get_f32(&format!(
+                                        "model.layers.{layer}.mlp.exp_probs_bias.weight"
+                                    ))
+                                    .map(|b| b.to_vec())
                             } else {
-                                // softmax over all experts (V2/V2.5)
-                                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                                let exps: Vec<f32> =
-                                    logits.iter().map(|l| (l - max).exp()).collect();
-                                let sum: f32 = exps.iter().sum();
-                                exps.iter().map(|e| e / sum).collect()
+                                None
                             };
-                            let mut indexed: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
-                            if let Some(ref b) = bias {
-                                for (i, s) in indexed.iter_mut().enumerate() {
-                                    s.1 += b[i];
-                                }
-                            }
-                            indexed.sort_by(|a, b| {
-                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                            indexed.truncate(cfg.n_experts_used);
-                            let mut weights: Vec<f32> =
-                                indexed.iter().map(|(i, _)| scores[*i]).collect();
-                            if ds.weights_norm {
-                                let sum: f32 = weights.iter().sum();
-                                if sum > 0.0 {
-                                    for w in &mut weights {
-                                        *w /= sum;
+                            let scale = ds.routed_scaling_factor.unwrap_or(1.0);
+                            down_out[..seq_len * h].fill(0.0);
+                            let dbg_moe = std::env::var("TEMPURA_MLA_TRACE").is_ok() && layer == 1;
+                            for t in 0..seq_len {
+                                let logits =
+                                    &router_logits[t * cfg.n_experts..(t + 1) * cfg.n_experts];
+                                let scores: Vec<f32> = if ds.sigmoid_gating {
+                                    logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect()
+                                } else {
+                                    // softmax over all experts (V2/V2.5)
+                                    let max =
+                                        logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                    let exps: Vec<f32> =
+                                        logits.iter().map(|l| (l - max).exp()).collect();
+                                    let sum: f32 = exps.iter().sum();
+                                    exps.iter().map(|e| e / sum).collect()
+                                };
+                                let mut indexed: Vec<(usize, f32)> =
+                                    scores.iter().copied().enumerate().collect();
+                                if let Some(ref b) = bias {
+                                    for (i, s) in indexed.iter_mut().enumerate() {
+                                        s.1 += b[i];
                                     }
                                 }
-                            }
-                            if scale != 1.0 {
-                                for w in &mut weights {
-                                    *w *= scale;
+                                indexed.sort_by(|a, b| {
+                                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                                indexed.truncate(cfg.n_experts_used);
+                                let mut weights: Vec<f32> =
+                                    indexed.iter().map(|(i, _)| scores[*i]).collect();
+                                if ds.weights_norm {
+                                    let sum: f32 = weights.iter().sum();
+                                    if sum > 0.0 {
+                                        for w in &mut weights {
+                                            *w /= sum;
+                                        }
+                                    }
                                 }
-                            }
-                            let selected: Vec<(usize, f32)> = indexed
-                                .iter()
-                                .map(|(i, _)| *i)
-                                .zip(weights.iter().copied())
-                                .collect();
-                            if dbg_moe && t == seq_len - 1 {
-                                eprintln!(
-                                    "[MLA L1 MoE] tok{t} top6={:?} w={:?}",
-                                    selected.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-                                    selected.iter().map(|(_, w)| *w).collect::<Vec<_>>()
-                                );
-                            }
-                            // per-expert FFN on the token
-                            let tok_in = &ffn_input[t * h..(t + 1) * h];
-                            let tok_out = &mut down_out[t * h..(t + 1) * h];
-                            let mut gate_b = vec![0.0f32; e_inter];
-                            let mut up_b = vec![0.0f32; e_inter];
-                            if dbg_moe && t == seq_len - 1 {
-                                eprintln!(
-                                    "[MLA L1 MoE] tok{t} ffn_input[0..4]={:?} norm={:.4}",
-                                    &tok_in[..4.min(h)],
-                                    tok_in.iter().map(|v| v * v).sum::<f32>().sqrt()
-                                );
-                            }
-                            for (e, w) in selected.iter().copied() {
-                                qmm(None, tok_in, &format!("model.layers.{layer}.mlp.experts.{e}.gate_proj.weight"), &mut gate_b, 1, e_inter, h);
-                                if dbg_moe && t == seq_len - 1 && e == selected[0].0 {
+                                if scale != 1.0 {
+                                    for w in &mut weights {
+                                        *w *= scale;
+                                    }
+                                }
+                                let selected: Vec<(usize, f32)> = indexed
+                                    .iter()
+                                    .map(|(i, _)| *i)
+                                    .zip(weights.iter().copied())
+                                    .collect();
+                                if dbg_moe && t == seq_len - 1 {
                                     eprintln!(
+                                        "[MLA L1 MoE] tok{t} top6={:?} w={:?}",
+                                        selected.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                                        selected.iter().map(|(_, w)| *w).collect::<Vec<_>>()
+                                    );
+                                }
+                                // per-expert FFN on the token
+                                let tok_in = &ffn_input[t * h..(t + 1) * h];
+                                let tok_out = &mut down_out[t * h..(t + 1) * h];
+                                let mut gate_b = vec![0.0f32; e_inter];
+                                let mut up_b = vec![0.0f32; e_inter];
+                                if dbg_moe && t == seq_len - 1 {
+                                    eprintln!(
+                                        "[MLA L1 MoE] tok{t} ffn_input[0..4]={:?} norm={:.4}",
+                                        &tok_in[..4.min(h)],
+                                        tok_in.iter().map(|v| v * v).sum::<f32>().sqrt()
+                                    );
+                                }
+                                for (e, w) in selected.iter().copied() {
+                                    qmm(
+                                        None,
+                                        tok_in,
+                                        &format!(
+                                            "model.layers.{layer}.mlp.experts.{e}.gate_proj.weight"
+                                        ),
+                                        &mut gate_b,
+                                        1,
+                                        e_inter,
+                                        h,
+                                    );
+                                    if dbg_moe && t == seq_len - 1 && e == selected[0].0 {
+                                        eprintln!(
                                         "[MLA L1 MoE] tok{t} expert {e} gate_b[0..4]={:?} norm={:.4}",
                                         &gate_b[..4.min(e_inter)],
                                         gate_b.iter().map(|v| v * v).sum::<f32>().sqrt()
                                     );
-                                }
-                                qmm(None, tok_in, &format!("model.layers.{layer}.mlp.experts.{e}.up_proj.weight"), &mut up_b, 1, e_inter, h);
-                                for i in 0..e_inter {
-                                    gate_b[i] = tempura_kernels::portable_math::portable_silu(gate_b[i]) * up_b[i];
-                                }
-                                let mut down_b = vec![0.0f32; h];
-                                qmm(None, &gate_b, &format!("model.layers.{layer}.mlp.experts.{e}.down_proj.weight"), &mut down_b, 1, h, e_inter);
-                                for i in 0..h {
-                                    tok_out[i] += w * down_b[i];
+                                    }
+                                    qmm(
+                                        None,
+                                        tok_in,
+                                        &format!(
+                                            "model.layers.{layer}.mlp.experts.{e}.up_proj.weight"
+                                        ),
+                                        &mut up_b,
+                                        1,
+                                        e_inter,
+                                        h,
+                                    );
+                                    for i in 0..e_inter {
+                                        gate_b[i] = tempura_kernels::portable_math::portable_silu(
+                                            gate_b[i],
+                                        ) * up_b[i];
+                                    }
+                                    let mut down_b = vec![0.0f32; h];
+                                    qmm(
+                                        None,
+                                        &gate_b,
+                                        &format!(
+                                            "model.layers.{layer}.mlp.experts.{e}.down_proj.weight"
+                                        ),
+                                        &mut down_b,
+                                        1,
+                                        h,
+                                        e_inter,
+                                    );
+                                    for i in 0..h {
+                                        tok_out[i] += w * down_b[i];
+                                    }
                                 }
                             }
-                        }
-                        // shared experts: ONE fused FFN of width
-                        // n_shared * e_inter (llama.cpp ffn_*_shexp shapes)
-                        if ds.n_shared_experts > 0 {
-                            let s_inter = ds.n_shared_experts * e_inter;
-                            let mut s_gate = vec![0.0f32; seq_len * s_inter];
-                            let mut s_up = vec![0.0f32; seq_len * s_inter];
-                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.shared_experts.gate_proj.weight"), &mut s_gate, seq_len, s_inter, h);
-                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.shared_experts.up_proj.weight"), &mut s_up, seq_len, s_inter, h);
-                            for i in 0..seq_len * s_inter {
-                                s_gate[i] = tempura_kernels::portable_math::portable_silu(s_gate[i]) * s_up[i];
+                            // shared experts: ONE fused FFN of width
+                            // n_shared * e_inter (llama.cpp ffn_*_shexp shapes)
+                            if ds.n_shared_experts > 0 {
+                                let s_inter = ds.n_shared_experts * e_inter;
+                                let mut s_gate = vec![0.0f32; seq_len * s_inter];
+                                let mut s_up = vec![0.0f32; seq_len * s_inter];
+                                qmm(
+                                    None,
+                                    ffn_input,
+                                    &format!(
+                                        "model.layers.{layer}.mlp.shared_experts.gate_proj.weight"
+                                    ),
+                                    &mut s_gate,
+                                    seq_len,
+                                    s_inter,
+                                    h,
+                                );
+                                qmm(
+                                    None,
+                                    ffn_input,
+                                    &format!(
+                                        "model.layers.{layer}.mlp.shared_experts.up_proj.weight"
+                                    ),
+                                    &mut s_up,
+                                    seq_len,
+                                    s_inter,
+                                    h,
+                                );
+                                for i in 0..seq_len * s_inter {
+                                    s_gate[i] =
+                                        tempura_kernels::portable_math::portable_silu(s_gate[i])
+                                            * s_up[i];
+                                }
+                                let mut s_down = vec![0.0f32; seq_len * h];
+                                qmm(
+                                    None,
+                                    &s_gate,
+                                    &format!(
+                                        "model.layers.{layer}.mlp.shared_experts.down_proj.weight"
+                                    ),
+                                    &mut s_down,
+                                    seq_len,
+                                    h,
+                                    s_inter,
+                                );
+                                for i in 0..seq_len * h {
+                                    down_out[i] += s_down[i];
+                                }
                             }
-                            let mut s_down = vec![0.0f32; seq_len * h];
-                            qmm(None, &s_gate, &format!("model.layers.{layer}.mlp.shared_experts.down_proj.weight"), &mut s_down, seq_len, h, s_inter);
                             for i in 0..seq_len * h {
-                                down_out[i] += s_down[i];
+                                hidden[i] += down_out[i];
                             }
-                        }
-                        for i in 0..seq_len * h {
-                            hidden[i] += down_out[i];
-                        }
                         } // !dense_layer
                         if std::env::var("TEMPURA_MLA_TRACE").is_ok() {
                             for t in 0..seq_len {
@@ -8042,8 +8205,13 @@ where
                             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                 use std::io::Write;
                                 let mut wr = |name: &str, d: &[f32]| {
-                                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_cpu_{name}.bin")).unwrap();
-                                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                                    let mut f = std::fs::File::create(format!(
+                                        "/tmp/ffndmp_cpu_{name}.bin"
+                                    ))
+                                    .unwrap();
+                                    for &v in d {
+                                        f.write_all(&v.to_le_bytes()).unwrap();
+                                    }
                                 };
                                 wr("normed2", &ffn_input[..seq_len * h]);
                                 wr("gateraw", &gate[..seq_len * inter]);
@@ -8194,8 +8362,13 @@ where
                                 if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                     use std::io::Write;
                                     let mut wr = |name: &str, d: &[f32]| {
-                                        let mut f = std::fs::File::create(format!("/tmp/ffndmp_cpu_{name}.bin")).unwrap();
-                                        for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                                        let mut f = std::fs::File::create(format!(
+                                            "/tmp/ffndmp_cpu_{name}.bin"
+                                        ))
+                                        .unwrap();
+                                        for &v in d {
+                                            f.write_all(&v.to_le_bytes()).unwrap();
+                                        }
                                     };
                                     wr("normed2", &ffn_input[..seq_len * h]);
                                     wr("gateraw", &gate[..seq_len * inter]);
@@ -8435,8 +8608,7 @@ where
                                         &mut None,
                                     )
                                     .unwrap();
-                                down_out[..seq_len * h]
-                                    .copy_from_slice(&normed[..seq_len * h]);
+                                down_out[..seq_len * h].copy_from_slice(&normed[..seq_len * h]);
                             }
                             tempura_kernels::fused::residual_add(
                                 &mut hidden[..seq_len * h],
@@ -8846,7 +9018,7 @@ where
             let mut dn_idx = 0usize;
 
             for layer in 0..cfg.num_layers {
-            let layer_theta = cfg.layer_rope_theta(layer);
+                let layer_theta = cfg.layer_rope_theta(layer);
                 let layer_kind = cfg
                     .layer_kinds
                     .as_ref()
@@ -9888,7 +10060,7 @@ where
             }
 
             for layer in 0..cfg.num_layers {
-            let layer_theta = cfg.layer_rope_theta(layer);
+                let layer_theta = cfg.layer_rope_theta(layer);
                 let (
                     ref iln,
                     ref pln,
@@ -11513,7 +11685,7 @@ where
             };
 
             for layer in 0..cfg.num_layers {
-            let layer_theta = cfg.layer_rope_theta(layer);
+                let layer_theta = cfg.layer_rope_theta(layer);
                 let (
                     ref iln,
                     ref pln,
@@ -12713,7 +12885,9 @@ impl CutileInferenceWrapper {
                 // CPU KV cache -- no GPU KV pool (saves the VRAM quarter for
                 // the f32 FFN weights).
                 let kv = if self.model.config.layer_kinds.is_some() {
-                    eprintln!("[cutile] hybrid model: GPU KV cache minimal (host-bridged attention)");
+                    eprintln!(
+                        "[cutile] hybrid model: GPU KV cache minimal (host-bridged attention)"
+                    );
                     crate::cutile_kv_cache::CutileKvCache::new(&self.model.config, gm.stream())
                 } else if std::env::var("TEMPURA_NO_KV_POOL")
                     .as_deref()
@@ -12734,13 +12908,14 @@ impl CutileInferenceWrapper {
                     let usable = free.saturating_sub(2 << 30) / 4;
                     let default_tokens =
                         (usable / bytes_per_token.max(1)).clamp(1, cfg.max_seq_len);
-                    let tokens = std::env::var("TEMPURA_KV_POOL_TOKENS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(default_tokens.max(
-                            crate::cutile_kv_cache::GPU_KV_MAX_SEQ_LEN.min(cfg.max_seq_len),
-                        ))
-                        .min(cfg.max_seq_len);
+                    let tokens =
+                        std::env::var("TEMPURA_KV_POOL_TOKENS")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(default_tokens.max(
+                                crate::cutile_kv_cache::GPU_KV_MAX_SEQ_LEN.min(cfg.max_seq_len),
+                            ))
+                            .min(cfg.max_seq_len);
                     // new_pooled allocates the initial run with
                     // +GROWTH_HEADROOM_PAGES pages -- size the pool for it,
                     // or the initial allocation fails with "KV pool
@@ -12759,8 +12934,7 @@ impl CutileInferenceWrapper {
                             eprintln!(
                                 "[cutile] KV page pool: {tokens} tokens ({pool_pages} pages, \
                                  {:.2} GiB; free was {:.1} GiB) -- GPU context cap lifted",
-                                (pool_pages * 16 * bytes_per_token / 16) as f64
-                                    / (1 << 30) as f64,
+                                (pool_pages * 16 * bytes_per_token / 16) as f64 / (1 << 30) as f64,
                                 free as f64 / (1 << 30) as f64,
                             );
                             crate::cutile_kv_cache::CutileKvCache::new_pooled(
@@ -12897,8 +13071,8 @@ impl CutileInferenceWrapper {
         // +GROWTH_HEADROOM_PAGES per run: new_pooled allocates each run
         // with growth headroom, so a token-exact pool would exhaust on
         // the initial burst.
-        let pool_pages =
-            pool_tokens.div_ceil(block_size) + n * crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
+        let pool_pages = pool_tokens.div_ceil(block_size)
+            + n * crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
         match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
             kv_slots,
             kv_dim,
@@ -12925,13 +13099,14 @@ impl CutileInferenceWrapper {
                     .collect()
             }
             Err(e) => {
-                eprintln!(
-                    "[cutile] batch KV pool failed ({e}); dedicated per-seq fallback"
-                );
+                eprintln!("[cutile] batch KV pool failed ({e}); dedicated per-seq fallback");
                 (0..n)
                     .map(|_| {
-                        crate::cutile_kv_cache::CutileKvCache::new(&self.model.config, stream.clone())
-                            .expect("KV cache alloc")
+                        crate::cutile_kv_cache::CutileKvCache::new(
+                            &self.model.config,
+                            stream.clone(),
+                        )
+                        .expect("KV cache alloc")
                     })
                     .collect()
             }
@@ -13180,13 +13355,7 @@ impl CutileInferenceWrapper {
         // max_batch_graph route through the generic no-graph path,
         // bit-identical to the graph route (probe-gated).
         let greedy = vec![true; flat_tokens.len()];
-        let out = gm.forward_batch_decode_greedy(
-            &flat_tokens,
-            &positions,
-            qw,
-            &mut views,
-            &greedy,
-        );
+        let out = gm.forward_batch_decode_greedy(&flat_tokens, &positions, qw, &mut views, &greedy);
         for (kv, &m) in kvs.iter_mut().zip(owner_rows.iter()) {
             kv.advance_host_seq_len(m);
             kv.mark_host_stale();
@@ -13206,7 +13375,8 @@ impl CutileInferenceWrapper {
                 .iter()
                 .map(|&m| it.by_ref().take(m).collect())
                 .collect(),
-        )    }
+        )
+    }
 
     /// Load an EAGLE-3 head (speculators safetensors checkpoint) onto the
     /// GPU model.  Must run BEFORE serving (allocates the tap buffers the
@@ -13534,7 +13704,8 @@ impl InferenceModel for CutileInferenceWrapper {
         if self.gpu_model.is_none() || self.model.quantized_weights.is_none() {
             return None;
         }
-        let out = self.forward_batch_decode_stateful_greedy(token_ids, positions, kv_caches, greedy);
+        let out =
+            self.forward_batch_decode_stateful_greedy(token_ids, positions, kv_caches, greedy);
         assert_eq!(
             out.len(),
             token_ids.len(),
@@ -13882,11 +14053,7 @@ impl CutileInferenceWrapper {
     /// on the default full-GPU arm (the host-bridge bisect arms read the
     /// session's CPU state and are serving-unsupported); the caller does
     /// the position/cache bookkeeping on the real session.
-    fn hybrid_batch_step(
-        &self,
-        token_ids: &[u32],
-        positions: &[u32],
-    ) -> Option<Vec<Vec<f32>>> {
+    fn hybrid_batch_step(&self, token_ids: &[u32], positions: &[u32]) -> Option<Vec<Vec<f32>>> {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
         if !gm.is_hybrid() || token_ids.len() != 1 {
@@ -13903,10 +14070,14 @@ impl CutileInferenceWrapper {
             .expect("hybrid GPU forward: no GPU KV cache")
             .lock()
             .expect("GPU KV cache mutex poisoned");
-        let mut scratch =
-            InferenceSession::new(&self.model.config, crate::TraceLevel::Off, 1);
-        let logits =
-            gm.forward_hybrid(positions[0] as usize, &[token_ids[0]], qw, &mut scratch, &mut kv);
+        let mut scratch = InferenceSession::new(&self.model.config, crate::TraceLevel::Off, 1);
+        let logits = gm.forward_hybrid(
+            positions[0] as usize,
+            &[token_ids[0]],
+            qw,
+            &mut scratch,
+            &mut kv,
+        );
         kv.advance(1);
         Some(vec![logits])
     }
@@ -14100,10 +14271,10 @@ where
             // 2026-11-16). Falls back to apply + sample_token for configs
             // the fused path does not cover.
             let rng = &mut session.rng;
-            let fused =
-                self.pipeline
-                    .sampler
-                    .sample_from_logits(logits, params, Some(&mut *rng));
+            let fused = self
+                .pipeline
+                .sampler
+                .sample_from_logits(logits, params, Some(&mut *rng));
             if let Some(tok) = fused {
                 return tok;
             }
@@ -14435,9 +14606,8 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(7);
         let mut t: HashMap<String, Vec<f32>> = HashMap::new();
-        let mut fill = |n: usize| -> Vec<f32> {
-            (0..n).map(|_| rng.random_range(-0.1..0.1)).collect()
-        };
+        let mut fill =
+            |n: usize| -> Vec<f32> { (0..n).map(|_| rng.random_range(-0.1..0.1)).collect() };
         t.insert("model.embed_tokens.weight".into(), fill(v * h));
         t.insert("model.norm.weight".into(), vec![1.0; h]);
         t.insert("lm_head.weight".into(), fill(v * h));
@@ -14470,12 +14640,14 @@ mod tests {
         // PagedKvCache (the wire shape), decode through the paged arm.
         let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 3);
         let prefill_logits = model.forward(&mut s2, &prompt);
-        assert_eq!(base_prefill, prefill_logits, "prefill sanity (both contiguous)");
+        assert_eq!(
+            base_prefill, prefill_logits,
+            "prefill sanity (both contiguous)"
+        );
 
         let transfer = s2.to_transfer_with_logits(prefill_logits.clone());
         let block_size = 4;
-        let total_pages =
-            cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(block_size);
+        let total_pages = cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(block_size);
         let mut paged = PagedKvCache::new(&cfg, total_pages, block_size);
         for layer in 0..transfer.cache.num_layers {
             paged.append_kv(
@@ -14494,7 +14666,10 @@ mod tests {
             extra: None,
         };
         let mut sp = InferenceSession::from_paged_session(ps, &cfg, TraceLevel::Off);
-        assert_eq!(tempura_kernel_api::VerifiedSession::cache_seq_len(&sp), transfer.cache.seq_len);
+        assert_eq!(
+            tempura_kernel_api::VerifiedSession::cache_seq_len(&sp),
+            transfer.cache.seq_len
+        );
 
         // m=1 decode steps: the paged attention twin (no gather).
         let mut paged_steps = Vec::new();
@@ -14504,7 +14679,10 @@ mod tests {
         for (i, l) in paged_steps.iter().enumerate() {
             assert_eq!(
                 l.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
-                base_decode[i].iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
+                base_decode[i]
+                    .iter()
+                    .map(|x: &f32| x.to_bits())
+                    .collect::<Vec<_>>(),
                 "m=1 paged decode step {i} must be bit-identical to contiguous"
             );
         }
@@ -14514,8 +14692,14 @@ mod tests {
         let l_paged = model.forward(&mut sp, &[7u32, 3]);
         let l_contig = model.forward(&mut s, &[7u32, 3]);
         assert_eq!(
-            l_paged.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
-            l_contig.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
+            l_paged
+                .iter()
+                .map(|x: &f32| x.to_bits())
+                .collect::<Vec<_>>(),
+            l_contig
+                .iter()
+                .map(|x: &f32| x.to_bits())
+                .collect::<Vec<_>>(),
             "m>1 gather fallback must be bit-identical to contiguous"
         );
     }
@@ -14547,7 +14731,8 @@ mod tests {
         let loader = RandomWeightLoader::from_config(&swa_cfg, 7);
         let mut swa_model = TransformerModel::new(swa_cfg.clone(), KernelPipeline::cpu_verified());
         swa_model.load_weights(&loader).unwrap();
-        let mut full_model = TransformerModel::new(full_cfg.clone(), KernelPipeline::cpu_verified());
+        let mut full_model =
+            TransformerModel::new(full_cfg.clone(), KernelPipeline::cpu_verified());
         full_model.load_weights(&loader).unwrap();
 
         let prompt: Vec<u32> = (0..16).collect();
@@ -14705,7 +14890,10 @@ mod tests {
         // Engine-level table pin: the model's OWN rope cache row 4200
         // against the exact documented math (theta progression in f64;
         // standard config: freq_scale 1, no freq factors, ext 0).
-        let cache = model.rope_cache.as_ref().expect("Norm rope builds the cache");
+        let cache = model
+            .rope_cache
+            .as_ref()
+            .expect("Norm rope builds the cache");
         let head_dim = cfg.head_dim;
         let half = head_dim / 2;
         assert_eq!(cache.max_positions, cfg.max_seq_len);
@@ -14871,9 +15059,9 @@ mod tests {
             // EFFECTIVE window is Some (2 routes x num_layers per such
             // model); the plain twin serves the rest.
             let n_windowed_models = match (no_swa, forced) {
-                (true, _) => 0,                 // bisected: full attention everywhere
-                (false, false) => 1,            // declared window only (the swa model)
-                (false, true) => 2,             // forced: both models windowed
+                (true, _) => 0,      // bisected: full attention everywhere
+                (false, false) => 1, // declared window only (the swa model)
+                (false, true) => 2,  // forced: both models windowed
             };
             assert_eq!(
                 windowed,
@@ -14917,7 +15105,11 @@ mod tests {
             let mut cmd = std::process::Command::new(&exe);
             cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
             cmd.env("SWA_CHILD_EXACT", "1");
-            for v in ["TEMPURA_NO_SWA", "TEMPURA_SWA_FORCE", "TEMPURA_NO_PAR_PREFILL"] {
+            for v in [
+                "TEMPURA_NO_SWA",
+                "TEMPURA_SWA_FORCE",
+                "TEMPURA_NO_PAR_PREFILL",
+            ] {
                 cmd.env_remove(v);
             }
             for (k, v) in env.iter() {
@@ -14949,10 +15141,7 @@ mod tests {
             assert!(!q_full.is_empty(), "{tag}: child printed no quant full fp");
             assert!(!q_swa.is_empty(), "{tag}: child printed no quant swa fp");
             assert!(!winn.is_empty(), "{tag}: child printed no windowed count");
-            eprintln!(
-                "{tag}: windowed twin dispatches = {} (f32+quant)",
-                winn
-            );
+            eprintln!("{tag}: windowed twin dispatches = {} (f32+quant)", winn);
             fps.push((f32_full, f32_swa, q_full, q_swa));
         }
 
@@ -14997,8 +15186,14 @@ mod tests {
             forced.2, default_arm.3,
             "quant route: the forced window must reproduce the declared window exactly"
         );
-        assert_eq!(forced.1, default_arm.1, "f32: force leaves the declared-window model unchanged");
-        assert_eq!(forced.3, default_arm.3, "quant: force leaves the declared-window model unchanged");
+        assert_eq!(
+            forced.1, default_arm.1,
+            "f32: force leaves the declared-window model unchanged"
+        );
+        assert_eq!(
+            forced.3, default_arm.3,
+            "quant: force leaves the declared-window model unchanged"
+        );
 
         // (d) Determinism: re-run the default arm; every fingerprint is
         // bit-identical.
@@ -15016,10 +15211,26 @@ mod tests {
                 .map(|(_, t)| t.trim().to_string())
                 .unwrap_or_default()
         };
-        assert_eq!(grab("SWA_F32_FULL_FP "), default_arm.0, "f32 full: determinism");
-        assert_eq!(grab("SWA_F32_SWA_FP "), default_arm.1, "f32 swa: determinism");
-        assert_eq!(grab("SWA_Q_FULL_FP "), default_arm.2, "quant full: determinism");
-        assert_eq!(grab("SWA_Q_SWA_FP "), default_arm.3, "quant swa: determinism");
+        assert_eq!(
+            grab("SWA_F32_FULL_FP "),
+            default_arm.0,
+            "f32 full: determinism"
+        );
+        assert_eq!(
+            grab("SWA_F32_SWA_FP "),
+            default_arm.1,
+            "f32 swa: determinism"
+        );
+        assert_eq!(
+            grab("SWA_Q_FULL_FP "),
+            default_arm.2,
+            "quant full: determinism"
+        );
+        assert_eq!(
+            grab("SWA_Q_SWA_FP "),
+            default_arm.3,
+            "quant swa: determinism"
+        );
     }
 
     // -- TEMPURA_NO_PAR_PREFILL bisect wiring (SCAFFOLD SIMD R1) -------
@@ -15074,16 +15285,15 @@ mod tests {
         // kernels-side RoPE arm counters (SCAFFOLD SIMD R2: the armed
         // rope is a VALUE-CLASS change, so the wiring child also pins
         // which rope arm served).
-        let rt0 = tempura_kernels::rope::ROPE_THETA_CALLS
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let rp0 = tempura_kernels::rope::ROPE_POWF_CALLS
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let rt0 =
+            tempura_kernels::rope::ROPE_THETA_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let rp0 = tempura_kernels::rope::ROPE_POWF_CALLS.load(std::sync::atomic::Ordering::Relaxed);
 
         // f32 route (TransformerModel::forward, plain contiguous cache).
         let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         model.load_weights(&loader).unwrap();
-        let before =
-            tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let before = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 42);
         let l_f32 = model.forward(&mut s, &prompt);
         let n_f32 = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
@@ -15091,11 +15301,14 @@ mod tests {
             - before;
 
         // quantized route (forward_quantized over typed f32 weights).
-        let qw = crate::weights::QuantizedWeights::new_typed(std::collections::HashMap::new(), loader.tensors.clone());
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
         let mut qmodel = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         qmodel.quantized_weights = Some(qw);
-        let before =
-            tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let before = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut sq = InferenceSession::new(&cfg, TraceLevel::Off, 42);
         let l_q = qmodel.forward(&mut sq, &prompt);
         let n_q = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
@@ -15117,9 +15330,8 @@ mod tests {
         let rtd = tempura_kernels::rope::ROPE_THETA_CALLS
             .load(std::sync::atomic::Ordering::Relaxed)
             - rt0;
-        let rpd = tempura_kernels::rope::ROPE_POWF_CALLS
-            .load(std::sync::atomic::Ordering::Relaxed)
-            - rp0;
+        let rpd =
+            tempura_kernels::rope::ROPE_POWF_CALLS.load(std::sync::atomic::Ordering::Relaxed) - rp0;
 
         let bisected = std::env::var("TEMPURA_NO_PAR_PREFILL")
             .map(|v| v != "0")
@@ -15164,11 +15376,13 @@ mod tests {
             let par_calls = n_f32 + n_q;
             if exact {
                 assert_eq!(
-                    kd + ksd, par_calls,
+                    kd + ksd,
+                    par_calls,
                     "every twin call must count exactly one dot arm"
                 );
                 assert_eq!(
-                    kvd + kvsd, par_calls,
+                    kvd + kvsd,
+                    par_calls,
                     "every twin call must count exactly one v arm"
                 );
                 let dot_bisected = std::env::var("TEMPURA_NO_ATTN_DOT_SIMD")
@@ -15180,10 +15394,26 @@ mod tests {
                 let simd_class = tempura_kernels::attention::prefill_simd_class();
                 let expect_dot_simd = !dot_bisected && simd_class.is_some();
                 let expect_v_simd = !v_bisected && simd_class.is_some();
-                assert_eq!(kd, if expect_dot_simd { par_calls } else { 0 }, "dot simd arm delta");
-                assert_eq!(ksd, if expect_dot_simd { 0 } else { par_calls }, "dot scalar arm delta");
-                assert_eq!(kvd, if expect_v_simd { par_calls } else { 0 }, "v simd arm delta");
-                assert_eq!(kvsd, if expect_v_simd { 0 } else { par_calls }, "v scalar arm delta");
+                assert_eq!(
+                    kd,
+                    if expect_dot_simd { par_calls } else { 0 },
+                    "dot simd arm delta"
+                );
+                assert_eq!(
+                    ksd,
+                    if expect_dot_simd { 0 } else { par_calls },
+                    "dot scalar arm delta"
+                );
+                assert_eq!(
+                    kvd,
+                    if expect_v_simd { par_calls } else { 0 },
+                    "v simd arm delta"
+                );
+                assert_eq!(
+                    kvsd,
+                    if expect_v_simd { 0 } else { par_calls },
+                    "v scalar arm delta"
+                );
             }
         }
         // The RoPE arm (R2): exactly one arm serves every call -- the
@@ -15204,10 +15434,7 @@ mod tests {
         println!("PAR_PREFILL_F32_N {}", n_f32);
         println!("PAR_PREFILL_QUANT_FP {}", fp(&l_q));
         println!("PAR_PREFILL_QUANT_N {}", n_q);
-        println!(
-            "PAR_PREFILL_LEVER_N {} {} {} {}",
-            kd, ksd, kvd, kvsd
-        );
+        println!("PAR_PREFILL_LEVER_N {} {} {} {}", kd, ksd, kvd, kvsd);
         println!("PAR_PREFILL_ROPE_N {} {}", rtd, rpd);
         println!(
             "PAR_PREFILL_FP_FNV64 {:#x} {:#x}",
@@ -15272,10 +15499,7 @@ mod tests {
         //            fishtank, measured @ 10f7f4d)
         //   aarch64: 0xc6f477f283c6f2ed (gx10-9b99 @ 3f94c76)
         #[cfg(target_arch = "x86_64")]
-        const STANDING_FP_FNV64: &[u64] = &[
-            0xe9fc_70e6_d144_c2e9,
-            0x2c13_dcd6_f1b7_cd35,
-        ];
+        const STANDING_FP_FNV64: &[u64] = &[0xe9fc_70e6_d144_c2e9, 0x2c13_dcd6_f1b7_cd35];
         #[cfg(target_arch = "aarch64")]
         const STANDING_FP_FNV64: &[u64] = &[0xc6f4_77f2_83c6_f2ed];
         // The theta-progression ROPE class (SCAFFOLD SIMD R2): recorded
@@ -15286,10 +15510,7 @@ mod tests {
         //            + 0x98d485921a8ffebf (Zen 5 fishtank, @ 10f7f4d)
         //   aarch64: 0x6cd6d19090504114 (gx10-9b99 @ 3f94c76)
         #[cfg(target_arch = "x86_64")]
-        const ROPE_CLASS_FP_FNV64: &[u64] = &[
-            0x9f94_4227_bbad_4b5,
-            0x98d4_8592_1a8f_febf,
-        ];
+        const ROPE_CLASS_FP_FNV64: &[u64] = &[0x9f94_4227_bbad_4b5, 0x98d4_8592_1a8f_febf];
         #[cfg(target_arch = "aarch64")]
         const ROPE_CLASS_FP_FNV64: &[u64] = &[0x6cd6_d190_9050_4114];
         // The class band on the logits (the measured rope-class delta
@@ -15315,7 +15536,10 @@ mod tests {
             ("par-prefill-armed", &[]),
             (
                 "par-prefill-bisected",
-                &[("TEMPURA_NO_PAR_PREFILL", "1"), ("TEMPURA_NO_ROPE_CACHE", "1")],
+                &[
+                    ("TEMPURA_NO_PAR_PREFILL", "1"),
+                    ("TEMPURA_NO_ROPE_CACHE", "1"),
+                ],
             ),
             (
                 "par-prefill-lever-bisected",
@@ -15374,7 +15598,10 @@ mod tests {
                 .map(|l| l.split_once(marker2).unwrap().1.to_string())
                 .unwrap_or_default();
             assert!(!trace.is_empty(), "{tag}: child printed no f32 fingerprint");
-            assert!(!trace2.is_empty(), "{tag}: child printed no quant fingerprint");
+            assert!(
+                !trace2.is_empty(),
+                "{tag}: child printed no quant fingerprint"
+            );
             eprintln!("{tag}: f32 fp fnv64 = {:#x}", fnv64(&trace));
             fps.push((trace, trace2));
         }
@@ -15440,7 +15667,11 @@ mod tests {
         // (rope value-class delta + ②③ reassociation, both tiny at
         // these positions).
         let route_fp = |fp: &(String, String), i: usize| -> String {
-            if i == 0 { fp.0.clone() } else { fp.1.clone() }
+            if i == 0 {
+                fp.0.clone()
+            } else {
+                fp.1.clone()
+            }
         };
         for route in 0..2 {
             let armed_hex = route_fp(&fps[0], route);
@@ -15573,8 +15804,14 @@ mod tests {
         } else if exact {
             assert_eq!(w_f32, 3, "armed f32 route: windowed dispatch count");
             assert_eq!(w_q, 3, "armed quant route: windowed dispatch count");
-            assert_eq!(p_f32, 1, "armed f32 route: plain dispatch count (global layers)");
-            assert_eq!(p_q, 1, "armed quant route: plain dispatch count (global layers)");
+            assert_eq!(
+                p_f32, 1,
+                "armed f32 route: plain dispatch count (global layers)"
+            );
+            assert_eq!(
+                p_q, 1,
+                "armed quant route: plain dispatch count (global layers)"
+            );
             // Every twin call (plain + windowed) counts exactly one dot arm.
             assert_eq!(kd + ksd, 8, "every twin call counts exactly one dot arm");
         }
@@ -15611,10 +15848,7 @@ mod tests {
         ];
         let arms: [(&str, &[(&str, &str)]); 2] = [
             ("swa-windowed-armed", &[]),
-            (
-                "swa-windowed-bisected",
-                &[("TEMPURA_NO_PAR_PREFILL", "1")],
-            ),
+            ("swa-windowed-bisected", &[("TEMPURA_NO_PAR_PREFILL", "1")]),
         ];
         let mut fps: Vec<(String, String)> = Vec::new();
         let mut counts: Vec<[u64; 4]> = Vec::new();
@@ -15646,7 +15880,10 @@ mod tests {
             let trace = grab("SWA_WINDOWED_FP_F32 ");
             let trace2 = grab("SWA_WINDOWED_FP_QUANT ");
             assert!(!trace.is_empty(), "{tag}: child printed no f32 fingerprint");
-            assert!(!trace2.is_empty(), "{tag}: child printed no quant fingerprint");
+            assert!(
+                !trace2.is_empty(),
+                "{tag}: child printed no quant fingerprint"
+            );
             let n: Vec<u64> = grab("SWA_WINDOWED_N ")
                 .split_whitespace()
                 .map(|x| x.parse().expect("counter"))
@@ -15686,16 +15923,8 @@ mod tests {
                 .collect::<Vec<f32>>()
         };
         for route in 0..2 {
-            let armed_hex = if route == 0 {
-                &fps[0].0
-            } else {
-                &fps[0].1
-            };
-            let ref_hex = if route == 0 {
-                &fps[1].0
-            } else {
-                &fps[1].1
-            };
+            let armed_hex = if route == 0 { &fps[0].0 } else { &fps[0].1 };
+            let ref_hex = if route == 0 { &fps[1].0 } else { &fps[1].1 };
             let armed = parse(armed_hex);
             let reference = parse(ref_hex);
             assert_eq!(armed.len(), reference.len());
@@ -15847,8 +16076,7 @@ mod tests {
         let _ = model.forward(&mut s2, &prompt);
         let transfer = s2.to_transfer_with_logits(Vec::new());
         let block_size = 4;
-        let total_pages =
-            cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(block_size);
+        let total_pages = cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(block_size);
         let mut paged = PagedKvCache::new(&cfg, total_pages, block_size);
         for layer in 0..transfer.cache.num_layers {
             paged.append_kv(
@@ -15961,10 +16189,7 @@ mod tests {
             let page_stride = paged_cache.page_stride();
             for l in 0..paged_cache.num_layers() {
                 for t in 0..7 {
-                    let phys = paged_cache
-                        .block_table(l)
-                        .get_block(t / bs)
-                        .unwrap() as usize;
+                    let phys = paged_cache.block_table(l).get_block(t / bs).unwrap() as usize;
                     let base = phys * page_stride + (t % bs) * stride;
                     paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
                     paged_cache.v_pages_mut(l)[base..base + stride].fill(-1e30);
@@ -16193,7 +16418,10 @@ mod tests {
                 "model.per_layer_model_proj.weight".into(),
                 fill(&mut rng, ple_total * h),
             );
-            t.insert("model.per_layer_proj_norm.weight".into(), fill(&mut rng, ple));
+            t.insert(
+                "model.per_layer_proj_norm.weight".into(),
+                fill(&mut rng, ple),
+            );
         }
         for l in 0..cfg.num_layers {
             let hd = cfg.layer_head_dim(l);
@@ -16202,9 +16430,15 @@ mod tests {
             let inter = cfg.layer_ffn_size(l);
             let p = format!("model.layers.{l}");
             t.insert(format!("{p}.input_layernorm.weight"), fill(&mut rng, h));
-            t.insert(format!("{p}.self_attn.q_proj.weight"), fill(&mut rng, q_dim * h));
+            t.insert(
+                format!("{p}.self_attn.q_proj.weight"),
+                fill(&mut rng, q_dim * h),
+            );
             t.insert(format!("{p}.self_attn.q_norm.weight"), fill(&mut rng, hd));
-            t.insert(format!("{p}.self_attn.o_proj.weight"), fill(&mut rng, h * q_dim));
+            t.insert(
+                format!("{p}.self_attn.o_proj.weight"),
+                fill(&mut rng, h * q_dim),
+            );
             t.insert(
                 format!("{p}.self_attn.post_attention_norm.weight"),
                 fill(&mut rng, h),
@@ -16213,14 +16447,26 @@ mod tests {
                 format!("{p}.post_attention_layernorm.weight"),
                 fill(&mut rng, h),
             );
-            t.insert(format!("{p}.mlp.gate_proj.weight"), fill(&mut rng, inter * h));
+            t.insert(
+                format!("{p}.mlp.gate_proj.weight"),
+                fill(&mut rng, inter * h),
+            );
             t.insert(format!("{p}.mlp.up_proj.weight"), fill(&mut rng, inter * h));
-            t.insert(format!("{p}.mlp.down_proj.weight"), fill(&mut rng, h * inter));
+            t.insert(
+                format!("{p}.mlp.down_proj.weight"),
+                fill(&mut rng, h * inter),
+            );
             t.insert(format!("{p}.mlp.post_ffw_norm.weight"), fill(&mut rng, h));
             if cfg.layer_has_own_kv(l) {
-                t.insert(format!("{p}.self_attn.k_proj.weight"), fill(&mut rng, kv_dim * h));
+                t.insert(
+                    format!("{p}.self_attn.k_proj.weight"),
+                    fill(&mut rng, kv_dim * h),
+                );
                 t.insert(format!("{p}.self_attn.k_norm.weight"), fill(&mut rng, hd));
-                t.insert(format!("{p}.self_attn.v_proj.weight"), fill(&mut rng, kv_dim * h));
+                t.insert(
+                    format!("{p}.self_attn.v_proj.weight"),
+                    fill(&mut rng, kv_dim * h),
+                );
             }
             if g4.ple_dim > 0 {
                 t.insert(
@@ -16268,8 +16514,7 @@ mod tests {
         let qw_with = gemma4_random_weights(&cfg_with, 11);
         let qw_without = gemma4_random_weights(&cfg_without, 11);
         let m_with = TransformerModel::new(cfg_with.clone(), KernelPipeline::cpu_verified());
-        let m_without =
-            TransformerModel::new(cfg_without.clone(), KernelPipeline::cpu_verified());
+        let m_without = TransformerModel::new(cfg_without.clone(), KernelPipeline::cpu_verified());
         let prompt: Vec<u32> = (0..10).collect();
         let mut s1 = InferenceSession::new(&cfg_with, TraceLevel::Off, 1);
         let mut s2 = InferenceSession::new(&cfg_without, TraceLevel::Off, 1);
@@ -16324,8 +16569,7 @@ mod tests {
         cfg.gemma4.as_mut().unwrap().ffn_sizes = vec![512, 512, 1024, 512, 1024];
         let prompt: Vec<u32> = (0..12).collect();
 
-        let cpu_model =
-            TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        let cpu_model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         let qw_cpu = gemma4_random_weights(&cfg, 11);
         let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let cpu_logits = cpu_model.forward_gemma4_quantized(&mut s_cpu, &prompt, &qw_cpu);
@@ -16371,8 +16615,7 @@ mod tests {
         );
 
         // Decode continuation (m=1 through the same eager loop).
-        let cpu_next =
-            cpu_model.forward_gemma4_quantized(&mut s_cpu, &[5], &qw_cpu);
+        let cpu_next = cpu_model.forward_gemma4_quantized(&mut s_cpu, &[5], &qw_cpu);
         let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
         let max_diff_d = cpu_next
             .iter()
@@ -16517,15 +16760,36 @@ mod tests {
                     );
                     t.insert(format!("{p}.ssm.conv1d.bias"), fill(&mut rng, conv_dim));
                     t.insert(format!("{p}.ssm.norm.weight"), fill(&mut rng, dn_hd));
-                    t.insert(format!("{p}.ssm.out_proj.weight"), fill(&mut rng, h * dn_dim));
+                    t.insert(
+                        format!("{p}.ssm.out_proj.weight"),
+                        fill(&mut rng, h * dn_dim),
+                    );
                 }
                 crate::config::LayerKind::Attention => {
-                    t.insert(format!("{p}.self_attn.q_proj.weight"), fill(&mut rng, 2 * q_dim * h));
-                    t.insert(format!("{p}.self_attn.k_proj.weight"), fill(&mut rng, kv_dim * h));
-                    t.insert(format!("{p}.self_attn.v_proj.weight"), fill(&mut rng, kv_dim * h));
-                    t.insert(format!("{p}.self_attn.o_proj.weight"), fill(&mut rng, h * q_dim));
-                    t.insert(format!("{p}.self_attn.q_norm.weight"), fill(&mut rng, cfg.head_dim));
-                    t.insert(format!("{p}.self_attn.k_norm.weight"), fill(&mut rng, cfg.head_dim));
+                    t.insert(
+                        format!("{p}.self_attn.q_proj.weight"),
+                        fill(&mut rng, 2 * q_dim * h),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.k_proj.weight"),
+                        fill(&mut rng, kv_dim * h),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.v_proj.weight"),
+                        fill(&mut rng, kv_dim * h),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.o_proj.weight"),
+                        fill(&mut rng, h * q_dim),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.q_norm.weight"),
+                        fill(&mut rng, cfg.head_dim),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.k_norm.weight"),
+                        fill(&mut rng, cfg.head_dim),
+                    );
                     t.insert(
                         format!("{p}.self_attn.indexer_k_proj.weight"),
                         fill(&mut rng, idx_dim * h),
@@ -16545,15 +16809,36 @@ mod tests {
                 }
             }
             // MoE on every layer (the qwen4exp shape) + shared expert
-            t.insert(format!("{p}.mlp.gate.weight"), fill(&mut rng, n_experts * h));
+            t.insert(
+                format!("{p}.mlp.gate.weight"),
+                fill(&mut rng, n_experts * h),
+            );
             for e in 0..n_experts {
-                t.insert(format!("{p}.mlp.experts.{e}.gate_proj.weight"), fill(&mut rng, e_inter * h));
-                t.insert(format!("{p}.mlp.experts.{e}.up_proj.weight"), fill(&mut rng, e_inter * h));
-                t.insert(format!("{p}.mlp.experts.{e}.down_proj.weight"), fill(&mut rng, h * e_inter));
+                t.insert(
+                    format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                    fill(&mut rng, e_inter * h),
+                );
+                t.insert(
+                    format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                    fill(&mut rng, e_inter * h),
+                );
+                t.insert(
+                    format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                    fill(&mut rng, h * e_inter),
+                );
             }
-            t.insert(format!("{p}.mlp.shared_experts.gate_proj.weight"), fill(&mut rng, e_inter * h));
-            t.insert(format!("{p}.mlp.shared_experts.up_proj.weight"), fill(&mut rng, e_inter * h));
-            t.insert(format!("{p}.mlp.shared_experts.down_proj.weight"), fill(&mut rng, h * e_inter));
+            t.insert(
+                format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                fill(&mut rng, e_inter * h),
+            );
+            t.insert(
+                format!("{p}.mlp.shared_experts.up_proj.weight"),
+                fill(&mut rng, e_inter * h),
+            );
+            t.insert(
+                format!("{p}.mlp.shared_experts.down_proj.weight"),
+                fill(&mut rng, h * e_inter),
+            );
             t.insert(format!("{p}.mlp.gate_inp_shexp.weight"), fill(&mut rng, h));
             if let Some(ple) = &q4.ple {
                 if ple.layer == l {
@@ -16570,8 +16855,14 @@ mod tests {
             }
         }
         t.insert("model.hc_head_norm.weight".into(), fill(&mut rng, hc * h));
-        t.insert("model.hc_head_down.weight".into(), fill(&mut rng, lr * hc_dim));
-        t.insert("model.hc_head_up.weight".into(), fill(&mut rng, hc_dim * lr));
+        t.insert(
+            "model.hc_head_down.weight".into(),
+            fill(&mut rng, lr * hc_dim),
+        );
+        t.insert(
+            "model.hc_head_up.weight".into(),
+            fill(&mut rng, hc_dim * lr),
+        );
         t
     }
 
@@ -16644,13 +16935,7 @@ mod tests {
         let mut s1 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 2);
         let fwd = |s: &mut InferenceSession| {
-            crate::qwen4::forward_qwen4(
-                &qw,
-                &cfg,
-                cfg.qwen4.as_ref().unwrap(),
-                s,
-                &prompt,
-            )
+            crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), s, &prompt)
         };
         let l1 = fwd(&mut s1);
         let l2 = fwd(&mut s2);
@@ -16690,11 +16975,7 @@ mod tests {
             let mut mono = InferenceSession::new(&cfg, TraceLevel::Off, 1);
             let mut mono_logits = Vec::new();
             mono_logits.push(crate::qwen4::forward_qwen4(
-                &qw,
-                &cfg,
-                &q4,
-                &mut mono,
-                &prompt,
+                &qw, &cfg, &q4, &mut mono, &prompt,
             ));
             for tok in &decode_tokens {
                 mono_logits.push(crate::qwen4::forward_qwen4(
@@ -16720,14 +17001,9 @@ mod tests {
                         let decode_tokens = &decode_tokens;
                         s.spawn(move || {
                             let mut ep: EpRun<_> = EpRun::new(
-                                wire,
-                                r as u32,
-                                world,
-                                n_experts,
-                                h,
-                                16,    // max_rows
-                                1024,  // seg_bytes
-                                16,    // slots
+                                wire, r as u32, world, n_experts, h, 16,   // max_rows
+                                1024, // seg_bytes
+                                16,   // slots
                             );
                             let block = ep.block();
                             let mut sess = InferenceSession::new(cfg, TraceLevel::Off, 1);
@@ -16773,9 +17049,7 @@ mod tests {
                 }
                 let _ = (block, posted, items);
             }
-            let (p0, _, i0, _) = (
-                results[0].2, results[0].2, results[0].3, results[0].3,
-            );
+            let (p0, _, i0, _) = (results[0].2, results[0].2, results[0].3, results[0].3);
             let _ = p0;
             let _ = i0;
             println!(
@@ -16800,7 +17074,7 @@ mod tests {
     #[test]
     fn test_qwen4_ep_tp_bit_exact_tiny() {
         use crate::ep::{EpExchange, EpRun};
-        use crate::tp::{stamp_rank_composed, validate_qwen4_composed_tp_ep, TpShard, TpDims};
+        use crate::tp::{stamp_rank_composed, validate_qwen4_composed_tp_ep, TpDims, TpShard};
         use tp_ring::alltoall::MemA2aWorld;
 
         let cfg = qwen4_tiny_config();
@@ -16817,7 +17091,8 @@ mod tests {
         // only queries its block; the real-model shard export slices
         // those too, q4_shard_export --tp)
         let tp_sliced = |dims: &TpDims| -> std::collections::HashMap<String, Vec<f32>> {
-            let mut out: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+            let mut out: std::collections::HashMap<String, Vec<f32>> =
+                std::collections::HashMap::new();
             let q_dim = cfg.num_attention_heads * hd;
             let kv_dim = cfg.num_kv_heads * hd;
             let q_slice = 2 * dims.heads_loc * hd;
@@ -16903,14 +17178,9 @@ mod tests {
                                 tp_sliced(&dims),
                             );
                             let mut ep: EpRun<_> = EpRun::new(
-                                wire,
-                                r as u32,
-                                world,
-                                n_experts,
-                                h,
-                                16,    // max_rows
-                                1024,  // seg_bytes
-                                64,    // slots (the gathers ride the same stage)
+                                wire, r as u32, world, n_experts, h, 16,   // max_rows
+                                1024, // seg_bytes
+                                64,   // slots (the gathers ride the same stage)
                             );
                             // the LOCAL session config (windowed heads)
                             let mut cfg_local = cfg.clone();
@@ -17062,10 +17332,15 @@ mod tests {
         assert!(pd.deltanet_state.is_some(), "GDN state rebuilt");
         assert_eq!(pd.position, prompt.len());
         for (i, tok) in decode_tokens.iter().enumerate() {
-            let l = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut pd, &[*tok]);
+            let l = crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                &mut pd,
+                &[*tok],
+            );
             assert_eq!(
-                l,
-                mono_logits[i],
+                l, mono_logits[i],
                 "PD decode step {i} must be bit-exact vs monolithic"
             );
         }
@@ -17087,7 +17362,8 @@ mod tests {
         let decode_tokens: Vec<u32> = vec![5, 9, 2, 200, 7, 5, 9, 2, 200, 7];
 
         let mut mono = InferenceSession::new(&cfg, TraceLevel::Off, 1);
-        let _ = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut mono, &prompt);
+        let _ =
+            crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut mono, &prompt);
         let mut mono_logits = Vec::new();
         for tok in &decode_tokens {
             mono_logits.push(crate::qwen4::forward_qwen4(
@@ -17143,7 +17419,13 @@ mod tests {
         assert!(pd.deltanet_state.is_some());
         assert_eq!(pd.position, prompt.len());
         for (i, tok) in decode_tokens.iter().enumerate() {
-            let l = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut pd, &[*tok]);
+            let l = crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                &mut pd,
+                &[*tok],
+            );
             assert_eq!(l, mono_logits[i], "paged PD decode step {i} bit-exact");
         }
     }
@@ -17170,7 +17452,8 @@ mod tests {
         for p in pages {
             asm.insert(p).unwrap();
         }
-        let mut pd = InferenceSession::from_transfer(asm.into_session().unwrap(), &cfg, TraceLevel::Off);
+        let mut pd =
+            InferenceSession::from_transfer(asm.into_session().unwrap(), &cfg, TraceLevel::Off);
         crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut pd, &[5]);
     }
 
@@ -17349,13 +17632,18 @@ mod tests {
                     &[tok],
                 );
                 let gpu = wrapper.forward(&mut s_gpu, &[tok]);
-                assert!(gpu.iter().all(|v| v.is_finite()), "NaN/Inf at kpool={kpool}");
+                assert!(
+                    gpu.iter().all(|v| v.is_finite()),
+                    "NaN/Inf at kpool={kpool}"
+                );
                 let max_diff = cpu
                     .iter()
                     .zip(gpu.iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
-                eprintln!("[q4-fresh-pool] kpool={kpool} step logits max |cpu-gpu| = {max_diff:.3e}");
+                eprintln!(
+                    "[q4-fresh-pool] kpool={kpool} step logits max |cpu-gpu| = {max_diff:.3e}"
+                );
                 assert!(
                     max_diff <= 1e-3,
                     "fresh-pool step diverges at kpool={kpool}: {max_diff:.3e}"
@@ -17385,11 +17673,7 @@ mod tests {
         assert!(wrapper.gpu_model.is_some(), "GPU model upload failed");
         let mut s_on = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let logits_on = wrapper.forward(&mut s_on, &prompt);
-        let calls = wrapper
-            .gpu_model
-            .as_ref()
-            .unwrap()
-            .q4_gdn_prefill_calls();
+        let calls = wrapper.gpu_model.as_ref().unwrap().q4_gdn_prefill_calls();
         eprintln!("[q4-gdn-pf-test] device arm calls: {calls}");
         assert!(
             calls >= 4,
@@ -17404,11 +17688,7 @@ mod tests {
             .set_q4_gdn_prefill_off(true);
         let mut s_off = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let logits_off = wrapper.forward(&mut s_off, &prompt);
-        let calls_off = wrapper
-            .gpu_model
-            .as_ref()
-            .unwrap()
-            .q4_gdn_prefill_calls();
+        let calls_off = wrapper.gpu_model.as_ref().unwrap().q4_gdn_prefill_calls();
         assert_eq!(calls_off, calls, "the bisected arm still ran");
 
         let max_diff = logits_on
@@ -17504,11 +17784,7 @@ mod tests {
         assert!(wrapper.gpu_model.is_some(), "GPU model upload failed");
         let mut s_on = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let logits_on = wrapper.forward(&mut s_on, &prompt);
-        let calls = wrapper
-            .gpu_model
-            .as_ref()
-            .unwrap()
-            .q4_qsa_prefill_calls();
+        let calls = wrapper.gpu_model.as_ref().unwrap().q4_qsa_prefill_calls();
         eprintln!("[q4-qsa-pf-test] device arm layers: {calls}");
         assert!(
             calls >= 1,
@@ -17522,11 +17798,7 @@ mod tests {
             .set_q4_qsa_prefill_off(true);
         let mut s_off = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let logits_off = wrapper.forward(&mut s_off, &prompt);
-        let calls_off = wrapper
-            .gpu_model
-            .as_ref()
-            .unwrap()
-            .q4_qsa_prefill_calls();
+        let calls_off = wrapper.gpu_model.as_ref().unwrap().q4_qsa_prefill_calls();
         assert_eq!(calls_off, calls, "the bisected arm still ran");
 
         let max_diff = logits_on
@@ -17605,11 +17877,7 @@ mod tests {
             .set_q4_hc_prefill_off(true);
         let mut s_off = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let logits_off = wrapper.forward(&mut s_off, &prompt);
-        let calls_off = wrapper
-            .gpu_model
-            .as_ref()
-            .unwrap()
-            .q4_hc_prefill_calls();
+        let calls_off = wrapper.gpu_model.as_ref().unwrap().q4_hc_prefill_calls();
         assert_eq!(calls_off, calls, "the bisected arm still ran");
 
         let max_diff = logits_on
@@ -17681,8 +17949,13 @@ mod tests {
             &prompt,
         );
         assert!(cpu_logits.iter().all(|v| v.is_finite()));
-        let cpu_next =
-            crate::qwen4::forward_qwen4(&qw_cpu, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s_cpu, &[5]);
+        let cpu_next = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
         assert!(cpu_next.iter().all(|v| v.is_finite()));
 
         let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
@@ -17780,7 +18053,10 @@ mod tests {
         let logits_on = wrapper.forward(&mut s_on, &prompt);
         let calls = gpu.q4_moe_prefill_calls();
         eprintln!("[q4-moe-pf-test] full arm layers: {calls}");
-        assert!(calls >= 5, "full MoE prefill arm never ran (eligible tiny config)");
+        assert!(
+            calls >= 5,
+            "full MoE prefill arm never ran (eligible tiny config)"
+        );
         assert!(logits_on.iter().all(|v| v.is_finite()));
 
         gpu.set_q4_moe_prefill_off(true);
@@ -17890,15 +18166,8 @@ mod tests {
         let _ = wrapper.forward(&mut s_c, &prompt);
         let replays_c_before = gpu.q4_graph_replay_count();
         for (i, &tok) in toks.iter().enumerate() {
-            let t = crate::qwen4::forward_qwen4_on_gpu_greedy(
-                gpu,
-                qw,
-                &cfg,
-                q4x,
-                &mut s_c,
-                &[tok],
-            )
-            .expect("greedy route refused");
+            let t = crate::qwen4::forward_qwen4_on_gpu_greedy(gpu, qw, &cfg, q4x, &mut s_c, &[tok])
+                .expect("greedy route refused");
             let want = crate::model::argmax(&logits_a[i]);
             assert_eq!(
                 t, want,
@@ -17974,7 +18243,10 @@ mod tests {
         // Determinism: a second run must reproduce bit-exact.
         let mut s_g2 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let grouped_logits2 = wrapper.forward(&mut s_g2, &prompt);
-        assert_eq!(grouped_logits, grouped_logits2, "grouped prefill not deterministic");
+        assert_eq!(
+            grouped_logits, grouped_logits2,
+            "grouped prefill not deterministic"
+        );
 
         let max_of = |a: &[f32], b: &[f32]| {
             a.iter()
@@ -18103,10 +18375,7 @@ mod tests {
             &stream,
         )
         .expect("rope_norm_dev");
-        let dev: Vec<f32> = out
-            .to_host_vec()
-            .sync_on(&stream)
-            .expect("download");
+        let dev: Vec<f32> = out.to_host_vec().sync_on(&stream).expect("download");
 
         assert_eq!(dev.len(), host.len());
         let mismatches: Vec<usize> = host
@@ -18196,9 +18465,7 @@ mod tests {
             };
             let mut rw = |n: usize| (0..n).map(|_| rnd()).collect::<Vec<f32>>();
             let mut qw = crate::weights::QuantizedWeights::empty();
-            let ins = |qw: &mut crate::weights::QuantizedWeights,
-                       name: String,
-                       data: Vec<f32>| {
+            let ins = |qw: &mut crate::weights::QuantizedWeights, name: String, data: Vec<f32>| {
                 qw.insert_f32(name, data);
             };
             ins(
@@ -18210,8 +18477,16 @@ mod tests {
             for layer in 0..n_layers {
                 let p = format!("model.layers.{layer}");
                 ins(&mut qw, format!("{p}.input_layernorm.weight"), rw(h));
-                ins(&mut qw, format!("{p}.post_attention_layernorm.weight"), rw(h));
-                ins(&mut qw, format!("{p}.self_attn.q_proj.weight"), rw(q_dim * h));
+                ins(
+                    &mut qw,
+                    format!("{p}.post_attention_layernorm.weight"),
+                    rw(h),
+                );
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.q_proj.weight"),
+                    rw(q_dim * h),
+                );
                 ins(
                     &mut qw,
                     format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
@@ -18232,22 +18507,62 @@ mod tests {
                     format!("{p}.self_attn.v_b_proj.weight"),
                     rw(n_heads * v_head_d * kv_lora),
                 );
-                ins(&mut qw, format!("{p}.self_attn.o_proj.weight"), rw(h * vo_dim));
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.o_proj.weight"),
+                    rw(h * vo_dim),
+                );
                 if layer < 1 {
-                    ins(&mut qw, format!("{p}.mlp.gate_proj.weight"), rw(inter_dense * h));
-                    ins(&mut qw, format!("{p}.mlp.up_proj.weight"), rw(inter_dense * h));
-                    ins(&mut qw, format!("{p}.mlp.down_proj.weight"), rw(h * inter_dense));
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.gate_proj.weight"),
+                        rw(inter_dense * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.up_proj.weight"),
+                        rw(inter_dense * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.down_proj.weight"),
+                        rw(h * inter_dense),
+                    );
                 } else {
                     ins(&mut qw, format!("{p}.mlp.gate.weight"), rw(n_experts * h));
                     for e in 0..n_experts {
-                        ins(&mut qw, format!("{p}.mlp.experts.{e}.gate_proj.weight"), rw(e_inter * h));
-                        ins(&mut qw, format!("{p}.mlp.experts.{e}.up_proj.weight"), rw(e_inter * h));
-                        ins(&mut qw, format!("{p}.mlp.experts.{e}.down_proj.weight"), rw(h * e_inter));
+                        ins(
+                            &mut qw,
+                            format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                            rw(e_inter * h),
+                        );
+                        ins(
+                            &mut qw,
+                            format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                            rw(e_inter * h),
+                        );
+                        ins(
+                            &mut qw,
+                            format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                            rw(h * e_inter),
+                        );
                     }
                     let s_inter = 1 * e_inter;
-                    ins(&mut qw, format!("{p}.mlp.shared_experts.gate_proj.weight"), rw(s_inter * h));
-                    ins(&mut qw, format!("{p}.mlp.shared_experts.up_proj.weight"), rw(s_inter * h));
-                    ins(&mut qw, format!("{p}.mlp.shared_experts.down_proj.weight"), rw(h * s_inter));
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                        rw(s_inter * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.shared_experts.up_proj.weight"),
+                        rw(s_inter * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.shared_experts.down_proj.weight"),
+                        rw(h * s_inter),
+                    );
                 }
             }
             // NOTE: no lm_head.weight -- tied to the embedding (deepseek2)
@@ -18967,10 +19282,9 @@ mod tests {
             };
             let mut rw = |n: usize| (0..n).map(|_| rnd()).collect::<Vec<f32>>();
             let mut qw = crate::weights::QuantizedWeights::empty();
-            let ins =
-                |qw: &mut crate::weights::QuantizedWeights, name: String, data: Vec<f32>| {
-                    qw.insert_f32(name, data);
-                };
+            let ins = |qw: &mut crate::weights::QuantizedWeights, name: String, data: Vec<f32>| {
+                qw.insert_f32(name, data);
+            };
             ins(
                 &mut qw,
                 "model.embed_tokens.weight".into(),
@@ -18981,8 +19295,16 @@ mod tests {
             for layer in 0..cfg.num_layers {
                 let p = format!("model.layers.{layer}");
                 ins(&mut qw, format!("{p}.input_layernorm.weight"), rw(h));
-                ins(&mut qw, format!("{p}.post_attention_layernorm.weight"), rw(h));
-                ins(&mut qw, format!("{p}.self_attn.q_proj.weight"), rw(q_dim * h));
+                ins(
+                    &mut qw,
+                    format!("{p}.post_attention_layernorm.weight"),
+                    rw(h),
+                );
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.q_proj.weight"),
+                    rw(q_dim * h),
+                );
                 ins(
                     &mut qw,
                     format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
@@ -19004,23 +19326,63 @@ mod tests {
                     format!("{p}.self_attn.v_b_proj.weight"),
                     rw(n_heads * v_head_d * kv_lora),
                 );
-                ins(&mut qw, format!("{p}.self_attn.o_proj.weight"), rw(h * vo_dim));
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.o_proj.weight"),
+                    rw(h * vo_dim),
+                );
                 if layer < 1 {
                     // leading dense FFN
-                    ins(&mut qw, format!("{p}.mlp.gate_proj.weight"), rw(inter_dense * h));
-                    ins(&mut qw, format!("{p}.mlp.up_proj.weight"), rw(inter_dense * h));
-                    ins(&mut qw, format!("{p}.mlp.down_proj.weight"), rw(h * inter_dense));
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.gate_proj.weight"),
+                        rw(inter_dense * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.up_proj.weight"),
+                        rw(inter_dense * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.down_proj.weight"),
+                        rw(h * inter_dense),
+                    );
                 } else {
                     ins(&mut qw, format!("{p}.mlp.gate.weight"), rw(n_experts * h));
                     for e in 0..n_experts {
-                        ins(&mut qw, format!("{p}.mlp.experts.{e}.gate_proj.weight"), rw(e_inter * h));
-                        ins(&mut qw, format!("{p}.mlp.experts.{e}.up_proj.weight"), rw(e_inter * h));
-                        ins(&mut qw, format!("{p}.mlp.experts.{e}.down_proj.weight"), rw(h * e_inter));
+                        ins(
+                            &mut qw,
+                            format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                            rw(e_inter * h),
+                        );
+                        ins(
+                            &mut qw,
+                            format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                            rw(e_inter * h),
+                        );
+                        ins(
+                            &mut qw,
+                            format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                            rw(h * e_inter),
+                        );
                     }
                     let s_inter = 1 * e_inter;
-                    ins(&mut qw, format!("{p}.mlp.shared_experts.gate_proj.weight"), rw(s_inter * h));
-                    ins(&mut qw, format!("{p}.mlp.shared_experts.up_proj.weight"), rw(s_inter * h));
-                    ins(&mut qw, format!("{p}.mlp.shared_experts.down_proj.weight"), rw(h * s_inter));
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                        rw(s_inter * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.shared_experts.up_proj.weight"),
+                        rw(s_inter * h),
+                    );
+                    ins(
+                        &mut qw,
+                        format!("{p}.mlp.shared_experts.down_proj.weight"),
+                        rw(h * s_inter),
+                    );
                 }
             }
             // NOTE: no lm_head.weight -- tied to the embedding (deepseek2)
@@ -19033,8 +19395,18 @@ mod tests {
             let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
             let mut m = model;
             m.quantized_weights = Some(build_qw(
-                &cfg, &mla, n_heads, q_dim, vo_dim, cache_d, kv_lora, nope_d, v_head_d,
-                inter_dense, e_inter, n_experts,
+                &cfg,
+                &mla,
+                n_heads,
+                q_dim,
+                vo_dim,
+                cache_d,
+                kv_lora,
+                nope_d,
+                v_head_d,
+                inter_dense,
+                e_inter,
+                n_experts,
             ));
             let mut session = InferenceSession::new(&cfg, TraceLevel::Off, 7);
             m.forward(&mut session, tokens)
@@ -19047,15 +19419,29 @@ mod tests {
 
         // determinism: same tokens, fresh session -> identical logits
         let l1b = run(&[1, 2, 3]);
-        let max_diff: f32 = l1.iter().zip(&l1b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let max_diff: f32 = l1
+            .iter()
+            .zip(&l1b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
         assert_eq!(max_diff, 0.0, "MLA forward must be deterministic");
 
         // multi-step: continue the same session (KV grows, positions advance)
         let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         let mut m = model;
         m.quantized_weights = Some(build_qw(
-            &cfg, &mla, n_heads, q_dim, vo_dim, cache_d, kv_lora, nope_d, v_head_d,
-            inter_dense, e_inter, n_experts,
+            &cfg,
+            &mla,
+            n_heads,
+            q_dim,
+            vo_dim,
+            cache_d,
+            kv_lora,
+            nope_d,
+            v_head_d,
+            inter_dense,
+            e_inter,
+            n_experts,
         ));
         let mut session = InferenceSession::new(&cfg, TraceLevel::Off, 7);
         let _ = m.forward(&mut session, &[1, 2, 3]);
@@ -19063,7 +19449,11 @@ mod tests {
         assert!(l2.iter().all(|v| v.is_finite()));
         // the continuation must differ from a fresh single-token run (KV state)
         let l2_fresh = run(&[4]);
-        let diff: f32 = l2.iter().zip(&l2_fresh).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let diff: f32 = l2
+            .iter()
+            .zip(&l2_fresh)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
         assert!(diff > 0.0, "cached continuation should differ from fresh");
     }
 
@@ -19123,14 +19513,32 @@ mod tests {
             qw.insert_f32(format!("{p}.self_attn.q_a_proj.weight"), rw(q_lora * h));
             qw.insert_f32(format!("{p}.self_attn.q_a_layernorm.weight"), rw(q_lora));
             qw.insert_f32(format!("{p}.self_attn.q_b_proj.weight"), rw(q_dim * q_lora));
-            qw.insert_f32(format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), rw(cache_d * h));
+            qw.insert_f32(
+                format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                rw(cache_d * h),
+            );
             qw.insert_f32(format!("{p}.self_attn.kv_a_layernorm.weight"), rw(kv_lora));
-            qw.insert_f32(format!("{p}.self_attn.k_b_proj.weight"), rw(n_heads * kv_lora * nope_d));
-            qw.insert_f32(format!("{p}.self_attn.v_b_proj.weight"), rw(n_heads * v_head_d * kv_lora));
+            qw.insert_f32(
+                format!("{p}.self_attn.k_b_proj.weight"),
+                rw(n_heads * kv_lora * nope_d),
+            );
+            qw.insert_f32(
+                format!("{p}.self_attn.v_b_proj.weight"),
+                rw(n_heads * v_head_d * kv_lora),
+            );
             qw.insert_f32(format!("{p}.self_attn.o_proj.weight"), rw(h * vo_dim));
-            qw.insert_f32(format!("{p}.mlp.gate_proj.weight"), rw(cfg.intermediate_size * h));
-            qw.insert_f32(format!("{p}.mlp.up_proj.weight"), rw(cfg.intermediate_size * h));
-            qw.insert_f32(format!("{p}.mlp.down_proj.weight"), rw(h * cfg.intermediate_size));
+            qw.insert_f32(
+                format!("{p}.mlp.gate_proj.weight"),
+                rw(cfg.intermediate_size * h),
+            );
+            qw.insert_f32(
+                format!("{p}.mlp.up_proj.weight"),
+                rw(cfg.intermediate_size * h),
+            );
+            qw.insert_f32(
+                format!("{p}.mlp.down_proj.weight"),
+                rw(h * cfg.intermediate_size),
+            );
         }
 
         let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
@@ -19692,8 +20100,9 @@ mod tests {
             use rand::rngs::StdRng;
             use rand::{Rng, SeedableRng};
             let mut rng = StdRng::seed_from_u64(seed);
-            let mut rand_vec =
-                |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
+            let mut rand_vec = |size: usize| -> Vec<f32> {
+                (0..size).map(|_| rng.random_range(-0.1..0.1)).collect()
+            };
 
             let mut qw = QuantizedWeights::empty();
             qw.insert_f32("model.embed_tokens.weight".into(), rand_vec(vocab * h));
@@ -19703,16 +20112,37 @@ mod tests {
             for (i, kind) in config.layer_kinds.as_ref().unwrap().iter().enumerate() {
                 let prefix = format!("model.layers.{i}");
                 qw.insert_f32(format!("{prefix}.input_layernorm.weight"), vec![1.0; h]);
-                qw.insert_f32(format!("{prefix}.post_attention_layernorm.weight"), vec![1.0; h]);
-                qw.insert_f32(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(
+                    format!("{prefix}.post_attention_layernorm.weight"),
+                    vec![1.0; h],
+                );
+                qw.insert_f32(
+                    format!("{prefix}.mlp.gate_proj.weight"),
+                    rand_vec(inter * h),
+                );
                 qw.insert_f32(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
-                qw.insert_f32(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+                qw.insert_f32(
+                    format!("{prefix}.mlp.down_proj.weight"),
+                    rand_vec(h * inter),
+                );
                 match kind {
                     LayerKind::Attention => {
-                        qw.insert_f32(format!("{prefix}.self_attn.q_proj.weight"), rand_vec(q_dim * h));
-                        qw.insert_f32(format!("{prefix}.self_attn.k_proj.weight"), rand_vec(kv_dim * h));
-                        qw.insert_f32(format!("{prefix}.self_attn.v_proj.weight"), rand_vec(kv_dim * h));
-                        qw.insert_f32(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.q_proj.weight"),
+                            rand_vec(q_dim * h),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.k_proj.weight"),
+                            rand_vec(kv_dim * h),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.v_proj.weight"),
+                            rand_vec(kv_dim * h),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.o_proj.weight"),
+                            rand_vec(h * q_dim),
+                        );
                     }
                     LayerKind::DeltaNet => {
                         // Layer 0: qkv + gate form (Bonsai). Layer 1: in_proj.
@@ -19882,8 +20312,9 @@ mod tests {
             use rand::rngs::StdRng;
             use rand::{Rng, SeedableRng};
             let mut rng = StdRng::seed_from_u64(seed);
-            let mut rand_vec =
-                |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
+            let mut rand_vec = |size: usize| -> Vec<f32> {
+                (0..size).map(|_| rng.random_range(-0.1..0.1)).collect()
+            };
 
             let mut qw = QuantizedWeights::empty();
             qw.insert_f32("model.embed_tokens.weight".into(), rand_vec(vocab * h));
@@ -19893,10 +20324,19 @@ mod tests {
             for (i, kind) in config.layer_kinds.as_ref().unwrap().iter().enumerate() {
                 let prefix = format!("model.layers.{i}");
                 qw.insert_f32(format!("{prefix}.input_layernorm.weight"), vec![1.0; h]);
-                qw.insert_f32(format!("{prefix}.post_attention_layernorm.weight"), vec![1.0; h]);
-                qw.insert_f32(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(
+                    format!("{prefix}.post_attention_layernorm.weight"),
+                    vec![1.0; h],
+                );
+                qw.insert_f32(
+                    format!("{prefix}.mlp.gate_proj.weight"),
+                    rand_vec(inter * h),
+                );
                 qw.insert_f32(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
-                qw.insert_f32(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+                qw.insert_f32(
+                    format!("{prefix}.mlp.down_proj.weight"),
+                    rand_vec(h * inter),
+                );
                 match kind {
                     LayerKind::Attention => {
                         // Fused Q+sigmoid-gate: per-head [q | gate].
@@ -19908,20 +20348,38 @@ mod tests {
                             format!("{prefix}.self_attn.q_proj.bias"),
                             rand_vec(2 * q_dim),
                         );
-                        qw.insert_f32(format!("{prefix}.self_attn.k_proj.weight"), rand_vec(kv_dim * h));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.k_proj.weight"),
+                            rand_vec(kv_dim * h),
+                        );
                         qw.insert_f32(format!("{prefix}.self_attn.k_proj.bias"), rand_vec(kv_dim));
-                        qw.insert_f32(format!("{prefix}.self_attn.v_proj.weight"), rand_vec(kv_dim * h));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.v_proj.weight"),
+                            rand_vec(kv_dim * h),
+                        );
                         qw.insert_f32(format!("{prefix}.self_attn.v_proj.bias"), rand_vec(kv_dim));
-                        qw.insert_f32(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
-                        qw.insert_f32(format!("{prefix}.self_attn.q_norm.weight"), rand_vec(attn_hd));
-                        qw.insert_f32(format!("{prefix}.self_attn.k_norm.weight"), rand_vec(attn_hd));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.o_proj.weight"),
+                            rand_vec(h * q_dim),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.q_norm.weight"),
+                            rand_vec(attn_hd),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.k_norm.weight"),
+                            rand_vec(attn_hd),
+                        );
                     }
                     LayerKind::DeltaNet => {
                         qw.insert_f32(
                             format!("{prefix}.ssm.in_proj.weight"),
                             rand_vec(4 * dn_dim * h),
                         );
-                        qw.insert_f32(format!("{prefix}.ssm.out_proj.weight"), rand_vec(h * dn_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.out_proj.weight"),
+                            rand_vec(h * dn_dim),
+                        );
                         qw.insert_f32(
                             format!("{prefix}.ssm.beta_alpha.weight"),
                             rand_vec(2 * heads * h),
@@ -20059,8 +20517,9 @@ mod tests {
             use rand::rngs::StdRng;
             use rand::{Rng, SeedableRng};
             let mut rng = StdRng::seed_from_u64(seed);
-            let mut rand_vec =
-                |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
+            let mut rand_vec = |size: usize| -> Vec<f32> {
+                (0..size).map(|_| rng.random_range(-0.1..0.1)).collect()
+            };
             let mut qw = QuantizedWeights::empty();
             qw.insert_f32("model.embed_tokens.weight".into(), rand_vec(vocab * h));
             qw.insert_f32("model.norm.weight".into(), vec![1.0; h]);
@@ -20068,17 +20527,29 @@ mod tests {
             for (i, kind) in config.layer_kinds.as_ref().unwrap().iter().enumerate() {
                 let prefix = format!("model.layers.{i}");
                 qw.insert_f32(format!("{prefix}.input_layernorm.weight"), vec![1.0; h]);
-                qw.insert_f32(format!("{prefix}.post_attention_layernorm.weight"), vec![1.0; h]);
-                qw.insert_f32(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(
+                    format!("{prefix}.post_attention_layernorm.weight"),
+                    vec![1.0; h],
+                );
+                qw.insert_f32(
+                    format!("{prefix}.mlp.gate_proj.weight"),
+                    rand_vec(inter * h),
+                );
                 qw.insert_f32(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
-                qw.insert_f32(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+                qw.insert_f32(
+                    format!("{prefix}.mlp.down_proj.weight"),
+                    rand_vec(h * inter),
+                );
                 match kind {
                     LayerKind::Attention => {
                         qw.insert_f32(
                             format!("{prefix}.self_attn.q_proj.weight"),
                             rand_vec(2 * q_dim * h),
                         );
-                        qw.insert_f32(format!("{prefix}.self_attn.q_proj.bias"), rand_vec(2 * q_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.q_proj.bias"),
+                            rand_vec(2 * q_dim),
+                        );
                         qw.insert_f32(
                             format!("{prefix}.self_attn.k_proj.weight"),
                             rand_vec(kv_dim * h),
@@ -20089,16 +20560,28 @@ mod tests {
                             rand_vec(kv_dim * h),
                         );
                         qw.insert_f32(format!("{prefix}.self_attn.v_proj.bias"), rand_vec(kv_dim));
-                        qw.insert_f32(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
-                        qw.insert_f32(format!("{prefix}.self_attn.q_norm.weight"), rand_vec(attn_hd));
-                        qw.insert_f32(format!("{prefix}.self_attn.k_norm.weight"), rand_vec(attn_hd));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.o_proj.weight"),
+                            rand_vec(h * q_dim),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.q_norm.weight"),
+                            rand_vec(attn_hd),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.k_norm.weight"),
+                            rand_vec(attn_hd),
+                        );
                     }
                     LayerKind::DeltaNet => {
                         qw.insert_f32(
                             format!("{prefix}.ssm.in_proj.weight"),
                             rand_vec(4 * dn_dim * h),
                         );
-                        qw.insert_f32(format!("{prefix}.ssm.out_proj.weight"), rand_vec(h * dn_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.out_proj.weight"),
+                            rand_vec(h * dn_dim),
+                        );
                         qw.insert_f32(
                             format!("{prefix}.ssm.beta_alpha.weight"),
                             rand_vec(2 * heads * h),
@@ -20137,12 +20620,16 @@ mod tests {
         // step 4 and replays on 5..12.
         let mut wrapper = CutileInferenceWrapper::new(config.clone());
         wrapper.load_quantized(qw);
-        let mut s_gpu = crate::session::InferenceSession::new(&wrapper.config(), crate::TraceLevel::Off, 1);
+        let mut s_gpu =
+            crate::session::InferenceSession::new(&wrapper.config(), crate::TraceLevel::Off, 1);
         let _ = wrapper.forward(&mut s_gpu, &prompt);
         for (i, cpu) in cpu_steps.iter().enumerate() {
             let tok = 6u32 + i as u32;
             let gpu = wrapper.forward(&mut s_gpu, &[tok]);
-            assert!(gpu.iter().all(|v| v.is_finite()), "NaN/Inf logits (step {i})");
+            assert!(
+                gpu.iter().all(|v| v.is_finite()),
+                "NaN/Inf logits (step {i})"
+            );
             let max_diff = cpu
                 .iter()
                 .zip(gpu.iter())

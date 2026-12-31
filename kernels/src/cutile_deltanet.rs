@@ -625,12 +625,7 @@ impl CutileDeltaNet {
     #[track_caller]
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         let class = n.next_power_of_two();
-        let (owner, kind) = match self
-            .bufs
-            .borrow_mut()
-            .get_mut(&class)
-            .and_then(|v| v.pop())
-        {
+        let (owner, kind) = match self.bufs.borrow_mut().get_mut(&class).and_then(|v| v.pop()) {
             Some(t) => {
                 let p = t.device_pointer().cu_deviceptr() as usize;
                 if self.in_use.borrow().contains_key(&p) {
@@ -678,12 +673,7 @@ impl CutileDeltaNet {
         let ptr = owner.device_pointer().cu_deviceptr();
         crate::pool_poison::poison_fill("gdn", kind, n, ptr, stream);
         let view = unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                ptr,
-                owner.context().clone(),
-                vec![n as i32],
-                vec![1],
-            )
+            Tensor::<f32>::borrow_raw_parts(ptr, owner.context().clone(), vec![n as i32], vec![1])
         };
         {
             let mut iu = self.in_use.borrow_mut();
@@ -705,13 +695,7 @@ impl CutileDeltaNet {
             }
             iu.insert(ptr as usize, owner);
         }
-        crate::pool_dbg::log(
-            "gdn",
-            kind,
-            ptr as usize,
-            n,
-            std::panic::Location::caller(),
-        );
+        crate::pool_dbg::log("gdn", kind, ptr as usize, n, std::panic::Location::caller());
         Ok(view)
     }
 
@@ -735,11 +719,7 @@ impl CutileDeltaNet {
                 debug_assert!(owner.size() >= n);
                 crate::pool_dbg::log("gdn", "put-hit (owner recovered+pooled)", ptr, n, at);
                 let class = owner.size();
-                self.bufs
-                    .borrow_mut()
-                    .entry(class)
-                    .or_default()
-                    .push(owner);
+                self.bufs.borrow_mut().entry(class).or_default().push(owner);
             }
             None => {
                 crate::pool_dbg::log(

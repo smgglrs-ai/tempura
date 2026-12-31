@@ -45,7 +45,11 @@ fn resolve_model_path(arg: Option<String>) -> PathBuf {
     match arg {
         Some(p) => {
             let pb = PathBuf::from(&p);
-            if pb.exists() { pb } else { store.join(&p) }
+            if pb.exists() {
+                pb
+            } else {
+                store.join(&p)
+            }
         }
         None => store.join(DEFAULT_MODEL),
     }

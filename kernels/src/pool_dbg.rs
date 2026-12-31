@@ -24,13 +24,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("TEMPURA_POOL_DEBUG").is_ok())
 }
 
-pub(crate) fn log(
-    pool: &str,
-    event: &str,
-    ptr: usize,
-    n: usize,
-    at: &std::panic::Location<'_>,
-) {
+pub(crate) fn log(pool: &str, event: &str, ptr: usize, n: usize, at: &std::panic::Location<'_>) {
     if on() {
         eprintln!("[pool-dbg {pool}] {event} ptr={ptr:#x} n={n} at={at}");
     }
@@ -39,13 +33,7 @@ pub(crate) fn log(
 /// The corruption patterns fire the finding ALWAYS (never gated) once
 /// the instrument is on; the FIRST occurrence also dumps a backtrace
 /// so the freeing path is named without a debugger.
-pub(crate) fn danger(
-    pool: &str,
-    event: &str,
-    ptr: usize,
-    n: usize,
-    at: &std::panic::Location<'_>,
-) {
+pub(crate) fn danger(pool: &str, event: &str, ptr: usize, n: usize, at: &std::panic::Location<'_>) {
     if !on() {
         return;
     }

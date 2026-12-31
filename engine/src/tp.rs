@@ -254,7 +254,11 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
     if config.sliding_window.is_some() && !gemma {
         return err("TP v1 covers sliding-window attention on the Gemma arch only");
     }
-    if config.n_experts != 0 || config.mla.is_some() || config.gemma4.is_some() || config.qwen4.is_some() {
+    if config.n_experts != 0
+        || config.mla.is_some()
+        || config.gemma4.is_some()
+        || config.qwen4.is_some()
+    {
         return err("TP v1 is dense-attention only");
     }
     if config.rope_scaling.is_some() {
@@ -510,10 +514,8 @@ pub fn stamp_rank_composed(
     let r = shard.rank as usize;
     dims.world = shard.world;
     dims.rank = shard.rank;
-    dims.heads_real_loc =
-        real_extent(config.num_attention_heads, dims.heads_loc, r).unwrap_or(0);
-    dims.kv_heads_real_loc =
-        real_extent(config.num_kv_heads, dims.kv_heads_loc, r).unwrap_or(0);
+    dims.heads_real_loc = real_extent(config.num_attention_heads, dims.heads_loc, r).unwrap_or(0);
+    dims.kv_heads_real_loc = real_extent(config.num_kv_heads, dims.kv_heads_loc, r).unwrap_or(0);
     let group = dims.heads_loc / dims.kv_heads_loc;
     if dims.heads_real_loc.div_ceil(group) > dims.kv_heads_real_loc {
         return err(format!(
@@ -875,10 +877,12 @@ impl ShardedQuantWeights {
         // gate/up/down slice their REAL ranges (conservation exact).
         let mut bs_mlp = 1usize;
         for layer in 0..config.num_layers {
-            for suffix in ["mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"] {
-                if let Some((dtype, _)) =
-                    typed(&format!("model.layers.{layer}.{suffix}"))
-                {
+            for suffix in [
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "mlp.down_proj.weight",
+            ] {
+                if let Some((dtype, _)) = typed(&format!("model.layers.{layer}.{suffix}")) {
                     bs_mlp = bs_mlp.max(dtype.block_size());
                 }
             }
@@ -982,7 +986,9 @@ impl ShardedQuantWeights {
                         map.insert(
                             name,
                             ProjWeight::F32(tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                                dtype, bytes, config.head_dim,
+                                dtype,
+                                bytes,
+                                config.head_dim,
                             )),
                         );
                     } else {
@@ -1058,9 +1064,7 @@ impl ShardedQuantWeights {
                                 data: if replicated_kv {
                                     bytes.to_vec()
                                 } else if is_head {
-                                    quant_slice_rows_pad_zeros(
-                                        bytes, dtype, h, row_lo, real, loc,
-                                    )
+                                    quant_slice_rows_pad_zeros(bytes, dtype, h, row_lo, real, loc)
                                 } else {
                                     quant_slice_rows(bytes, dtype, h, row_lo, row_lo + real)
                                 },
@@ -1182,11 +1186,7 @@ impl ShardedWeights {
     /// f32 path, safetensors, test maps). The full tensor is materialized
     /// per tensor and sliced immediately, so peak memory is one full
     /// tensor + the shard.
-    pub fn load(
-        loader: &dyn WeightLoader,
-        config: &ModelConfig,
-        shard: TpShard,
-    ) -> TpResult<Self> {
+    pub fn load(loader: &dyn WeightLoader, config: &ModelConfig, shard: TpShard) -> TpResult<Self> {
         let mut dims = validate_llama_class_tp(config, shard.world)?;
         dims.vocab_lo = shard.rank as usize * dims.vocab_loc;
         let dims = stamp_rank(dims, config, shard)?;
@@ -1217,7 +1217,9 @@ impl ShardedWeights {
         );
         let embed_full = loader
             .load_tensor("model.embed_tokens.weight")
-            .map_err(|e| TpError("load model.embed_tokens.weight".to_string() + &format!(": {e:?}")))?;
+            .map_err(|e| {
+                TpError("load model.embed_tokens.weight".to_string() + &format!(": {e:?}"))
+            })?;
         if embed_full.len() != config.vocab_size * config.hidden_size {
             return err(format!(
                 "model.embed_tokens.weight: expected {} elems, got {}",
@@ -1245,7 +1247,12 @@ impl ShardedWeights {
                         w.len()
                     ));
                 }
-                ProjWeight::F32(shard_rows_padded(&w, config.hidden_size, shard.rank, shard.world))
+                ProjWeight::F32(shard_rows_padded(
+                    &w,
+                    config.hidden_size,
+                    shard.rank,
+                    shard.world,
+                ))
             }
             Err(_) => map
                 .get("model.embed_tokens.weight")
@@ -1331,11 +1338,7 @@ impl ShardedWeights {
                 let (row_lo, real, loc) = if replicated_kv {
                     (0, out_dim, out_dim)
                 } else {
-                    (
-                        shard.rank as usize * loc_rows,
-                        real_rows,
-                        loc_rows,
-                    )
+                    (shard.rank as usize * loc_rows, real_rows, loc_rows)
                 };
                 map.insert(
                     name,
@@ -1483,10 +1486,20 @@ fn attention_partial(
     let mut v = vec![0.0f32; seq_len * dims.kv_loc];
     need_proj(w, &format!("{p}.self_attn.q_proj.weight"))?
         .gemm(normed, &mut q, seq_len, dims.q_loc, h)?;
-    need_proj(w, &format!("{p}.self_attn.k_proj.weight"))?
-        .gemm(normed, &mut k, seq_len, dims.kv_loc, h)?;
-    need_proj(w, &format!("{p}.self_attn.v_proj.weight"))?
-        .gemm(normed, &mut v, seq_len, dims.kv_loc, h)?;
+    need_proj(w, &format!("{p}.self_attn.k_proj.weight"))?.gemm(
+        normed,
+        &mut k,
+        seq_len,
+        dims.kv_loc,
+        h,
+    )?;
+    need_proj(w, &format!("{p}.self_attn.v_proj.weight"))?.gemm(
+        normed,
+        &mut v,
+        seq_len,
+        dims.kv_loc,
+        h,
+    )?;
 
     if config.use_qk_norm {
         apply_head_rmsnorm(
@@ -1616,8 +1629,13 @@ fn attention_partial(
         compact
     };
     let mut partial = vec![0.0f32; seq_len * h];
-    need_proj(w, &format!("{p}.self_attn.o_proj.weight"))?
-        .gemm(&o_in, &mut partial, seq_len, h, q_real_loc)?;
+    need_proj(w, &format!("{p}.self_attn.o_proj.weight"))?.gemm(
+        &o_in,
+        &mut partial,
+        seq_len,
+        h,
+        q_real_loc,
+    )?;
     Ok(partial)
 }
 
@@ -1659,8 +1677,13 @@ fn ffn_partial(
     }
 
     let mut partial = vec![0.0f32; seq_len * h];
-    need_proj(w, &format!("{p}.mlp.down_proj.weight"))?
-        .gemm(&gate, &mut partial, seq_len, h, inter_loc)?;
+    need_proj(w, &format!("{p}.mlp.down_proj.weight"))?.gemm(
+        &gate,
+        &mut partial,
+        seq_len,
+        h,
+        inter_loc,
+    )?;
     Ok(partial)
 }
 
@@ -1882,8 +1905,9 @@ fn forward_hidden_tp(
             h,
             config.layer_norm_eps,
         )?;
-        let mut partial =
-            attention_partial(config, dims, w, rank, session, &normed, layer, seq_len, &positions)?;
+        let mut partial = attention_partial(
+            config, dims, w, rank, session, &normed, layer, seq_len, &positions,
+        )?;
         ar.sum_in_place(&mut partial)
             .map_err(|e| TpError(format!("allreduce (attn L{layer}): {e}")))?;
         for i in 0..hidden.len() {
@@ -2006,7 +2030,9 @@ pub fn forward_tp_reference<W: TpWeights>(
         let mut partials = Vec::with_capacity(world as usize);
         for r in 0..world as usize {
             let rdims = *shards[r].dims();
-            partials.push(ffn_partial(config, &rdims, &shards[r], &normed2, layer, seq_len)?);
+            partials.push(ffn_partial(
+                config, &rdims, &shards[r], &normed2, layer, seq_len,
+            )?);
         }
         let combined = tp_ring::reference::ring_reference(&partials);
         let combined = &combined[0];
@@ -2163,10 +2189,7 @@ mod tests {
         }
     }
 
-    fn random_full_weights(
-        config: &ModelConfig,
-        seed: u64,
-    ) -> HashMap<String, Vec<f32>> {
+    fn random_full_weights(config: &ModelConfig, seed: u64) -> HashMap<String, Vec<f32>> {
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
         let mut rng = StdRng::seed_from_u64(seed);
@@ -2178,7 +2201,10 @@ mod tests {
         let mut rv = |rng: &mut StdRng, n: usize| -> Vec<f32> {
             (0..n).map(|_| rng.random_range(-0.2..0.2)).collect()
         };
-        m.insert("model.embed_tokens.weight".into(), rv(&mut rng, config.vocab_size * h));
+        m.insert(
+            "model.embed_tokens.weight".into(),
+            rv(&mut rng, config.vocab_size * h),
+        );
         m.insert("model.norm.weight".into(), vec![1.0; h]);
         m.insert("lm_head.weight".into(), rv(&mut rng, config.vocab_size * h));
         for l in 0..config.num_layers {
@@ -2186,8 +2212,14 @@ mod tests {
             m.insert(format!("{p}.input_layernorm.weight"), vec![1.0; h]);
             m.insert(format!("{p}.post_attention_layernorm.weight"), vec![1.0; h]);
             if config.use_qk_norm {
-                m.insert(format!("{p}.self_attn.q_norm.weight"), vec![1.0; config.head_dim]);
-                m.insert(format!("{p}.self_attn.k_norm.weight"), vec![1.0; config.head_dim]);
+                m.insert(
+                    format!("{p}.self_attn.q_norm.weight"),
+                    vec![1.0; config.head_dim],
+                );
+                m.insert(
+                    format!("{p}.self_attn.k_norm.weight"),
+                    vec![1.0; config.head_dim],
+                );
             }
             m.insert(format!("{p}.self_attn.q_proj.weight"), rv(&mut rng, q * h));
             m.insert(format!("{p}.self_attn.k_proj.weight"), rv(&mut rng, kv * h));
@@ -2251,11 +2283,9 @@ mod tests {
             (0..3).map(|i| 5 + i * 7).collect(),
         ];
         for (step, tokens) in token_steps.iter().enumerate() {
-            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
-                .unwrap();
-            let mut dist: Vec<Vec<f32>> = (0..world as usize)
-                .map(|_| Vec::new())
-                .collect();
+            let reference =
+                forward_tp_reference(&config, &shards, &mut ref_sessions, tokens).unwrap();
+            let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
             std::thread::scope(|s| {
                 for (((w, sess), ar), out) in shards
                     .iter()
@@ -2376,7 +2406,10 @@ mod tests {
             .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 3))
             .collect();
         std::thread::scope(|s| {
-            for ((w, sess), ar) in shards.iter().zip(greedy_sessions.iter_mut()).zip(bridges.iter())
+            for ((w, sess), ar) in shards
+                .iter()
+                .zip(greedy_sessions.iter_mut())
+                .zip(bridges.iter())
             {
                 let tokens = tokens.clone();
                 let config = &config;
@@ -2415,8 +2448,7 @@ mod tests {
             crate::pipeline::KernelPipeline::cpu_verified(),
         );
         model.load_weights(&MapLoader(full.clone())).unwrap();
-        let mut mono_session =
-            InferenceSession::new(&config, crate::trace::TraceLevel::Off, 3);
+        let mut mono_session = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 3);
         let mono = model.forward(&mut mono_session, &tokens);
 
         let mut max_abs = 0f32;
@@ -2511,14 +2543,11 @@ mod tests {
             idx
         };
 
-        let token_steps: Vec<Vec<u32>> = vec![
-            (0..5).map(|i| 3 + i * 11 % 30).collect(),
-            vec![9],
-            vec![17],
-        ];
+        let token_steps: Vec<Vec<u32>> =
+            vec![(0..5).map(|i| 3 + i * 11 % 30).collect(), vec![9], vec![17]];
         for (step, tokens) in token_steps.iter().enumerate() {
-            let ref_logits = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
-                .unwrap();
+            let ref_logits =
+                forward_tp_reference(&config, &shards, &mut ref_sessions, tokens).unwrap();
             let expect = first_max(&ref_logits);
             let mut got = vec![0u32; world as usize];
             std::thread::scope(|s| {
@@ -2566,8 +2595,9 @@ mod tests {
         let h = config.hidden_size;
         let mut expect = vec![0f32; tokens.len() * h];
         for (t, &tok) in tokens.iter().enumerate() {
-            expect[t * h..(t + 1) * h]
-                .copy_from_slice(&full["model.embed_tokens.weight"][tok as usize * h..(tok as usize + 1) * h]);
+            expect[t * h..(t + 1) * h].copy_from_slice(
+                &full["model.embed_tokens.weight"][tok as usize * h..(tok as usize + 1) * h],
+            );
         }
         // BOTH ranks must run the collective (a one-rank allgather
         // deadlocks by definition).
@@ -2587,15 +2617,24 @@ mod tests {
                 });
             }
         });
-        assert_eq!(got[1], expect, "embedding gather must be the full-table lookup");
+        assert_eq!(
+            got[1], expect,
+            "embedding gather must be the full-table lookup"
+        );
         assert_eq!(got[0], expect, "ranks agree (allgather property)");
 
         // lm_head: rank 1's gathered row vs the full-table matmul (through
         // the same final RMSNorm final_logits applies).
         let hidden: Vec<f32> = (0..h).map(|i| 0.01 * i as f32).collect();
         let mut normed = vec![0f32; h];
-        rmsnorm_into(&hidden, &full["model.norm.weight"], &mut normed, h, config.layer_norm_eps)
-            .unwrap();
+        rmsnorm_into(
+            &hidden,
+            &full["model.norm.weight"],
+            &mut normed,
+            h,
+            config.layer_norm_eps,
+        )
+        .unwrap();
         let mut expect = vec![0f32; config.vocab_size];
         CpuMatMul
             .forward_b_transposed(
@@ -2623,7 +2662,10 @@ mod tests {
                 });
             }
         });
-        assert_eq!(got[1], expect, "lm_head gather must be the full-table matmul");
+        assert_eq!(
+            got[1], expect,
+            "lm_head gather must be the full-table matmul"
+        );
         assert_eq!(got[0], expect, "ranks agree (allgather property)");
     }
 
@@ -2646,7 +2688,13 @@ mod tests {
 
         let q8_0_bytes = |f32s: &[f32]| -> Vec<u8> {
             let nb = f32s.len() / 32;
-            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0i8; 32] }; nb];
+            let mut blocks = vec![
+                BlockQ8_0 {
+                    d: 0,
+                    qs: [0i8; 32]
+                };
+                nb
+            ];
             quantize_row_q8_0(f32s, &mut blocks);
             let mut out = Vec::with_capacity(nb * 34);
             for b in &blocks {
@@ -2661,7 +2709,10 @@ mod tests {
         let build_qw = || {
             let mut typed = HashMap::new();
             let mut f32_map = HashMap::new();
-            f32_map.insert("model.norm.weight".to_string(), full["model.norm.weight"].clone());
+            f32_map.insert(
+                "model.norm.weight".to_string(),
+                full["model.norm.weight"].clone(),
+            );
             for name in ["model.embed_tokens.weight", "lm_head.weight"] {
                 typed.insert(name.to_string(), (GgmlType::Q8_0, q8_0_bytes(&full[name])));
             }
@@ -2726,14 +2777,11 @@ mod tests {
         let max_elems = world as usize * 8 * config.hidden_size;
         let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
 
-        let token_steps: Vec<Vec<u32>> = vec![
-            (0..5).map(|i| 3 + i * 11 % 30).collect(),
-            vec![9],
-            vec![17],
-        ];
+        let token_steps: Vec<Vec<u32>> =
+            vec![(0..5).map(|i| 3 + i * 11 % 30).collect(), vec![9], vec![17]];
         for (step, tokens) in token_steps.iter().enumerate() {
-            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
-                .unwrap();
+            let reference =
+                forward_tp_reference(&config, &shards, &mut ref_sessions, tokens).unwrap();
             let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
             std::thread::scope(|s| {
                 for (((w, sess), ar), out) in shards
@@ -2829,8 +2877,8 @@ mod tests {
             vec![11],
         ];
         for (step, tokens) in token_steps.iter().enumerate() {
-            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
-                .unwrap();
+            let reference =
+                forward_tp_reference(&config, &shards, &mut ref_sessions, tokens).unwrap();
             let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
             std::thread::scope(|s| {
                 for (((w, sess), ar), out) in shards
@@ -2859,7 +2907,10 @@ mod tests {
         mqa2.architecture = Architecture::Gemma;
         mqa2.rmsnorm_offset = true;
         mqa2.embedding_scale = true;
-        assert!(validate_llama_class_tp(&mqa2, 4).is_err(), "n_kv=2 < world=4 must reject");
+        assert!(
+            validate_llama_class_tp(&mqa2, 4).is_err(),
+            "n_kv=2 < world=4 must reject"
+        );
         // llama-class quirks stay rejected on the Llama arch
         let mut bad = llama_test_config(64, 4, 2, 128, 2, false);
         bad.rmsnorm_offset = true;
@@ -2897,7 +2948,10 @@ mod tests {
         // fractional group is rejected
         let mut bad = llama_test_config(72, 18, 4, 96, 2, false);
         bad.vocab_size = 48;
-        assert!(validate_llama_class_tp(&bad, 3).is_err(), "18/4 group must reject");
+        assert!(
+            validate_llama_class_tp(&bad, 3).is_err(),
+            "18/4 group must reject"
+        );
         // pad-only rank (H=4 kv=1 world 3: rank 2's window starts at 4)
         let small = llama_test_config(64, 4, 1, 96, 2, false);
         assert_eq!(validate_llama_class_tp(&small, 3).unwrap().heads_loc, 2);
@@ -2929,12 +2983,18 @@ mod tests {
         let dims = validate_llama_class_tp(&config, world).unwrap();
         let shard = ShardedWeights::from_full_map(&full, &config, TpShard::new(2, world)).unwrap();
         let pd = *shard.dims();
-        assert_eq!((pd.heads_real_loc, pd.kv_heads_real_loc, pd.inter_real_loc), (4, 2, 32));
+        assert_eq!(
+            (pd.heads_real_loc, pd.kv_heads_real_loc, pd.inter_real_loc),
+            (4, 2, 32)
+        );
 
         // the synthesized pad rows are EXACT zeros (q window: 6 heads,
         // real 4; kv window: 3 heads, real 2)
-        for suffix in ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"]
-        {
+        for suffix in [
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+        ] {
             let w = match shard.proj(&format!("model.layers.0.{suffix}")) {
                 Some(ProjWeight::F32(w)) => w,
                 _ => panic!("expected f32 shard"),
@@ -2993,7 +3053,12 @@ mod tests {
             let df = &full[&format!("{p}.mlp.down_proj.weight")];
             um.insert(
                 format!("{p}.mlp.down_proj.weight"),
-                ProjWeight::F32(shard_cols_range(df, config.intermediate_size, inter_row_lo, 32)),
+                ProjWeight::F32(shard_cols_range(
+                    df,
+                    config.intermediate_size,
+                    inter_row_lo,
+                    32,
+                )),
             );
             if config.use_qk_norm {
                 um.insert(
@@ -3058,24 +3123,55 @@ mod tests {
         let mut sess_u = InferenceSession::new(&lcfg_u, crate::trace::TraceLevel::Off, 1);
 
         let seq = 5;
-        let normed: Vec<f32> = (0..seq * h).map(|i| 0.02 * (i as f32 % 17.0) - 0.1).collect();
+        let normed: Vec<f32> = (0..seq * h)
+            .map(|i| 0.02 * (i as f32 % 17.0) - 0.1)
+            .collect();
         let positions: Vec<u32> = (0..seq as u32).collect();
-        let partial_p = attention_partial(&config, &pd, &shard, 2, &mut sess_p, &normed, 0, seq, &positions)
-            .unwrap();
-        let partial_u = attention_partial(&config, &ud, &unpadded, 2, &mut sess_u, &normed, 0, seq, &positions)
-            .unwrap();
-        assert!(partial_p.iter().all(|x| x.is_finite()), "NaN class in the padded grid");
-        assert_eq!(partial_p, partial_u, "padded-grid o_proj partial must be bit-exact vs the unpadded per-rank forward");
+        let partial_p = attention_partial(
+            &config,
+            &pd,
+            &shard,
+            2,
+            &mut sess_p,
+            &normed,
+            0,
+            seq,
+            &positions,
+        )
+        .unwrap();
+        let partial_u = attention_partial(
+            &config,
+            &ud,
+            &unpadded,
+            2,
+            &mut sess_u,
+            &normed,
+            0,
+            seq,
+            &positions,
+        )
+        .unwrap();
+        assert!(
+            partial_p.iter().all(|x| x.is_finite()),
+            "NaN class in the padded grid"
+        );
+        assert_eq!(
+            partial_p, partial_u,
+            "padded-grid o_proj partial must be bit-exact vs the unpadded per-rank forward"
+        );
 
         // second step (decode shape, cache readback through the envelope)
         let one: Vec<f32> = (0..h).map(|i| 0.01 * i as f32).collect();
         let pos1 = [seq as u32];
-        let partial_p = attention_partial(&config, &pd, &shard, 2, &mut sess_p, &one, 0, 1, &pos1)
-            .unwrap();
-        let partial_u = attention_partial(&config, &ud, &unpadded, 2, &mut sess_u, &one, 0, 1, &pos1)
-            .unwrap();
+        let partial_p =
+            attention_partial(&config, &pd, &shard, 2, &mut sess_p, &one, 0, 1, &pos1).unwrap();
+        let partial_u =
+            attention_partial(&config, &ud, &unpadded, 2, &mut sess_u, &one, 0, 1, &pos1).unwrap();
         assert!(partial_p.iter().all(|x| x.is_finite()));
-        assert_eq!(partial_p, partial_u, "decode step: padded must be bit-exact");
+        assert_eq!(
+            partial_p, partial_u,
+            "decode step: padded must be bit-exact"
+        );
 
         // FFN: the padded store's gate/up rows are real-only, so the
         // partials match trivially — pin it anyway (the invariant that
@@ -3129,8 +3225,8 @@ mod tests {
             (0..3).map(|i| 5 + i * 11).collect(),
         ];
         for (step, tokens) in token_steps.iter().enumerate() {
-            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
-                .unwrap();
+            let reference =
+                forward_tp_reference(&config, &shards, &mut ref_sessions, tokens).unwrap();
             assert!(
                 reference.iter().all(|x| x.is_finite()),
                 "NaN in the padded TP=3 forward"
@@ -3178,8 +3274,14 @@ mod tests {
             .collect();
         let mut last = 5u32;
         for step in 0..4 {
-            let tokens: Vec<u32> = if step == 0 { (0..4).map(|i| 3 + i * 13).collect() } else { vec![last] };
-            let expect = first_max(&forward_tp_reference(&config, &shards, &mut ref_sessions, &tokens).unwrap());
+            let tokens: Vec<u32> = if step == 0 {
+                (0..4).map(|i| 3 + i * 13).collect()
+            } else {
+                vec![last]
+            };
+            let expect = first_max(
+                &forward_tp_reference(&config, &shards, &mut ref_sessions, &tokens).unwrap(),
+            );
             let mut got = vec![0u32; world as usize];
             std::thread::scope(|s| {
                 for (((w, sess), ar), out) in shards
@@ -3220,7 +3322,13 @@ mod tests {
 
         let q8_0_bytes = |f32s: &[f32]| -> Vec<u8> {
             let nb = f32s.len() / 32;
-            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0i8; 32] }; nb];
+            let mut blocks = vec![
+                BlockQ8_0 {
+                    d: 0,
+                    qs: [0i8; 32]
+                };
+                nb
+            ];
             quantize_row_q8_0(f32s, &mut blocks);
             let mut out = Vec::with_capacity(nb * 34);
             for b in &blocks {
@@ -3234,14 +3342,20 @@ mod tests {
 
         let mut typed = HashMap::new();
         let mut f32_map = HashMap::new();
-        f32_map.insert("model.norm.weight".to_string(), full["model.norm.weight"].clone());
+        f32_map.insert(
+            "model.norm.weight".to_string(),
+            full["model.norm.weight"].clone(),
+        );
         for name in ["model.embed_tokens.weight", "lm_head.weight"] {
             typed.insert(name.to_string(), (GgmlType::Q8_0, q8_0_bytes(&full[name])));
         }
         for l in 0..config.num_layers {
             let p = format!("model.layers.{l}");
             for suffix in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
-                f32_map.insert(format!("{p}.{suffix}"), full[&format!("{p}.{suffix}")].clone());
+                f32_map.insert(
+                    format!("{p}.{suffix}"),
+                    full[&format!("{p}.{suffix}")].clone(),
+                );
             }
             if config.use_qk_norm {
                 f32_map.insert(
@@ -3299,14 +3413,11 @@ mod tests {
             .collect();
         let bridges =
             in_process_ring_bridges(world, world as usize * 8 * config.hidden_size, 16, 4);
-        let token_steps: Vec<Vec<u32>> = vec![
-            (0..5).map(|i| 3 + i * 11 % 47).collect(),
-            vec![9],
-            vec![17],
-        ];
+        let token_steps: Vec<Vec<u32>> =
+            vec![(0..5).map(|i| 3 + i * 11 % 47).collect(), vec![9], vec![17]];
         for (step, tokens) in token_steps.iter().enumerate() {
-            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
-                .unwrap();
+            let reference =
+                forward_tp_reference(&config, &shards, &mut ref_sessions, tokens).unwrap();
             let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
             std::thread::scope(|s| {
                 for (((w, sess), ar), out) in shards
@@ -3394,8 +3505,10 @@ mod kani_proofs {
         let r1: usize = kani::any();
         let r2: usize = kani::any();
         kani::assume(r1 < world && r2 < world && r1 != r2);
-        assert!(r1 * heads_loc + heads_loc <= r2 * heads_loc
-            || r2 * heads_loc + heads_loc <= r1 * heads_loc);
+        assert!(
+            r1 * heads_loc + heads_loc <= r2 * heads_loc
+                || r2 * heads_loc + heads_loc <= r1 * heads_loc
+        );
         assert!(real_extent(h, heads_loc, 0) == Some(heads_loc));
     }
 

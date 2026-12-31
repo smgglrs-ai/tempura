@@ -24,7 +24,8 @@ fn unpack_scales_mins_k4(scales: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
     sc[..4].copy_from_slice(&(u0 & 0x3f3f3f3f).to_le_bytes());
     sc[4..].copy_from_slice(&((u2 & 0x0f0f0f0f) | (((u0 >> 6) & 0x03030303) << 4)).to_le_bytes());
     mn[..4].copy_from_slice(&(u1 & 0x3f3f3f3f).to_le_bytes());
-    mn[4..].copy_from_slice(&((u2 >> 4) & 0x0f0f0f0f | (((u1 >> 6) & 0x03030303) << 4)).to_le_bytes());
+    mn[4..]
+        .copy_from_slice(&((u2 >> 4) & 0x0f0f0f0f | (((u1 >> 6) & 0x03030303) << 4)).to_le_bytes());
     (sc, mn)
 }
 
@@ -240,8 +241,11 @@ mod tests {
             let mut rng = Rng::new(0xdeadbeef + nb as u64);
             let x: Vec<BlockQ4K> = (0..nb).map(|_| rng.q4k()).collect();
             let y: Vec<BlockQ8K> = (0..nb).map(|_| rng.q8k()).collect();
-            let generic =
-                crate::ggml::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(nb * QK_K, &x, &y);
+            let generic = crate::ggml::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(
+                nb * QK_K,
+                &x,
+                &y,
+            );
             let idiomatic = vec_dot_q4_k_q8_k(nb * QK_K, &x, &y);
             assert_eq!(
                 generic.to_bits(),
@@ -257,8 +261,11 @@ mod tests {
             let mut rng = Rng::new(0xcafef00d + nb as u64);
             let x: Vec<BlockQ6K> = (0..nb).map(|_| rng.q6k()).collect();
             let y: Vec<BlockQ8K> = (0..nb).map(|_| rng.q8k()).collect();
-            let generic =
-                crate::ggml::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(nb * QK_K, &x, &y);
+            let generic = crate::ggml::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(
+                nb * QK_K,
+                &x,
+                &y,
+            );
             let idiomatic = vec_dot_q6_k_q8_k(nb * QK_K, &x, &y);
             assert_eq!(
                 generic.to_bits(),
@@ -381,8 +388,17 @@ mod kani_proofs {
         for b in bsums.iter_mut() {
             kani::assume(*b >= -2048 && *b <= 2047);
         }
-        let x = BlockQ4K { d: 0x3800, dmin: 0x3800, scales, qs };
-        let y = BlockQ8K { d: 1.0, qs: yqs, bsums };
+        let x = BlockQ4K {
+            d: 0x3800,
+            dmin: 0x3800,
+            scales,
+            qs,
+        };
+        let y = BlockQ8K {
+            d: 1.0,
+            qs: yqs,
+            bsums,
+        };
         let r = vec_dot_q4_k_q8_k(QK_K, &[x], &[y]);
         assert!(r.is_finite());
     }
@@ -397,8 +413,17 @@ mod kani_proofs {
         for b in scales.iter_mut() {
             kani::assume(*b >= 0 && *b <= 63);
         }
-        let x = BlockQ6K { d: 0x3800, ql, qh, scales };
-        let y = BlockQ8K { d: 1.0, qs: yqs, bsums: [0i16; 16] };
+        let x = BlockQ6K {
+            d: 0x3800,
+            ql,
+            qh,
+            scales,
+        };
+        let y = BlockQ8K {
+            d: 1.0,
+            qs: yqs,
+            bsums: [0i16; 16],
+        };
         let r = vec_dot_q6_k_q8_k(QK_K, &[x], &[y]);
         assert!(r.is_finite());
     }
@@ -413,14 +438,19 @@ mod kani_proofs {
         let qs: [u8; 128] = kani::any();
         let yqs: [i8; 256] = kani::any();
         let bsums: [i16; 16] = kani::any();
-        let x = BlockQ4K { d: 0x3800, dmin: 0x3800, scales, qs };
-        let y = BlockQ8K { d: 1.0, qs: yqs, bsums };
+        let x = BlockQ4K {
+            d: 0x3800,
+            dmin: 0x3800,
+            scales,
+            qs,
+        };
+        let y = BlockQ8K {
+            d: 1.0,
+            qs: yqs,
+            bsums,
+        };
         let a = vec_dot_q4_k_q8_k(QK_K, &[x.clone()], &[y.clone()]);
-        let b = crate::ggml::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(
-            QK_K,
-            &[x],
-            &[y],
-        );
+        let b = crate::ggml::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(QK_K, &[x], &[y]);
         assert_eq!(a.to_bits(), b.to_bits());
     }
 }

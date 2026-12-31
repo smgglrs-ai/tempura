@@ -275,7 +275,10 @@ fn scheduler_preempt_requeue_preserves_prompt_and_budget() {
     let readmitted = scheduler.admit_new_requests();
     assert_eq!(readmitted.len(), 1, "r1 readmitted");
     assert_eq!(readmitted[0].request_id, "r1");
-    assert_eq!(readmitted[0].token_ids, r1_prompt, "requeue keeps only the prompt");
+    assert_eq!(
+        readmitted[0].token_ids, r1_prompt,
+        "requeue keeps only the prompt"
+    );
     assert_eq!(readmitted[0].position, 0, "readmitted from position 0");
     assert_eq!(readmitted[0].state, SequenceState::Prefill);
     assert_eq!(
@@ -308,12 +311,7 @@ async fn engine_loop_preemption_with_moe_matches_uncontended() {
 
     let (engine_tx, engine_rx) = tokio::sync::mpsc::channel::<EngineRequest>(16);
     let scheduler = Arc::new(Mutex::new(BatchScheduler::new(4, 4096, 1)));
-    let task = EngineTask::new(
-        model.clone(),
-        None,
-        engine_rx,
-        scheduler.clone(),
-    );
+    let task = EngineTask::new(model.clone(), None, engine_rx, scheduler.clone());
     tokio::task::spawn_blocking(move || task.run());
 
     // Contended run: A first, B right behind it. With one slot, B's

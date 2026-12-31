@@ -29,14 +29,14 @@
 // silently drifted still fails on bits_sum).  Joinable with
 // bench-gate-join; text output unchanged without the flag.
 
-use std::cell::RefCell;
-use std::sync::Arc;
 use cuda_core::Stream;
 use cutile::api;
 use cutile::prelude::{DeviceOp, TileKernel, ToHostVec};
 use cutile::tensor::{IntoPartition, Reshape, Tensor};
-use tempura_kernels::cutile_rope::{CutileRoPE, RopeScratch};
+use std::cell::RefCell;
+use std::sync::Arc;
 use tempura_kernels::cutile_quantized_gemm::{Q6K_PACKED_U32S, Q6K_QK};
+use tempura_kernels::cutile_rope::{CutileRoPE, RopeScratch};
 use tempura_kernels::ggml::dequantize::dequantize_to_f32;
 use tempura_kernels::ggml::types::GgmlType;
 use tempura_kernels::kv_scatter_write::KvScatterWrite;
@@ -74,7 +74,8 @@ fn rec_bad(name: &str, ok: bool, bad: u64) {
 }
 
 fn wrap_bits(v: &[f32]) -> u64 {
-    v.iter().fold(0u64, |a, x| a.wrapping_add(x.to_bits() as u64))
+    v.iter()
+        .fold(0u64, |a, x| a.wrapping_add(x.to_bits() as u64))
 }
 
 const HEAD_DIM: usize = 128;
@@ -92,7 +93,10 @@ fn upload(v: Vec<f32>, stream: &Arc<Stream>) -> Arc<Tensor<f32>> {
 }
 
 fn download(t: &Arc<Tensor<f32>>, stream: &Arc<Stream>) -> Vec<f32> {
-    Arc::clone(t).to_host_vec().sync_on(stream).expect("D2H failed")
+    Arc::clone(t)
+        .to_host_vec()
+        .sync_on(stream)
+        .expect("D2H failed")
 }
 
 /// Deterministic pseudo-random data (no RNG dependency).
@@ -248,11 +252,11 @@ fn cpu_rope(x: &[f32], pos: usize, n_heads: usize) -> Vec<f32> {
 
 /// Run-page count of a pooled cache (bench helper; the field is private).
 fn cache_b_run_pages(cache: &tempura_engine::cutile_kv_cache::CutileKvCache) -> usize {
-    cache.gpu_capacity_tokens()
-        / tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE
+    cache.gpu_capacity_tokens() / tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE
 }
 
-fn report(name: &str, gpu: &[f32], cpu: &[f32]) -> bool {    let mut max_abs = 0.0f32;
+fn report(name: &str, gpu: &[f32], cpu: &[f32]) -> bool {
+    let mut max_abs = 0.0f32;
     let mut bad = 0usize;
     for (a, b) in gpu.iter().zip(cpu) {
         let d = (a - b).abs();
@@ -296,12 +300,16 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--out" => out_path = Some(std::path::PathBuf::from(args.next().unwrap_or_else(|| {
-                eprintln!("--out needs a path");
-                std::process::exit(2);
-            }))),
+            "--out" => {
+                out_path = Some(std::path::PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("--out needs a path");
+                    std::process::exit(2);
+                })))
+            }
             p if p.starts_with('-') => {
-                eprintln!("unknown flag {p} (usage: bench-decode-ops [model.gguf] [--out record.json])");
+                eprintln!(
+                    "unknown flag {p} (usage: bench-decode-ops [model.gguf] [--out record.json])"
+                );
                 std::process::exit(2);
             }
             p => model_arg = Some(p.to_string()),
@@ -338,8 +346,7 @@ fn main() {
         let mut func: sys::CUfunction = std::ptr::null_mut();
         let rc = unsafe { sys::cuModuleGetFunction(&mut func, module, name_c.as_ptr()) };
         assert_eq!(rc, 0, "micro cuModuleGetFunction rc={rc}");
-        let name_db_c =
-            std::ffi::CString::new(tempura_kernels::q6k_gemv_v4_ptx::ENTRY_DB).unwrap();
+        let name_db_c = std::ffi::CString::new(tempura_kernels::q6k_gemv_v4_ptx::ENTRY_DB).unwrap();
         let mut func_db: sys::CUfunction = std::ptr::null_mut();
         let rc = unsafe { sys::cuModuleGetFunction(&mut func_db, module, name_db_c.as_ptr()) };
         assert_eq!(rc, 0, "micro cuModuleGetFunction(db) rc={rc}");
@@ -354,9 +361,15 @@ fn main() {
             for _row in 0..4096usize {
                 for b in 0..kb {
                     v.push(((b + 1) as f32).to_bits()); // d
-                    for _ in 0..4 { v.push(0x81818181); } // scales: 129 x4
-                    for _ in 0..32 { v.push(0); }         // ql
-                    for _ in 0..16 { v.push(0); }         // qh
+                    for _ in 0..4 {
+                        v.push(0x81818181);
+                    } // scales: 129 x4
+                    for _ in 0..32 {
+                        v.push(0);
+                    } // ql
+                    for _ in 0..16 {
+                        v.push(0);
+                    } // qh
                 }
             }
             v
@@ -381,61 +394,73 @@ fn main() {
             ),
         ];
         for (vlabel, vfunc, kbs) in &variants {
-        for &kb in kbs {
-            let w = mk_weights(kb);
-            let w_dev: Arc<Tensor<u32>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(w))
-                    .sync_on(&stream)
-                    .expect("micro w upload"),
-            );
-            let w_ptr = w_dev.device_pointer().cu_deviceptr();
-            let expect = -8192.0f32 * (kb * (kb + 1)) as f32 / 2.0;
-            let n_rows: u32 = 4096;
-            let kb32: u32 = kb as u32;
-            let out_len: u64 = 4096;
-            let x_len: u64 = (kb * 256) as u64;
-            let w_len: u64 = (4096 * kb * 53) as u64;
-            let mut kb_bad_total = 0u32;
-            for it in 0..20u32 {
-                type Vp = *const std::ffi::c_void;
-                let mut args8: [Vp; 8] = [
-                    &out_ptr as *const u64 as Vp,
-                    &out_len as *const u64 as Vp,
-                    &x_ptr as *const u64 as Vp,
-                    &x_len as *const u64 as Vp,
-                    &w_ptr as *const u64 as Vp,
-                    &w_len as *const u64 as Vp,
-                    &n_rows as *const u32 as Vp,
-                    &kb32 as *const u32 as Vp,
-                ];
-                let rc = unsafe {
-                    sys::cuLaunchKernel(
-                        *vfunc, 4096, 1, 1, 256, 1, 1, 0,
-                        stream.cu_stream(),
-                        args8.as_mut_ptr() as *mut _,
-                        std::ptr::null_mut(),
-                    )
-                };
-                assert_eq!(rc, 0, "micro cuLaunchKernel rc={rc}");
-                let res = download(&out_dev, &stream);
-                let bad = res.iter().filter(|v| (**v - expect).abs() > 1e-2).count();
-                if bad > 0 {
-                    mismatches += bad as u32;
-                    kb_bad_total += bad as u32;
+            for &kb in kbs {
+                let w = mk_weights(kb);
+                let w_dev: Arc<Tensor<u32>> = Arc::new(
+                    api::copy_host_vec_to_device(&Arc::new(w))
+                        .sync_on(&stream)
+                        .expect("micro w upload"),
+                );
+                let w_ptr = w_dev.device_pointer().cu_deviceptr();
+                let expect = -8192.0f32 * (kb * (kb + 1)) as f32 / 2.0;
+                let n_rows: u32 = 4096;
+                let kb32: u32 = kb as u32;
+                let out_len: u64 = 4096;
+                let x_len: u64 = (kb * 256) as u64;
+                let w_len: u64 = (4096 * kb * 53) as u64;
+                let mut kb_bad_total = 0u32;
+                for it in 0..20u32 {
+                    type Vp = *const std::ffi::c_void;
+                    let mut args8: [Vp; 8] = [
+                        &out_ptr as *const u64 as Vp,
+                        &out_len as *const u64 as Vp,
+                        &x_ptr as *const u64 as Vp,
+                        &x_len as *const u64 as Vp,
+                        &w_ptr as *const u64 as Vp,
+                        &w_len as *const u64 as Vp,
+                        &n_rows as *const u32 as Vp,
+                        &kb32 as *const u32 as Vp,
+                    ];
+                    let rc = unsafe {
+                        sys::cuLaunchKernel(
+                            *vfunc,
+                            4096,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream.cu_stream(),
+                            args8.as_mut_ptr() as *mut _,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    assert_eq!(rc, 0, "micro cuLaunchKernel rc={rc}");
+                    let res = download(&out_dev, &stream);
+                    let bad = res.iter().filter(|v| (**v - expect).abs() > 1e-2).count();
+                    if bad > 0 {
+                        mismatches += bad as u32;
+                        kb_bad_total += bad as u32;
+                    }
                 }
+                println!(
+                    "  {vlabel} micro kb={kb}: {kb_bad_total}/81920 wrong (20 iters x 4096 rows)"
+                );
             }
-            println!("  {vlabel} micro kb={kb}: {kb_bad_total}/81920 wrong (20 iters x 4096 rows)");
-        }
-        println!(
-            "  {vlabel} micro (REAL kernel, synthetic weights): wrong={mismatches} -> {}",
-            if mismatches == 0 { "PASS" } else { "FAIL" }
-        );
-        rec_bad(&format!("micro {vlabel}"), mismatches == 0, mismatches as u64);
-        all_ok &= mismatches == 0;
-        mismatches = 0;
+            println!(
+                "  {vlabel} micro (REAL kernel, synthetic weights): wrong={mismatches} -> {}",
+                if mismatches == 0 { "PASS" } else { "FAIL" }
+            );
+            rec_bad(
+                &format!("micro {vlabel}"),
+                mismatches == 0,
+                mismatches as u64,
+            );
+            all_ok &= mismatches == 0;
+            mismatches = 0;
         }
     }
-
 
     // ---- 1. RoPE table fast path (eager decode route) ----
     let x: Vec<f32> = prng_data(N_HEADS * HEAD_DIM, 1);
@@ -461,7 +486,15 @@ fn main() {
     // seq_len>1): must agree with the table path -- both feed the same
     // rotation kernel with cos/sin for pos=85.
     let out_std = rope
-        .forward_device(&x_dev, &[TEST_POS as u32], 1, N_HEADS, HEAD_DIM, THETA, &stream)
+        .forward_device(
+            &x_dev,
+            &[TEST_POS as u32],
+            1,
+            N_HEADS,
+            HEAD_DIM,
+            THETA,
+            &stream,
+        )
         .expect("standard-path forward failed");
     let gpu_std = download(&out_std, &stream);
     all_ok &= report("rope standard path (pos=85, 32 heads)", &gpu_std, &cpu);
@@ -474,21 +507,28 @@ fn main() {
     // changed positions (cache miss), and a smaller chunk (buffer shrink).
     {
         let seq_len = 128usize;
-        let mk_pos = |base: usize| -> Vec<u32> {
-            (base..base + seq_len).map(|p| p as u32).collect()
-        };
+        let mk_pos =
+            |base: usize| -> Vec<u32> { (base..base + seq_len).map(|p| p as u32).collect() };
         let xq: Vec<f32> = prng_data(seq_len * N_HEADS * HEAD_DIM, 21);
         let xq_dev = upload(xq, &stream);
         // Decode-sized (cap = n_heads): the first prefill call must grow it.
         let mut pf_scratch = RopeScratch::new(&stream, N_HEADS, HEAD_DIM).unwrap();
         let mut run_pair = |positions: &[u32]| -> (Vec<f32>, Vec<f32>) {
             let r = rope
-                .forward_device(&xq_dev, positions, seq_len, N_HEADS, HEAD_DIM, THETA, &stream)
+                .forward_device(
+                    &xq_dev, positions, seq_len, N_HEADS, HEAD_DIM, THETA, &stream,
+                )
                 .expect("ref forward_device failed");
             let s = rope
                 .forward_device_scratch(
-                    &xq_dev, positions, seq_len, N_HEADS, HEAD_DIM, THETA,
-                    &mut pf_scratch, &stream,
+                    &xq_dev,
+                    positions,
+                    seq_len,
+                    N_HEADS,
+                    HEAD_DIM,
+                    THETA,
+                    &mut pf_scratch,
+                    &stream,
                 )
                 .expect("scratch forward failed");
             (download(&s, &stream), download(&r, &stream))
@@ -508,8 +548,14 @@ fn main() {
             .expect("ref forward_device (64) failed");
         let s = rope
             .forward_device_scratch(
-                &x_small_dev, &pos64, 64, N_HEADS, HEAD_DIM, THETA,
-                &mut pf_scratch, &stream,
+                &x_small_dev,
+                &pos64,
+                64,
+                N_HEADS,
+                HEAD_DIM,
+                THETA,
+                &mut pf_scratch,
+                &stream,
             )
             .expect("scratch forward (64) failed");
         all_ok &= report(
@@ -639,15 +685,7 @@ fn main() {
             let mut z: Option<Arc<Tensor<f32>>> = None;
             let batch_out = rope
                 .forward_rows_batch(
-                    &x_dev,
-                    &cos_rows,
-                    &sin_rows,
-                    m,
-                    n_heads,
-                    HEAD_DIM,
-                    src_stride,
-                    &mut z,
-                    &stream,
+                    &x_dev, &cos_rows, &sin_rows, m, n_heads, HEAD_DIM, src_stride, &mut z, &stream,
                 )
                 .expect("batched rope probe forward failed");
             let batch_bits: Vec<u32> = download(&batch_out, &stream)
@@ -662,14 +700,7 @@ fn main() {
                 drop(batch_out);
                 let batch_out2 = rope
                     .forward_rows_batch(
-                        &x_dev,
-                        &cos_rows,
-                        &sin_rows,
-                        m,
-                        n_heads,
-                        HEAD_DIM,
-                        src_stride,
-                        &mut z,
+                        &x_dev, &cos_rows, &sin_rows, m, n_heads, HEAD_DIM, src_stride, &mut z,
                         &stream,
                     )
                     .expect("batched rope probe forward (reclaim) failed");
@@ -690,13 +721,15 @@ fn main() {
                 println!("  batched rope rows {label} (repeat): FAIL");
                 all_ok = false;
             }
-            rec_ok(&format!("batched rope {label} repeat"), batch_bits == batch_bits2);
+            rec_ok(
+                &format!("batched rope {label} repeat"),
+                batch_bits == batch_bits2,
+            );
             // Reference: the per-request table rope, one row at a time.
             let mut ref_bits: Vec<u32> = Vec::with_capacity(m * row_dim);
             let mut r_scratch = RopeScratch::new(&stream, n_heads, HEAD_DIM).unwrap();
             for r in 0..m {
-                let row: Vec<f32> =
-                    x[r * src_stride..r * src_stride + row_dim].to_vec();
+                let row: Vec<f32> = x[r * src_stride..r * src_stride + row_dim].to_vec();
                 let row_dev = upload(row, &stream);
                 let out = rope
                     .forward_device_scratch(
@@ -728,7 +761,11 @@ fn main() {
                 bad: Some(mismatches as u64),
                 n: Some(batch_bits.len() as u64),
                 // u32 bit patterns packed as the fingerprint (wrap-add)
-                bits_sum: Some(batch_bits.iter().fold(0u64, |a, b| a.wrapping_add(*b as u64))),
+                bits_sum: Some(
+                    batch_bits
+                        .iter()
+                        .fold(0u64, |a, b| a.wrapping_add(*b as u64)),
+                ),
             });
             all_ok &= ok;
         }
@@ -774,20 +811,34 @@ fn main() {
         let kv_dim = N_KV_HEADS * HEAD_DIM; // 1024 == CAST_B
         let mut vals: Vec<f32> = prng_data(kv_dim, 7);
         let adv: Vec<f32> = vec![
-            0.0, -0.0, 1.0, -1.0,
-            1.0625,              // RNE tie -> even (1.0) in both f16 and e4m3
-            1.1875,              // e4m3 tie -> even (kept 2)
-            15.5,                // e4m3 tie with odd kept -> carry into exp
-            0.015625,            // e4m3 smallest normal (2^-6)
-            0.01, 0.001, -0.001, // e4m3 subnormal flush -> signed zero
-            448.0, -448.0, 449.0, 1e30, -1e30, // e4m3 saturation to +-448
-            f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
-            65505.0, 65520.0,    // f16 rounding boundary (max normal 65504)
-            6.1035156e-5,        // f16 smallest normal (2^-14)
-            5.96e-8,             // f16 tie at half the smallest subnormal
-            2.98e-8,             // f16 smallest subnormal
-            1e-8, -1e-8,         // f16 rounds to signed zero
-            0.5, 0.49999997,     // e4m3: exact 0.5 / just below
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.0625,   // RNE tie -> even (1.0) in both f16 and e4m3
+            1.1875,   // e4m3 tie -> even (kept 2)
+            15.5,     // e4m3 tie with odd kept -> carry into exp
+            0.015625, // e4m3 smallest normal (2^-6)
+            0.01,
+            0.001,
+            -0.001, // e4m3 subnormal flush -> signed zero
+            448.0,
+            -448.0,
+            449.0,
+            1e30,
+            -1e30, // e4m3 saturation to +-448
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            65505.0,
+            65520.0,      // f16 rounding boundary (max normal 65504)
+            6.1035156e-5, // f16 smallest normal (2^-14)
+            5.96e-8,      // f16 tie at half the smallest subnormal
+            2.98e-8,      // f16 smallest subnormal
+            1e-8,
+            -1e-8, // f16 rounds to signed zero
+            0.5,
+            0.49999997, // e4m3: exact 0.5 / just below
         ];
         for (i, v) in adv.iter().enumerate() {
             vals[i] = *v;
@@ -820,8 +871,7 @@ fn main() {
                 .expect("f16 stage alloc")
                 .into(),
         );
-        stage16 =
-            cast_f32_to_f16_dev(&src_dev, stage16, kv_dim, &stream).expect("cast f16 failed");
+        stage16 = cast_f32_to_f16_dev(&src_dev, stage16, kv_dim, &stream).expect("cast f16 failed");
         let cast16: Vec<u16> = Arc::clone(&stage16)
             .to_host_vec()
             .sync_on(&stream)
@@ -856,8 +906,16 @@ fn main() {
             .filter(|(i, _)| *i < row_off * kv_dim || *i >= (row_off + 1) * kv_dim)
             .all(|(_, b)| *b == 0);
         let cast_vs_cpu = cast16.iter().zip(&cpu_f16).filter(|(a, b)| a != b).count();
-        let scat_vs_cpu = scatter16.iter().zip(&cpu_f16).filter(|(a, b)| a != b).count();
-        let scat_vs_cast = scatter16.iter().zip(&cast16).filter(|(a, b)| a != b).count();
+        let scat_vs_cpu = scatter16
+            .iter()
+            .zip(&cpu_f16)
+            .filter(|(a, b)| a != b)
+            .count();
+        let scat_vs_cast = scatter16
+            .iter()
+            .zip(&cast16)
+            .filter(|(a, b)| a != b)
+            .count();
         let ok16 = cast_vs_cpu == 0
             && scat_vs_cpu == 0
             && scat_vs_cast == 0
@@ -868,7 +926,11 @@ fn main() {
              {scat_vs_cpu}, scatter-vs-cast {scat_vs_cast}, other-rows-zero {rest_zero16})",
             if ok16 { "PASS" } else { "FAIL" }
         );
-        rec_bad("kv scatter write f16 twin", ok16, (cast_vs_cpu + scat_vs_cpu + scat_vs_cast) as u64);
+        rec_bad(
+            "kv scatter write f16 twin",
+            ok16,
+            (cast_vs_cpu + scat_vs_cpu + scat_vs_cast) as u64,
+        );
         if !ok16 {
             for i in 0..adv.len() {
                 if cast16[i] != cpu_f16[i] || scatter16[i] != cpu_f16[i] {
@@ -889,8 +951,7 @@ fn main() {
                 .expect("e4m3 stage alloc")
                 .into(),
         );
-        stage8 =
-            cast_f32_to_e4m3_dev(&src_dev, stage8, kv_dim, &stream).expect("cast e4m3 failed");
+        stage8 = cast_f32_to_e4m3_dev(&src_dev, stage8, kv_dim, &stream).expect("cast e4m3 failed");
         let cast8: Vec<u8> = Arc::clone(&stage8)
             .to_host_vec()
             .sync_on(&stream)
@@ -921,18 +982,23 @@ fn main() {
             .filter(|(i, _)| *i < row_off * kv_dim || *i >= (row_off + 1) * kv_dim)
             .all(|(_, b)| *b == 0);
         let cast_vs_cpu8 = cast8.iter().zip(&cpu_e4m3).filter(|(a, b)| a != b).count();
-        let scat_vs_cpu8 = scatter8.iter().zip(&cpu_e4m3).filter(|(a, b)| a != b).count();
+        let scat_vs_cpu8 = scatter8
+            .iter()
+            .zip(&cpu_e4m3)
+            .filter(|(a, b)| a != b)
+            .count();
         let scat_vs_cast8 = scatter8.iter().zip(&cast8).filter(|(a, b)| a != b).count();
-        let ok8 = cast_vs_cpu8 == 0
-            && scat_vs_cpu8 == 0
-            && scat_vs_cast8 == 0
-            && rest_zero8;
+        let ok8 = cast_vs_cpu8 == 0 && scat_vs_cpu8 == 0 && scat_vs_cast8 == 0 && rest_zero8;
         println!(
             "  kv scatter write e4m3 twin: {} (cast-vs-cpu {cast_vs_cpu8}, scatter-vs-cpu \
              {scat_vs_cpu8}, scatter-vs-cast {scat_vs_cast8}, other-rows-zero {rest_zero8})",
             if ok8 { "PASS" } else { "FAIL" }
         );
-        rec_bad("kv scatter write e4m3 twin", ok8, (cast_vs_cpu8 + scat_vs_cpu8 + scat_vs_cast8) as u64);
+        rec_bad(
+            "kv scatter write e4m3 twin",
+            ok8,
+            (cast_vs_cpu8 + scat_vs_cpu8 + scat_vs_cast8) as u64,
+        );
         if !ok8 {
             for i in 0..adv.len() {
                 if cast8[i] != cpu_e4m3[i] || scatter8[i] != cpu_e4m3[i] {
@@ -963,9 +1029,32 @@ fn main() {
             .map(|r| {
                 let mut v = prng_data(kv_dim, 40 + r as u32);
                 let adv: Vec<f32> = vec![
-                    0.0, -0.0, 1.0, -1.0, 1.0625, 1.1875, 15.5, 0.015625, 0.01, -0.001, 448.0,
-                    -448.0, 449.0, 1e30, -1e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
-                    65505.0, 65520.0, 6.1035156e-5, 5.96e-8, 2.98e-8, 1e-8, -1e-8, 0.5,
+                    0.0,
+                    -0.0,
+                    1.0,
+                    -1.0,
+                    1.0625,
+                    1.1875,
+                    15.5,
+                    0.015625,
+                    0.01,
+                    -0.001,
+                    448.0,
+                    -448.0,
+                    449.0,
+                    1e30,
+                    -1e30,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NAN,
+                    65505.0,
+                    65520.0,
+                    6.1035156e-5,
+                    5.96e-8,
+                    2.98e-8,
+                    1e-8,
+                    -1e-8,
+                    0.5,
                     0.49999997,
                 ];
                 for (i, a) in adv.iter().enumerate() {
@@ -990,9 +1079,7 @@ fn main() {
         let mut src_ptrs_dev: cuda_core::sys::CUdeviceptr = 0;
         let mut bases_dev: cuda_core::sys::CUdeviceptr = 0;
         let mut offs_dev: cuda_core::sys::CUdeviceptr = 0;
-        let rc1 = unsafe {
-            cuda_core::sys::cuMemAlloc_v2(&mut src_ptrs_dev, m * 8)
-        };
+        let rc1 = unsafe { cuda_core::sys::cuMemAlloc_v2(&mut src_ptrs_dev, m * 8) };
         let rc2 = unsafe { cuda_core::sys::cuMemAlloc_v2(&mut bases_dev, m * 8) };
         let rc3 = unsafe { cuda_core::sys::cuMemAlloc_v2(&mut offs_dev, m * 4) };
         assert_eq!((rc1, rc2, rc3), (0, 0, 0), "rows probe array allocs");
@@ -1064,7 +1151,11 @@ fn main() {
                 "  kv scatter write rows f32 (m={m}): {} ({mismatches} mismatched elements)",
                 if ok { "PASS" } else { "FAIL" }
             );
-            rec_bad(&format!("kv scatter write rows f32 (m={m})"), ok, mismatches as u64);
+            rec_bad(
+                &format!("kv scatter write rows f32 (m={m})"),
+                ok,
+                mismatches as u64,
+            );
             all_ok &= ok;
         }
 
@@ -1134,7 +1225,11 @@ fn main() {
                 "  kv scatter write rows f16 (m={m}): {} ({mismatches} mismatched elements)",
                 if ok { "PASS" } else { "FAIL" }
             );
-            rec_bad(&format!("kv scatter write rows f16 (m={m})"), ok, mismatches as u64);
+            rec_bad(
+                &format!("kv scatter write rows f16 (m={m})"),
+                ok,
+                mismatches as u64,
+            );
             all_ok &= ok;
         }
 
@@ -1198,7 +1293,11 @@ fn main() {
                 "  kv scatter write rows e4m3 (m={m}): {} ({mismatches} mismatched elements)",
                 if ok { "PASS" } else { "FAIL" }
             );
-            rec_bad(&format!("kv scatter write rows e4m3 (m={m})"), ok, mismatches as u64);
+            rec_bad(
+                &format!("kv scatter write rows e4m3 (m={m})"),
+                ok,
+                mismatches as u64,
+            );
             all_ok &= ok;
         }
 
@@ -1217,9 +1316,7 @@ fn main() {
     // with the same shapes exercises the take/try_unwrap pool path that the
     // engine hits from layer 2 onward).
     {
-        use tempura_kernels::cutile_flash_attention::{
-            CutileFlashAttention, PrefillAttnScratch,
-        };
+        use tempura_kernels::cutile_flash_attention::{CutileFlashAttention, PrefillAttnScratch};
         let fa = CutileFlashAttention::new().expect("CutileFlashAttention init failed");
         let fa_stream = fa.stream().clone();
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
@@ -1229,9 +1326,12 @@ fn main() {
         // (seq_len, kv_len, seed): (13,13) partial tiles no history;
         // (64,149) partial KV tiles with 85 tokens of history; (128,128)
         // exact tiles; (33, 65) both partial with history.
-        for &(seq_len, kv_len, seed) in
-            &[(13usize, 13usize, 11u32), (64, 149, 12), (128, 128, 13), (33, 65, 14)]
-        {
+        for &(seq_len, kv_len, seed) in &[
+            (13usize, 13usize, 11u32),
+            (64, 149, 12),
+            (128, 128, 13),
+            (33, 65, 14),
+        ] {
             let q = prng_data(seq_len * N_HEADS * HEAD_DIM, seed);
             let k = prng_data(cap * N_KV_HEADS * HEAD_DIM, seed + 1);
             let v = prng_data(cap * N_KV_HEADS * HEAD_DIM, seed + 2);
@@ -1281,9 +1381,12 @@ fn main() {
             let mut scratch = PrefillAttnScratch::default();
             let cpu_paged = CpuPagedAttention;
 
-            for &(seq_len, kv_len, seed) in
-                &[(13usize, 13usize, 21u32), (64, 149, 22), (128, 128, 23), (33, 65, 24)]
-            {
+            for &(seq_len, kv_len, seed) in &[
+                (13usize, 13usize, 21u32),
+                (64, 149, 22),
+                (128, 128, 23),
+                (33, 65, 24),
+            ] {
                 let q = prng_data(seq_len * N_HEADS * HEAD_DIM, seed);
                 let k = prng_data(cap * N_KV_HEADS * HEAD_DIM, seed + 1);
                 let v = prng_data(cap * N_KV_HEADS * HEAD_DIM, seed + 2);
@@ -1304,9 +1407,12 @@ fn main() {
 
                 for (label, table) in [
                     ("ident", (0..num_blocks).collect::<Vec<usize>>()),
-                    ("shuf", (0..num_blocks)
-                        .map(|i| (i + 1) % num_blocks)
-                        .collect::<Vec<usize>>()),
+                    (
+                        "shuf",
+                        (0..num_blocks)
+                            .map(|i| (i + 1) % num_blocks)
+                            .collect::<Vec<usize>>(),
+                    ),
                 ] {
                     let k_pool = scatter(&k, &table);
                     let v_pool = scatter(&v, &table);
@@ -1340,12 +1446,11 @@ fn main() {
                     .reshape(&[num_blocks, 1])
                     .expect("paged table reshape failed")
                     .into();
-                    let kv_len_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(
-                        vec![kv_len as i32],
-                    ))
-                    .sync_on(&fa_stream)
-                    .expect("kv_len scalar upload failed")
-                    .into();
+                    let kv_len_dev: Arc<Tensor<i32>> =
+                        api::copy_host_vec_to_device(&Arc::new(vec![kv_len as i32]))
+                            .sync_on(&fa_stream)
+                            .expect("kv_len scalar upload failed")
+                            .into();
                     let q_dev = upload(q.clone(), &fa_stream);
 
                     let mut first: Option<Vec<f32>> = None;
@@ -1467,7 +1572,9 @@ fn main() {
                                     if ok { "PASS" } else { "FAIL" }
                                 );
                                 rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
-                                    name: format!("paged attn TC {label} (seq={seq_len} kv={kv_len})"),
+                                    name: format!(
+                                        "paged attn TC {label} (seq={seq_len} kv={kv_len})"
+                                    ),
                                     ok,
                                     bad: Some(bad as u64),
                                     n: Some(f.len() as u64),
@@ -1628,13 +1735,14 @@ fn main() {
         }
     };
     if !model_path.exists() {
-        println!("\n  (skipping Q6K GEMV test: model not found at {})",
-            model_path.display());
+        println!(
+            "\n  (skipping Q6K GEMV test: model not found at {})",
+            model_path.display()
+        );
     } else {
         println!("\n  Model: {}", model_path.display());
         use tempura_engine::gguf_loader::GgufLoader;
-        let loader = GgufLoader::from_file_quantized(&model_path)
-            .expect("GGUF open failed");
+        let loader = GgufLoader::from_file_quantized(&model_path).expect("GGUF open failed");
         let cfg = loader.config.clone();
         let qw = loader.to_quantized_weights();
         let name = "model.layers.0.mlp.down_proj.weight";
@@ -1750,10 +1858,9 @@ fn main() {
         let qx: Vec<f32> = prng_data(qk, 11);
         let qx_dev = upload(qx.clone(), &stream);
 
-        let oxide_q4k = tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv::try_load(
-            stream.clone(),
-        )
-        .expect("OxideQ4kGemv PTX not loaded");
+        let oxide_q4k =
+            tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv::try_load(stream.clone())
+                .expect("OxideQ4kGemv PTX not loaded");
         println!(
             "  oxide_q4k loaded (raw_gguf={}, sm120_kpar={}, fused_silu={})",
             oxide_q4k.uses_raw_gguf,
@@ -1781,7 +1888,11 @@ fn main() {
         let g1 = download(&q_gpu_slot, &stream);
         // Q8_1 activation quantization: expect ~1% relative error, not bit-exact.
         let q_max = q_cpu.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let g1_max = g1.iter().zip(&q_cpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let g1_max = g1
+            .iter()
+            .zip(&q_cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         let rel = g1_max / q_max.max(1e-9);
         println!(
             "  {:<38} max_abs={g1_max:.4} rel={rel:.4} -> {}",
@@ -1802,7 +1913,11 @@ fn main() {
             .forward_best_kpar_d2d(&qx_dev, &q_packed, qn, q_k_blocks)
             .expect("forward_best_kpar_d2d failed");
         let g2 = download(&q_gpu_best, &stream);
-        let g2_max = g2.iter().zip(&q_cpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let g2_max = g2
+            .iter()
+            .zip(&q_cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         let rel2 = g2_max / q_max.max(1e-9);
         println!(
             "  {:<38} max_abs={g2_max:.4} rel={rel2:.4} -> {}",
@@ -1846,7 +1961,11 @@ fn main() {
                 })
                 .collect()
         };
-        let g3_max = g3.iter().zip(&q8_cpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let g3_max = g3
+            .iter()
+            .zip(&q8_cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         let q8_max = q8_cpu.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let rel3 = g3_max / q8_max.max(1e-9);
         println!(
@@ -1905,7 +2024,11 @@ fn main() {
                 let l = e % 64;
                 let byte_idx = 32 * g + (l % 32);
                 let byte = b[4 + byte_idx / 4] >> (8 * (byte_idx % 4)) & 0xFF;
-                let nib = if l < 32 { (byte & 0xF) as f32 } else { (byte >> 4) as f32 };
+                let nib = if l < 32 {
+                    (byte & 0xF) as f32
+                } else {
+                    (byte >> 4) as f32
+                };
                 // m = 1 in every block; scales are per j-group half.
                 let sc = scj[2 * g + (l >= 32) as usize];
                 let m = 1.0f32;
@@ -1939,7 +2062,11 @@ fn main() {
                 println!(
                     "    q8_raw one-hot sweep (k_blocks=1 tail): {}/256 WRONG{}",
                     bad.len(),
-                    if bad.is_empty() { String::new() } else { format!(" first: {:?}", &bad[..bad.len().min(6)]) }
+                    if bad.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" first: {:?}", &bad[..bad.len().min(6)])
+                    }
                 );
             }
             // main-loop sweep: 16 blocks with per-block d/dmin/qs seeds.
@@ -1983,7 +2110,11 @@ fn main() {
                     "    q8_raw one-hot sweep (k_blocks=16 main, +/-d): {}/{} WRONG{}",
                     bad.len(),
                     (k16 + 6) / 7,
-                    if bad.is_empty() { String::new() } else { format!(" first: {:?}", &bad[..bad.len().min(8)]) }
+                    if bad.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" first: {:?}", &bad[..bad.len().min(8)])
+                    }
                 );
             }
 
@@ -2006,9 +2137,11 @@ fn main() {
                             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                             .collect();
                         let packed1: Arc<Tensor<u32>> = Arc::new(
-                            api::copy_host_vec_to_device(&Arc::new(vec![raw.clone(), raw].concat()))
-                                .sync_on(&stream)
-                                .expect("iso ul"),
+                            api::copy_host_vec_to_device(&Arc::new(
+                                vec![raw.clone(), raw].concat(),
+                            ))
+                            .sync_on(&stream)
+                            .expect("iso ul"),
                         );
                         // x restricted to this block's 256 elements.
                         let mut xv = vec![0.0f32; 256];
@@ -2128,18 +2261,20 @@ fn main() {
             b
         };
         let probe_rows = 8usize;
-        let probe_packed_host: Vec<u32> =
-            probe_block.iter().cloned().chain(probe_block.iter().cloned()).collect();
+        let probe_packed_host: Vec<u32> = probe_block
+            .iter()
+            .cloned()
+            .chain(probe_block.iter().cloned())
+            .collect();
         let _ = probe_rows;
         // n=2 rows x 1 block keeps the probe tiny; identical rows.
         let probe_packed: Arc<Tensor<u32>> = Arc::new(
-            api::copy_host_vec_to_device(&Arc::new(vec![
-                probe_block.clone(),
-                probe_block.clone(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<u32>>()))
+            api::copy_host_vec_to_device(&Arc::new(
+                vec![probe_block.clone(), probe_block.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<u32>>(),
+            ))
             .sync_on(&stream)
             .expect("probe upload failed"),
         );
@@ -2177,7 +2312,7 @@ fn main() {
             b[1] = 0x04030201; // sc_0..3 = 1,2,3,4
             b[2] = 0x01010101; // m_0..3 = 1
             b[3] = 0x18171615; // sc_4..7=5..8 (low nibbles), m_4..7=1 (high)
-            // qs bytes: byte index within block qs section = 0..127, value = index
+                               // qs bytes: byte index within block qs section = 0..127, value = index
             for i in 0..32usize {
                 let mut w = 0u32;
                 for j in 0..4 {
@@ -2188,13 +2323,12 @@ fn main() {
             b
         };
         let probe2_packed: Arc<Tensor<u32>> = Arc::new(
-            api::copy_host_vec_to_device(&Arc::new(vec![
-                probe2_block.clone(),
-                probe2_block.clone(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<u32>>()))
+            api::copy_host_vec_to_device(&Arc::new(
+                vec![probe2_block.clone(), probe2_block.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<u32>>(),
+            ))
             .sync_on(&stream)
             .expect("probe2 upload failed"),
         );
@@ -2233,10 +2367,7 @@ fn main() {
         // Vary dmin/m and x sparsity to find the trigger. Expected values come
         // from the cross-validated ggml dequantizer on the same crafted bytes.
         let dequant_dot = |block: &[u32; 36], x: &[f32]| -> f32 {
-            let bytes: Vec<u8> = block
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect();
+            let bytes: Vec<u8> = block.iter().flat_map(|w| w.to_le_bytes()).collect();
             let w = dequantize_to_f32(GgmlType::Q4K, &bytes, 256);
             w.iter().zip(x).map(|(a, b)| a * b).sum()
         };
@@ -2271,9 +2402,11 @@ fn main() {
         for (name, blk, xv) in variants {
             let expected = dequant_dot(&blk, &xv);
             let packed: Arc<Tensor<u32>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(vec![blk, blk].into_iter().flatten().collect::<Vec<u32>>()))
-                    .sync_on(&stream)
-                    .expect("variant upload failed"),
+                api::copy_host_vec_to_device(&Arc::new(
+                    vec![blk, blk].into_iter().flatten().collect::<Vec<u32>>(),
+                ))
+                .sync_on(&stream)
+                .expect("variant upload failed"),
             );
             let xd = upload(xv.clone(), &stream);
             let out_slot = upload(vec![0.0; 2], &stream);
@@ -2293,9 +2426,11 @@ fn main() {
         {
             let blk = mk_block(0.25, 1);
             let packed: Arc<Tensor<u32>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(vec![blk, blk].into_iter().flatten().collect::<Vec<u32>>()))
-                    .sync_on(&stream)
-                    .expect("sweep upload failed"),
+                api::copy_host_vec_to_device(&Arc::new(
+                    vec![blk, blk].into_iter().flatten().collect::<Vec<u32>>(),
+                ))
+                .sync_on(&stream)
+                .expect("sweep upload failed"),
             );
             let mut bad = Vec::new();
             for e in 0..256usize {
@@ -2316,8 +2451,12 @@ fn main() {
             }
             println!("    one-hot sweep: {}/256 elements WRONG", bad.len());
             for (e, g, c) in bad.iter().take(40) {
-                println!("      e={e:>3} (grp {} byte {:>2} half {}) gpu={g:>8.2} cpu={c:>8.2}",
-                    e / 64, (e % 64) % 32, if e % 64 < 32 { "lo" } else { "hi" });
+                println!(
+                    "      e={e:>3} (grp {} byte {:>2} half {}) gpu={g:>8.2} cpu={c:>8.2}",
+                    e / 64,
+                    (e % 64) % 32,
+                    if e % 64 < 32 { "lo" } else { "hi" }
+                );
             }
         }
 
@@ -2441,10 +2580,8 @@ fn main() {
         let v_cache_dev = upload(v_cache.clone(), &stream);
         let q_attn_dev = upload(q_attn.clone(), &stream);
         let kv_len_dev = upload(vec![f32::from_bits(kv_len as u32)], &stream);
-        let oda = tempura_kernels::oxide_decode_attn_host::OxideDecodeAttn::new(
-            stream.clone(),
-        )
-        .expect("OxideDecodeAttn init failed");
+        let oda = tempura_kernels::oxide_decode_attn_host::OxideDecodeAttn::new(stream.clone())
+            .expect("OxideDecodeAttn init failed");
         let attn_out = upload(vec![0.0; N_HEADS * HEAD_DIM], &stream);
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
         // splitk is the production-preferred variant; kpar is the fallback.
@@ -2454,20 +2591,33 @@ fn main() {
             );
         let splitk_scratch = upload(vec![0.0; scratch_len], &stream);
         oda.forward_splitk_d2d(
-            &attn_out, &q_attn_dev, &k_cache_dev, &v_cache_dev, &kv_len_dev,
-            &splitk_scratch, N_HEADS, N_KV_HEADS, HEAD_DIM, scale,
+            &attn_out,
+            &q_attn_dev,
+            &k_cache_dev,
+            &v_cache_dev,
+            &kv_len_dev,
+            &splitk_scratch,
+            N_HEADS,
+            N_KV_HEADS,
+            HEAD_DIM,
+            scale,
         )
         .expect("splitk attention failed");
         let attn_gpu = download(&attn_out, &stream);
-        let attn_cpu = cpu_gqa_attention(
-            &q_attn, &k_cache, &v_cache, kv_len, scale,
-        );
+        let attn_cpu = cpu_gqa_attention(&q_attn, &k_cache, &v_cache, kv_len, scale);
         all_ok &= report("oxide decode attention (splitk)", &attn_gpu, &attn_cpu);
 
         let attn_out2 = upload(vec![0.0; N_HEADS * HEAD_DIM], &stream);
         oda.forward_kpar_d2d(
-            &attn_out2, &q_attn_dev, &k_cache_dev, &v_cache_dev, &kv_len_dev,
-            N_HEADS, N_KV_HEADS, HEAD_DIM, scale,
+            &attn_out2,
+            &q_attn_dev,
+            &k_cache_dev,
+            &v_cache_dev,
+            &kv_len_dev,
+            N_HEADS,
+            N_KV_HEADS,
+            HEAD_DIM,
+            scale,
         )
         .expect("kpar attention failed");
         let attn_gpu2 = download(&attn_out2, &stream);
@@ -2482,13 +2632,20 @@ fn main() {
             let k_dev_l = upload(k_cache_l.clone(), &stream);
             let v_dev_l = upload(v_cache_l.clone(), &stream);
             let kv_len_dev_l = upload(vec![f32::from_bits(long_kv as u32)], &stream);
-            let cpu_l =
-                cpu_gqa_attention(&q_attn, &k_cache_l, &v_cache_l, long_kv, scale);
+            let cpu_l = cpu_gqa_attention(&q_attn, &k_cache_l, &v_cache_l, long_kv, scale);
 
             let out_s = upload(vec![0.0; N_HEADS * HEAD_DIM], &stream);
             oda.forward_splitk_d2d(
-                &out_s, &q_attn_dev, &k_dev_l, &v_dev_l, &kv_len_dev_l,
-                &splitk_scratch, N_HEADS, N_KV_HEADS, HEAD_DIM, scale,
+                &out_s,
+                &q_attn_dev,
+                &k_dev_l,
+                &v_dev_l,
+                &kv_len_dev_l,
+                &splitk_scratch,
+                N_HEADS,
+                N_KV_HEADS,
+                HEAD_DIM,
+                scale,
             )
             .expect("splitk long-kv attention failed");
             let gpu_s = download(&out_s, &stream);
@@ -2500,8 +2657,15 @@ fn main() {
 
             let out_k = upload(vec![0.0; N_HEADS * HEAD_DIM], &stream);
             oda.forward_kpar_d2d(
-                &out_k, &q_attn_dev, &k_dev_l, &v_dev_l, &kv_len_dev_l,
-                N_HEADS, N_KV_HEADS, HEAD_DIM, scale,
+                &out_k,
+                &q_attn_dev,
+                &k_dev_l,
+                &v_dev_l,
+                &kv_len_dev_l,
+                N_HEADS,
+                N_KV_HEADS,
+                HEAD_DIM,
+                scale,
             )
             .expect("kpar long-kv attention failed");
             let gpu_k = download(&out_k, &stream);
@@ -2533,8 +2697,16 @@ fn main() {
             let vb_dev = upload(v_big, &stream);
             let attn_out3 = upload(vec![0.0; N_HEADS * HEAD_DIM], &stream);
             oda.forward_splitk_d2d(
-                &attn_out3, &q_attn_dev, &kb_dev, &vb_dev, &kv_len_dev,
-                &splitk_scratch, N_HEADS, N_KV_HEADS, HEAD_DIM, scale,
+                &attn_out3,
+                &q_attn_dev,
+                &kb_dev,
+                &vb_dev,
+                &kv_len_dev,
+                &splitk_scratch,
+                N_HEADS,
+                N_KV_HEADS,
+                HEAD_DIM,
+                scale,
             )
             .expect("splitk attention (dirty cache) failed");
             let a3 = download(&attn_out3, &stream);
@@ -2542,8 +2714,15 @@ fn main() {
 
             let attn_out4 = upload(vec![0.0; N_HEADS * HEAD_DIM], &stream);
             oda.forward_kpar_d2d(
-                &attn_out4, &q_attn_dev, &kb_dev, &vb_dev, &kv_len_dev,
-                N_HEADS, N_KV_HEADS, HEAD_DIM, scale,
+                &attn_out4,
+                &q_attn_dev,
+                &kb_dev,
+                &vb_dev,
+                &kv_len_dev,
+                N_HEADS,
+                N_KV_HEADS,
+                HEAD_DIM,
+                scale,
             )
             .expect("kpar attention (dirty cache) failed");
             let a4 = download(&attn_out4, &stream);
@@ -2567,7 +2746,14 @@ fn main() {
             tempura_kernels::cutile_rmsnorm::RmsnormScratch::new(&stream, 1, h).unwrap();
         let normed = rms
             .forward_device_fused_scratch(
-                &stream, x_norm_dev, &ln_w_dev, 1, h, h, 1e-5, &mut norm_scratch,
+                &stream,
+                x_norm_dev,
+                &ln_w_dev,
+                1,
+                h,
+                h,
+                1e-5,
+                &mut norm_scratch,
             )
             .expect("fused-scratch rmsnorm failed");
         let norm_gpu = download(&normed, &stream);
@@ -2576,7 +2762,11 @@ fn main() {
             let inv = 1.0 / (ss + 1e-5).sqrt();
             x_norm.iter().zip(&ln_w).map(|(v, w)| v * inv * w).collect()
         };
-        all_ok &= report("rmsnorm fused scratch (real ln weight)", &norm_gpu, &norm_cpu);
+        all_ok &= report(
+            "rmsnorm fused scratch (real ln weight)",
+            &norm_gpu,
+            &norm_cpu,
+        );
 
         // ---- 7b. RMSNorm fused scratch, prefill sizes (grow + reuse) ----
         // The engine's prefill norm now uses the scratch path with a
@@ -2592,7 +2782,14 @@ fn main() {
                 .expect("fused rmsnorm (ref) failed");
             let b = rms
                 .forward_device_fused_scratch(
-                    &stream, xp_dev, &ln_w_dev, seq_len, h, h, 1e-5, &mut norm_scratch,
+                    &stream,
+                    xp_dev,
+                    &ln_w_dev,
+                    seq_len,
+                    h,
+                    h,
+                    1e-5,
+                    &mut norm_scratch,
                 )
                 .expect("fused-scratch rmsnorm (prefill) failed");
             all_ok &= report(
@@ -2603,114 +2800,118 @@ fn main() {
         }
 
         // ---- 7c. lm_head GEMV BK sweep ----
-    // The f32 lm_head projection (output.weight, [vocab, h]) runs through
-    // cutile_gemv_coalesced at ~810 GB/s of the 5090's ~1.8 TB/s (nsys
-    // 2026-10-28: 2.6ms per prefill, 11% of TTFT).  BK is a launch-time
-    // generic -- sweep it on the REAL weights.
-    {
-        use tempura_kernels::cutile_matmul::kernels as mk;
-        // lm_head lives in the GGUF in whatever dtype -- mirror the engine's
-        // dequantize() fallback chain.
-        let lm_w: Vec<f32> = {
-            use tempura_kernels::ggml::dequantize::dequantize_to_f32;
-            use tempura_kernels::ggml::GgmlType;
-            let n_elems = cfg.vocab_size * cfg.hidden_size;
-            let name = "lm_head.weight";
-            if let Some(d) = qw.get_f32(name) {
-                d.to_vec()
-            } else if let Some((dtype, bytes)) = qw.get_typed(name) {
-                dequantize_to_f32(dtype, bytes, n_elems)
-            } else if let Some(bytes) = qw.get_q4k(name) {
-                dequantize_to_f32(GgmlType::Q4K, bytes, n_elems)
-            } else if let Some(bytes) = qw.get_q6k(name) {
-                dequantize_to_f32(GgmlType::Q6K, bytes, n_elems)
-            } else if let Some(bytes) = qw.get_q2(name) {
-                tempura_engine::gguf_loader::dequant_q2_0_pub(bytes, n_elems)
-            } else if let Some(bytes) = qw.get_f16(name) {
-                dequantize_to_f32(GgmlType::F16, bytes, n_elems)
-            } else {
-                panic!("lm_head.weight not found in any format");
-            }
-        };
-        let n = cfg.vocab_size;
-        let k = cfg.hidden_size;
-        assert_eq!(lm_w.len(), n * k, "lm_head shape mismatch");
-        let y: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(lm_w.clone()))
-            .sync_on(&stream)
-            .expect("lm_head upload failed")
-            .reshape(&[n, k])
-            .expect("lm_head reshape failed")
-            .into();
-        let x: Vec<f32> = prng_data(k, 91);
-        let x_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(x.clone()))
-            .sync_on(&stream)
-            .expect("x upload failed")
-            .reshape(&[1, k])
-            .expect("x reshape failed")
-            .into();
-        // CPU reference dots for the first/middle/last rows.
-        let ref_dot = |r: usize| -> f32 {
-            lm_w[r * k..(r + 1) * k].iter().zip(&x).map(|(w, v)| w * v).sum()
-        };
-        println!("  -- lm_head gemv BK sweep (n={n} k={k}) --");
-        for &bk in &[64usize, 128usize, 256usize, 512usize, 1024usize] {
-            let z_t = api::zeros::<f32>(&[n])
-                .sync_on(&stream)
-                .expect("z alloc failed");
-            let mut part_opt = Some(z_t.partition([1]));
-            let launch = |part: _| -> Result<_, String> {
-                let (p, ..) = unsafe {
-                    mk::cutile_gemv_coalesced(part, x_dev.clone(), y.clone())
-                        .generics(vec![bk.to_string(), k.to_string()])
-                        .async_on(&stream)
-                        .map_err(|e| e.to_string())?
-                };
-                Ok(p)
+        // The f32 lm_head projection (output.weight, [vocab, h]) runs through
+        // cutile_gemv_coalesced at ~810 GB/s of the 5090's ~1.8 TB/s (nsys
+        // 2026-10-28: 2.6ms per prefill, 11% of TTFT).  BK is a launch-time
+        // generic -- sweep it on the REAL weights.
+        {
+            use tempura_kernels::cutile_matmul::kernels as mk;
+            // lm_head lives in the GGUF in whatever dtype -- mirror the engine's
+            // dequantize() fallback chain.
+            let lm_w: Vec<f32> = {
+                use tempura_kernels::ggml::dequantize::dequantize_to_f32;
+                use tempura_kernels::ggml::GgmlType;
+                let n_elems = cfg.vocab_size * cfg.hidden_size;
+                let name = "lm_head.weight";
+                if let Some(d) = qw.get_f32(name) {
+                    d.to_vec()
+                } else if let Some((dtype, bytes)) = qw.get_typed(name) {
+                    dequantize_to_f32(dtype, bytes, n_elems)
+                } else if let Some(bytes) = qw.get_q4k(name) {
+                    dequantize_to_f32(GgmlType::Q4K, bytes, n_elems)
+                } else if let Some(bytes) = qw.get_q6k(name) {
+                    dequantize_to_f32(GgmlType::Q6K, bytes, n_elems)
+                } else if let Some(bytes) = qw.get_q2(name) {
+                    tempura_engine::gguf_loader::dequant_q2_0_pub(bytes, n_elems)
+                } else if let Some(bytes) = qw.get_f16(name) {
+                    dequantize_to_f32(GgmlType::F16, bytes, n_elems)
+                } else {
+                    panic!("lm_head.weight not found in any format");
+                }
             };
-            let mut ok = true;
-            for _ in 0..3 {
-                match launch(part_opt.take().unwrap()) {
-                    Ok(p) => part_opt = Some(p),
-                    Err(e) => {
-                        println!("  BK={bk:<4} SKIP ({e})");
-                        ok = false;
-                        break;
+            let n = cfg.vocab_size;
+            let k = cfg.hidden_size;
+            assert_eq!(lm_w.len(), n * k, "lm_head shape mismatch");
+            let y: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(lm_w.clone()))
+                .sync_on(&stream)
+                .expect("lm_head upload failed")
+                .reshape(&[n, k])
+                .expect("lm_head reshape failed")
+                .into();
+            let x: Vec<f32> = prng_data(k, 91);
+            let x_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(x.clone()))
+                .sync_on(&stream)
+                .expect("x upload failed")
+                .reshape(&[1, k])
+                .expect("x reshape failed")
+                .into();
+            // CPU reference dots for the first/middle/last rows.
+            let ref_dot = |r: usize| -> f32 {
+                lm_w[r * k..(r + 1) * k]
+                    .iter()
+                    .zip(&x)
+                    .map(|(w, v)| w * v)
+                    .sum()
+            };
+            println!("  -- lm_head gemv BK sweep (n={n} k={k}) --");
+            for &bk in &[64usize, 128usize, 256usize, 512usize, 1024usize] {
+                let z_t = api::zeros::<f32>(&[n])
+                    .sync_on(&stream)
+                    .expect("z alloc failed");
+                let mut part_opt = Some(z_t.partition([1]));
+                let launch = |part: _| -> Result<_, String> {
+                    let (p, ..) = unsafe {
+                        mk::cutile_gemv_coalesced(part, x_dev.clone(), y.clone())
+                            .generics(vec![bk.to_string(), k.to_string()])
+                            .async_on(&stream)
+                            .map_err(|e| e.to_string())?
+                    };
+                    Ok(p)
+                };
+                let mut ok = true;
+                for _ in 0..3 {
+                    match launch(part_opt.take().unwrap()) {
+                        Ok(p) => part_opt = Some(p),
+                        Err(e) => {
+                            println!("  BK={bk:<4} SKIP ({e})");
+                            ok = false;
+                            break;
+                        }
                     }
                 }
+                if !ok {
+                    continue;
+                }
+                let iters = 20;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    part_opt = Some(launch(part_opt.take().unwrap()).expect("sweep launch failed"));
+                }
+                unsafe { stream.synchronize().expect("sweep sync failed") };
+                let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let gbps = (n * k * 4) as f64 / 1e9 / (us / 1e6);
+                let z = Arc::new(part_opt.unwrap().unpartition())
+                    .to_host_vec()
+                    .sync_on(&stream)
+                    .expect("z download failed");
+                let max_abs = [0usize, n / 2, n - 1]
+                    .iter()
+                    .map(|&r| (z[r] - ref_dot(r)).abs())
+                    .fold(0.0f32, f32::max);
+                println!(
+                    "  BK={bk:<4} {us:8.1} us/iter ({gbps:6.0} GB/s) max_abs={max_abs:.6} -> {}",
+                    if max_abs < 1e-2 { "PASS" } else { "FAIL" }
+                );
+                rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+                    name: format!("lm_head gemv BK={bk}"),
+                    ok: max_abs < 1e-2,
+                    bad: None,
+                    n: Some(z.len() as u64),
+                    bits_sum: Some(wrap_bits(&z)),
+                });
+                all_ok &= max_abs < 1e-2;
             }
-            if !ok {
-                continue;
-            }
-            let iters = 20;
-            let t0 = std::time::Instant::now();
-            for _ in 0..iters {
-                part_opt = Some(launch(part_opt.take().unwrap()).expect("sweep launch failed"));
-            }
-            unsafe { stream.synchronize().expect("sweep sync failed") };
-            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-            let gbps = (n * k * 4) as f64 / 1e9 / (us / 1e6);
-            let z = Arc::new(part_opt.unwrap().unpartition())
-                .to_host_vec()
-                .sync_on(&stream)
-                .expect("z download failed");
-            let max_abs = [0usize, n / 2, n - 1]
-                .iter()
-                .map(|&r| (z[r] - ref_dot(r)).abs())
-                .fold(0.0f32, f32::max);
-            println!(
-                "  BK={bk:<4} {us:8.1} us/iter ({gbps:6.0} GB/s) max_abs={max_abs:.6} -> {}",
-                if max_abs < 1e-2 { "PASS" } else { "FAIL" }
-            );
-            rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
-                name: format!("lm_head gemv BK={bk}"),
-                ok: max_abs < 1e-2,
-                bad: None,
-                n: Some(z.len() as u64),
-                bits_sum: Some(wrap_bits(&z)),
-            });
-            all_ok &= max_abs < 1e-2;
         }
-    }
     }
 
     // ---- 8. MXFP4 quant+GEMM composition (prefill fast path) ----
@@ -2720,180 +2921,213 @@ fn main() {
     // composition at padded m (m_valid < m_pad) against a CPU reference built
     // from the SAME quantized values (isolates GEMM+quant from quant error).
     {
-        use tempura_kernels::mxfp4_dispatch::MxfpGemm;
         use tempura_kernels::mxfp4::{quantize_matrix_to_mxfp4_tiled, ue8m0_to_f32};
+        use tempura_kernels::mxfp4_dispatch::MxfpGemm;
 
         const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
         let mxfp = MxfpGemm::try_load(stream.clone()).expect("MxfpGemm not loaded");
         let (n, k) = (512usize, 4096usize);
         let k64_tiles = (k / 64) as u32;
 
-        for &(m, m_pad) in &[(128usize, 128usize), (86usize, 96usize), (117usize, 128usize)] {
+        for &(m, m_pad) in &[
+            (128usize, 128usize),
+            (86usize, 96usize),
+            (117usize, 128usize),
+        ] {
             // Scale-isolation sub-runs: (a_real, b_real) flags. uniform 0x7F
             // scales replicate the standalone tool's blind spot; each sub-run
             // compares against a CPU reference using the SAME scale bytes.
             for (a_real, b_real) in [(true, true), (true, false), (false, true)] {
-            let a: Vec<f32> = prng_data(m * k, 61);
-            let a_dev = upload(a.clone(), &stream);
-            let packed_a: Arc<Tensor<u8>> = Arc::new(
-                api::zeros::<u8>(&[m_pad * k / 2]).sync_on(&stream).expect("pa alloc"),
-            );
-            let scales_a: Arc<Tensor<u8>> = Arc::new(
-                api::zeros::<u8>(&[(m_pad / 16) * (k / 32)])
-                    .sync_on(&stream)
-                    .expect("sa alloc"),
-            );
-            mxfp
-                .quantize_activation(
-                    &a_dev, &packed_a, &scales_a,
-                    m_pad as u32, k as u32, m as u32,
+                let a: Vec<f32> = prng_data(m * k, 61);
+                let a_dev = upload(a.clone(), &stream);
+                let packed_a: Arc<Tensor<u8>> = Arc::new(
+                    api::zeros::<u8>(&[m_pad * k / 2])
+                        .sync_on(&stream)
+                        .expect("pa alloc"),
+                );
+                let scales_a: Arc<Tensor<u8>> = Arc::new(
+                    api::zeros::<u8>(&[(m_pad / 16) * (k / 32)])
+                        .sync_on(&stream)
+                        .expect("sa alloc"),
+                );
+                mxfp.quantize_activation(
+                    &a_dev,
+                    &packed_a,
+                    &scales_a,
+                    m_pad as u32,
+                    k as u32,
+                    m as u32,
                     stream.cu_stream(),
                 )
                 .expect("quantize_activation failed");
 
-            let b: Vec<f32> = prng_data(n * k, 62);
-            let (pb, sb_real) = quantize_matrix_to_mxfp4_tiled(&b, n, k);
-            let sb: Vec<u8> = if b_real {
-                sb_real.clone()
-            } else {
-                vec![0x7Fu8; sb_real.len()]
-            };
-            // Quantize A against the scale set actually uploaded: when the
-            // A-scales are forced uniform the packed nibbles must come from a
-            // uniform-scale quantization too, so quantize on the CPU for that
-            // sub-run (same tiler, row-tile granularity difference is fine:
-            // the reference decodes the same bytes).
-            let (pa, sa): (Vec<u8>, Vec<u8>) = if a_real {
-                let pa: Vec<u8> = Arc::clone(&packed_a).to_host_vec().sync_on(&stream).expect("pa dl");
-                let sa: Vec<u8> = Arc::clone(&scales_a).to_host_vec().sync_on(&stream).expect("sa dl");
-                (pa, sa)
-            } else {
-                // Re-quantize A on the CPU with uniform 0x7F scales: round
-                // each value to the nearest E2M1 magnitude (values are in
-                // [-0.5, 0.5], so /1.0 scale keeps them in range).
-                let mut pa = vec![0u8; m_pad * k / 2];
-                for row in 0..m {
-                    for kk in 0..k {
-                        let v = a[row * k + kk];
-                        let nib = round_e2m1(v);
-                        if kk % 2 == 0 {
-                            pa[row * (k / 2) + kk / 2] = nib;
-                        } else {
-                            pa[row * (k / 2) + kk / 2] |= nib << 4;
+                let b: Vec<f32> = prng_data(n * k, 62);
+                let (pb, sb_real) = quantize_matrix_to_mxfp4_tiled(&b, n, k);
+                let sb: Vec<u8> = if b_real {
+                    sb_real.clone()
+                } else {
+                    vec![0x7Fu8; sb_real.len()]
+                };
+                // Quantize A against the scale set actually uploaded: when the
+                // A-scales are forced uniform the packed nibbles must come from a
+                // uniform-scale quantization too, so quantize on the CPU for that
+                // sub-run (same tiler, row-tile granularity difference is fine:
+                // the reference decodes the same bytes).
+                let (pa, sa): (Vec<u8>, Vec<u8>) = if a_real {
+                    let pa: Vec<u8> = Arc::clone(&packed_a)
+                        .to_host_vec()
+                        .sync_on(&stream)
+                        .expect("pa dl");
+                    let sa: Vec<u8> = Arc::clone(&scales_a)
+                        .to_host_vec()
+                        .sync_on(&stream)
+                        .expect("sa dl");
+                    (pa, sa)
+                } else {
+                    // Re-quantize A on the CPU with uniform 0x7F scales: round
+                    // each value to the nearest E2M1 magnitude (values are in
+                    // [-0.5, 0.5], so /1.0 scale keeps them in range).
+                    let mut pa = vec![0u8; m_pad * k / 2];
+                    for row in 0..m {
+                        for kk in 0..k {
+                            let v = a[row * k + kk];
+                            let nib = round_e2m1(v);
+                            if kk % 2 == 0 {
+                                pa[row * (k / 2) + kk / 2] = nib;
+                            } else {
+                                pa[row * (k / 2) + kk / 2] |= nib << 4;
+                            }
+                        }
+                    }
+                    (pa, vec![0x7Fu8; (m_pad / 16) * (k / 32)])
+                };
+                // Upload the (possibly overridden) A buffers.
+                let packed_a: Arc<Tensor<u8>> = Arc::new(
+                    api::copy_host_vec_to_device(&Arc::new(pa.clone()))
+                        .sync_on(&stream)
+                        .expect("pa ul"),
+                );
+                let scales_a: Arc<Tensor<u8>> = Arc::new(
+                    api::copy_host_vec_to_device(&Arc::new(sa.clone()))
+                        .sync_on(&stream)
+                        .expect("sa ul"),
+                );
+                let pb_dev: Arc<Tensor<u8>> = Arc::new(
+                    api::copy_host_vec_to_device(&Arc::new(pb.clone()))
+                        .sync_on(&stream)
+                        .expect("pb ul"),
+                );
+                let sb_dev: Arc<Tensor<u8>> = Arc::new(
+                    api::copy_host_vec_to_device(&Arc::new(sb.clone()))
+                        .sync_on(&stream)
+                        .expect("sb ul"),
+                );
+
+                let out: Arc<Tensor<f32>> = Arc::new(
+                    api::zeros::<f32>(&[m_pad * n])
+                        .sync_on(&stream)
+                        .expect("out alloc"),
+                );
+                mxfp.forward(
+                    &packed_a,
+                    &scales_a,
+                    &pb_dev,
+                    &sb_dev,
+                    &out,
+                    m_pad as u32,
+                    n as u32,
+                    k64_tiles,
+                )
+                .expect("mxfp4 forward failed");
+                let gpu: Vec<f32> = Arc::clone(&out)
+                    .to_host_vec()
+                    .sync_on(&stream)
+                    .expect("out dl");
+
+                // Decode the SAME quantized values on CPU and dense-matmul.
+                let dec_a = |row: usize, kk: usize| -> f32 {
+                    let byte = pa[row * (k / 2) + kk / 2];
+                    let nib = if kk % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                    let v = if nib & 8 != 0 {
+                        -E2M1[(nib & 7) as usize]
+                    } else {
+                        E2M1[(nib & 7) as usize]
+                    };
+                    v * ue8m0_to_f32(sa[(row / 16) * (k / 32) + kk / 32])
+                };
+                let dec_b = |row: usize, kk: usize| -> f32 {
+                    let byte = pb[row * (k / 2) + kk / 2];
+                    let nib = if kk % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                    let v = if nib & 8 != 0 {
+                        -E2M1[(nib & 7) as usize]
+                    } else {
+                        E2M1[(nib & 7) as usize]
+                    };
+                    v * ue8m0_to_f32(sb[(row / 8) * (k / 32) + kk / 32])
+                };
+                let mut max_abs = 0.0f32;
+                let mut ref_max = 0.0f32;
+                let mut worst = (0usize, 0usize, 0.0f32, 0.0f32);
+                let mut first_bad = None;
+                for mi in 0..m {
+                    for ni in 0..n {
+                        let mut sum = 0.0f32;
+                        for kk in 0..k {
+                            sum += dec_a(mi, kk) * dec_b(ni, kk);
+                        }
+                        ref_max = ref_max.max(sum.abs());
+                        let d = (gpu[mi * n + ni] - sum).abs();
+                        if d > 1e-2 && first_bad.is_none() {
+                            first_bad = Some((mi, ni, gpu[mi * n + ni], sum));
+                        }
+                        if d > max_abs {
+                            max_abs = d;
+                            worst = (mi, ni, gpu[mi * n + ni], sum);
                         }
                     }
                 }
-                (pa, vec![0x7Fu8; (m_pad / 16) * (k / 32)])
-            };
-            // Upload the (possibly overridden) A buffers.
-            let packed_a: Arc<Tensor<u8>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(pa.clone()))
-                    .sync_on(&stream)
-                    .expect("pa ul"),
-            );
-            let scales_a: Arc<Tensor<u8>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(sa.clone()))
-                    .sync_on(&stream)
-                    .expect("sa ul"),
-            );
-            let pb_dev: Arc<Tensor<u8>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(pb.clone()))
-                    .sync_on(&stream)
-                    .expect("pb ul"),
-            );
-            let sb_dev: Arc<Tensor<u8>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(sb.clone()))
-                    .sync_on(&stream)
-                    .expect("sb ul"),
-            );
-
-            let out: Arc<Tensor<f32>> = Arc::new(
-                api::zeros::<f32>(&[m_pad * n]).sync_on(&stream).expect("out alloc"),
-            );
-            mxfp
-                .forward(
-                    &packed_a, &scales_a, &pb_dev, &sb_dev, &out,
-                    m_pad as u32, n as u32, k64_tiles,
-                )
-                .expect("mxfp4 forward failed");
-            let gpu: Vec<f32> = Arc::clone(&out).to_host_vec().sync_on(&stream).expect("out dl");
-
-            // Decode the SAME quantized values on CPU and dense-matmul.
-            let dec_a = |row: usize, kk: usize| -> f32 {
-                let byte = pa[row * (k / 2) + kk / 2];
-                let nib = if kk % 2 == 0 { byte & 0xF } else { byte >> 4 };
-                let v = if nib & 8 != 0 { -E2M1[(nib & 7) as usize] } else { E2M1[(nib & 7) as usize] };
-                v * ue8m0_to_f32(sa[(row / 16) * (k / 32) + kk / 32])
-            };
-            let dec_b = |row: usize, kk: usize| -> f32 {
-                let byte = pb[row * (k / 2) + kk / 2];
-                let nib = if kk % 2 == 0 { byte & 0xF } else { byte >> 4 };
-                let v = if nib & 8 != 0 { -E2M1[(nib & 7) as usize] } else { E2M1[(nib & 7) as usize] };
-                v * ue8m0_to_f32(sb[(row / 8) * (k / 32) + kk / 32])
-            };
-            let mut max_abs = 0.0f32;
-            let mut ref_max = 0.0f32;
-            let mut worst = (0usize, 0usize, 0.0f32, 0.0f32);
-            let mut first_bad = None;
-            for mi in 0..m {
-                for ni in 0..n {
-                    let mut sum = 0.0f32;
+                println!("    first_bad={:?} worst={:?}", first_bad, worst);
+                // Scale-pair ordering probe removed (ruled out: lo==hi on the
+                // probed tiles and both orderings agreed).
+                // Scale-indexing hypotheses on element (0, 2) for the
+                // (a_real=true, b_real=false) sub-run where B contributes scale 1.
+                if a_real && !b_real {
+                    let (mi, ni) = (0usize, 2usize);
+                    let nib = |buf: &[u8], row: usize, kk: usize| -> f32 {
+                        let byte = buf[row * (k / 2) + kk / 2];
+                        let n = if kk % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                        let v = if n & 8 != 0 {
+                            -E2M1[(n & 7) as usize]
+                        } else {
+                            E2M1[(n & 7) as usize]
+                        };
+                        v
+                    };
+                    let mut h1 = 0.0f32; // [m/16][k/32] (mine)
+                    let mut h2 = 0.0f32; // [m/16][k/64] single byte per k64
+                    let mut h3 = 0.0f32; // no A scale
                     for kk in 0..k {
-                        sum += dec_a(mi, kk) * dec_b(ni, kk);
+                        let v = nib(&pa, mi, kk) * nib(&pb, ni, kk);
+                        h1 += v * ue8m0_to_f32(sa[(mi / 16) * (k / 32) + kk / 32]);
+                        h2 += v * ue8m0_to_f32(sa[(mi / 16) * (k / 64) + kk / 64]);
+                        h3 += v;
                     }
-                    ref_max = ref_max.max(sum.abs());
-                    let d = (gpu[mi * n + ni] - sum).abs();
-                    if d > 1e-2 && first_bad.is_none() {
-                        first_bad = Some((mi, ni, gpu[mi * n + ni], sum));
-                    }
-                    if d > max_abs {
-                        max_abs = d;
-                        worst = (mi, ni, gpu[mi * n + ni], sum);
-                    }
+                    println!(
+                        "    elem(0,2): gpu={} h1_k32={} h2_k64={} h3_noscale={h3:.4}",
+                        gpu[ni], h1, h2
+                    );
                 }
-            }
-            println!(
-                "    first_bad={:?} worst={:?}",
-                first_bad, worst
-            );
-            // Scale-pair ordering probe removed (ruled out: lo==hi on the
-            // probed tiles and both orderings agreed).
-            // Scale-indexing hypotheses on element (0, 2) for the
-            // (a_real=true, b_real=false) sub-run where B contributes scale 1.
-            if a_real && !b_real {
-                let (mi, ni) = (0usize, 2usize);
-                let nib = |buf: &[u8], row: usize, kk: usize| -> f32 {
-                    let byte = buf[row * (k / 2) + kk / 2];
-                    let n = if kk % 2 == 0 { byte & 0xF } else { byte >> 4 };
-                    let v = if n & 8 != 0 { -E2M1[(n & 7) as usize] } else { E2M1[(n & 7) as usize] };
-                    v
-                };
-                let mut h1 = 0.0f32; // [m/16][k/32] (mine)
-                let mut h2 = 0.0f32; // [m/16][k/64] single byte per k64
-                let mut h3 = 0.0f32; // no A scale
-                for kk in 0..k {
-                    let v = nib(&pa, mi, kk) * nib(&pb, ni, kk);
-                    h1 += v * ue8m0_to_f32(sa[(mi / 16) * (k / 32) + kk / 32]);
-                    h2 += v * ue8m0_to_f32(sa[(mi / 16) * (k / 64) + kk / 64]);
-                    h3 += v;
-                }
-                println!(
-                    "    elem(0,2): gpu={} h1_k32={} h2_k64={} h3_noscale={h3:.4}",
-                    gpu[ni],
-                    h1, h2
-                );
-            }
 
-            let rel = max_abs / ref_max.max(1e-9);
-            println!(
-                "  {:<38} m={m:>3} m_pad={m_pad:>3} a_real={a_real} b_real={b_real} \
+                let rel = max_abs / ref_max.max(1e-9);
+                println!(
+                    "  {:<38} m={m:>3} m_pad={m_pad:>3} a_real={a_real} b_real={b_real} \
                  max_abs={max_abs:.4} rel={rel:.4} -> {}",
-                "mxfp4 quant+gemm composition",
-                if rel < 0.02 { "PASS" } else { "FAIL" }
-            );
-            {
-                let gate_ok = rel < 0.02 || !a_real || !b_real; // real-real is the engine case
-                rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+                    "mxfp4 quant+gemm composition",
+                    if rel < 0.02 { "PASS" } else { "FAIL" }
+                );
+                {
+                    let gate_ok = rel < 0.02 || !a_real || !b_real; // real-real is the engine case
+                    rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
                     name: format!(
                         "mxfp4 quant+gemm composition m={m} m_pad={m_pad} a_real={a_real} b_real={b_real}"
                     ),
@@ -2902,8 +3136,8 @@ fn main() {
                     n: Some(gpu.len() as u64),
                     bits_sum: Some(wrap_bits(&gpu)),
                 });
-                all_ok &= gate_ok;
-            }
+                    all_ok &= gate_ok;
+                }
             }
         }
 
@@ -2913,38 +3147,66 @@ fn main() {
             let a: Vec<f32> = (0..m * k)
                 .map(|i| {
                     let (mi, kk) = (i / k, i % k);
-                    if kk == mi % 64 { (mi as f32) * 0.125 } else { 0.0 }
+                    if kk == mi % 64 {
+                        (mi as f32) * 0.125
+                    } else {
+                        0.0
+                    }
                 })
                 .collect();
             let a_dev = upload(a.clone(), &stream);
             let packed_a: Arc<Tensor<u8>> =
                 Arc::new(api::zeros::<u8>(&[m * k / 2]).sync_on(&stream).expect("pa"));
-            let scales_a: Arc<Tensor<u8>> =
-                Arc::new(api::zeros::<u8>(&[(m / 16) * (k / 32)]).sync_on(&stream).expect("sa"));
-            mxfp
-                .quantize_activation(&a_dev, &packed_a, &scales_a, m as u32, k as u32, m as u32,
-                    stream.cu_stream())
-                .expect("quant failed");
-            let pa: Vec<u8> = Arc::clone(&packed_a).to_host_vec().sync_on(&stream).expect("dl");
-            let sa: Vec<u8> = Arc::clone(&scales_a).to_host_vec().sync_on(&stream).expect("dl");
+            let scales_a: Arc<Tensor<u8>> = Arc::new(
+                api::zeros::<u8>(&[(m / 16) * (k / 32)])
+                    .sync_on(&stream)
+                    .expect("sa"),
+            );
+            mxfp.quantize_activation(
+                &a_dev,
+                &packed_a,
+                &scales_a,
+                m as u32,
+                k as u32,
+                m as u32,
+                stream.cu_stream(),
+            )
+            .expect("quant failed");
+            let pa: Vec<u8> = Arc::clone(&packed_a)
+                .to_host_vec()
+                .sync_on(&stream)
+                .expect("dl");
+            let sa: Vec<u8> = Arc::clone(&scales_a)
+                .to_host_vec()
+                .sync_on(&stream)
+                .expect("dl");
             let mut pb = vec![0u8; n * k / 2];
             for h in 0..k / 2 {
                 pb[h] = 0x22; // two 1.0-magnitude nibbles
             }
             let sb = vec![0x7Fu8; (n / 8) * (k / 32)];
             let pb_dev: Arc<Tensor<u8>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(pb.clone())).sync_on(&stream).expect("ul"),
+                api::copy_host_vec_to_device(&Arc::new(pb.clone()))
+                    .sync_on(&stream)
+                    .expect("ul"),
             );
             let sb_dev: Arc<Tensor<u8>> = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(sb.clone())).sync_on(&stream).expect("ul"),
+                api::copy_host_vec_to_device(&Arc::new(sb.clone()))
+                    .sync_on(&stream)
+                    .expect("ul"),
             );
             let out: Arc<Tensor<f32>> =
                 Arc::new(api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out"));
-            mxfp
-                .forward(&packed_a, &scales_a, &pb_dev, &sb_dev, &out, m as u32, n as u32, 1)
-                .expect("gemm failed");
+            mxfp.forward(
+                &packed_a, &scales_a, &pb_dev, &sb_dev, &out, m as u32, n as u32, 1,
+            )
+            .expect("gemm failed");
             let gpu: Vec<f32> = Arc::clone(&out).to_host_vec().sync_on(&stream).expect("dl");
-            println!("    minimal probe: sa={:?} pa[0..6]={:?}", &sa[..], &pa[..6]);
+            println!(
+                "    minimal probe: sa={:?} pa[0..6]={:?}",
+                &sa[..],
+                &pa[..6]
+            );
             for mi in 0..m {
                 let byte = pa[mi * (k / 2) + mi / 2];
                 let nib = if mi % 2 == 0 { byte & 0xF } else { byte >> 4 };
@@ -2961,10 +3223,17 @@ fn main() {
                 for kk in 0..k {
                     let byte = pa[mi * (k / 2) + kk / 2];
                     let nib = if kk % 2 == 0 { byte & 0xF } else { byte >> 4 };
-                    let v = if nib & 8 != 0 { -E2M1[(nib & 7) as usize] } else { E2M1[(nib & 7) as usize] };
+                    let v = if nib & 8 != 0 {
+                        -E2M1[(nib & 7) as usize]
+                    } else {
+                        E2M1[(nib & 7) as usize]
+                    };
                     exp += v * ue8m0_to_f32(sa[(mi / 16) * (k / 32) + kk / 32]);
                 }
-                println!("      out[{mi:>2}][0]: gpu={:.4} expected={exp:.4}", gpu[mi * n]);
+                println!(
+                    "      out[{mi:>2}][0]: gpu={:.4} expected={exp:.4}",
+                    gpu[mi * n]
+                );
             }
         }
     }
@@ -2977,16 +3246,13 @@ fn main() {
     // -- and checks bitwise determinism. TEMPURA_NO_SM120_Q6K=1 unloads it
     // (the section then reports not-loaded).
     {
-        let o6 = tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(
-            stream.clone(),
-        );
+        let o6 = tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone());
         match o6 {
             Some(o6) if o6.has_sm120_mbar() => {
                 let model_path2 = std::path::Path::new(&model_path);
-                let loader2 = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(
-                    model_path2,
-                )
-                .expect("re-open GGUF for mbar test");
+                let loader2 =
+                    tempura_engine::gguf_loader::GgufLoader::from_file_quantized(model_path2)
+                        .expect("re-open GGUF for mbar test");
                 let qw2 = loader2.to_quantized_weights();
                 let n = 4096usize; // hidden (down_proj output rows)
                 let kb = 56usize; // inter/256
@@ -3096,7 +3362,11 @@ fn main() {
                         .forward_kpar_d2d(&xt_dev, &packed_t, n, kbt)
                         .expect("mbar shape run failed");
                     let vt = download(&rt, &stream);
-                    let wt = dequantize_to_f32(GgmlType::Q6K, &qw2.get_q6k("model.layers.0.mlp.down_proj.weight").unwrap(), n * k);
+                    let wt = dequantize_to_f32(
+                        GgmlType::Q6K,
+                        &qw2.get_q6k("model.layers.0.mlp.down_proj.weight").unwrap(),
+                        n * k,
+                    );
                     let cpu_t: Vec<f32> = (0..n)
                         .map(|i| {
                             wt[i * k..i * k + kt]
@@ -3139,7 +3409,11 @@ fn main() {
                 }
                 println!(
                     "  q6k sm120_kpar8 determinism: {nondet}/8 stress runs bitwise-differ -> {}",
-                    if nondet == 0 { "DETERMINISTIC" } else { "NONDETERMINISTIC (race live)" }
+                    if nondet == 0 {
+                        "DETERMINISTIC"
+                    } else {
+                        "NONDETERMINISTIC (race live)"
+                    }
                 );
                 rec_bad("q6k sm120_kpar8 determinism", nondet == 0, nondet as u64);
             }
@@ -3243,7 +3517,10 @@ fn main() {
                     println!(
                         "  d={d:<3} nkv={nkv:<2} kv={kv_len:<4} bs={bs:<2} bc={bc:<2} SKIP ({e})"
                     );
-                    rec_ok(&format!("paged gather d={d} nkv={nkv} bs={bs} bc={bc}"), false);
+                    rec_ok(
+                        &format!("paged gather d={d} nkv={nkv} bs={bs} bc={bc}"),
+                        false,
+                    );
                     all_ok = false;
                     continue;
                 }
@@ -3268,63 +3545,63 @@ fn main() {
         for kv_len in [4096usize, 16384usize] {
             println!("  -- paged gather throughput (kv={kv_len}) --");
             {
-            let (d, nkv, bs, bc) = (128usize, 8usize, 16usize, 32usize);
-            let num_tiles = kv_len / bc;
-            let tiles_per_prog = 4usize;
-            let progs_per_head = num_tiles / tiles_per_prog;
-            let grid = nkv * progs_per_head;
-            let pool_rows = kv_len * nkv;
-            let bytes = (pool_rows * d * 4) as f64;
-            let pool = prng_data(pool_rows * d, 93);
-            // Head-major twin of the same data: row kv_h * kv_len + tok.
-            let mut dense = vec![0.0f32; pool_rows * d];
-            for kv_h in 0..nkv {
-                for tok in 0..kv_len {
-                    let src = (tok * nkv + kv_h) * d;
-                    let dst = (kv_h * kv_len + tok) * d;
-                    dense[dst..dst + d].copy_from_slice(&pool[src..src + d]);
+                let (d, nkv, bs, bc) = (128usize, 8usize, 16usize, 32usize);
+                let num_tiles = kv_len / bc;
+                let tiles_per_prog = 4usize;
+                let progs_per_head = num_tiles / tiles_per_prog;
+                let grid = nkv * progs_per_head;
+                let pool_rows = kv_len * nkv;
+                let bytes = (pool_rows * d * 4) as f64;
+                let pool = prng_data(pool_rows * d, 93);
+                // Head-major twin of the same data: row kv_h * kv_len + tok.
+                let mut dense = vec![0.0f32; pool_rows * d];
+                for kv_h in 0..nkv {
+                    for tok in 0..kv_len {
+                        let src = (tok * nkv + kv_h) * d;
+                        let dst = (kv_h * kv_len + tok) * d;
+                        dense[dst..dst + d].copy_from_slice(&pool[src..src + d]);
+                    }
                 }
-            }
-            let ident: Vec<i32> = (0..(kv_len / bs) as i32).collect();
-            let shuffled = shuffle(kv_len / bs, 94);
-            let up2d = |data: Vec<f32>| -> Arc<Tensor<f32>> {
-                api::copy_host_vec_to_device(&Arc::new(data))
-                    .sync_on(&probe_stream)
-                    .expect("probe perf upload failed")
-                    .reshape(&[pool_rows, d])
-                    .expect("probe perf reshape failed")
-                    .into()
-            };
-            let pool_dev = up2d(pool);
-            let dense_dev = up2d(dense);
-            let upi32 = |v: Vec<i32>| -> Arc<Tensor<i32>> {
-                api::copy_host_vec_to_device(&Arc::new(v))
-                    .sync_on(&probe_stream)
-                    .expect("probe table upload failed")
-                    .reshape(&[kv_len / bs, 1]) // rank-2: rank-1 gather views fail to JIT
-                    .expect("probe table reshape failed")
-                    .into()
-            };
-            let ident_dev = upi32(ident);
-            let shuf_dev = upi32(shuffled);
+                let ident: Vec<i32> = (0..(kv_len / bs) as i32).collect();
+                let shuffled = shuffle(kv_len / bs, 94);
+                let up2d = |data: Vec<f32>| -> Arc<Tensor<f32>> {
+                    api::copy_host_vec_to_device(&Arc::new(data))
+                        .sync_on(&probe_stream)
+                        .expect("probe perf upload failed")
+                        .reshape(&[pool_rows, d])
+                        .expect("probe perf reshape failed")
+                        .into()
+                };
+                let pool_dev = up2d(pool);
+                let dense_dev = up2d(dense);
+                let upi32 = |v: Vec<i32>| -> Arc<Tensor<i32>> {
+                    api::copy_host_vec_to_device(&Arc::new(v))
+                        .sync_on(&probe_stream)
+                        .expect("probe table upload failed")
+                        .reshape(&[kv_len / bs, 1]) // rank-2: rank-1 gather views fail to JIT
+                        .expect("probe table reshape failed")
+                        .into()
+                };
+                let ident_dev = upi32(ident);
+                let shuf_dev = upi32(shuffled);
 
-            let mut mk_out = || {
-                api::zeros::<f32>(&[grid * d])
-                    .sync_on(&probe_stream)
-                    .expect("probe perf out alloc failed")
-            };
+                let mut mk_out = || {
+                    api::zeros::<f32>(&[grid * d])
+                        .sync_on(&probe_stream)
+                        .expect("probe perf out alloc failed")
+                };
 
-            // (label, table, latency-hinted kernel?) -> run warmup + timed
-            // iters, return (checksum, us/iter).
-            let mut run = |label: &str,
-                           table: &Arc<Tensor<i32>>,
-                           lat4: bool,
-                           dense: bool|
-             -> (Vec<f32>, f64) {
-                let mut part = mk_out().partition([d]);
-                // async_on returns (partition, consumed-args...) -- strip per
-                // branch so all three kernels share one closure type.
-                macro_rules! go {
+                // (label, table, latency-hinted kernel?) -> run warmup + timed
+                // iters, return (checksum, us/iter).
+                let mut run = |label: &str,
+                               table: &Arc<Tensor<i32>>,
+                               lat4: bool,
+                               dense: bool|
+                 -> (Vec<f32>, f64) {
+                    let mut part = mk_out().partition([d]);
+                    // async_on returns (partition, consumed-args...) -- strip per
+                    // branch so all three kernels share one closure type.
+                    macro_rules! go {
                     ($part:expr, $k:expr $(, $arg:expr)* $(,)?) => {{
                         let (p, ..) = unsafe {
                             $k($part $(, $arg)*)
@@ -3335,87 +3612,94 @@ fn main() {
                         Ok(p)
                     }};
                 }
-                let mut launch = |part: _| -> Result<_, String> {
-                    if dense {
-                        go!(part,
-                            pg::dense_load_bench,
-                            dense_dev.clone(),
-                            num_tiles as i32,
-                            tiles_per_prog as i32)
-                    } else if lat4 {
-                        go!(part,
-                            pg::paged_gather_bench_lat4,
-                            pool_dev.clone(),
-                            table.clone(),
-                            nkv as i32,
-                            num_tiles as i32,
-                            tiles_per_prog as i32,
-                            bs as i32)
-                    } else {
-                        go!(part,
-                            pg::paged_gather_bench,
-                            pool_dev.clone(),
-                            table.clone(),
-                            nkv as i32,
-                            num_tiles as i32,
-                            tiles_per_prog as i32,
-                            bs as i32)
+                    let mut launch = |part: _| -> Result<_, String> {
+                        if dense {
+                            go!(
+                                part,
+                                pg::dense_load_bench,
+                                dense_dev.clone(),
+                                num_tiles as i32,
+                                tiles_per_prog as i32
+                            )
+                        } else if lat4 {
+                            go!(
+                                part,
+                                pg::paged_gather_bench_lat4,
+                                pool_dev.clone(),
+                                table.clone(),
+                                nkv as i32,
+                                num_tiles as i32,
+                                tiles_per_prog as i32,
+                                bs as i32
+                            )
+                        } else {
+                            go!(
+                                part,
+                                pg::paged_gather_bench,
+                                pool_dev.clone(),
+                                table.clone(),
+                                nkv as i32,
+                                num_tiles as i32,
+                                tiles_per_prog as i32,
+                                bs as i32
+                            )
+                        }
+                    };
+                    for _ in 0..3 {
+                        part = launch(part).unwrap_or_else(|e| panic!("{label} launch: {e}"));
                     }
+                    let iters = 50;
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        part = launch(part).unwrap_or_else(|e| panic!("{label} launch: {e}"));
+                    }
+                    probe_stream.synchronize().expect("probe perf sync failed");
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    let v = Arc::new(part.unpartition())
+                        .to_host_vec()
+                        .sync_on(&probe_stream)
+                        .expect("probe checksum download failed");
+                    (v, us)
                 };
-                for _ in 0..3 {
-                    part = launch(part).unwrap_or_else(|e| panic!("{label} launch: {e}"));
-                }
-                let iters = 50;
-                let t0 = std::time::Instant::now();
-                for _ in 0..iters {
-                    part = launch(part).unwrap_or_else(|e| panic!("{label} launch: {e}"));
-                }
-                probe_stream.synchronize().expect("probe perf sync failed");
-                let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-                let v = Arc::new(part.unpartition())
-                    .to_host_vec()
-                    .sync_on(&probe_stream)
-                    .expect("probe checksum download failed");
-                (v, us)
-            };
 
-            let (dense_sum, dense_us) = run("dense", &ident_dev, false, true);
-            let (gather_sum, gather_us) = run("gather", &ident_dev, false, false);
-            let (lat4_sum, lat4_us) = run("gather+lat4", &ident_dev, true, false);
-            let (_shuf_sum, shuf_us) = run("gather+shuffled", &shuf_dev, false, false);
+                let (dense_sum, dense_us) = run("dense", &ident_dev, false, true);
+                let (gather_sum, gather_us) = run("gather", &ident_dev, false, false);
+                let (lat4_sum, lat4_us) = run("gather+lat4", &ident_dev, true, false);
+                let (_shuf_sum, shuf_us) = run("gather+shuffled", &shuf_dev, false, false);
 
-            // Cross-check the identity-table checksums vs dense.  NOT
-            // bitwise: the gathered and pipelined tiles can carry different
-            // lane layouts, so the reduce_sum tree orders differ -- compare
-            // at the report() tolerance (observed 2026-11-11: bitwise
-            // comparison shows last-ulp rounding diffs on ~80% of
-            // elements, max_abs well under 1e-4).  The shuffled-table run
-            // reads different tokens by design; timing only.
-            for (name, sum) in
-                [("gather vs dense", &gather_sum), ("gather+lat4 vs dense", &lat4_sum)]
-            {
-                all_ok &= report(&format!("checksum {name}"), sum, &dense_sum);
-            }
-            let gbps = |us: f64| bytes / (us * 1e-6) / 1e9;
-            println!(
-                "  dense load_pipelined : {dense_us:8.1} us  {:7.0} GB/s",
-                gbps(dense_us)
-            );
-            println!(
-                "  paged gather         : {gather_us:8.1} us  {:7.0} GB/s  ({:.2}x dense)",
-                gbps(gather_us),
-                dense_us / gather_us
-            );
-            println!(
-                "  paged gather +lat4   : {lat4_us:8.1} us  {:7.0} GB/s  ({:.2}x dense)",
-                gbps(lat4_us),
-                dense_us / lat4_us
-            );
-            println!(
-                "  paged gather +shuf   : {shuf_us:8.1} us  {:7.0} GB/s  ({:.2}x dense)",
-                gbps(shuf_us),
-                dense_us / shuf_us
-            );
+                // Cross-check the identity-table checksums vs dense.  NOT
+                // bitwise: the gathered and pipelined tiles can carry different
+                // lane layouts, so the reduce_sum tree orders differ -- compare
+                // at the report() tolerance (observed 2026-11-11: bitwise
+                // comparison shows last-ulp rounding diffs on ~80% of
+                // elements, max_abs well under 1e-4).  The shuffled-table run
+                // reads different tokens by design; timing only.
+                for (name, sum) in [
+                    ("gather vs dense", &gather_sum),
+                    ("gather+lat4 vs dense", &lat4_sum),
+                ] {
+                    all_ok &= report(&format!("checksum {name}"), sum, &dense_sum);
+                }
+                let gbps = |us: f64| bytes / (us * 1e-6) / 1e9;
+                println!(
+                    "  dense load_pipelined : {dense_us:8.1} us  {:7.0} GB/s",
+                    gbps(dense_us)
+                );
+                println!(
+                    "  paged gather         : {gather_us:8.1} us  {:7.0} GB/s  ({:.2}x dense)",
+                    gbps(gather_us),
+                    dense_us / gather_us
+                );
+                println!(
+                    "  paged gather +lat4   : {lat4_us:8.1} us  {:7.0} GB/s  ({:.2}x dense)",
+                    gbps(lat4_us),
+                    dense_us / lat4_us
+                );
+                println!(
+                    "  paged gather +shuf   : {shuf_us:8.1} us  {:7.0} GB/s  ({:.2}x dense)",
+                    gbps(shuf_us),
+                    dense_us / shuf_us
+                );
             }
         }
     }
@@ -3481,8 +3765,7 @@ fn main() {
             let q = prng_data(seq_len * N_HEADS * HEAD_DIM, seed);
             let k = prng_data(kv_len * stride, seed + 1);
             let v = prng_data(kv_len * stride, seed + 2);
-            run.upload_tokens(0, 0, &k, &v)
-                .expect("run upload failed");
+            run.upload_tokens(0, 0, &k, &v).expect("run upload failed");
             // Mirror: token t of the run lives at pool row base_page*BS + t.
             let row0 = run.base_page() * BS;
             for t in 0..kv_len {
@@ -3496,8 +3779,8 @@ fn main() {
                 .collect();
             CpuPagedAttention
                 .forward_paged(
-                    &q, &cpu_k, &cpu_v, &table, BS, &mut cpu, seq_len, kv_len, N_HEADS,
-                    N_KV_HEADS, HEAD_DIM, scale, 0.0, None,
+                    &q, &cpu_k, &cpu_v, &table, BS, &mut cpu, seq_len, kv_len, N_HEADS, N_KV_HEADS,
+                    HEAD_DIM, scale, 0.0, None,
                 )
                 .expect("CPU paged reference failed");
 
@@ -3572,9 +3855,8 @@ fn main() {
         let v = prng_data(kv_len * stride, 63);
         let k_dev = upload(k.clone(), &tier_stream);
         let v_dev = upload(v.clone(), &tier_stream);
-        let mut cache_b =
-            CutileKvCache::new_pooled(&cfg, pool.clone(), 128, tier_stream.clone())
-                .expect("cache_b alloc failed");
+        let mut cache_b = CutileKvCache::new_pooled(&cfg, pool.clone(), 128, tier_stream.clone())
+            .expect("cache_b alloc failed");
         cache_b
             .append_device(0, &k_dev, &v_dev, kv_len)
             .expect("cache_b append failed");
@@ -3595,8 +3877,20 @@ fn main() {
         let mut ref_out = vec![0.0f32; seq_len * N_HEADS * HEAD_DIM];
         CpuPagedAttention
             .forward_paged(
-                &q, &cpu_k, &cpu_v, &table_b, BS, &mut ref_out, seq_len, kv_len, N_HEADS,
-                N_KV_HEADS, HEAD_DIM, scale, 0.0, None,
+                &q,
+                &cpu_k,
+                &cpu_v,
+                &table_b,
+                BS,
+                &mut ref_out,
+                seq_len,
+                kv_len,
+                N_HEADS,
+                N_KV_HEADS,
+                HEAD_DIM,
+                scale,
+                0.0,
+                None,
             )
             .expect("tiering CPU reference failed");
 
@@ -3615,8 +3909,20 @@ fn main() {
             let mut scratch = PrefillAttnScratch::default();
             let out = fa3
                 .prefill_attention_device_paged(
-                    &q_dev, &k_view, &v_view, &table_dev, &kv_len_dev, seq_len, kv_len,
-                    N_HEADS, N_KV_HEADS, HEAD_DIM, scale, &tier_stream, &mut scratch, None,
+                    &q_dev,
+                    &k_view,
+                    &v_view,
+                    &table_dev,
+                    &kv_len_dev,
+                    seq_len,
+                    kv_len,
+                    N_HEADS,
+                    N_KV_HEADS,
+                    HEAD_DIM,
+                    scale,
+                    &tier_stream,
+                    &mut scratch,
+                    None,
                 )
                 .expect("tiering paged attention failed");
             let gpu = download(&out, &tier_stream);
@@ -3637,9 +3943,8 @@ fn main() {
         }
 
         // Client D takes some of the freed pages (multi-client).
-        let cache_d =
-            CutileKvCache::new_pooled(&cfg, pool.clone(), 64, tier_stream.clone())
-                .expect("cache_d alloc failed");
+        let cache_d = CutileKvCache::new_pooled(&cfg, pool.clone(), 64, tier_stream.clone())
+            .expect("cache_d alloc failed");
         let d_base = cache_d.base_page();
         println!("  tiering: B was base={b_base}, D now base={d_base}");
         let d_ok = d_base != b_base || {
@@ -3668,8 +3973,20 @@ fn main() {
             .collect();
         CpuPagedAttention
             .forward_paged(
-                &q, &cpu_k2, &cpu_v2, &table_b2, BS, &mut ref_out, seq_len, kv_len, N_HEADS,
-                N_KV_HEADS, HEAD_DIM, scale, 0.0, None,
+                &q,
+                &cpu_k2,
+                &cpu_v2,
+                &table_b2,
+                BS,
+                &mut ref_out,
+                seq_len,
+                kv_len,
+                N_HEADS,
+                N_KV_HEADS,
+                HEAD_DIM,
+                scale,
+                0.0,
+                None,
             )
             .expect("tiering CPU reference 2 failed");
         let ref_after = ref_out.clone();

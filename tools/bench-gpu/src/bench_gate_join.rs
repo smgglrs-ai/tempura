@@ -28,7 +28,10 @@ fn load_record(path: &PathBuf, what: &str) -> BenchRecord {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("bench-gate-join: cannot read {what} {}: {e}", path.display());
+            eprintln!(
+                "bench-gate-join: cannot read {what} {}: {e}",
+                path.display()
+            );
             std::process::exit(2);
         }
     };
@@ -88,8 +91,12 @@ fn main() {
         .map(|p| (p.clone(), load_record(p, "record")))
         .collect();
 
-    println!("=== bench gate join ({} records vs {} baselines, tok/s band {:.2}) ===",
-        records.len(), baselines.len(), warn_ratio);
+    println!(
+        "=== bench gate join ({} records vs {} baselines, tok/s band {:.2}) ===",
+        records.len(),
+        baselines.len(),
+        warn_ratio
+    );
 
     let mut arms: Vec<ArmOutcome> = Vec::new();
     let mut any_refused = false;
@@ -102,15 +109,15 @@ fn main() {
             &record.model_sha256[record.model_sha256.len().saturating_sub(8)..],
             if record.bisected() { "SET" } else { "clean" },
         );
-        let base = baselines
-            .iter()
-            .find(|(_, b)| b.bench == record.bench);
+        let base = baselines.iter().find(|(_, b)| b.bench == record.bench);
         let outcome = match base {
             Some((_, b)) => bench_record::evaluate_against_baseline(record, b, warn_ratio),
             // FAIL CLOSED: a record with no baseline for its bench kind
             None => {
-                let names: Vec<String> =
-                    baselines.iter().map(|(p, _)| p.display().to_string()).collect();
+                let names: Vec<String> = baselines
+                    .iter()
+                    .map(|(p, _)| p.display().to_string())
+                    .collect();
                 bench_record::BenchGateOutcome {
                     passed: false,
                     join_error: Some(format!(
@@ -148,7 +155,9 @@ fn main() {
             any_refused = true;
         }
         if outcome.bisected {
-            println!("  WARNING: record ran with bisect env (a PASS on this record is a BISECTED PASS):");
+            println!(
+                "  WARNING: record ran with bisect env (a PASS on this record is a BISECTED PASS):"
+            );
             for (k, v) in &record.bisect_env {
                 println!("    {k}={v}");
             }

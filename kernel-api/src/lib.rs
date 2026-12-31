@@ -284,9 +284,7 @@ impl SamplingParams {
     /// (`kernels/src/greedy_argmax.rs`) can produce the token without
     /// downloading the logits row.
     pub fn is_greedy(&self) -> bool {
-        self.temperature == 0.0
-            && self.presence_penalty == 0.0
-            && self.frequency_penalty == 0.0
+        self.temperature == 0.0 && self.presence_penalty == 0.0 && self.frequency_penalty == 0.0
     }
 
     pub fn apply_penalties(&self, logits: &mut [f32], prior_tokens: &[u32]) {

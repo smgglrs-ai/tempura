@@ -5,7 +5,9 @@
 use std::path::Path;
 
 fn main() {
-    let model_path = std::env::args().nth(1).expect("usage: q4_meta <model.gguf>");
+    let model_path = std::env::args()
+        .nth(1)
+        .expect("usage: q4_meta <model.gguf>");
     let path = Path::new(&model_path);
     let gguf =
         tempura_engine::gguf_loader::GgufLoader::from_file_quantized(path).expect("parse gguf");
@@ -22,12 +24,13 @@ fn main() {
     );
     println!(
         "n_experts={} n_experts_used={} deepseek_moe={:?}",
-        cfg.n_experts,
-        cfg.n_experts_used,
-        cfg.deepseek_moe
+        cfg.n_experts, cfg.n_experts_used, cfg.deepseek_moe
     );
     if let Some(q4) = cfg.qwen4.as_ref() {
-        println!("qwen4 extras: hc={} indexer={}/{} topk={}", q4.hc, q4.indexer_n_heads, q4.indexer_head_dim, q4.indexer_top_k);
+        println!(
+            "qwen4 extras: hc={} indexer={}/{} topk={}",
+            q4.hc, q4.indexer_n_heads, q4.indexer_head_dim, q4.indexer_top_k
+        );
     }
     let qw = gguf.to_quantized_weights();
     let names: Vec<String> = qw
@@ -52,7 +55,11 @@ fn main() {
         if n.starts_with("model.layers.0.mlp.") {
             *expert_shapes.entry(n.clone()).or_default() += 1;
         }
-        if let Some(e) = n.split(".mlp.experts.").nth(1).and_then(|s| s.split('.').next()) {
+        if let Some(e) = n
+            .split(".mlp.experts.")
+            .nth(1)
+            .and_then(|s| s.split('.').next())
+        {
             if let Ok(e) = e.parse::<usize>() {
                 max_e = max_e.max(e);
             }

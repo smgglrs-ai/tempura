@@ -84,7 +84,17 @@ struct Args {
 
 fn parse_args() -> Args {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false, dump_filter: None, compare: None, tp: false };
+    let mut a = Args {
+        input: String::new(),
+        world: 3,
+        rank: 0,
+        out: String::new(),
+        verify: false,
+        dump: false,
+        dump_filter: None,
+        compare: None,
+        tp: false,
+    };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize| -> String {
@@ -135,14 +145,16 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
 /// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
-        0 | 1 | 7 => *o += 1,               // u8, i8, bool
-        2 | 3 => *o += 2,                    // u16, i16
-        4 | 5 | 6 => *o += 4,                // u32, i32, f32
-        10 | 11 | 12 => *o += 8,             // u64, i64, f64
-        8 => {                               // string
+        0 | 1 | 7 => *o += 1,    // u8, i8, bool
+        2 | 3 => *o += 2,        // u16, i16
+        4 | 5 | 6 => *o += 4,    // u32, i32, f32
+        10 | 11 | 12 => *o += 8, // u64, i64, f64
+        8 => {
+            // string
             rd_str(b, o);
         }
-        9 => {                               // array
+        9 => {
+            // array
             let et = rd_u32(b, o);
             let n = rd_u64(b, o) as usize;
             if et == 8 {
@@ -211,10 +223,18 @@ impl TpPlan {
             Some((lo, self.kv_env, real_of(lo, self.kv_env, self.kv_global)))
         } else if name == "token_embd.weight" || name == "model.embed_tokens.weight" {
             let lo = r * self.vocab_loc;
-            Some((lo, self.vocab_loc, real_of(lo, self.vocab_loc, self.vocab_global)))
+            Some((
+                lo,
+                self.vocab_loc,
+                real_of(lo, self.vocab_loc, self.vocab_global),
+            ))
         } else if name == "output.weight" || name == "lm_head.weight" {
             let lo = r * self.vocab_loc;
-            Some((lo, self.vocab_loc, real_of(lo, self.vocab_loc, self.vocab_global)))
+            Some((
+                lo,
+                self.vocab_loc,
+                real_of(lo, self.vocab_loc, self.vocab_global),
+            ))
         } else if name == "per_layer_token_embd.weight"
             || name == "model.per_layer_token_embd.weight"
         {
@@ -251,7 +271,11 @@ fn tp_plan_from_config(
     .unwrap_or_else(|e| panic!("--tp: rank stamp failed: {e}"));
     let hd = cfg.head_dim;
     let ple_global = ple_rows.unwrap_or(0);
-    let ple_loc = if world > 1 { ple_global / world as usize } else { ple_global };
+    let ple_loc = if world > 1 {
+        ple_global / world as usize
+    } else {
+        ple_global
+    };
     TpPlan {
         rank,
         world,
@@ -309,7 +333,13 @@ fn parse_shard(bytes: memmap2::Mmap) -> ParsedShard {
         let dtype = rd_u32(b, &mut o);
         let offset = rd_u64(b, &mut o) as usize;
         offsets.push(offset);
-        infos.push(ShardInfo { name, dims, dtype, bytes: 0, src: (0, 0) });
+        infos.push(ShardInfo {
+            name,
+            dims,
+            dtype,
+            bytes: 0,
+            src: (0, 0),
+        });
     }
     let data_start = o.div_ceil(ALIGNMENT) * ALIGNMENT;
     // extents by offset adjacency (the loader's own robustness trick)
@@ -333,8 +363,12 @@ fn parse_shard(bytes: memmap2::Mmap) -> ParsedShard {
 fn split_shards(path: &str) -> Vec<String> {
     let p = std::path::Path::new(path);
     let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let Some(stem) = fname.strip_suffix(".gguf") else { return vec![] };
-    let Some(of_idx) = stem.rfind("-of-") else { return vec![] };
+    let Some(stem) = fname.strip_suffix(".gguf") else {
+        return vec![];
+    };
+    let Some(of_idx) = stem.rfind("-of-") else {
+        return vec![];
+    };
     if stem[..of_idx]
         .rsplit('-')
         .next()
@@ -366,14 +400,18 @@ fn split_shards(path: &str) -> Vec<String> {
 fn main() {
     let a = parse_args();
     let files = split_shards(&a.input);
-    let files: Vec<String> = if files.is_empty() { vec![a.input.clone()] } else { files };
+    let files: Vec<String> = if files.is_empty() {
+        vec![a.input.clone()]
+    } else {
+        files
+    };
     eprintln!("source shards: {:?}", files);
 
     // the n_experts from the config (shard 1's KV is complete)
     let (n_experts, mut cfg) = {
-        let g = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(
-            Path::new(files.first().unwrap()),
-        )
+        let g = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(Path::new(
+            files.first().unwrap(),
+        ))
         .expect("parse source (config)");
         println!(
             "source: arch={:?} layers={} h={} n_experts={} k={}",
@@ -444,7 +482,9 @@ fn main() {
                 if want(&t.name) && (t.name.contains("_exps.weight") || shown < 600) {
                     println!("{} {} dims={:?} bytes={}", si, t.name, t.dims, t.bytes);
                     shown += 1;
-                    if shown > 2000 { break 'outer; }
+                    if shown > 2000 {
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -475,7 +515,11 @@ fn main() {
         for t in p.infos.iter() {
             total_infos += 1;
             if let Some((blk, proj, n_e)) = fused_experts(&t.name, &t.dims) {
-                assert!(t.bytes % n_e == 0, "fused tensor not expert-divisible: {}", t.name);
+                assert!(
+                    t.bytes % n_e == 0,
+                    "fused tensor not expert-divisible: {}",
+                    t.name
+                );
                 let part = t.bytes / n_e;
                 for e in elo..ehi {
                     kept.push(Out {
@@ -557,7 +601,10 @@ fn main() {
         }
         b[kv_start..o].to_vec()
     };
-    assert!(!arch_str.is_empty(), "--tp: no general.architecture in source metadata");
+    assert!(
+        !arch_str.is_empty(),
+        "--tp: no general.architecture in source metadata"
+    );
     let mut kv_bytes = kv_bytes;
     let mut extra_kv: u64 = 0;
     if a.tp {
@@ -677,7 +724,11 @@ fn main() {
 /// run off one while EP runs off shards exported from the other.
 fn compare_models(a_files: &[String], b_path: &str) {
     let b_files = split_shards(b_path);
-    let b_files: Vec<String> = if b_files.is_empty() { vec![b_path.to_string()] } else { b_files };
+    let b_files: Vec<String> = if b_files.is_empty() {
+        vec![b_path.to_string()]
+    } else {
+        b_files
+    };
     let mut a_infos: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
     for f in a_files {
         let file = std::fs::File::open(f).expect("open A");
@@ -708,16 +759,30 @@ fn compare_models(a_files: &[String], b_path: &str) {
             ));
         }
     }
-    println!("A: {} physical tensors; B: {}", a_infos.len(), b_infos.len());
+    println!(
+        "A: {} physical tensors; B: {}",
+        a_infos.len(),
+        b_infos.len()
+    );
     a_infos.sort_by(|x, y| x.0.cmp(&y.0));
     b_infos.sort_by(|x, y| x.0.cmp(&y.0));
-    assert_eq!(a_infos.len(), b_infos.len(), "physical tensor count mismatch");
+    assert_eq!(
+        a_infos.len(),
+        b_infos.len(),
+        "physical tensor count mismatch"
+    );
     let mut cmp_bytes = 0u64;
     for ((an, ad, adt, ab), (bn, bd, bdt, bb)) in a_infos.iter().zip(&b_infos) {
         assert_eq!(an, bn, "tensor name mismatch: {an} vs {bn}");
         assert_eq!(ad, bd, "{an}: dims {ad:?} vs {bd:?}");
         assert_eq!(adt, bdt, "{an}: dtype {adt} vs {bdt}");
-        assert_eq!(ab.len(), bb.len(), "{an}: byte len {} vs {}", ab.len(), bb.len());
+        assert_eq!(
+            ab.len(),
+            bb.len(),
+            "{an}: byte len {} vs {}",
+            ab.len(),
+            bb.len()
+        );
         assert_eq!(ab, bb, "{an}: RAW BYTES DIFFER");
         cmp_bytes += ab.len() as u64;
     }
@@ -755,8 +820,12 @@ fn verify(
     let mut tp_bytes = 0u64;
     if let Some(plan) = &tp_plan {
         for name in fq.all_typed_names() {
-            let Some((lo, env, real)) = plan.slice(&name) else { continue };
-            let (fdt, fb) = fq.get_typed(&name).unwrap_or_else(|| panic!("full typed {name}"));
+            let Some((lo, env, real)) = plan.slice(&name) else {
+                continue;
+            };
+            let (fdt, fb) = fq
+                .get_typed(&name)
+                .unwrap_or_else(|| panic!("full typed {name}"));
             let (sdt, sb) = sq
                 .get_typed(&name)
                 .unwrap_or_else(|| panic!("shard missing typed tensor {name}"));
@@ -790,14 +859,20 @@ fn verify(
         );
     }
     for name in fq.all_typed_names() {
-        if tp_plan.as_ref().map(|p| p.slice(&name).is_some()).unwrap_or(false) {
+        if tp_plan
+            .as_ref()
+            .map(|p| p.slice(&name).is_some())
+            .unwrap_or(false)
+        {
             continue; // verified by the TP window block above
         }
         match expert_id_of(&name) {
             Some(exp) if !(exp >= elo && exp < ehi) => continue, // foreign
             _ => {}
         }
-        let (fdt, fb) = fq.get_typed(&name).unwrap_or_else(|| panic!("full typed {name}"));
+        let (fdt, fb) = fq
+            .get_typed(&name)
+            .unwrap_or_else(|| panic!("full typed {name}"));
         match sq.get_typed(&name) {
             Some((sdt, sb)) => {
                 assert_eq!(fdt, sdt, "{name}: dtype");
@@ -814,7 +889,9 @@ fn verify(
             // loader keeps f32): real prefix bit-exact + zero pads, rB
             // recovered from the shard's uniform envelope.
             let fb = fq.get_f32(&name).expect("full f32");
-            let sb = sq.get_f32(&name).unwrap_or_else(|| panic!("shard missing f32 tensor {name}"));
+            let sb = sq
+                .get_f32(&name)
+                .unwrap_or_else(|| panic!("shard missing f32 tensor {name}"));
             assert_eq!(sb.len() % env, 0, "{name}: f32 shard not env-divisible");
             let rb = sb.len() / env;
             let real_n = real * rb;
@@ -828,7 +905,10 @@ fn verify(
                 &fb[src_off..src_off + real_n],
                 "{name}: f32 TP real prefix must be bit-exact"
             );
-            assert!(sb[real_n..].iter().all(|&v| v == 0.0), "{name}: f32 TP pads must be 0.0");
+            assert!(
+                sb[real_n..].iter().all(|&v| v == 0.0),
+                "{name}: f32 TP pads must be 0.0"
+            );
             n_tp_f32 += 1;
             continue;
         }

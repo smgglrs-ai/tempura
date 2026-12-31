@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{State, Json};
+use axum::extract::{Json, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
@@ -190,9 +190,7 @@ impl PdCoordinator {
         }
         let wire = prompt_tokens as f64 * self.kv_wire_bytes_per_token() as f64;
         let transfer = Duration::from_secs_f64(wire / DERIVED_TRANSFER_BYTES_PER_SEC);
-        HYDRATION_TIMEOUT_FLOOR
-            + DERIVED_PREFILL_PER_TOKEN * prompt_tokens as u32
-            + transfer
+        HYDRATION_TIMEOUT_FLOOR + DERIVED_PREFILL_PER_TOKEN * prompt_tokens as u32 + transfer
     }
 
     /// Lower bound on how long this request's hydration can take: the KV
@@ -273,12 +271,8 @@ fn build_receiver(pd: &PdCoordinator, arena_bytes: usize) -> Result<NixlReceiver
     if pd.vram_arena {
         #[cfg(feature = "nixl-vram")]
         {
-            return NixlReceiver::new_vram(
-                "pd_srv_rx",
-                &MdExchange::tcp(pd.sidecar),
-                arena_bytes,
-            )
-            .map_err(|e| e.to_string());
+            return NixlReceiver::new_vram("pd_srv_rx", &MdExchange::tcp(pd.sidecar), arena_bytes)
+                .map_err(|e| e.to_string());
         }
         #[cfg(not(feature = "nixl-vram"))]
         {
@@ -355,9 +349,7 @@ impl HydratorRouter {
                     ));
                 }
                 Some(sid) => {
-                    eprintln!(
-                        "[pd] hydrator: corrupt flush for session {sid} (nobody waits)"
-                    );
+                    eprintln!("[pd] hydrator: corrupt flush for session {sid} (nobody waits)");
                     self.failed.insert(sid);
                 }
                 None => {
@@ -407,9 +399,12 @@ impl HydratorRouter {
                 };
                 match sid {
                     Some(sid) if pd.waiters.lock().unwrap().contains_key(&sid) => {
-                        self.fail_session(pd, multi, sid, format!(
-                            "malformed transfer for session {sid}: {e}"
-                        ));
+                        self.fail_session(
+                            pd,
+                            multi,
+                            sid,
+                            format!("malformed transfer for session {sid}: {e}"),
+                        );
                     }
                     _ => eprintln!(
                         "[pd] hydrator: unattributable routing error: {e} \
@@ -601,12 +596,8 @@ pub async fn pd_prefill(
                 );
             }
             let tx = guard.as_mut().expect("just initialized");
-            tx.send_header(&header_from_session(
-                &transfer,
-                PAGE_BLOCK_SIZE,
-                session_id,
-            ))
-            .map_err(|e| format!("send header: {e}"))?;
+            tx.send_header(&header_from_session(&transfer, PAGE_BLOCK_SIZE, session_id))
+                .map_err(|e| format!("send header: {e}"))?;
             send_transfer_pages(tx, &transfer, PAGE_BLOCK_SIZE)
                 .map_err(|e| format!("send pages: {e}"))?;
             tx.flush().map_err(|e| format!("flush: {e}"))?;
@@ -670,9 +661,7 @@ async fn hydrate_session(
         if waiters.len() >= PD_MAX_SESSIONS {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!(
-                    "pd concurrency cap reached ({PD_MAX_SESSIONS} in-flight hydrations)"
-                ),
+                format!("pd concurrency cap reached ({PD_MAX_SESSIONS} in-flight hydrations)"),
             ));
         }
         waiters.insert(session_id, tx);
@@ -707,8 +696,8 @@ async fn hydrate_session(
         _ = tokio::time::sleep_until(deadline) => None,
     };
     if let Some(res) = trigger_done {
-        if let Err(e) = res
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
+        if let Err(e) =
+            res.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
         {
             pd.waiters.lock().unwrap().remove(&session_id);
             return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
@@ -781,7 +770,10 @@ pub async fn completions_pd(
         ));
     }
     if req.n != 1 {
-        return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "pd v1 supports n=1 only".into(),
+        ));
     }
     if req.logprobs.is_some() {
         return Err((
@@ -826,9 +818,9 @@ pub async fn completions_pd(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?;
 
-    let full_text = tokenizer.decode(&generated).map_err(|e| {
-        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
+    let full_text = tokenizer
+        .decode(&generated)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let (text, finish_reason) = crate::api::check_stop_sequences(&full_text, &stop_sequences);
 
@@ -880,8 +872,7 @@ async fn stream_decode_sse(
     use tokio_stream::wrappers::ReceiverStream;
 
     let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<u32>(16);
-    let (ev_tx, ev_rx) =
-        tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
 
     tokio::task::spawn_blocking(move || {
         decode_from_paged_sink(
@@ -904,8 +895,7 @@ async fn stream_decode_sse(
         // full-sequence decode, so the concatenated stream equals the
         // non-streaming completion text exactly.
         let mut delta_state = crate::sse::PrefixDeltaAssembler::new();
-        let mut thinking_filter =
-            crate::thinking::ThinkingStreamFilter::new(expect_thinking);
+        let mut thinking_filter = crate::thinking::ThinkingStreamFilter::new(expect_thinking);
         while let Some(t) = tok_rx.recv().await {
             generated.push(t);
             let text = tokenizer.decode(&generated).unwrap_or_default();
@@ -948,7 +938,9 @@ async fn stream_decode_sse(
                     usage: None,
                 };
                 if ev_tx
-                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&chunk).unwrap())
+                    ))
                     .await
                     .is_err()
                 {
@@ -993,7 +985,9 @@ async fn stream_decode_sse(
                     usage: None,
                 };
                 let _ = ev_tx
-                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&chunk).unwrap())
+                    ))
                     .await;
             }
         }
@@ -1048,7 +1042,10 @@ pub async fn chat_completions_pd(
     expect_thinking: bool,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     if req.n != 1 {
-        return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "pd v1 supports n=1 only".into(),
+        ));
     }
     if req.logprobs.unwrap_or(false) {
         return Err((
@@ -1057,7 +1054,10 @@ pub async fn chat_completions_pd(
         ));
     }
     if req.tools.is_some() {
-        return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 does not support tools".into()));
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "pd v1 does not support tools".into(),
+        ));
     }
 
     let tokenizer = state.tokenizer.as_ref().ok_or((
@@ -1355,8 +1355,9 @@ mod tests {
             let inter = config.intermediate_size;
 
             let mut tensors = HashMap::new();
-            let mut rand_vec =
-                |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
+            let mut rand_vec = |size: usize| -> Vec<f32> {
+                (0..size).map(|_| rng.random_range(-0.1..0.1)).collect()
+            };
 
             tensors.insert("model.embed_tokens.weight".into(), rand_vec(v * h));
             tensors.insert("model.norm.weight".into(), vec![1.0; h]);
@@ -1369,13 +1370,31 @@ mod tests {
                     format!("{prefix}.post_attention_layernorm.weight"),
                     vec![1.0; h],
                 );
-                tensors.insert(format!("{prefix}.self_attn.q_proj.weight"), rand_vec(q_dim * h));
-                tensors.insert(format!("{prefix}.self_attn.k_proj.weight"), rand_vec(kv_dim * h));
-                tensors.insert(format!("{prefix}.self_attn.v_proj.weight"), rand_vec(kv_dim * h));
-                tensors.insert(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
-                tensors.insert(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+                tensors.insert(
+                    format!("{prefix}.self_attn.q_proj.weight"),
+                    rand_vec(q_dim * h),
+                );
+                tensors.insert(
+                    format!("{prefix}.self_attn.k_proj.weight"),
+                    rand_vec(kv_dim * h),
+                );
+                tensors.insert(
+                    format!("{prefix}.self_attn.v_proj.weight"),
+                    rand_vec(kv_dim * h),
+                );
+                tensors.insert(
+                    format!("{prefix}.self_attn.o_proj.weight"),
+                    rand_vec(h * q_dim),
+                );
+                tensors.insert(
+                    format!("{prefix}.mlp.gate_proj.weight"),
+                    rand_vec(inter * h),
+                );
                 tensors.insert(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
-                tensors.insert(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+                tensors.insert(
+                    format!("{prefix}.mlp.down_proj.weight"),
+                    rand_vec(h * inter),
+                );
             }
 
             Self { tensors }
@@ -1449,20 +1468,17 @@ mod tests {
         let logits = model.forward(&mut session, PROMPT);
         let transfer = session.to_transfer_with_logits(logits);
 
-        let expected =
-            decode_from_transfer(&model, &config, transfer.clone(), 5, &params(), None);
+        let expected = decode_from_transfer(&model, &config, transfer.clone(), 5, &params(), None);
         let mut streamed = Vec::new();
-        let got = decode_from_transfer_sink(
-            &model,
-            &config,
-            transfer,
-            5,
-            &params(),
-            None,
-            &mut |t| streamed.push(t),
-        );
+        let got =
+            decode_from_transfer_sink(&model, &config, transfer, 5, &params(), None, &mut |t| {
+                streamed.push(t)
+            });
         assert_eq!(expected, got);
-        assert_eq!(expected, streamed, "the sink must see every emitted token in order");
+        assert_eq!(
+            expected, streamed,
+            "the sink must see every emitted token in order"
+        );
     }
 
     #[test]
@@ -1529,10 +1545,14 @@ mod tests {
         let mut v_data = Vec::new();
         for layer in 0..num_layers {
             k_data.push(
-                (0..seq_len * stride).map(|i| (i + layer * 100 + off) as f32).collect(),
+                (0..seq_len * stride)
+                    .map(|i| (i + layer * 100 + off) as f32)
+                    .collect(),
             );
             v_data.push(
-                (0..seq_len * stride).map(|i| -((i + layer * 100 + off) as f32)).collect(),
+                (0..seq_len * stride)
+                    .map(|i| -((i + layer * 100 + off) as f32))
+                    .collect(),
             );
         }
         tempura_engine::session::SessionTransfer {
@@ -1577,11 +1597,7 @@ mod tests {
         let events_for = |sid: u64, seed: u64| -> Vec<Arrived> {
             let t = demo_transfer(seed);
             let mut evs = vec![Arrived::Header(header_from_session(&t, 4, sid))];
-            evs.extend(
-                session_to_pages(&t, 4)
-                    .into_iter()
-                    .map(Arrived::Page),
-            );
+            evs.extend(session_to_pages(&t, 4).into_iter().map(Arrived::Page));
             evs
         };
 
@@ -1624,8 +1640,8 @@ mod tests {
     #[test]
     fn hydrator_router_isolates_rejected_page() {
         use tempura_engine::net_transfer::{
-            header_from_session, session_to_pages, Arrived, MultiSessionAssembler,
-            PagedPageAssembler, PageId, ShippedPage,
+            header_from_session, session_to_pages, Arrived, MultiSessionAssembler, PageId,
+            PagedPageAssembler, ShippedPage,
         };
 
         let pd = demo_pd(None);
@@ -1738,7 +1754,10 @@ mod tests {
         assert_eq!(code, StatusCode::GATEWAY_TIMEOUT);
         assert!(msg.contains("--pd-hydration-timeout"), "got: {msg}");
         assert!(msg.contains("timed out"), "got: {msg}");
-        assert!(pd.waiters.lock().unwrap().is_empty(), "the timed-out waiter must be removed");
+        assert!(
+            pd.waiters.lock().unwrap().is_empty(),
+            "the timed-out waiter must be removed"
+        );
     }
 
     /// The fail-fast path fires BEFORE any trigger is sent: a budget

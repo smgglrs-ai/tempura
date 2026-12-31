@@ -78,14 +78,12 @@ async fn main() {
                 }
             }
         }
-        Command::Inspect { path } => {
-            match tempura_model::inspect::inspect(Path::new(&path)) {
-                Ok(info) => print!("{info}"),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    std::process::exit(1);
-                }
+        Command::Inspect { path } => match tempura_model::inspect::inspect(Path::new(&path)) {
+            Ok(info) => print!("{info}"),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
             }
-        }
+        },
     }
 }

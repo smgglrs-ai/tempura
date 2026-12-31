@@ -58,10 +58,7 @@ impl SpmModel {
                     user_defined.push(((*token).to_string(), id as u32));
                 }
                 6 => {
-                    if let Some(hex) = token
-                        .strip_prefix("<0x")
-                        .and_then(|h| h.strip_suffix('>'))
-                    {
+                    if let Some(hex) = token.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')) {
                         if let Ok(b) = u8::from_str_radix(hex, 16) {
                             byte_tokens[b as usize] = id as u32;
                         }
@@ -225,8 +222,22 @@ impl SpmModel {
             }
             let prev = symbols[l].prev;
             let next = symbols[l].next;
-            self.try_add_bigram(sentence, &symbols, &mut queue, &mut rev_merge, prev, l as isize);
-            self.try_add_bigram(sentence, &symbols, &mut queue, &mut rev_merge, l as isize, next);
+            self.try_add_bigram(
+                sentence,
+                &symbols,
+                &mut queue,
+                &mut rev_merge,
+                prev,
+                l as isize,
+            );
+            self.try_add_bigram(
+                sentence,
+                &symbols,
+                &mut queue,
+                &mut rev_merge,
+                l as isize,
+                next,
+            );
         }
 
         // Walk the final symbol list; resegment non-tokens via rev_merge,
@@ -385,28 +396,37 @@ mod tests {
     /// greedy merge finds whole words).
     fn model() -> SpmModel {
         let toks: Vec<&str> = vec![
-            "<unk>", "</s>", "[INST]", "[/INST]",
-            "▁the", "▁quick", "▁Robert",
-            "▁t", "▁th", "he", "▁R", "ob", "er", "ert", "▁Rob",
-            "▁q", "▁qu", "▁qui", "ck",
-            "▁", "▁▁", "▁▁▁",
-            "<0x41>", "<0x42>",
+            "<unk>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "▁the",
+            "▁quick",
+            "▁Robert",
+            "▁t",
+            "▁th",
+            "he",
+            "▁R",
+            "ob",
+            "er",
+            "ert",
+            "▁Rob",
+            "▁q",
+            "▁qu",
+            "▁qui",
+            "ck",
+            "▁",
+            "▁▁",
+            "▁▁▁",
+            "<0x41>",
+            "<0x42>",
         ];
         let scores: Vec<f32> = vec![
-            0.0, 0.0, 0.0, 0.0,
-            -13.0, -20.0, -30.0,
-            -40.0, -45.0, -50.0, -60.0, -70.0, -75.0, -80.0, -90.0,
-            -100.0, -105.0, -106.0, -107.0,
-            -1e9, -1e9, -1e9,
-            -2000.0, -2000.0,
+            0.0, 0.0, 0.0, 0.0, -13.0, -20.0, -30.0, -40.0, -45.0, -50.0, -60.0, -70.0, -75.0,
+            -80.0, -90.0, -100.0, -105.0, -106.0, -107.0, -1e9, -1e9, -1e9, -2000.0, -2000.0,
         ];
         let types: Vec<u32> = vec![
-            2, 3, 4, 4,
-            1, 1, 1,
-            1, 1, 1, 1, 1, 1, 1, 1,
-            1, 1, 1, 1,
-            1, 1, 1,
-            6, 6,
+            2, 3, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 6, 6,
         ];
         let tokens: Vec<&str> = toks;
         SpmModel::new(&tokens, Some(&scores), Some(&types))

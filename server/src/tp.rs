@@ -233,9 +233,8 @@ pub fn build_cluster(
     let dims = validate_llama_class_tp(&config, world).map_err(|e| format!("{e}"))?;
     let qw = gguf.to_quantized_weights();
     let shard = TpShard::new(rank, world);
-    let weights = Box::new(
-        ShardedQuantWeights::load(&qw, &config, shard).map_err(|e| format!("{e}"))?,
-    );
+    let weights =
+        Box::new(ShardedQuantWeights::load(&qw, &config, shard).map_err(|e| format!("{e}"))?);
     let local_config = local_config(&config, &dims, world);
 
     // Wire sizing: the largest single collective is the embedding
@@ -312,8 +311,7 @@ impl TpHub {
         let addr: std::net::SocketAddr = ctrl
             .parse()
             .map_err(|e| format!("invalid --tp-ctrl {ctrl:?}: {e:?}"))?;
-        let listener =
-            TcpListener::bind(addr).map_err(|e| format!("tp ctrl bind {ctrl}: {e}"))?;
+        let listener = TcpListener::bind(addr).map_err(|e| format!("tp ctrl bind {ctrl}: {e}"))?;
         Self::join_on(listener, world)
     }
 
@@ -353,17 +351,15 @@ impl TpHub {
             let dead = Arc::clone(&dead);
             std::thread::Builder::new()
                 .name(format!("tp-ctrl-reader-{i}"))
-                .spawn(move || {
-                    loop {
-                        match read_frame(&mut reader) {
-                            Ok(WorkerFrame::Ack { seq, ok, err }) => {
-                                acks.lock().unwrap().push_back((i, seq, ok, err));
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                dead.lock().unwrap().push((i, format!("{e}")));
-                                return;
-                            }
+                .spawn(move || loop {
+                    match read_frame(&mut reader) {
+                        Ok(WorkerFrame::Ack { seq, ok, err }) => {
+                            acks.lock().unwrap().push_back((i, seq, ok, err));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            dead.lock().unwrap().push((i, format!("{e}")));
+                            return;
                         }
                     }
                 })
@@ -498,7 +494,11 @@ fn run_tp_engine(
 ) {
     let mut sessions: HashMap<u64, InferenceSession> = HashMap::new();
     let mut next_sid: u64 = 1;
-    let mut eng = TpEngine { engine, hub, healthy };
+    let mut eng = TpEngine {
+        engine,
+        hub,
+        healthy,
+    };
     while let Some(req) = rx.blocking_recv() {
         let sid = next_sid;
         next_sid += 1;
@@ -545,9 +545,7 @@ impl TpEngine {
         let out = self.engine.forward(session, tokens, greedy)?;
         if trace {
             match &out {
-                StepOut::Token(t) => eprintln!(
-                    "tp-trace r0: seq={seq} sid={sid} TOKEN {t}"
-                ),
+                StepOut::Token(t) => eprintln!("tp-trace r0: seq={seq} sid={sid} TOKEN {t}"),
                 StepOut::Logits(l) => eprintln!(
                     "tp-trace r0: seq={seq} sid={sid} LOGITS n={} top={}",
                     l.len(),
@@ -909,8 +907,8 @@ pub fn build_tp_cluster(
     // lift (from_file_quantized mmaps efficiently; the composed branch
     // reuses the same load).
     let gguf = GgufLoader::from_file_quantized(model_path).map_err(|e| format!("gguf: {e}"))?;
-    let composed = gguf.metadata.get("tempura.tp.embedding_sliced").is_some()
-        && gguf.config.qwen4.is_some();
+    let composed =
+        gguf.metadata.get("tempura.tp.embedding_sliced").is_some() && gguf.config.qwen4.is_some();
     if composed {
         #[cfg(feature = "uverbs")]
         {
@@ -928,7 +926,15 @@ pub fn build_tp_cluster(
         }
     }
     drop(gguf);
-    let cluster = build_cluster(model_path, rank, world, max_seq_len, coord, seg_elems, slots)?;
+    let cluster = build_cluster(
+        model_path,
+        rank,
+        world,
+        max_seq_len,
+        coord,
+        seg_elems,
+        slots,
+    )?;
     Ok(Box::new(LlamaTpEngine { cluster }))
 }
 
@@ -952,12 +958,8 @@ fn build_composed_engine(
     config.max_seq_len = config.max_seq_len.min(max_seq_len.max(1));
     let base = tempura_engine::tp::validate_qwen4_composed_tp_ep(&config, world)
         .map_err(|e| format!("{e}"))?;
-    let dims = tempura_engine::tp::stamp_rank_composed(
-        base,
-        &config,
-        TpShard::new(rank, world),
-    )
-    .map_err(|e| format!("{e}"))?;
+    let dims = tempura_engine::tp::stamp_rank_composed(base, &config, TpShard::new(rank, world))
+        .map_err(|e| format!("{e}"))?;
     let q4 = config.qwen4.clone().ok_or("composed: qwen4 extras unset")?;
     let mut local_config = config.clone();
     local_config.num_attention_heads = dims.heads_loc;
@@ -979,7 +981,10 @@ fn build_composed_engine(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(256 * 1024);
-    assert!(seg_bytes <= 256 * 1024, "composed: seg_bytes {seg_bytes} exceeds the UvWire imm cap");
+    assert!(
+        seg_bytes <= 256 * 1024,
+        "composed: seg_bytes {seg_bytes} exceeds the UvWire imm cap"
+    );
     let a2a_slots: usize = std::env::var("TEMPURA_TP_A2A_SLOTS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1044,7 +1049,6 @@ fn build_composed_engine(
     }))
 }
 
-
 // ---- the worker role --------------------------------------------------------
 
 /// Worker main (rank != 0): connect to the hub (retrying while rank 0
@@ -1064,7 +1068,10 @@ pub fn run_tp_worker(engine: Box<dyn TpEngineKind>, ctrl: &str) -> Result<(), St
     }
     let mut stream = stream.ok_or_else(|| format!("tp worker: cannot reach control hub {ctrl}"))?;
     write_all(&mut stream, &encode_hello(true)).map_err(|e| format!("hello: {e}"))?;
-    eprintln!("tp: worker connected to control hub {ctrl} ({})", engine.describe());
+    eprintln!(
+        "tp: worker connected to control hub {ctrl} ({})",
+        engine.describe()
+    );
 
     let mut sessions: HashMap<u64, InferenceSession> = HashMap::new();
     let trace = std::env::var("TEMPURA_TP_TRACE").is_ok();
@@ -1096,11 +1103,9 @@ pub fn run_tp_worker(engine: Box<dyn TpEngineKind>, ctrl: &str) -> Result<(), St
                     eprintln!("tp-trace w: seq={seq} sid={sid} greedy={greedy} ntok={ntok} RECV");
                 }
                 let res = (|| -> Result<(), String> {
-                    let session = sessions
-                        .entry(sid)
-                        .or_insert_with(|| {
-                            InferenceSession::new(engine.session_config(), TraceLevel::Off, 0)
-                        });
+                    let session = sessions.entry(sid).or_insert_with(|| {
+                        InferenceSession::new(engine.session_config(), TraceLevel::Off, 0)
+                    });
                     engine.forward(session, &tokens, greedy).map(|_| ())
                 })();
                 if trace {
@@ -1235,7 +1240,10 @@ fn tp_acquire(tp: &TpServe) -> Result<TpGuard, (axum::http::StatusCode, String)>
     }
     tp.try_acquire().ok_or((
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        format!("TP server at its session cap ({}) — retry later", tp.max_sessions),
+        format!(
+            "TP server at its session cap ({}) — retry later",
+            tp.max_sessions
+        ),
     ))
 }
 
@@ -1292,23 +1300,25 @@ pub async fn completions_tp(
 
     let prompt_tokens = token_ids.len() as u32;
     let completion_tokens = generated.len() as u32;
-    Ok(TpCompletion::Json(axum::Json(crate::api::CompletionResponse {
-        id: format!("cmpl-{}", uuid::Uuid::new_v4()),
-        object: "text_completion".to_string(),
-        created: 0,
-        model: req.model,
-        choices: vec![crate::api::CompletionChoice {
-            index: 0,
-            text: text.to_string(),
-            finish_reason: finish_reason.to_string(),
-            logprobs: None,
-        }],
-        usage: crate::api::Usage {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
+    Ok(TpCompletion::Json(axum::Json(
+        crate::api::CompletionResponse {
+            id: format!("cmpl-{}", uuid::Uuid::new_v4()),
+            object: "text_completion".to_string(),
+            created: 0,
+            model: req.model,
+            choices: vec![crate::api::CompletionChoice {
+                index: 0,
+                text: text.to_string(),
+                finish_reason: finish_reason.to_string(),
+                logprobs: None,
+            }],
+            usage: crate::api::Usage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+            },
         },
-    })))
+    )))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1334,8 +1344,7 @@ async fn stream_tp_sse(
     use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio_stream::wrappers::ReceiverStream;
 
-    let (ev_tx, ev_rx) =
-        tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
 
     tokio::spawn(async move {
         let _guard = guard; // held until the pump drains
@@ -1395,7 +1404,9 @@ async fn stream_tp_sse(
                     usage: None,
                 };
                 if ev_tx
-                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .send(Ok(
+                        Event::default().data(serde_json::to_string(&chunk).unwrap())
+                    ))
                     .await
                     .is_err()
                 {
@@ -1434,8 +1445,9 @@ async fn stream_tp_sse(
                     }],
                     usage: None,
                 };
-                let _ = ev_tx
-                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())));
+                let _ = ev_tx.send(Ok(
+                    Event::default().data(serde_json::to_string(&chunk).unwrap())
+                ));
             }
         }
         let finish = match shape {
@@ -1486,11 +1498,7 @@ pub async fn chat_completions_tp(
     params: SamplingParams,
     expect_thinking: bool,
 ) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
-    tp_scope_check(
-        req.n,
-        req.logprobs.unwrap_or(false),
-        req.tools.is_some(),
-    )?;
+    tp_scope_check(req.n, req.logprobs.unwrap_or(false), req.tools.is_some())?;
     let tokenizer = state.tokenizer.as_ref().ok_or((
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "No tokenizer loaded".into(),

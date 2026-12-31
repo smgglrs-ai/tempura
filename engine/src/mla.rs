@@ -349,7 +349,9 @@ mod tests {
         // random-ish latent + per-head weights (deterministic LCG)
         let mut seed = 0x5eed1234u64;
         let mut rnd = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((seed >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
         };
         let c: Vec<f32> = (0..kv_lora).map(|_| rnd()).collect();
@@ -377,9 +379,7 @@ mod tests {
                         .sum::<f32>()
                 })
                 .collect();
-            let score_decomp: f32 = (0..nope)
-                .map(|o| q_nope[o] * k_nope[o])
-                .sum::<f32>()
+            let score_decomp: f32 = (0..nope).map(|o| q_nope[o] * k_nope[o]).sum::<f32>()
                 + (0..rope).map(|j| q_pe[j] * k_pe[j]).sum::<f32>();
 
             // absorbed: q_abs[r] = sum_o w_uk[r][o] * q_nope[o]
@@ -390,9 +390,7 @@ mod tests {
                         .sum::<f32>()
                 })
                 .collect();
-            let score_abs: f32 = (0..kv_lora)
-                .map(|r| q_abs[r] * c[r])
-                .sum::<f32>()
+            let score_abs: f32 = (0..kv_lora).map(|r| q_abs[r] * c[r]).sum::<f32>()
                 + (0..rope).map(|j| q_pe[j] * k_pe[j]).sum::<f32>();
 
             assert!(
@@ -477,9 +475,7 @@ mod tests {
                     let mut dot = 0.0;
                     // k_nope[o] = sum_r W[o][r] c[r]
                     for o in 0..nope {
-                        let kn: f32 = (0..kv_lora)
-                            .map(|r| w_uk[h][r * nope + o] * c[r])
-                            .sum();
+                        let kn: f32 = (0..kv_lora).map(|r| w_uk[h][r * nope + o] * c[r]).sum();
                         dot += qh[o] * kn;
                     }
                     for j in 0..rope {
@@ -497,9 +493,7 @@ mod tests {
                     *s /= sum;
                 }
                 for i in 0..kv_lora {
-                    let want: f32 = (0..attend)
-                        .map(|s| scores[s] * k_rows[s * row + i])
-                        .sum();
+                    let want: f32 = (0..attend).map(|s| scores[s] * k_rows[s * row + i]).sum();
                     let got = out[(t * n_heads + h) * kv_lora + i];
                     assert!(
                         (want - got).abs() < 1e-4,

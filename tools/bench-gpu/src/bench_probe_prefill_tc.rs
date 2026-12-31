@@ -74,10 +74,7 @@ fn build_block(rng: &mut Rng, out: &mut [u32]) {
     }
 }
 
-fn upload<T: cutile::DType + Default + Clone>(
-    host: &[T],
-    stream: &Arc<Stream>,
-) -> Arc<Tensor<T>> {
+fn upload<T: cutile::DType + Default + Clone>(host: &[T], stream: &Arc<Stream>) -> Arc<Tensor<T>> {
     api::copy_host_vec_to_device(&Arc::new(host.to_vec()))
         .sync_on(stream)
         .expect("host->device upload")
@@ -116,7 +113,11 @@ fn main() {
         (4096, 16, "q/o_proj [n=4096, k=4096]"),
         (1024, 16, "k_proj   [n=1024, k=4096]"),
         (14336, 16, "gate/up  [n=14336, k=4096]"),
-        (4096, 56, "down*    [n=4096, k=14336] (Q6K in Q4_K_M; shape included for scale reference)"),
+        (
+            4096,
+            56,
+            "down*    [n=4096, k=14336] (Q6K in Q4_K_M; shape included for scale reference)",
+        ),
     ];
     let m_totals: &[usize] = &[16, 64, 128, 256, 512];
 
@@ -184,7 +185,21 @@ fn main() {
                 // Q8_1 scratch for one chunk (16 rows for the 16-row-cap
                 // kernels, 128 for mma128; same sizing as the engine's
                 // gemm_q4k_prefill_batch).
-                let scr_rows = if matches!(*variant, Variant::Mma128 | Variant::Mma128w | Variant::Mmq | Variant::MmqSplit | Variant::MmqJ64 | Variant::MmqJ128 | Variant::MmqJ64Split | Variant::MmqJ128Split) { 128 } else { CHUNK };
+                let scr_rows = if matches!(
+                    *variant,
+                    Variant::Mma128
+                        | Variant::Mma128w
+                        | Variant::Mmq
+                        | Variant::MmqSplit
+                        | Variant::MmqJ64
+                        | Variant::MmqJ128
+                        | Variant::MmqJ64Split
+                        | Variant::MmqJ128Split
+                ) {
+                    128
+                } else {
+                    CHUNK
+                };
                 let x_qs = Arc::new(
                     api::zeros::<u32>(&[scr_rows * k / 4])
                         .sync_on(&stream)
@@ -201,7 +216,21 @@ fn main() {
                     let mut row = 0usize;
                     // The mma128 variant chunks at 128 rows (weights once
                     // per launch); the others at the kernels' 16-row cap.
-                    let chunk = if matches!(*variant, Variant::Mma128 | Variant::Mma128w | Variant::Mmq | Variant::MmqSplit | Variant::MmqJ64 | Variant::MmqJ128 | Variant::MmqJ64Split | Variant::MmqJ128Split) { 128 } else { CHUNK };
+                    let chunk = if matches!(
+                        *variant,
+                        Variant::Mma128
+                            | Variant::Mma128w
+                            | Variant::Mmq
+                            | Variant::MmqSplit
+                            | Variant::MmqJ64
+                            | Variant::MmqJ128
+                            | Variant::MmqJ64Split
+                            | Variant::MmqJ128Split
+                    ) {
+                        128
+                    } else {
+                        CHUNK
+                    };
                     while row < m_total {
                         let rows = (m_total - row).min(chunk);
                         let res = match variant {
@@ -219,7 +248,16 @@ fn main() {
                             ),
                             Variant::Mmq | Variant::MmqJ64 | Variant::MmqJ128 => oxide
                                 .forward_mmq_batch_d2d_rows(
-                                    &x, row, &packed, &out, row, rows, n, k_blocks, &x_qs, &x_ds,
+                                    &x,
+                                    row,
+                                    &packed,
+                                    &out,
+                                    row,
+                                    rows,
+                                    n,
+                                    k_blocks,
+                                    &x_qs,
+                                    &x_ds,
                                     variant_j(*variant),
                                 ),
                             Variant::MmqSplit | Variant::MmqJ64Split | Variant::MmqJ128Split => {
@@ -242,8 +280,19 @@ fn main() {
                                     })
                                     .clone();
                                 oxide.forward_mmq_split_batch_d2d_rows(
-                                    &x, row, &packed, &out, row, rows, n, k_blocks, &x_qs, &x_ds,
-                                    splits, &partials, variant_j(*variant),
+                                    &x,
+                                    row,
+                                    &packed,
+                                    &out,
+                                    row,
+                                    rows,
+                                    n,
+                                    k_blocks,
+                                    &x_qs,
+                                    &x_ds,
+                                    splits,
+                                    &partials,
+                                    variant_j(*variant),
                                 )
                             }
                             Variant::Streamk => oxide.forward_streamk_batch_d2d_rows(
@@ -272,7 +321,21 @@ fn main() {
                 // Effective weight bandwidth: the chunk loop re-reads the
                 // full weight matrix ceil(m_total/16) times.
                 let weight_bytes = (n * k_blocks * 144) as f64;
-                let chunk = if matches!(*variant, Variant::Mma128 | Variant::Mma128w | Variant::Mmq | Variant::MmqSplit | Variant::MmqJ64 | Variant::MmqJ128 | Variant::MmqJ64Split | Variant::MmqJ128Split) { 128 } else { CHUNK };
+                let chunk = if matches!(
+                    *variant,
+                    Variant::Mma128
+                        | Variant::Mma128w
+                        | Variant::Mmq
+                        | Variant::MmqSplit
+                        | Variant::MmqJ64
+                        | Variant::MmqJ128
+                        | Variant::MmqJ64Split
+                        | Variant::MmqJ128Split
+                ) {
+                    128
+                } else {
+                    CHUNK
+                };
                 let re_reads = m_total.div_ceil(chunk) as f64;
                 let gbps = weight_bytes * re_reads / (ms / 1e3) / 1e9;
                 println!(
@@ -381,11 +444,20 @@ fn main() {
     // stack of one Llama-3.1-8B layer is q + k + o + gate + up (v_proj and
     // down_proj are Q6K in Q4_K_M and stay on their own path). 32 layers.
     println!("\n=== projected Q4K projection cost per 128-token prefill step (32 layers) ===");
-    let q4k_shapes = [(4096usize, 16usize), (1024, 16), (4096, 16), (14336, 16), (14336, 16)];
+    let q4k_shapes = [
+        (4096usize, 16usize),
+        (1024, 16),
+        (4096, 16),
+        (14336, 16),
+        (14336, 16),
+    ];
     for (vi, (_, vname)) in variants.iter().enumerate() {
         let mut total_ms = 0f64;
         for &(n, kb) in &q4k_shapes {
-            let si = shapes.iter().position(|&(sn, skb, _)| sn == n && skb == kb).unwrap();
+            let si = shapes
+                .iter()
+                .position(|&(sn, skb, _)| sn == n && skb == kb)
+                .unwrap();
             // interpolate at m=128 (exact entry exists)
             total_ms += results[si][vi][2]; // m_totals[2] == 128
         }

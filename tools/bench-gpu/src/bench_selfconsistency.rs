@@ -30,9 +30,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tempura_engine::eval::{extract_answer, majority};
 use tempura_engine::gguf_loader::GgufLoader;
-use tempura_engine::model::{InferenceModel, SampleParams, TransformerModel};
 #[cfg(feature = "cutile")]
 use tempura_engine::model::CutileInferenceWrapper;
+use tempura_engine::model::{InferenceModel, SampleParams, TransformerModel};
 use tempura_engine::pipeline::KernelPipeline;
 use tempura_engine::session::InferenceSession;
 use tempura_engine::tokenizer::{ChatMessageInput, Tokenizer};
@@ -60,9 +60,8 @@ fn env_f64(name: &str, default: f64) -> f64 {
 
 fn resolve_model_path(arg: Option<String>) -> PathBuf {
     let store = {
-        let cache = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| {
-            format!("{}/.cache", std::env::var("HOME").unwrap_or_default())
-        });
+        let cache = std::env::var("XDG_CACHE_HOME")
+            .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
         Path::new(&cache).join("tempura/models")
     };
     match arg {
@@ -140,7 +139,7 @@ fn run_side(
                     &[ChatMessageInput {
                         role: "user".to_string(),
                         content: p.prompt.clone(),
-                    ..Default::default()
+                        ..Default::default()
                     }],
                     true,
                 )
@@ -195,7 +194,8 @@ fn llama_chat(
         .output()
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("json: {e}: {text}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("json: {e}: {text}"))?;
     v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
@@ -224,7 +224,11 @@ fn main() {
             continue;
         }
         let v: serde_json::Value = serde_json::from_str(line).expect("bad jsonl line");
-        let question = v["question"].as_str().unwrap_or_default().trim().to_string();
+        let question = v["question"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let gold = v["gold"].as_str().unwrap_or_default().trim().to_string();
         if question.is_empty() || gold.is_empty() {
             continue;
@@ -272,14 +276,7 @@ fn main() {
         println!("\n--- tempura GPU ---");
         let t = Instant::now();
         let gpu_results = run_side(
-            wrapper,
-            &config,
-            &tokenizer,
-            &problems,
-            samples,
-            max_tokens,
-            base_seed,
-            "gpu",
+            wrapper, &config, &tokenizer, &problems, samples, max_tokens, base_seed, "gpu",
         );
         gpu_acc = accuracy(&gpu_results, &problems);
         println!(
@@ -297,7 +294,9 @@ fn main() {
     if let Some(m) = &cpu_model {
         println!("\n--- tempura CPU ---");
         let t = Instant::now();
-        let cpu_results = run_side(m, &config, &tokenizer, &problems, samples, max_tokens, base_seed, "cpu");
+        let cpu_results = run_side(
+            m, &config, &tokenizer, &problems, samples, max_tokens, base_seed, "cpu",
+        );
         cpu_acc = accuracy(&cpu_results, &problems);
         println!(
             "  majority-vote accuracy {:.1}%  ({:.1}s)",
@@ -346,7 +345,13 @@ fn main() {
     // --- Comparison / verdict ---
     println!("\n--- Verdict ---");
     let mut passed = true;
-    let fmt = |a: f64| if a.is_nan() { "skipped".to_string() } else { format!("{:.1}%", a * 100.0) };
+    let fmt = |a: f64| {
+        if a.is_nan() {
+            "skipped".to_string()
+        } else {
+            format!("{:.1}%", a * 100.0)
+        }
+    };
     if !gpu_acc.is_nan() && !llama_acc.is_nan() {
         let gap = (gpu_acc - llama_acc).abs();
         println!(
@@ -360,7 +365,12 @@ fn main() {
     }
     if !gpu_acc.is_nan() && !cpu_acc.is_nan() {
         let gap = (gpu_acc - cpu_acc).abs();
-        println!("  GPU {:.1}% vs CPU {:.1}% (gap {:.1} pts)", gpu_acc * 100.0, cpu_acc * 100.0, gap * 100.0);
+        println!(
+            "  GPU {:.1}% vs CPU {:.1}% (gap {:.1} pts)",
+            gpu_acc * 100.0,
+            cpu_acc * 100.0,
+            gap * 100.0
+        );
         passed &= gap <= max_gap;
     }
     println!(

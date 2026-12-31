@@ -457,14 +457,7 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                 SnapshotTable::Block(table) => {
                     if let Ok(mut table) = table.lock() {
                         let kv_dims = vec![kv_dim; k_data.len()];
-                        table.store_span(
-                            &specs,
-                            start,
-                            &token_ids,
-                            &kv_dims,
-                            &k_data,
-                            &v_data,
-                        );
+                        table.store_span(&specs, start, &token_ids, &kv_dims, &k_data, &v_data);
                     }
                 }
             }

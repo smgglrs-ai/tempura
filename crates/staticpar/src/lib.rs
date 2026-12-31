@@ -195,12 +195,8 @@ impl StaticPool {
             .unwrap_or(DEFAULT_SPIN_BUDGET);
 
         let ranges: Box<[u64]> = vec![0u64; n_workers].into_boxed_slice();
-        let acks: Box<[AtomicU64]> = (0..n_workers)
-            .map(|_| AtomicU64::new(0))
-            .collect();
-        let exec_claims: Box<[AtomicU64]> = (0..n_workers)
-            .map(|_| AtomicU64::new(0))
-            .collect();
+        let acks: Box<[AtomicU64]> = (0..n_workers).map(|_| AtomicU64::new(0)).collect();
+        let exec_claims: Box<[AtomicU64]> = (0..n_workers).map(|_| AtomicU64::new(0)).collect();
         let inner = Arc::new(Inner {
             gen_atomic: AtomicU64::new(0),
             mutex: Mutex::new(0u64),
@@ -313,17 +309,18 @@ impl StaticPool {
         // Workers use `start` as their index inside graph_worker_fn.
         for k in 0..self.n_workers {
             unsafe {
-                *inner.ranges.as_ptr().cast_mut().add(k) =
-                    ((k as u64) << 32) | (k as u64 + 1);
+                *inner.ranges.as_ptr().cast_mut().add(k) = ((k as u64) << 32) | (k as u64 + 1);
             }
         }
 
-        inner
-            .fn_ptr
-            .store(graph_worker_fn as *const () as usize as u64, Ordering::Relaxed);
-        inner
-            .ctx
-            .store(&gctx as *const GraphWorkerCtx as usize as u64, Ordering::Relaxed);
+        inner.fn_ptr.store(
+            graph_worker_fn as *const () as usize as u64,
+            Ordering::Relaxed,
+        );
+        inner.ctx.store(
+            &gctx as *const GraphWorkerCtx as usize as u64,
+            Ordering::Relaxed,
+        );
 
         // Wake workers once for the entire graph.
         let new_gen = inner.gen_atomic.load(Ordering::Relaxed) + 1;
@@ -677,8 +674,7 @@ mod tests {
         let pool = StaticPool::new(workers);
         let n = 64usize;
         let rounds = 20_000usize;
-        let counts: Arc<Vec<AtomicI64>> =
-            Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
+        let counts: Arc<Vec<AtomicI64>> = Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
         let c2 = Arc::clone(&counts);
         for round in 0..rounds {
             pool.run(n, &|start, end| {
@@ -717,8 +713,7 @@ mod tests {
         let pool = StaticPool::new(workers);
         let n = 48usize;
         let rounds = 5_000usize;
-        let counts: Arc<Vec<AtomicI64>> =
-            Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
+        let counts: Arc<Vec<AtomicI64>> = Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
         let c2 = Arc::clone(&counts);
 
         unsafe fn par_fn(start: usize, end: usize, ctx: *const ()) {
@@ -879,8 +874,16 @@ mod tests {
         let c2 = Arc::clone(&counts);
         // Two parallel nodes, same function, same context
         let nodes = [
-            RawGraphNode { n, fn_ptr: par_fn as usize, ctx: Arc::as_ptr(&c2) as usize },
-            RawGraphNode { n, fn_ptr: par_fn as usize, ctx: Arc::as_ptr(&c2) as usize },
+            RawGraphNode {
+                n,
+                fn_ptr: par_fn as usize,
+                ctx: Arc::as_ptr(&c2) as usize,
+            },
+            RawGraphNode {
+                n,
+                fn_ptr: par_fn as usize,
+                ctx: Arc::as_ptr(&c2) as usize,
+            },
         ];
         unsafe { pool.run_graph_raw(&nodes) };
 
@@ -907,9 +910,21 @@ mod tests {
 
         let n = 32usize;
         let nodes = [
-            RawGraphNode { n: 0, fn_ptr: seq_fn as usize, ctx: &seq_ran as *const AtomicUsize as usize },
-            RawGraphNode { n, fn_ptr: par_fn as usize, ctx: &par_sum as *const AtomicUsize as usize },
-            RawGraphNode { n: 0, fn_ptr: seq_fn as usize, ctx: &seq_ran as *const AtomicUsize as usize },
+            RawGraphNode {
+                n: 0,
+                fn_ptr: seq_fn as usize,
+                ctx: &seq_ran as *const AtomicUsize as usize,
+            },
+            RawGraphNode {
+                n,
+                fn_ptr: par_fn as usize,
+                ctx: &par_sum as *const AtomicUsize as usize,
+            },
+            RawGraphNode {
+                n: 0,
+                fn_ptr: seq_fn as usize,
+                ctx: &seq_ran as *const AtomicUsize as usize,
+            },
         ];
         unsafe { pool.run_graph_raw(&nodes) };
 

@@ -219,11 +219,15 @@ impl ToolCallParserTrait for Qwen4Parser {
 
         while let Some(start) = search.find("<function=") {
             let after = &search[start + "<function=".len()..];
-            let Some(name_end) = after.find('>') else { break };
+            let Some(name_end) = after.find('>') else {
+                break;
+            };
             let name = after[..name_end].trim();
             let body_start = name_end + 1;
             let body = &after[body_start..];
-            let Some(func_end) = body.find("</function>") else { break };
+            let Some(func_end) = body.find("</function>") else {
+                break;
+            };
             let body = &body[..func_end];
 
             if tools.iter().any(|t| t.function.name == name) {
@@ -231,10 +235,14 @@ impl ToolCallParserTrait for Qwen4Parser {
                 let mut param_search = body;
                 while let Some(pstart) = param_search.find("<parameter=") {
                     let pafter = &param_search[pstart + "<parameter=".len()..];
-                    let Some(pname_end) = pafter.find('>') else { break };
+                    let Some(pname_end) = pafter.find('>') else {
+                        break;
+                    };
                     let pname = pafter[..pname_end].trim().to_string();
                     let pbody = &pafter[pname_end + 1..];
-                    let Some(pend) = pbody.find("</parameter>") else { break };
+                    let Some(pend) = pbody.find("</parameter>") else {
+                        break;
+                    };
                     let pvalue = pbody[..pend].trim().to_string();
                     args.insert(pname, serde_json::Value::String(pvalue));
                     param_search = &pbody[pend + "</parameter>".len()..];
@@ -541,7 +549,9 @@ mod tests {
         let parsed = qwen4.parse("<function=get_weather>\n</function>");
         assert!(parsed.is_some());
         let hermes = ToolCallParser::for_template(&tools, "uses <tool_call| json");
-        assert!(hermes.parse("<tool_call|>{\"name\":\"get_weather\",\"arguments\":{}}").is_some());
+        assert!(hermes
+            .parse("<tool_call|>{\"name\":\"get_weather\",\"arguments\":{}}")
+            .is_some());
     }
 
     #[test]
@@ -638,27 +648,27 @@ mod tests {
                 prop::collection::vec(any::<char>(), 0..12)
                     .prop_map(|cs| serde_json::Value::String(cs.into_iter().collect())),
             ];
-            leaf.prop_recursive(2, 3, 4, |inner| prop_oneof![
-                prop::collection::vec(inner.clone(), 0..3)
-                    .prop_map(serde_json::Value::Array),
-                prop::collection::vec((
-                    prop::sample::select(vec!["a", "b", "location", "query"]),
-                    inner,
-                ), 0..3)
+            leaf.prop_recursive(2, 3, 4, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..3).prop_map(serde_json::Value::Array),
+                    prop::collection::vec(
+                        (
+                            prop::sample::select(vec!["a", "b", "location", "query"]),
+                            inner,
+                        ),
+                        0..3
+                    )
                     .prop_map(|pairs| {
                         serde_json::Value::Object(
-                            pairs
-                                .into_iter()
-                                .map(|(k, v)| (k.to_string(), v))
-                                .collect(),
+                            pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
                         )
                     }),
-            ])
+                ]
+            })
         }
 
         fn arb_string(max: usize) -> impl Strategy<Value = String> {
-            prop::collection::vec(any::<char>(), 0..max)
-                .prop_map(|cs| cs.into_iter().collect())
+            prop::collection::vec(any::<char>(), 0..max).prop_map(|cs| cs.into_iter().collect())
         }
 
         /// Template sources: arbitrary text, the known marker shapes, and
@@ -679,7 +689,10 @@ mod tests {
                 .prop_map(str::to_string),
                 (
                     prop::sample::select(vec![
-                        "<function=", "<tool_call", "[TOOL_CALLS]", "<|python_tag|>",
+                        "<function=",
+                        "<tool_call",
+                        "[TOOL_CALLS]",
+                        "<|python_tag|>",
                     ]),
                     arb_string(8),
                 )
@@ -691,7 +704,10 @@ mod tests {
         /// the anti-mis-parse invariant. Broken or hostile text may
         /// parse to None, but never to a call attributed to an unknown
         /// function.
-        fn assert_only_known_tools(calls: &[ToolCall], tools: &[ToolDefinition]) -> Result<(), proptest::test_runner::TestCaseError> {
+        fn assert_only_known_tools(
+            calls: &[ToolCall],
+            tools: &[ToolDefinition],
+        ) -> Result<(), proptest::test_runner::TestCaseError> {
             for c in calls {
                 prop_assert!(
                     tools.iter().any(|t| t.function.name == c.function.name),
@@ -864,18 +880,11 @@ mod tests {
         fn template_detection_priority_is_fixed() {
             let tools = sample_tools();
             // qwen4 wins over hermes
-            let both = ToolCallParser::for_template(
-                &tools,
-                "render <function=...> and also <tool_call|>",
-            );
-            assert!(both
-                .parse("<function=get_weather>\n</function>")
-                .is_some());
+            let both =
+                ToolCallParser::for_template(&tools, "render <function=...> and also <tool_call|>");
+            assert!(both.parse("<function=get_weather>\n</function>").is_some());
             // hermes wins over mistral
-            let hm = ToolCallParser::for_template(
-                &tools,
-                "<tool_call|> plus [TOOL_CALLS]",
-            );
+            let hm = ToolCallParser::for_template(&tools, "<tool_call|> plus [TOOL_CALLS]");
             assert!(hm
                 .parse("<tool_call|>{\"name\":\"get_weather\",\"arguments\":{}}")
                 .is_some());
