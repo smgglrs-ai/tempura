@@ -1700,23 +1700,28 @@ fn run_gates(
         .expect("GATE-E: MXFP4 expert not served typed");
     assert_eq!(dt, tempura_kernels::ggml::GgmlType::MXFP4, "expert dtype");
     assert_eq!(w.len(), 1536 / 32 * 17 * 7168, "expert serve size");
-    let (dt, w) = qw
-        .get_typed("model.layers.3.mlp.gate.weight")
-        .expect("GATE-E: F32 router not served");
-    assert_eq!(dt, tempura_kernels::ggml::GgmlType::F32, "router dtype");
-    assert_eq!(w.len(), 5632 * 512 * 4, "router serve size");
-    let w = qw
-        .get_bf16("model.layers.0.hc_attn_mix.weight")
-        .expect("GATE-E: BF16 sensitive not served");
-    assert_eq!(w.len(), 9 * 2, "hc_attn_mix serve size");
-    let (_dt, w) = qw
-        .get_typed("model.layers.0.ssm.conv1d.weight")
-        .expect("GATE-E: ssm_conv1d not served");
-    assert_eq!(w.len(), 4 * 28160 * 4, "conv1d serve size");
+    // The loader serves F32 tensors through the f32 map (get_f32 — F32 is
+    // not on the use_mmap typed path), and the small BF16 tensors whose
+    // names miss the bf16_is_proj gate land there too (dequantized at
+    // load). The probes mirror the engine's actual accessors.
+    {
+        let w = qw
+            .get_f32("model.layers.3.mlp.gate.weight")
+            .expect("GATE-E: F32 router not served (f32 map)");
+        assert_eq!(w.len(), 5632 * 512, "router serve size");
+        let w = qw
+            .get_f32("model.layers.0.hc_attn_mix.weight")
+            .expect("GATE-E: hc_attn_mix not served (f32 map)");
+        assert_eq!(w.len(), 9, "hc_attn_mix serve size");
+        let w = qw
+            .get_f32("model.layers.0.ssm.conv1d.weight")
+            .expect("GATE-E: ssm_conv1d not served (f32 map)");
+        assert_eq!(w.len(), 4 * 28160, "conv1d serve size");
+    }
     drop(qw);
     drop(tg);
     println!(
-        "GATE-E PASS: GgufLoader::from_file_quantized loads the product mmap-streamed; config matches the template's own loader load (52 blocks, 5632 hidden, 262144 vocab, 512 experts, gdp 40/2560/40, mqa 32x256, top-k 2048); probes served: Q6K x{}, MXFP4 experts, F32 router, BF16 sensitive, F32 conv1d",
+        "GATE-E PASS: GgufLoader::from_file_quantized loads the product mmap-streamed; config matches the template's own loader load (52 blocks, 5632 hidden, 262144 vocab, 512 experts, gdp 40/2560/40, mqa 32x256, top-k 2048); probes served at the loader's own accessors: Q6K x{} (get_q6k) + the f32-map embed (262144x5632, the keep_raw exclusion), MXFP4 experts (get_typed), F32 router / hc mix / conv1d (get_f32)",
         probes_q6k.len()
     );
 
