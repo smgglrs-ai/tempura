@@ -34,7 +34,7 @@ done
 
 cd "$(git rev-parse --show-toplevel)"
 echo "== bundle $BRANCH (incremental from $BASE)"
-git bundle create "$BUNDLE" --thin "$BASE..$BRANCH"
+git bundle create "$BUNDLE" "$BASE..$BRANCH"
 BUNDLE_TIP=$(git rev-parse "$BRANCH")
 echo "bundle tip: $BUNDLE_TIP ($(du -h "$BUNDLE" | cut -f1))"
 
