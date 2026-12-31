@@ -4317,30 +4317,35 @@ mod kani_proofs {
 
     /// R7b (#50): the GDP group window (the frozen remainder-LAST
     /// split — 13/13/14 at world 3) is contiguous, non-empty, and
-    /// covering for every (groups, world) with groups >= world.
-    /// Bounded pure-integer class (the round-9 pattern).
+    /// covering. Concrete world sweep + symbolic groups (the
+    /// `composed_vocab_pad_split_conserves` pattern — a symbolic loop
+    /// bound is the documented unwinding wall).
     #[kani::proof]
     fn nemo_group_window_covers() {
-        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 8);
-        let groups: usize = kani::any_where(|g| *g >= world as usize && *g <= 64);
-        let mut hi = 0usize;
-        for r in 0..world {
-            let (lo, len) = nemo_group_window(groups, r, world);
-            assert!(lo == hi, "contiguous");
-            assert!(len >= 1, "no empty window");
-            assert!(lo + len <= groups, "in bounds");
-            hi = lo + len;
-        }
-        assert!(hi == groups, "covering");
-        // the remainder lands on the LAST ranks: window lengths are
-        // non-decreasing and differ by at most 1
-        let base = groups / world as usize;
-        for r in 0..world {
-            let (_, len) = nemo_group_window(groups, r, world);
-            assert!(len == base || len == base + 1);
-            if r + 1 < world {
-                let (_, next) = nemo_group_window(groups, r + 1, world);
-                assert!(next >= len, "remainder LAST");
+        let groups: usize = kani::any_where(|g| *g >= 1 && *g <= 128);
+        for world in [2u32, 3, 4, 5] {
+            if (groups as u32) < world {
+                continue; // validate rejects groups < world fail-closed
+            }
+            let mut hi = 0usize;
+            for r in 0..world {
+                let (lo, len) = nemo_group_window(groups, r, world);
+                assert!(lo == hi, "contiguous");
+                assert!(len >= 1, "no empty window");
+                assert!(lo + len <= groups, "in bounds");
+                hi = lo + len;
+            }
+            assert!(hi == groups, "covering");
+            // the remainder lands on the LAST ranks: lengths are
+            // non-decreasing and base or base+1
+            let base = groups / world as usize;
+            for r in 0..world {
+                let (_, len) = nemo_group_window(groups, r, world);
+                assert!(len == base || len == base + 1);
+                if r + 1 < world {
+                    let (_, next) = nemo_group_window(groups, r + 1, world);
+                    assert!(next >= len, "remainder LAST");
+                }
             }
         }
     }
