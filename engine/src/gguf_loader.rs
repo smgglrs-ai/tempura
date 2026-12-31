@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::config::{ModelConfig, QuantConfig};
@@ -2535,8 +2536,122 @@ fn convert_ggml_type(dtype: GgmlType) -> tempura_kernels::ggml::GgmlType {
     }
 }
 
+/// A contiguous virtual concatenation of split GGUF shards (the
+/// mmap-streaming split path): one PROT_NONE reservation with each
+/// shard's file mapped MAP_FIXED into its slot, so the union addresses
+/// as ONE `&[u8]` and every registered tensor offset is global (shard
+/// base + in-shard offset). No shard is ever read into RAM — the
+/// `from_path_quantized` std::fs::read merge OOMs at the 217-GiB class
+/// (NemoChonk-Flash vs a 125-GB host) and stays off this route.
+pub struct VirtualConcat {
+    base: *const u8,
+    len: usize,
+}
+
+impl VirtualConcat {
+    /// Map `files` (in shard order) into one contiguous PROT_READ region.
+    /// Returns the concatenation plus each shard's (base, len) span in it.
+    fn map_all(files: &[std::fs::File]) -> Result<(Self, Vec<(usize, usize)>), LoadError> {
+        let lens: Vec<usize> = files
+            .iter()
+            .map(|f| Ok(f.metadata()?.len() as usize))
+            .collect::<Result<_, LoadError>>()?;
+        let total: usize = lens.iter().sum();
+        // Reserve the whole span PROT_NONE first: the MAP_FIXED mapping
+        // below then only ever replaces pages we own — it cannot clobber
+        // any other mapping in the process.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(LoadError::Io(std::io::Error::last_os_error()));
+        }
+        let mut spans = Vec::with_capacity(files.len());
+        let mut off = 0usize;
+        for (f, &len) in files.iter().zip(&lens) {
+            let r = unsafe {
+                libc::mmap(
+                    base.add(off),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if r == libc::MAP_FAILED {
+                let e = std::io::Error::last_os_error();
+                unsafe { libc::munmap(base, total) };
+                return Err(LoadError::Io(e));
+            }
+            spans.push((off, len));
+            off += len;
+        }
+        // Same treatment the single-file loader gives its mapping (the
+        // GB10 minor-fault cost); a no-op elsewhere.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(base, total, libc::MADV_POPULATE_READ);
+        }
+        Ok((
+            Self {
+                base: base as *const u8,
+                len: total,
+            },
+            spans,
+        ))
+    }
+}
+
+impl std::ops::Deref for VirtualConcat {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: [base, base+len) is mapped PROT_READ for the struct's
+        // lifetime and nothing in the process writes it.
+        unsafe { std::slice::from_raw_parts(self.base, self.len) }
+    }
+}
+
+// SAFETY: the region is read-only for the struct's lifetime.
+unsafe impl Send for VirtualConcat {}
+unsafe impl Sync for VirtualConcat {}
+
+impl Drop for VirtualConcat {
+    fn drop(&mut self) {
+        // One munmap frees the reservation AND every MAP_FIXED shard
+        // mapping inside it (they are sub-ranges of the same span).
+        unsafe { libc::munmap(self.base as *mut libc::c_void, self.len) };
+    }
+}
+
+/// The weight-side mmap backing: one file's mapping, or the joined
+/// virtual concatenation of split shards. Both Deref to the contiguous
+/// byte space the registered offsets index, so every reader is agnostic
+/// to which it holds.
+pub enum MmapBacking {
+    Single(memmap2::Mmap),
+    Joined(VirtualConcat),
+}
+
+impl std::ops::Deref for MmapBacking {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            MmapBacking::Single(m) => &m[..],
+            MmapBacking::Joined(v) => &v[..],
+        }
+    }
+}
+
 pub struct GgufLoader {
-    mmap: Option<memmap2::Mmap>,
+    mmap: Option<MmapBacking>,
     tensors: HashMap<String, Vec<f32>>,
     raw_tensors: HashMap<String, Vec<u8>>,
     raw_tensor_dims: HashMap<String, Vec<u64>>,
@@ -2635,14 +2750,22 @@ impl GgufLoader {
         // Quantized path uses mmap; for multi-shard we fall back to from_bytes_quantized
         // which loads without mmap so we can merge shards.
         let data0 = std::fs::read(&shards[0])?;
-        let mut loader = Self::from_bytes_quantized(&data0, false, true)?;
+        let mut loader = Self::from_bytes_quantized(&data0, false, true, None)?;
+        // The continuation parses inherit shard 1's arch (type-39 per-arch
+        // resolution; continuation shards carry no general.architecture).
+        let arch: String = loader
+            .metadata
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("llama")
+            .to_string();
         for shard_path in &shards[1..] {
             let data = std::fs::read(shard_path)?;
             // unsloth-style splitters write the metadata ONLY into shard 1:
             // continuation shards carry tensors + name table and NO config
             // keys — extract_config must run for shard 1 only (the merged
             // loader keeps shard 1's config/metadata).
-            let shard = Self::from_bytes_quantized(&data, false, false)?;
+            let shard = Self::from_bytes_quantized(&data, false, false, Some(&arch))?;
             loader.tensors.extend(shard.tensors);
             loader.raw_tensors.extend(shard.raw_tensors);
             loader.tensor_dtypes.extend(shard.tensor_dtypes);
@@ -2661,6 +2784,10 @@ impl GgufLoader {
     }
 
     pub fn from_file_quantized(path: &Path) -> Result<Self, LoadError> {
+        let shards = find_split_shards(path)?;
+        if shards.len() > 1 {
+            return Self::from_split_shards_quantized(&shards);
+        }
         let file = std::fs::File::open(path)?;
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         // GB10 (Grace-Blackwell unified memory): every file-backed minor fault
@@ -2676,8 +2803,58 @@ impl GgufLoader {
                 libc::MADV_POPULATE_READ,
             );
         }
-        let mut loader = Self::from_bytes_quantized(&mmap, true, true)?;
-        loader.mmap = Some(mmap);
+        let mut loader = Self::from_bytes_quantized(&mmap, true, true, None)?;
+        loader.mmap = Some(MmapBacking::Single(mmap));
+        Ok(loader)
+    }
+
+    /// The mmap-streamed split-shard load (`find_split_shards`): every
+    /// shard is mapped into ONE contiguous virtual region, each shard's
+    /// tensor table is parsed against its own slice, and the merged
+    /// loader's `mmap_ranges` carry GLOBAL offsets into that region —
+    /// the weights side indexes it exactly like a single-file mapping.
+    /// The ggml-org split writes the full KV metadata ONLY into shard 1
+    /// (continuation shards carry the 3 split.* keys): the config and
+    /// the arch come from shard 1, and that arch is threaded into the
+    /// continuation parses — GGUF type 39 resolves per-arch (MXFP4
+    /// upstream vs I2S for bitnet-class files), so a continuation shard
+    /// parsed alone would silently default to the llama table.
+    fn from_split_shards_quantized(shards: &[std::path::PathBuf]) -> Result<Self, LoadError> {
+        let mut files = Vec::with_capacity(shards.len());
+        for p in shards {
+            files.push(std::fs::File::open(p)?);
+        }
+        let (concat, spans) = VirtualConcat::map_all(&files)?;
+        drop(files); // the mappings persist past fd close
+        let region: &[u8] = &concat;
+        let mut loader: Option<Self> = None;
+        for (i, (base, len)) in spans.iter().enumerate() {
+            let data = &region[*base..*base + *len];
+            let arch_hint = match &loader {
+                Some(l) => l
+                    .metadata
+                    .get("general.architecture")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                None => None,
+            };
+            let shard = Self::from_bytes_quantized(data, true, i == 0, arch_hint.as_deref())?;
+            match loader {
+                None => loader = Some(shard),
+                Some(ref mut l) => {
+                    l.tensors.extend(shard.tensors);
+                    l.raw_tensors.extend(shard.raw_tensors);
+                    l.tensor_dtypes.extend(shard.tensor_dtypes);
+                    l.raw_tensor_dims.extend(shard.raw_tensor_dims);
+                    l.f16_raw_tensors.extend(shard.f16_raw_tensors);
+                    for (name, (off, tlen, dtype)) in shard.mmap_ranges {
+                        l.mmap_ranges.insert(name, (*base + off, tlen, dtype));
+                    }
+                }
+            }
+        }
+        let mut loader = loader.expect("find_split_shards returns >= 1 shard");
+        loader.mmap = Some(MmapBacking::Joined(concat));
         Ok(loader)
     }
 
@@ -2685,6 +2862,7 @@ impl GgufLoader {
         data: &[u8],
         has_mmap: bool,
         need_config: bool,
+        arch_hint: Option<&str>,
     ) -> Result<Self, LoadError> {
         let mut offset = 0usize;
 
@@ -2711,10 +2889,17 @@ impl GgufLoader {
             let value = read_metadata_value(data, &mut offset, value_type)?;
             metadata.insert(key, value);
         }
-        let arch = metadata
-            .get("general.architecture")
-            .and_then(|v| v.as_str())
-            .unwrap_or("llama");
+        // The arch hint carries shard 1's declaration into continuation
+        // shards (the ggml-org split writes general.architecture ONLY into
+        // shard 1); without it the type-39 per-arch resolution (upstream
+        // MXFP4 vs bitnet.cpp I2S) and the qwen35 attn-norm naming would
+        // silently fall to the llama defaults.
+        let arch = arch_hint.unwrap_or_else(|| {
+            metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                .unwrap_or("llama")
+        });
 
         let mut tensor_infos = Vec::with_capacity(tensor_count);
         for _ in 0..tensor_count {

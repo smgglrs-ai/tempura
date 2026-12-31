@@ -362,7 +362,7 @@ pub struct QuantizedWeights {
     f16_tensors: HashMap<String, Vec<u8>>,
     f32_tensors: HashMap<String, Vec<f32>>,
     typed_tensors: HashMap<String, (tempura_kernels::ggml::GgmlType, Vec<u8>)>,
-    mmap: Option<memmap2::Mmap>,
+    mmap: Option<crate::gguf_loader::MmapBacking>,
     mmap_i2s: HashMap<String, (usize, usize)>,
     mmap_f16: HashMap<String, (usize, usize)>,
     mmap_bf16: HashMap<String, (usize, usize)>,
@@ -782,7 +782,7 @@ impl QuantizedWeights {
         self.f16_tensors.insert(name, data);
     }
 
-    pub fn set_mmap(&mut self, mmap: memmap2::Mmap) {
+    pub fn set_mmap(&mut self, mmap: crate::gguf_loader::MmapBacking) {
         self.mmap = Some(mmap);
     }
 
