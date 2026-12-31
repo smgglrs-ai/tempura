@@ -533,7 +533,7 @@ fn tp_wire_main(args: &[String], corpus: &Path) {
             )
         });
         println!(
-            "COMPOSITE_ENGAGED rank={rank} data={:#x} stage={:#x} a2a_stage_fwd={:#x} a2a_stage_rev={:#x} a2a_send_fwd={:#x} a2a_send_rev={:#x} ring_bytes={}",
+            "COMPOSITE_ENGAGED rank={} data={:#x} stage={:#x} a2a_stage_fwd={:#x} a2a_stage_rev={:#x} a2a_send_fwd={:#x} a2a_send_rev={:#x} ring_bytes={}",
             rank, p.data, p.stage, p.a2a_stage_fwd, p.a2a_stage_rev, p.a2a_send_fwd, p.a2a_send_rev, p.ring_bytes
         );
     }
