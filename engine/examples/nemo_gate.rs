@@ -568,6 +568,20 @@ fn main() {
     let corpus_path = args.get(2).map(|s| Path::new(s));
     let mode = args.get(3).map(|s| s.as_str()).unwrap_or("all");
 
+    // FAIL CLOSED on the vacuous-GPU-arm class (found by the R7c
+    // mono-GPU anchor re-verify: a uverbs-only build silently ignored
+    // TEMPURA_NEMO_GPU=1 and ran the CPU arm — the bits matched the CPU
+    // anchor and the vacuous pass was only caught by the missing
+    // NEMO-GPU bridge line).
+    #[cfg(not(feature = "cutile"))]
+    if std::env::var("TEMPURA_NEMO_GPU").as_deref() == Ok("1") {
+        println!(
+            "FAIL: TEMPURA_NEMO_GPU=1 but the cutile feature is not compiled in — \
+             the arm would silently run CPU (the vacuous-pass class)"
+        );
+        std::process::exit(1);
+    }
+
     // R7c (#50): the composed-TP arms dispatch BEFORE the mono load
     // (tp-inproc loads BOTH shards; tp loads the rank's shard + the
     // wire). Positional contract: [1] shard ([2] ignored for
