@@ -2114,19 +2114,54 @@ fn layout_matrix(
         // same bits; a layout that changes them voids the timings)
         let dev_out = &outputs[0].1;
         for (tag, got) in &outputs[1..] {
-            let mism = got
+            let mism: Vec<(usize, f32, f32)> = got
                 .iter()
                 .zip(dev_out.iter())
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
+                .enumerate()
+                .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
             println!(
-                "LAYOUT|kpar8_db_q6k|{tag}|gate|mismatches={mism}/{}|{}",
+                "LAYOUT|kpar8_db_q6k|{tag}|gate|mismatches={}/{}|{}",
+                mism.len(),
                 got.len(),
-                if mism == 0 { "PASS" } else { "FAIL" }
+                if mism.is_empty() { "PASS" } else { "FAIL" }
             );
-            if mism != 0 {
+            // diagnostic (the gate's triage): WHERE the mismatches land —
+            // a tail cluster = the OOB-overfetch class; scattered = a
+            // coherence/race class. NEMO_PROBE_LAYOUT_DUMP=1 prints rows.
+            if !mism.is_empty() {
+                let idx: Vec<usize> = mism.iter().map(|(i, _, _)| *i).collect();
+                let bucket = |i: usize| i * 8 / got.len();
+                let mut hist = vec![0usize; 8];
+                for &i in &idx {
+                    hist[bucket(i)] += 1;
+                }
+                let spread = idx.last().unwrap() - idx[0];
+                println!(
+                    "LAYOUT|kpar8_db_q6k|{tag}|gate|first={} last={} spread={}|hist8={:?}|firstvals={:?}",
+                    idx[0],
+                    idx.last().unwrap(),
+                    spread,
+                    hist,
+                    if std::env::var("NEMO_PROBE_LAYOUT_DUMP").is_ok() {
+                        mism.iter().take(6).cloned().collect::<Vec<_>>()
+                    } else {
+                        vec![]
+                    }
+                );
+            }
+            if !mism.is_empty() {
                 println!("FAIL: layout gate — timings on garbage are void");
-                std::process::exit(1);
+                // NEMO_PROBE_LAYOUT_STRICT=0: record-and-continue (the
+                // diagnostic mode for the mismatch triage); the default
+                // stays fail-closed.
+                if std::env::var("NEMO_PROBE_LAYOUT_STRICT")
+                    .map(|v| v != "0")
+                    .unwrap_or(true)
+                {
+                    std::process::exit(1);
+                }
             }
         }
     } else {
@@ -2268,7 +2303,12 @@ fn layout_matrix(
             );
             if mism != 0 {
                 println!("FAIL: layout gate — timings on garbage are void");
-                std::process::exit(1);
+                if std::env::var("NEMO_PROBE_LAYOUT_STRICT")
+                    .map(|v| v != "0")
+                    .unwrap_or(true)
+                {
+                    std::process::exit(1);
+                }
             }
         }
     }
