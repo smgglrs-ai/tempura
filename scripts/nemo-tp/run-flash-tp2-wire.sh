@@ -47,7 +47,13 @@ BIN="$W0/target/release/examples/nemo_gate"
 SHARD0=${SHARD0:-/dev/shm/flash-r0.gguf}
 SHARD1=${SHARD1:-/dev/shm/flash-r1.gguf}
 CORPUS=$HOME/.cache/tempura/eval/wikitext-2-raw/wiki.test.raw
-WORK=$(mktemp -d /tmp/opencode/nemo-tp2-flash.XXXX)
+# WORK can be pinned (resumable reruns + a predictable artifact path);
+# default is a fresh mktemp dir (the nano script's pattern).
+if [ -n "${WORK:-}" ]; then
+    mkdir -p "$WORK"
+else
+    WORK=$(mktemp -d /tmp/opencode/nemo-tp2-flash.XXXX)
+fi
 
 for f in "$SHARD0" "$CORPUS"; do
     [ -f "$f" ] || { echo "missing $f on THIS host (9b99)"; exit 1; }
