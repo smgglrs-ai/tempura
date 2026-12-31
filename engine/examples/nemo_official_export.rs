@@ -1567,16 +1567,41 @@ fn run_gates(
                     ]));
                     amax = amax.max(v.abs());
                 }
-                let bound = amax * (0.5 + 32.0 * f32::powi(2.0, -11)) / 31.0 + 1e-30;
+                // The encoder's exact super-scale (amax/(31*127) in f32 —
+                // the same expression the encoder evaluates), and the f16
+                // narrowing it stored. The bound must carry the f16
+                // SUBNORMAL floor: for tiny blocks d is f16-subnormal and
+                // |d - f16(d)| is the ABSOLUTE 2^-24-class error, not the
+                // relative 2^-11 (the first bound's miss — real blocks in
+                // blk.0.attn_q hit it).
+                let d_true = if amax > 0.0 { amax / (31.0 * 127.0) } else { 0.0 };
+                let d_st = tempura_kernels::ggml::helpers::f16_to_f32(
+                    tempura_kernels::ggml::helpers::f32_to_f16(d_true),
+                );
+                let dd = (d_true - d_st).abs();
+                let scales = &blocks[blk].scales;
                 for j in 0..256 {
                     let v = bf16_to_f32(u16::from_le_bytes([
                         srow[(blk * 256 + j) * 2],
                         srow[(blk * 256 + j) * 2 + 1],
                     ]));
                     let e = (y[blk * 256 + j] - v).abs();
+                    // the element's group scale — scales[g], g = j/16 (the
+                    // encoder's own group index; the dequantizer reads the
+                    // same slot via 8*(j/128) + 2*((j%128)/32) + (j/16)%2)
+                    let sc_g = scales[j / 16] as f32;
+                    // per-element: |q-32| <= 31, |e| <= d*sc*0.5 + 31*sc*dd
+                    // (grid rounding + the d narrowing); sc is the stored
+                    // group scale. A d that narrows to f16 zero loses the
+                    // whole block — bound by amax.
+                    let bound = if d_st == 0.0 {
+                        amax
+                    } else {
+                        d_true * sc_g * 0.5 + 31.0 * sc_g * dd
+                    };
                     assert!(
-                        e <= bound,
-                        "GATE-D FAIL: {} row {r} block {blk} elem {j}: |e|={e} > bound={bound}",
+                        e <= bound * (1.0 + 1e-6) + 1e-35,
+                        "GATE-D FAIL: {} row {r} block {blk} elem {j}: |e|={e} > bound={bound} (amax={amax}, d={d_true}, f16d={d_st}, sc={sc_g})",
                         p.name
                     );
                     if amax > 0.0 {
@@ -1589,7 +1614,7 @@ fn run_gates(
         d_checked += 1;
     }
     println!(
-        "GATE-D PASS: {d_checked} Q6K trunk tensors re-encoded from the checkpoint bit-equal to the product (deterministic quantizer); {d_blocks} blocks dequantized within the class bound (max |e|/amax_block = {d_max_rel:.5}, bound 0.0166)"
+        "GATE-D PASS: {d_checked} Q6K trunk tensors re-encoded from the checkpoint bit-equal to the product (deterministic quantizer); {d_blocks} blocks dequantized within the analytic per-element bound d*sc*0.5 + 31*sc*|d-f16(d)| (max |e|/amax_block = {d_max_rel:.5})"
     );
 
     // -- gate e: the loader path (mmap-streamed, never a full load) -------
