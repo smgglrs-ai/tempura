@@ -576,14 +576,9 @@ fn main() {
             let val_start = o;
             if name == "general.architecture" && t == 8 {
                 arch_str = rd_str(b, &mut o);
-                kv_names.push(name);
-                out.extend_from_slice(&(arch_str.len() as u64).to_le_bytes());
-                out.extend_from_slice(arch_str.as_bytes());
-                out.extend_from_slice(&8u32.to_le_bytes());
-                out.extend_from_slice(arch_str.as_bytes());
-                continue;
+            } else {
+                skip_value(b, &mut o, t);
             }
-            skip_value(b, &mut o, t);
             // The split.* keys describe the SOURCE's split set — the
             // shard is a standalone file; carrying them would lie to
             // downstream splitters.
