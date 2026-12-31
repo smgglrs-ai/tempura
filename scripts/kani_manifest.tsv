@@ -223,6 +223,7 @@ real_count_bounded_prefix	engine/src/tp.rs	real_extent,real_count
 padded_window_construction_bounded	engine/src/tp.rs	real_extent,validate_llama_class_tp,composed_windows,validate_qwen4_composed_tp_ep
 composed_stamp_empty_window_legal	engine/src/tp.rs	composed_windows,real_extent,stamp_rank_composed
 composed_vocab_pad_split_conserves	engine/src/tp.rs	real_extent,validate_llama_class_tp,validate_qwen4_composed_tp_ep
+nemo_group_window_covers	engine/src/tp.rs	nemo_group_window,validate_nemochonk_composed_tp_ep,stamp_rank_nemo
 # ---- kernels/src/activations.rs (issue #37 first-touch seeding: the scalar
 # activation fns + their portable_math chain -- the finiteness properties
 # are precisely about the portable_exp/portable_tanh saturation behavior) ----
