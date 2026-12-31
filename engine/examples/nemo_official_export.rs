@@ -1516,15 +1516,13 @@ fn run_gates(
         let t = prod_by_name[p.name.as_str()];
         let mine = &prod.bytes[t.off..t.off + t.bytes];
         let body = emit_tensor(p, ctx);
-        assert_eq!(
-            body.len(),
-            p.tlogical,
-            "{}: re-encode size drift",
-            p.name
-        );
+        // the product's logical size at ITS OWN dtype (the template's
+        // tlogical is the Q8_0 size — the one class the product changes)
+        let my_logical = logical_bytes(&p.dims, p.out_dtype);
+        assert_eq!(body.len(), my_logical, "{}: re-encode size drift", p.name);
         assert_eq!(
             &body[..],
-            &mine[..p.tlogical],
+            &mine[..my_logical],
             "GATE-D FAIL: {} re-encode != product bytes",
             p.name
         );
