@@ -53,16 +53,40 @@ d33b untouched; the R7b shards consumed verbatim — no re-export).)**
   BOTH ranks (432 s/rank; 3,325,290,304 B posted+recv per rank;
   VmHWM 43.4 GB rank0 / 35.2 GB rank1; 0 NaN, count 1279) — BOTH
   BIT-EXACT vs the standing ladder over the real uverbs fabric.**
-- **(4) HONEST WALLS + FOLLOW-UPS**: (a) the MoE exchange is the
+- **(4) THE GPU-ARM ORACLE + THE PROBES** (the stretch goal's
+  prerequisites, landed): the mono-GPU anchor re-verified BIT-EXACT on
+  this tree — **nll 1682.710222 / bits 409a4ad744524bd2** (9b99,
+  TEMPURA_NEMO_GPU=1, 393.7 s, 0 NaN; every consult arm fired — GDP
+  0.578 ms/step, lm_head 3.475 ms/step, MoE host pre/post, MQA
+  projections+attention). The FIRST attempt was a VACUOUS ARM — a
+  uverbs-only build silently ignored TEMPURA_NEMO_GPU=1 and produced
+  the CPU anchor's bits; caught by the missing NEMO-GPU bridge line,
+  fixed fail-closed (`nemo_gate` now refuses the env without the
+  cutile feature, commit `86f1eabf`). The probe matrices at the tip
+  (a772, NEMO_PROBE_LAYOUT + the comp arm): kpar8_db_q6k dev/reg/comp
+  gates all **0/18528 mismatches PASS**, rowsel k=768 + k=4096 fused
+  PASS, the fat128 BW ladder healthy (214-219 GB/s hot — the r6
+  class); [9b99 PENDING].
+- **(5) HONEST WALLS + FOLLOW-UPS**: (a) the MoE exchange is the
   DENSE-table gather (2× the compact dispatch volume at TP=2 — the
   (t,s)-id dispatch form is the R7d lever if the Flash fabric bill
   matters); (b) the in-process MemA2a recv spins forever on a dead
   peer (found by the world-3 hang; the panic cascade should break the
-  spin — routed to tp-ring); (c) the GPU-composed arm (the window's
-  stretch goal) needs three bridge extensions (the MQA concat GEMV at
-  the local window width, the grouped-MoE consult filtered to the EP
-  block, the lm_head GEMV at the vocab window) — recorded as the next
-  round's entry, the R7d Flash TP=2 rides this machinery unchanged.
+  spin — routed to tp-ring); (c) the GPU-composed arm was NOT gated this window (honest scope):
+  the oracle IS verified (see (4)) and the extension is precisely
+  scoped — (i) the blob build reads experts.{ep_lo}..{ep_lo+ep_len}
+  (nemochonk_gpu.rs ~505-530, e_count := dims.ep_len; the layout
+  ground-truth probe ids rebase into the block), (ii) a
+  `moe_experts_cells` consult: filter the (t,slot) selection to the
+  EP block, REBASE global expert ids to blob rows (id - ep_lo), run
+  the same grouped mma/scalar path, return the weighted per-slot
+  cells for the dense-table writer (the fold stays CPU in mono's slot
+  order — the bit-exactness contract), (iii) the twin wiring: the
+  GEMV-class consults are already width-parameterized (lm_head
+  vocab_loc, mqa qkv at the local window — the shard's tensors carry
+  the local geometry; the kpar8/mma classes are per-row n-slice
+  exact, so the classes match mono-GPU structurally); the R7d Flash
+  CPU arm needs NONE of these.
 
 Raw artifacts: fishtank /tmp/opencode/r7c-{mono-x86,inproc}.log; 9b99
 /tmp/opencode/r7c-{mono-aarch64,wire-512,wire-2560}.log + the gate's
