@@ -1,11 +1,11 @@
-**STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `becc93a6` — #50 R7g: THE
-GPU-COMPOSED TP ARM — the R7c close record's precisely-scoped remainder
-LANDED (the three bridge extensions), the wire-gate script + both gate
-nodes provisioned; THE GATE ITSELF runs when the pair frees (the R7d
-Flash CPU arm held 9b99+a772 through this window's first half — the
-mandate's ordering: my gate AFTER theirs). Session: subagent of the org
-master (window to ~17:00 CET; the pair's claims are the master's
-umbrella).)**
+**STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `3db894c7` — #50 R7g: THE
+GPU-COMPOSED TP ARM GATED BIT-EXACT ON THE NANO AT TP=2: the composed
+ranks equal the mono-GPU oracle EXACTLY at ctx=512×4 — nll
+1682.710222 / bits 409a4ad744524bd2 on BOTH ranks (the standing R7c
+oracle, re-verified on this tree by the mono arm 40 min earlier), 0
+NaN, every consult class firing. Session: subagent of the org master
+(window to ~17:00 CET; the pair ran the R7d Flash CPU arm first — the
+mandate's ordering; the gate dance + the hunt below.)**
 
 - **(1) THE MOE BLOB BUILD OVER THE EP BLOCK** (scoped item i):
   `init_nemo_gpu_tp(qw, cfg, dims)` — the TP twin of the bridge init,
@@ -97,6 +97,68 @@ The gate arms (run when the pair frees): mono-GPU 512×4 → composed
 (NEMO_PROBE_LAYOUT + NEMO_PROBE_BW) on both nodes at the tip; VmHWM +
 the a2a stats per rank; the step-budget decomposition vs the mono
 arm's.
+
+- **(6) THE GATE RUN + THE HUNT** (three bugs found fail-closed, one
+  per gate attempt; the protocol never let a wrong arm pass):
+  1. **The mono-GPU oracle re-verified FIRST** on this branch:
+     1682.710222 / 409a4ad744524bd2 BIT-EXACT (497.5 s; every consult
+     at the standing classes — GDP 0.578, LM 3.476, MQAATTN 0.416
+     ms/step) — the `gdp_sublayer_gpu` split refactor is
+     bit-preserving.
+  2. **The layout-probe row panic**: the GDP blob build's fail-closed
+     probes hardcode mono-tuned rows (12345/17000 of 18528); the
+     shard's windowed concat has 9264 rows → the panic fired INSIDE
+     the bridge init, BEFORE the NEMO-TP-GPU line — the gate's
+     missing-line assertion + the process failure both tripped (the
+     vacuous-arm protocol held). FIX: the probe rows FILTER to the
+     matrix (`b138f5fe`), the MoE-host pre probes likewise.
+  3. **The ssm_norm suffix-slice check** (found by review before it
+     bit): rank 0's `[gdp_lo*vpw..]` suffix IS the full replicated
+     vector — the upload now slices EXACTLY the window rows
+     `[gdp_lo, gdp_lo+gdp_len)*vpw` (`7920763b`).
+  4. **THE H-derivation bug — the bisect's find**: the first full
+     composed run was rank-symmetric garbage (16240.53 /
+     40cfb8444e67702c on BOTH ranks — the collectives fine, the
+     arithmetic wrong). The per-class bisect envs at CHUNKS=1
+     localized it in three runs: GDP-off 378.65 (sane) vs GDP-on
+     4206.94 / MQA-proj-off 4336.28 / MQAATTN-off 4206.94 (garbage)
+     — THE GDP ARM. `gdp_window_dev` derived `h = nx.gdp_groups *
+     nx.gdp_state` — an identity that holds only on mono
+     (24×128 == 3072 == hidden); on the shard's group window h became
+     1536 and the concat GEMV read 6 of the blob's 12 k-blocks —
+     every projection dot TRUNCATED to half the input,
+     deterministically, on both ranks. The debug assert that would
+     have caught it is compiled out in release. FIX (`3db894c7`): h
+     from the INPUT (`x.len()/m` — the block input is always the full
+     hidden) + a RELEASE-ENFORCED blob cross-check
+     (`blob.size() == n_concat * (h/256) * 53`, a mismatch declines
+     the consult — visible in the missing consult line, never silent
+     garbage). Mono-inert: `x.len()/m == groups*state` on the full
+     model — the mono-512 arm's bits are unchanged by construction.
+  5. **THE PASS**: composed-GPU TP=2 512×4 → **1682.710222 /
+     409a4ad744524bd2 on BOTH ranks == the mono-GPU oracle
+     BIT-EXACT** (257 s/rank; 2,655,231,232 B posted+recv per rank —
+     byte-identical to the R7c CPU arm's wire bill, the gather
+     pattern unchanged; VmHWM 59.4 GB rank0 / 55.5 GB rank1; 0 NaN;
+     the step budget below).
+  6. **THE STEP BUDGET (criterion 3's early read)** — the per-step
+     consult decomposition, mono (9b99) vs composed rank0/rank1:
+     | consult | mono | r0 | r1 | shape |
+     |---|---|---|---|---|
+     | GDP (window) | 0.578 | 0.376 | 0.382 | 12/24 groups/rank |
+     | lm_head | 3.476 | 1.772 | 1.783 | 131072/262144 rows/rank |
+     | MoE host pre | 0.033 | 0.034 | 0.034 | replicated |
+     | MoE host post | 0.157 | 0.158 | 0.163 | replicated |
+     | MQA projections | 0.080 | 0.063 | 0.064 | 8/16 heads/rank |
+     | MQAATTN | 0.416 | 0.399 | 0.411 | window heads |
+     | dense FFN | 0.375 | 0.375 | 0.377 | replicated |
+     (ms/step, 1016-1020 decode steps). The windowed classes halve
+     with the rank's share; the replicated classes stay flat per rank
+     (the gather pattern's price — the wire bill is unchanged at
+     2.65 GB/run); the sum drops 5.115 → ~3.18 ms/step per rank —
+     the composed arm's wall was 257 s/rank vs mono's 497.5 s
+     (1.9×/rank). The R7d Flash GPU arm inherits this decomposition
+     at 2× widths.
 
 ---
 
