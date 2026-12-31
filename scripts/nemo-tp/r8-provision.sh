@@ -72,15 +72,18 @@ for N in $N0 $N1 $N2; do
 done
 
 echo "== build (uverbs,cutile) on $N1 — efficiency cores, X925 kept free"
-ssh $N1 "cd $W0 && taskset -c 0-4,10-14 cargo build -q --release -p tempura-engine --features uverbs,cutile --example nemo_gate" \
+ssh $N1 "cd $W0 && taskset -c 0-4,10-14 cargo build -q --release -p tempura-engine --features uverbs,cutile --examples nemo_gate,nemo_gpu_probe" \
     || { echo "BUILD FAILED on $N1"; exit 1; }
 BIN_MD5=$(ssh $N1 "md5sum $W0/$BIN_REL | cut -d' ' -f1")
-echo "a772 binary md5: $BIN_MD5"
+echo "a772 nemo_gate md5: $BIN_MD5"
 for N in $N0 $N2; do
     ssh $N "mkdir -p $W0/target/release/examples"
-    ssh $N1 "cat $W0/$BIN_REL" | ssh $N "cat > $W0/$BIN_REL && chmod +x $W0/$BIN_REL"
-    got=$(ssh $N "md5sum $W0/$BIN_REL | cut -d' ' -f1")
-    [ "$got" = "$BIN_MD5" ] || { echo "$N binary md5 MISMATCH ($got)"; exit 1; }
-    echo "$N binary shipped + verified."
+    for EX in nemo_gate nemo_gpu_probe; do
+        ssh $N1 "cat $W0/target/release/examples/$EX" | ssh $N "cat > $W0/target/release/examples/$EX && chmod +x $W0/target/release/examples/$EX"
+        got=$(ssh $N "md5sum $W0/target/release/examples/$EX | cut -d' ' -f1")
+        want=$(ssh $N1 "md5sum $W0/target/release/examples/$EX | cut -d' ' -f1")
+        [ "$got" = "$want" ] || { echo "$N $EX md5 MISMATCH ($got != $want)"; exit 1; }
+    done
+    echo "$N binaries shipped + verified."
 done
 echo "== PROVISIONED: the triangle at $BUNDLE_TIP"
