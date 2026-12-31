@@ -36,6 +36,47 @@ use std::cell::RefCell;
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
 
+/// The m=1 kpar-family launch contract, enforced FAIL-CLOSED at every host
+/// seam (the Lean-verified twin's `requires` clauses -- the raw-PTX kernels
+/// sit outside the #[verify] grammar, so the invocation bug class dies
+/// here instead of reading past the activation tensor):
+/// `out.len() >= n`, `x.len() >= k_blocks * 256`, `packed.len() >= n * k_blocks * 53`.
+///
+/// The x clause is the rung-6 OOB (issue #50): a probe passed kb=24 against
+/// a 3072-element x and the kernel read x[3072..6144) -- 3072 elements past
+/// the allocation, into the adjacent out buffer racing the kernel's own
+/// writes (per-run NaN/1e38 garbage at the first resident wave). Every
+/// kpar8 kernel reads ALL `k_blocks * 256` activation elements regardless
+/// of n (Q6K_QK=256 per block; see the 2026-11-17 bench_decode_ops
+/// precedent for the same class).
+fn check_gemv_contract(
+    x_len: usize,
+    packed_len: usize,
+    out_len: usize,
+    n: usize,
+    k_blocks: usize,
+) -> Result<()> {
+    if out_len < n {
+        return Err(KernelError::InvalidConfig(format!(
+            "q6k kpar GEMV contract: out.len() {out_len} < n {n}"
+        )));
+    }
+    if x_len < k_blocks * 256 {
+        return Err(KernelError::InvalidConfig(format!(
+            "q6k kpar GEMV contract: x.len() {x_len} < k_blocks*256 {} (k_blocks={k_blocks}) -- \
+             the kernel reads ALL kb*256 activation elements",
+            k_blocks * 256
+        )));
+    }
+    if packed_len < n * k_blocks * 53 {
+        return Err(KernelError::InvalidConfig(format!(
+            "q6k kpar GEMV contract: packed.len() {packed_len} < n*k_blocks*53 {}",
+            n * k_blocks * 53
+        )));
+    }
+    Ok(())
+}
+
 /// The PTX source compiled by `cargo oxide build tools/oxide-gemv-q6k`.
 #[cfg(feature = "oxide-gemv")]
 static OXIDE_Q6K_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oxide_q6k_gemv.ptx"));
@@ -1123,6 +1164,7 @@ impl OxideQ6kGemv {
         k_blocks: usize,
         label: &str,
     ) -> Result<Arc<Tensor<f32>>> {
+        check_gemv_contract(x.size(), packed.size(), n, n, k_blocks)?;
         let out = api::zeros::<f32>(&[n])
             .sync_on(&self.stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
@@ -2313,6 +2355,7 @@ impl OxideQ6kGemv {
         k_blocks: usize,
         cu_stream: cuda_core::sys::CUstream,
     ) -> Result<()> {
+        check_gemv_contract(x.size(), packed.size(), out.size(), n, k_blocks)?;
         let out_ptr: u64 = out.device_pointer().cu_deviceptr();
         let out_len: u64 = n as u64;
         let x_ptr: u64 = x.device_pointer().cu_deviceptr();
@@ -2462,6 +2505,7 @@ impl OxideQ6kGemv {
                 "oxide q6k_gemv_dp4a baseline not loaded".into(),
             ));
         }
+        check_gemv_contract(x.size(), packed.size(), out.size(), n, k_blocks)?;
         let out_ptr: u64 = out.device_pointer().cu_deviceptr();
         let out_len: u64 = n as u64;
         let x_ptr: u64 = x.device_pointer().cu_deviceptr();
@@ -2512,6 +2556,7 @@ impl OxideQ6kGemv {
                 "oxide q6k_gemv_dp4a baseline not loaded".into(),
             ));
         }
+        check_gemv_contract(x.size(), packed.size(), out.size(), n, k_blocks)?;
         let out_ptr: u64 = out.device_pointer().cu_deviceptr();
         let out_len: u64 = n as u64;
 
@@ -2551,5 +2596,58 @@ impl OxideQ6kGemv {
         .map_err(|e| KernelError::InvalidConfig(format!("oxide q6k_gemv_decode: {e}")))?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rung-6 boundary shape, pinned (issue #50): n=18528, kb=24 needs
+    /// x >= 24*256 = 6144 elements. The probe's historical 3072-element x
+    /// read 3072 elements past the allocation -- the OOB the layout gate
+    /// caught; this MUST stay an error so the class can never relaunch.
+    #[test]
+    fn kpar_contract_rejects_the_rung6_oob_invocation() {
+        let err = check_gemv_contract(3072, 18528 * 24 * 53, 18528, 18528, 24)
+            .expect_err("the rung-6 invocation must fail closed");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("x.len() 3072 < k_blocks*256 6144"),
+            "diagnostic must name the violated clause: {msg}"
+        );
+    }
+
+    /// The FIXED boundary invocation: zero-padded x at exactly kb*256.
+    #[test]
+    fn kpar_contract_accepts_the_boundary_shape() {
+        check_gemv_contract(6144, 18528 * 24 * 53, 18528, 18528, 24)
+            .expect("the rung-6 shape with a full-length x is legal");
+    }
+
+    /// Over-long x (the engine's next_pow2 reshapes) stays legal: the
+    /// contract is a bound, not an equality -- the kernel reads only the
+    /// first kb*256 elements.
+    #[test]
+    fn kpar_contract_accepts_overlength_x() {
+        check_gemv_contract(8192, 18528 * 24 * 53, 18528, 18528, 24)
+            .expect("x.len() > k_blocks*256 is the engine's padded-activation class");
+    }
+
+    /// The other two clauses: short out and short packed blob.
+    #[test]
+    fn kpar_contract_rejects_short_out_and_packed() {
+        let err = check_gemv_contract(6144, 18528 * 24 * 53, 1024, 18528, 24)
+            .expect_err("out < n must fail closed");
+        assert!(format!("{err:?}").contains("out.len() 1024 < n 18528"));
+        let err = check_gemv_contract(6144, 1024, 18528, 18528, 24)
+            .expect_err("packed < n*kb*53 must fail closed");
+        assert!(format!("{err:?}").contains("packed.len() 1024 < n*k_blocks*53"));
+    }
+
+    /// kb=0 (the degenerate all-zero-output launch) is legal at any x.
+    #[test]
+    fn kpar_contract_allows_zero_k_blocks() {
+        check_gemv_contract(0, 18528 * 0 * 53, 18528, 18528, 0).expect("k_blocks=0 reads nothing");
     }
 }

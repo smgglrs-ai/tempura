@@ -650,6 +650,13 @@ extending the list. Any new PTX kernel or oxide host scratch-reuse
 path should land with this gate green -- and check scratch reuse sites
 against the ACTUAL n/k of every caller, not just the engine's
 (oxide_q4k_gemv_host.rs now enforces out-scratch >= n at every reuse).
+SAME CLASS, the x side (2026-12-31, #50 rung 6): every kpar8 kernel
+reads ALL k_blocks*256 activation elements regardless of n -- the
+oxide_q6k_gemv_host m=1 seam (launch_kpar_on / launch / launch_on /
+forward_db_forced_d2d) now enforces the Lean twin's contract
+(out >= n, x >= k_blocks*256, packed >= n*kb*53) FAIL-CLOSED; the
+nemo_gpu_probe kb=24-vs-x=3072 invocation was the rung-6 OOB (fixed
+4fcdc8b5). Size probe/prod x at kb*256, never k/128.
 
 FRESH-WORKTREE PTX TRAP (2026-12-10f, q4ppl round — cost one discarded
 ppl build): `tools/oxide-gemv-q4k/oxide_gemv_q4k.ptx` is UNTRACKED

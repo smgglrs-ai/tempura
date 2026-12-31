@@ -977,7 +977,9 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
     // ---- part 0b: the in-tree kpar8_db Q6K GEMV at the concat shape ----
     {
         let n = 18528usize;
-        let kb = 24usize; // k=3072 / 128
+        let kb = 24usize; // 24 blocks x 256 elems = the recorded rung-6 shape
+                          // (2x the engine's real concat blob: k=3072 -> kb=12;
+                          // the old "/ 128" note was the rung-6 OOB's origin)
         let q6k = tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone());
         match q6k {
             Some(q6k) => {
@@ -993,7 +995,17 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                         .sync_on(stream)
                         .expect("packed up")
                         .into();
-                let x: Vec<f32> = (0..3072).map(|i| i as f32 * 1e-3).collect();
+                let x: Vec<f32> = {
+                    // kb*256 elements (the kpar8_db contract x.len() >=
+                    // k_blocks*256): ramp over the engine's real k=3072,
+                    // zero-pad the tail. The historical 3072-element x
+                    // against kb=24 was the rung-6 OOB (issue #50).
+                    let mut v = vec![0.0f32; kb * 256];
+                    for (i, e) in v.iter_mut().take(3072).enumerate() {
+                        *e = i as f32 * 1e-3;
+                    }
+                    v
+                };
                 let x_t: Arc<Tensor<f32>> =
                     cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(x))
                         .sync_on(stream)
@@ -1002,7 +1014,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                 for _ in 0..warmup {
                     let _ = q6k.forward_ptx_db_d2d(&x_t, &packed_t, n, kb);
                 }
-                let bytes = (n * kb * 53 * 4 + 3072 * 4) as f64;
+                let bytes = (n * kb * 53 * 4 + kb * 256 * 4) as f64;
                 let mut times = Vec::new();
                 for _ in 0..runs {
                     let t0 = std::time::Instant::now();
@@ -1925,7 +1937,8 @@ fn ids_dev_for(stream: &cuda_core::Stream, ids: &[i32]) -> cuda_core::DeviceBuff
 ///          feature),
 ///   dev  — cudaMalloc'd (DeviceBuffer).
 /// Kernels: the kpar8_db Q6K GEMV at the GDP concat shape (n=18528,
-/// kb=24 — the trunk-projection class, 203 GB/s recorded at rung 1) and
+/// kb=24 — the trunk-projection class, 203 GB/s recorded at rung 1; the
+/// rung-6 OOB fix pins x at kb*256=6144, see the part-1 comment) and
 /// the row-selective activation tail (quantize_rows_sel + the FUSED
 /// relu_clamp_sq_quantize_rows_sel at the bridge shapes, r=10 of
 /// rows=160). The rung-3 discriminator measured reg ≡ dev at ±5% at the
@@ -2030,7 +2043,16 @@ fn layout_matrix(
 
     // ---- part 1: the kpar8_db Q6K GEMV at the concat shape ----------------
     let n = 18528usize;
-    let kb = 24usize; // k=3072 padded to 128-blocks (encode_q6k_padded)
+    // The recorded rung-6 shape (kept so its numbers reproduce 1:1):
+    // kb=24 blocks x 256 elems = a [18528, 6144] GEMV. NOTE: 2x the
+    // engine's real GDP concat blob [18528, 12, 53] (k=3072) -- the
+    // historical "k=3072 / 128" comment divided by the wrong constant
+    // (Q6K_QK is 256), and the half-length x it produced was the rung-6
+    // OOB: the kernel reads ALL kb*256 activation elements (the Lean
+    // contract `x.len() >= k_blocks * 256`) -- 3072 elements past the
+    // allocation, into the adjacent out buffer racing the kernel's own
+    // writes (issue #50 rung 6).
+    let kb = 24usize;
     let blob_u32 = n * kb * 53;
     let blob_bytes = blob_u32 * 4;
     let q6k = tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone());
@@ -2047,7 +2069,16 @@ fn layout_matrix(
                 .sync_on(stream)
                 .expect("layout: blob up")
                 .into();
-        let x: Vec<f32> = (0..3072).map(|i| i as f32 * 1e-3).collect();
+        let x: Vec<f32> = {
+            // kb*256 elements: the ramp covers the engine's real k=3072,
+            // the tail zero-padded (encode_q6k_padded's own k_store
+            // contract -- padded weights read against zero x).
+            let mut v = vec![0.0f32; kb * 256];
+            for (i, e) in v.iter_mut().take(3072).enumerate() {
+                *e = i as f32 * 1e-3;
+            }
+            v
+        };
         let x_dev: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&Arc::new(x))
             .sync_on(stream)
             .expect("layout: x up")
@@ -2085,7 +2116,7 @@ fn layout_matrix(
 
         // timing: the part-0b protocol (Instant around the launch loop —
         // incl_alloc_sync_overhead, comparable with the 203.2 GB/s record)
-        let bytes = (blob_bytes + 3072 * 4) as f64;
+        let bytes = (blob_bytes + kb * 256 * 4) as f64;
         let mut outputs: Vec<(&str, Vec<f32>)> = Vec::new();
         for (tag, blob) in &arms {
             for _ in 0..warmup {
