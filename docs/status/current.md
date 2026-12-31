@@ -1,3 +1,105 @@
+**STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `becc93a6` — #50 R7g: THE
+GPU-COMPOSED TP ARM — the R7c close record's precisely-scoped remainder
+LANDED (the three bridge extensions), the wire-gate script + both gate
+nodes provisioned; THE GATE ITSELF runs when the pair frees (the R7d
+Flash CPU arm held 9b99+a772 through this window's first half — the
+mandate's ordering: my gate AFTER theirs). Session: subagent of the org
+master (window to ~17:00 CET; the pair's claims are the master's
+umbrella).)**
+
+- **(1) THE MOE BLOB BUILD OVER THE EP BLOCK** (scoped item i):
+  `init_nemo_gpu_tp(qw, cfg, dims)` — the TP twin of the bridge init,
+  threading the loader's STAMPED plan into the builders. The expert
+  blob reads `experts.{ep_lo}..{ep_lo+ep_len}` (GLOBAL ids over the
+  rank's block — a rank-1 shard has no `experts.0`, where the
+  global-set build fail-closed before), `e_count := dims.ep_len`, the
+  staging rows rebased to LOCAL expert order (row r = global expert
+  ep_lo + r — the same GGUF bytes, the same repack, per-row
+  independent); the layout ground-truth probes rebase (name id =
+  ep_lo + row, ids past the block skipped, the block's LAST row added
+  to the probe set). The GDP/MQA o_proj blobs build at the GLOBAL
+  width on a shard (REPLICATED full-width — the gather lands the full
+  window read before them; `o_k` recorded in the layer structs, the
+  consults cross-check it fail-soft); ssm_norm (also replicated)
+  uploads the rank's GLOBAL-indexed slice `[gdp_lo*vpw..]` so the
+  device norm's LOCAL gi reads the global row (the R7c composed
+  forward's ssm_norm delta — the one SILENT wrongness the build now
+  catches with an explicit slice-length gate); lm_head builds at the
+  VOCAB WINDOW `[vocab_loc, h]` (the consult's `vocab` param carries
+  it).
+- **(2) THE `moe_experts_cells` CONSULT** (scoped item ii): the grouped
+  expert GEMV chain over ONLY this rank's OWNED (token,slot) cells —
+  the routing stays global-CPU per rank, the global ids REBASE to blob
+  rows (id − ep_lo), and the consult returns the PRE-WEIGHTED
+  per-slot cells `(slot, w·down_row)` for the dense-table writer. THE
+  FOLD STAYS CPU in mono's exact ascending-slot order with slot-0 SET
+  (the R7c MoE-fold record: mono folds slot-major; the chain-combine
+  CANNOT reproduce it across ranks). The GEMV chain is extracted to
+  `moe_gemm_rows` — a (slot_idx, slot_expert) core shared with mono's
+  `moe_experts` (the identity map there), so the two arms run the
+  SAME bytes per row; the per-row n-slice independence is the
+  bit-exactness argument (a slot's cell bits do not depend on which
+  other slots share the launch).
+- **(3) THE TWIN WIRING** (scoped item iii): `gdp_sublayer_gpu` splits
+  into the `gdp_window_dev` core (steps 1-6: epoch + concat GEMV +
+  conv + norms + recurrence + z-gate/RMSNorm) + the o_proj tail,
+  exposing `gdp_window_gpu` (the composed window consult — D2H at the
+  normed window read; the ssm_norm slice carries the global-index
+  shift) and `gdp_o_gpu` (the full-width o_proj GEMV over the
+  GATHERED read — the gather intervenes in the composed arm, so
+  mono's in-consult o_proj cannot run there; the gathered read is
+  bit-identical to mono's normed buffer, so the kpar8 GEMV bits
+  match). `forward_nemochonk_tp` now consults at EVERY mono-GPU site:
+  GDP window + o (the state-epoch sync-back added to the CPU prefill —
+  mono's protocol; a no-op with the bridge absent so the R7c CPU-gate
+  bits are untouched), MQA qkv/iq/attn/o at the local window widths
+  (K/V replicate → every rank's mirror holds identical bytes; the
+  window's head rows ARE mono's rows), MoE host pre/post (replicated
+  full-width), the cells consult, the vocab-window lm_head;
+  `dense_ffn` consults through the shared mono body. Mono's
+  `gdp_sublayer_gpu` keeps its no-crossing shape (window + o off the
+  DEVICE buffer) — the refactor is bit-preserving, and the gate's
+  mono-GPU arm re-verifies it against the standing oracle.
+- **(4) THE GATE PROTOCOL + PROVISIONING**: the script
+  `scripts/nemo-tp/run-nano-tp2-gpu.sh` (the R7c wire protocol,
+  GPU-shaped): the mono-GPU ORACLE arm on 9b99 first, the composed GPU
+  TP=2 arm with `TEMPURA_NEMO_GPU=1 + TEMPURA_WIRE_COMPOSITE=1` + the
+  per-node device pinning, the NEMO-TP-GPU bridge line + the
+  COMPOSITE_ENGAGED line asserted PER RANK fail-closed (the
+  vacuous-arm class), the env echo, the shard/md5 staging gates
+  (shard1 STREAMED fishtank→9b99→a772 — no tmpfs relay, /home 99%),
+  and the step-budget lines (criterion 3's early read: the
+  NEMO-GDP/LM/MOEHOST/MQA/MQAATTN/MOEEXP/DENSE consult timings printed
+  for BOTH arms — `print_gpu_stats` shared mono/TP). tp-inproc REFUSES
+  `TEMPURA_NEMO_GPU=1` (the bridge is process-global — two EP blocks
+  cannot coexist; the wire arm is the composed-GPU gate). Both gate
+  nodes provisioned: worktrees `tempura-nemo-tpg` @ the tip via git
+  bundles (no GitHub on the GB10s), the q6k kpar PTX
+  (md5 b974a0171fa2e4903a02156b1c560b80) dropped at the
+  oxide-gemv-q6k crate root — the aarch64 mir-importer workaround; the
+  aarch64 build runs on a772 and the binary ships to 9b99 (9b99's
+  /home is 99% full — no room for a second target/).
+- **(5) THE VERIFICATION BILL**: fishtank `cargo check` cutile+uverbs
+  CLEAN (lib + the nemo_gate example); the diff-scoped unit battery on
+  fishtank 61/0 (tp 23 + loader 32 + nemochonk 6 — the R7c set,
+  including `test_nemochonk_tp_bit_exact_tiny` through the modified
+  composed forward, CPU-fallback path); the laptop's one
+  feature-off `cargo check` clean. Kani bill ZERO for the touched
+  files (nemochonk*.rs + nemo_gate.rs carry no manifest rows;
+  verify-delta's 8-harness pull is the `new`-fn-name granularity
+  artifact hitting gpu_page_pool/batch rows — files untouched by this
+  diff, covered by the CI shard on push). Tier-1 reference-gated: the
+  ppl arms are the empirical gate.
+
+The gate arms (run when the pair frees): mono-GPU 512×4 → composed
+512×4 vs 1682.710222 / 409a4ad744524bd2; mono-GPU 2560×1 → composed
+2560×1 vs 2253.658471 / 40a19b5123117ff5; the probe matrices
+(NEMO_PROBE_LAYOUT + NEMO_PROBE_BW) on both nodes at the tip; VmHWM +
+the a2a stats per rank; the step-budget decomposition vs the mono
+arm's.
+
+---
+
 **STATUS 2026-12-31g (branch `nemochonk-tp-c` @ `455cff189` — #50 R7c: THE
 COMPOSED-TP NEMOCHONK ENGINE, CPU ARM GATED BIT-EXACT ON THE NANO AT
 TP=2 OVER THE 9b99+a772 FABRIC. Criterion 1 at ctx=512 ×4 PASSES:
