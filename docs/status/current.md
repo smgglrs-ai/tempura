@@ -1,5 +1,130 @@
 ---
 
+**STATUS 2026-12-31f (branch `nemochonk-tp-a` @ tempura — #50 RUNG 7a:
+THE FLASH GGUF ARM ON THE EXISTING ENGINE — the load surfaced two
+loader deltas (split-shard mmap + page alignment), the llama.cpp A/B
+anchored at 1.0540x nll (PASS, the band 1.10, the r1 residual class),
+the NANO ladder BIT-EXACT. Session: subagent of the org master (window
+to 16:45 CET; repo-tempura + gb10-9b99 + gb10-a772 held with touch
+heartbeats; d33b READ-ONLY — the r1 oracle tree streamed from it, zero
+compute on it). The rung plan: #50 issuecomment-8249456175 §3 R7a.**
+
+**THE THESIS VERIFIED — the Flash needs NO forward deltas.** The GGUF
+derives its full config from metadata, matching the staged params.json
+exactly: 52 blocks, dim 5632, GDP 40 groups / inner 2560 / state 128 /
+hc 3 / conv 4, MQA 32×256, indexer 8×128 top-2048, MoE 512/top-10/
+shared-1, latent 1536, routed_scale 3.16, `router_bias_space=logit`
+(NEMO-CFG line verbatim in the log); all five loader asserts pass; the
+freeze's `dsa.sharing` reading holds (NO key in the GGUF — the 12
+'full' entries sit on the 12 MQA sublayers = the no-key default = what
+the GGUF physically carries). The router-bias logit-space semantics
+verified op-for-op against the oracle a second time (llama-graph.cpp
+2577-2585: selection = `logits + bias`, weights = the UNBIASED sigmoid
+scores; nemochonk.rs's `lrow[i] + probs_b[i]` + `scores[i]` exactly).
+
+**THE LOAD SURFACED TWO LOADER DELTAS (fail-closed, both committed
+with their evidence):**
+
+1. **`from_file_quantized` was split-blind** (`5478ab51`): the gates'
+   mmap path opened ONLY the shard passed on the CLI. The Flash's shard
+   1 carries the full KV metadata (58 pairs) + 33 expert blobs;
+   `token_embd`/`output` live in shard 3's 1282 tensors — the config
+   derived perfectly and the first forward weight lookup panicked
+   ("no embedding weights found", weights.rs:992).
+   `find_split_shards` lived only in `from_path_quantized`, which
+   std::fs::read()s every shard into RAM — the OOM class at 217.33 GiB
+   vs 125 GB host, the opposite of the mandated mmap streaming. THE
+   FIX: `VirtualConcat` — one PROT_NONE reservation, each shard's file
+   MAP_FIXED into its slot: the union addresses as ONE `&[u8]`, every
+   existing offset reader/registration unchanged, single-file models
+   keep their exact path (`MmapBacking::Single`); per-shard parse
+   against its own slice, `mmap_ranges` rebased to GLOBAL offsets; an
+   `arch_hint` threaded from shard 1 into the continuation parses (the
+   ggml-org split writes `general.architecture` ONLY into shard 1 —
+   verified in the shard headers: 58/3/3 KV pairs; without the hint
+   the type-39 per-arch resolution (upstream MXFP4 vs bitnet.cpp I2S)
+   and the qwen35 attn-norm naming silently fall to the llama table;
+   `from_path_quantized`'s continuation parses get the same hint — its
+   RAM-copy semantics otherwise untouched, ep_gate's shard loads
+   unchanged).
+2. **The shard slots weren't page-aligned** (`4122792c`): GGUF shard
+   files are arbitrary byte lengths; after shard 1 the next MAP_FIXED
+   address left the page grid → EINVAL (Os 22) before parsing a single
+   tensor. Slots now round up to the page size (sysconf, never a
+   hardcoded 4096); the parser slice stays the file's own length.
+
+**THE SMOKE (fishtank, the split form -00001-of-00003, greedy):**
+NEMO-LOAD ok 33.3 s (mmap union; 116.2 s cold after the page cache was
+drained), prefill 14 tokens 12.26 s, 8 greedy steps at 0.73-1.18 s/step,
+**NEMO-TEXT " the Universe was created. This has made"** — coherent
+continuation of "In the beginning", sane logprobs (−9.8e-1 … −3.4e-3),
+Max RSS 111.2 GB (mmap class — no OOM), wall 56.5 s, 0 NaN.
+
+**THE llama.cpp A/B (fishtank, cross-engine, same host + corpus +
+protocol).** The pinned e87e6459 upstream oracle DOES NOT know the
+nemochonk arch ("unknown model architecture") — the r1 oracle is the
+d33b SNAPSHOT tree `~/Code/github.com/llama.cpp-nemochonk`
+(src/models/nemochonk.cpp; llama-graph.cpp:2585 carries the plan's
+router-bias citation; Release, GGML_CUDA=OFF). That tree was streamed
+d33b→fishtank (215 MB source; no git — provenance via the citation +
+the r1 record) and built clean. TWO PROTOCOL DEVIATIONS RECORDED: (a)
+`--no-repack` — llama.cpp's default repack path tried to allocate a
+215.6-GB CPU_REPACK buffer (the whole model in RAM; the Nano fit on
+d33b so the r1 oracle ran repacked — this deviation is FORCED at the
+Flash class); (b) llama ran its default 16 threads / n_seq=4
+parallel-chunk mode. The arm: `llama-perplexity -c 512 --chunks 4
+-fa 0 -ngl 0 --no-repack` — cumulative per-chunk PPL
+[2.1054, 2.9631, 2.3977, 2.0807], **final 2.0807 = nll 747.36 over the
+same 1020 scored positions** (the n_seq final estimate is the
+CUMULATIVE value — verified in the fork's perplexity.cpp:626-647), wall
+6:35.74, Max RSS 123.6 GB. THE TEMPURA ARM (same GGUF/corpus, ctx 512
+×4, prefill 257 + 254 m=1 decodes per chunk): **NEMO-PPL mono ppl
+2.1647 nll 787.731760 bits 40889ddaa4cf98c4 count 1020 chunks 4 NaN 0
+1395.6 s**. **RATIO 1.0540x nll / 1.0404x ppl — PASS vs the standing
+1.10 band**, in the r1 residual class (the Nano's chunk-0 A/B was
+1.0349x nll / 1.0516x ppl on aarch64; the ppl ratio here is TIGHTER).
+Per-chunk nll ratios [tempura/llama]: 1.0606 / 1.0877 / 0.9732 /
+0.9999 — chunk 4 matches to 0.01 nll over 255 positions: the residual
+concentrates exactly where the sigmoid-routing near-tie geometry flips
+experts (the r1 mechanism — top-10 score gaps ~1e-3, any 1e-3 kernel
+noise flips a route), and well-separated predictions agree almost
+exactly. **The x86-vs-x86 NANO A/B discriminator (same host, same
+protocol, same flags): tempura nll 1688.810161 / bits 409a633d9af30436
+(ppl 5.2367, 286.3 s) vs llama 5.1045 / nll 1662.72 = 1.0157x nll —
+and its per-chunk ratios (1.0341 / 1.0242 / 1.0038 / 1.0004) show the
+SAME margin-dependence pattern as the Flash's (1.0606 / 1.0878 /
+0.9732 / 0.9999): both engines agree to ~1e-4-class where predictions
+are well-separated (chunk 4: 0.9999x on the Flash, 1.0004x on the
+Nano), and the residual concentrates in the early-text chunks where
+the sigmoid-routing near-tie density is highest — the Flash amplifies
+that regime harder (its score gaps sit closer to ties). A port bug
+would bias every chunk uniformly — the easy-chunk agreement rules that
+out. tempura-NANO-x86 vs its aarch64 anchor: +0.023% (1688.810161 vs
+1688.415428, the qwen3-anchor arch-class precedent +0.016%) — the
+engine reproduces its own class across arches; the 9b99 BIT-EXACT
+gate above is the inertness proof. Both engines saw the SAME
+292,922-token corpus tokenization (the shared 262,144 tekken vocab).
+
+**THE NANO INERTNESS GATE (gx10-9b99, the standing ladder):** the GGUF
+re-staged fishtank→9b99 into /dev/shm (md5 ddfe8a6c8162862724c1fd32e3d
+79d6f verified on both ends), the branch built aarch64 (rm-first +
+marker string verified in the binary), CPU arm X925-pinned ctx=512 ×4:
+**nll 1688.415428 / bits 409a61a966144dac / count 1020 / 4 chunks /
+0 NaN / 370.6 s — BIT-EXACT vs the standing r5/r6/e anchor** (the
+rung-5 CPU arm recorded 369.8 s). The port is provably Nano-inert.
+NOTE: /dev/shm on 9b99 still carries the 49.8-GiB GGUF (53.4 GB) —
+left for the master's R7b staging rounds; drain when those complete
+(the r6 discipline).
+
+**R7c's INPUT:** the Flash loads and runs on the existing engine with
+zero forward deltas; the only new machinery is the loader's split-mmap
+path, orthogonal to the TP split (R7b's shards are per-rank single
+files). The Flash ppl baseline for R7d's fidelity check: tempura nll
+787.731760 / bits 40889ddaa4cf98c4 at ctx 512 ×4 (x86, fishtank);
+llama anchor 2.0807 ppl / nll 747.36 (--no-repack forced).
+
+---
+
 **STATUS 2026-12-31e (branch `engaged-mask-fix` @ tempura, PR #56 — #50
 THE ENGAGED-MASK SEMANTICS ROUND: THE RUNG-5 DIVERGENCE RESOLVED FROM
 THE MODEL'S OWN REFERENCE, THE CPU REFERENCE FIXED TO THE INTERSECTION,

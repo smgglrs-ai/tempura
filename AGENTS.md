@@ -1369,6 +1369,18 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - [x] GGUF v3 (all ggml quant types incl. IQ2*/IQ3*/IQ4*, TQ1_0/TQ2_0, I2S,
       upstream Q2_0 (Bonsai 2) + prism.hadamard folded-weight runtime,
       BF16; mmap zero-copy I2S/F16 access);
+      2026-12-31 (branch nemochonk-tp-a, #50 R7a): SPLIT GGUF SHARDS
+      mmap-streamed as ONE contiguous virtual mapping on the quantized
+      path (`from_file_quantized` -> `VirtualConcat`: PROT_NONE
+      reservation + MAP_FIXED per shard, page-aligned slots, global
+      offsets, arch threaded from shard 1 into the continuation parses
+      -- the ggml-org split writes general.architecture ONLY into
+      shard 1; without the hint the type-39 per-arch resolution
+      silently falls to the llama table). The 217.33-GiB
+      NemoChonk-Flash class loads with zero RAM copies;
+      `from_path_quantized`'s std::fs::read merge stays the RAM
+      fallback (the OOM class at this size -- ep_gate's shard loads,
+      unchanged);
       2026-11-28 (longtail): the loader's private legacy-quant
       dequants (Q4_0/Q4_1/Q5_0/Q5_1) FIXED to ggml's split-half
       nibble layout (were sequential 2j/2j+1 -- silent per-block
