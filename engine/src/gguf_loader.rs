@@ -2548,6 +2548,14 @@ pub struct GgufLoader {
     mmap_ranges: HashMap<String, (usize, usize, GgmlType)>,
     pub config: ModelConfig,
     pub metadata: HashMap<String, GgufValue>,
+    /// R7b (#50): the stamped composed-TP plan when this file IS a
+    /// nemochonk TP shard (`tempura.tp.{rank,world}` present and parsed)
+    /// — the exact `NemoTpDims` the loader's local-config stamping
+    /// derived, so the R7c composed forward + its gate runner consume
+    /// the plan WITHOUT re-deriving it (a second derivation could drift
+    /// from the config the session was built with). `None` on full
+    /// models and the RAM path (no stamps there).
+    pub nemo_tp_dims: Option<crate::tp::NemoTpDims>,
 }
 
 impl std::fmt::Debug for GgufLoader {
@@ -3055,6 +3063,7 @@ impl GgufLoader {
         } else {
             ModelConfig::tiny_test()
         };
+        let mut nemo_tp_dims: Option<crate::tp::NemoTpDims> = None;
         if need_config {
             // ROUND 30: a TP-sliced embedding (the composed shard export
             // stamps `tempura.tp.embedding_sliced`) must NOT clobber the
@@ -3091,6 +3100,7 @@ impl GgufLoader {
                     let dims = crate::tp::stamp_rank_nemo(dims, &config, shard)
                         .map_err(|e| LoadError::GgufParse(e.0))?;
                     config = crate::tp::local_config_nemo(&config, &dims);
+                    nemo_tp_dims = Some(dims);
                 }
             }
         }
@@ -3164,6 +3174,7 @@ impl GgufLoader {
             mmap_ranges,
             config,
             metadata,
+            nemo_tp_dims,
         })
     }
 
@@ -3401,6 +3412,7 @@ impl GgufLoader {
             mmap_ranges: HashMap::new(),
             config,
             metadata,
+            nemo_tp_dims: None,
         })
     }
 }

@@ -1373,6 +1373,728 @@ pub fn forward_nemochonk(
     logits
 }
 
+// -- composed TP+EP forward (R7c, #50) -----------------------------------------
+//
+// `forward_qwen4_ep_tp`'s pattern applied to the nemochonk sublayer
+// classes, consuming R7b's plan surface (`NemoTpDims`) EXACTLY:
+//
+// - **GDP blocks**: the rank runs ONLY its group window through the
+//   recurrence (per-group independence — the state is group-major
+//   blocks and the recurrence never crosses groups; every layout the
+//   window touches is sliced by the SAME `NemoSlice` plan the shard
+//   exporter used, so the local tensors reproduce the global layout
+//   restricted to the window). `ssm_norm` REPLICATES and is indexed
+//   by GLOBAL group id (the one indexing delta vs mono); the local
+//   `gdn_out` COPY-GATHERS to the full width and the REPLICATED
+//   full-width o_proj GEMM runs identically on every rank (mono's
+//   exact arithmetic — the GATHER deviation, criterion 1 overriding
+//   the freeze's 4.4 allreduce).
+// - **MQA blocks**: the rank computes its q-head WINDOW's attention
+//   over the REPLICATED KV + indexer (the 1-KV-head MQA replicates;
+//   the indexer cache rides the KV — every rank appends its own copy
+//   of identical bytes, no crossings). The attn_out windows
+//   COPY-GATHER; the REPLICATED full-width o_proj runs per rank. The
+//   engaged top-k rows stay on the CPU masked reference, same as
+//   mono.
+// - **MoE blocks**: router + latent_down + shared expert + routed_norm
+//   + latent_up REPLICATE (identical inputs → identical bytes — no
+//   crossings). Each rank computes ONLY its EP block's experts'
+//   contributions; the (token, slot) cells COPY-GATHER (a fixed-size
+//   dense table, zeros for non-owned cells) and every rank folds in
+//   mono's EXACT sequence — the ascending-SLOT order with slot-0
+//   SET (mono `latent_moe`'s fold; NOTE this is NOT the ascending
+//   expert-id order of qwen4's chain combine — nemochonk's mono fold
+//   is slot-major, so the ordered-chain combine CANNOT reproduce it
+//   across ranks and the all-gather + local fold is the bit-exact
+//   form; the rung plan's gather pattern applies).
+// - **lm_head + embedding**: vocab-parallel (row-independent
+//   arithmetic — the rank computes its V-window rows) with ONE
+//   copy-gather per scored position (the eval needs full-vocab
+//   logits).
+//
+// CONTRACTS: `cfg`/`nx` are the rank's LOCAL config (the loader's
+// stamp-reading — `local_config_nemo`-equivalent: `nx.gdp_groups` ==
+// dims.gdp_len, `nx.mqa_heads` == the rank's envelope, GLOBAL vocab +
+// GLOBAL expert count), `dims` is the STAMPED plan (the loader's
+// `nemo_tp_dims`), and every sub-collective is called in the SAME order
+// on every rank (the layer kinds are config-global — the forward is
+// lockstep; the eval protocol drives identical call sequences).
+
+/// The composed-TP gather: post `seg` (this rank's segment, identical
+/// framing to all peers) and return the RANK-ORDERED envelope
+/// `world * seg` (pure copies — bit-exact by construction).
+fn tp_gather(ep: &mut dyn crate::ep::EpExchange, seg: &[f32], what: &str) -> Vec<f32> {
+    let world = ep.rank_world().1 as usize;
+    let mut envelope = vec![0.0f32; world * seg.len()];
+    ep.gather(seg, &mut envelope)
+        .unwrap_or_else(|e| panic!("nemo tp gather ({what}): {e}"));
+    envelope
+}
+
+/// The composed GDP sublayer — mono [`gdp_sublayer`]'s body over the
+/// rank's group window, with the ssm_norm GLOBAL-index delta and the
+/// gdn_out gather + replicated full-width o_proj tail.
+#[allow(clippy::too_many_arguments)]
+fn gdp_sublayer_tp(
+    qw: &QuantizedWeights,
+    nx: &NemoChonkExtras,
+    h: usize,
+    layer: usize,
+    dn_idx: usize,
+    x: &[f32],
+    m: usize,
+    dn_state: &mut DeltaNetState,
+    ep: &mut dyn crate::ep::EpExchange,
+    dims: &crate::tp::NemoTpDims,
+    out: &mut [f32],
+) {
+    let g = nx.gdp_groups; // the rank's window length
+    let d = nx.gdp_state;
+    let vpw = nx.gdp_inner / g; // == dims.gdp_vpw
+    let r = nx.gdp_householder;
+    let kconv = nx.gdp_conv;
+    let channels = g * (d + r * (d + vpw));
+    let hist = kconv - 1;
+    let eps = 1e-6f32;
+    let prefix = format!("model.layers.{layer}");
+
+    let qd = g * d;
+    let kd = g * d * r;
+    let vd = g * vpw * r;
+    let mut q_seg = vec![0.0f32; m * qd];
+    let mut k_seg = vec![0.0f32; m * kd];
+    let mut v_seg = vec![0.0f32; m * vd];
+    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q_seg, m, qd, h);
+    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_seg, m, kd, h);
+    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_seg, m, vd, h);
+    let mut qkv = vec![0.0f32; m * channels];
+    for t in 0..m {
+        let row = &mut qkv[t * channels..(t + 1) * channels];
+        row[..qd].copy_from_slice(&q_seg[t * qd..(t + 1) * qd]);
+        row[qd..qd + kd].copy_from_slice(&k_seg[t * kd..(t + 1) * kd]);
+        row[qd + kd..].copy_from_slice(&v_seg[t * vd..(t + 1) * vd]);
+    }
+
+    let mut beta = vec![0.0f32; m * g * r];
+    qmm(qw, x, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, g * r, h);
+    for b in beta.iter_mut() {
+        *b = sigmoid(*b);
+    }
+    let mut alpha = vec![0.0f32; m * g];
+    qmm(qw, x, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, g, h);
+    let dt_b = weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias"));
+    let ssm_a = weight_f32(qw, &format!("{prefix}.ssm.A_log.weight"));
+    let mut decay = vec![0.0f32; m * g];
+    for t in 0..m {
+        for gi in 0..g {
+            let idx = t * g + gi;
+            let a = alpha[idx] + dt_b[gi];
+            decay[idx] = (1.0 + a.exp()).ln() * ssm_a[gi];
+        }
+    }
+
+    let conv_w = weight_f32(qw, &format!("{prefix}.ssm.conv1d.weight"));
+    debug_assert_eq!(conv_w.len(), kconv * channels);
+    dn_state.ensure_conv_state_len(dn_idx, hist * channels);
+    let hist_cols: Vec<f32> = dn_state.conv_state(dn_idx).to_vec();
+    let mut conv_out = vec![0.0f32; m * channels];
+    {
+        let col = |t: isize| -> &[f32] {
+            if t < 0 {
+                let hi = (hist as isize + t) as usize;
+                &hist_cols[hi * channels..(hi + 1) * channels]
+            } else {
+                &qkv[t as usize * channels..(t as usize + 1) * channels]
+            }
+        };
+        for t in 0..m {
+            let cols = [
+                col(t as isize - hist as isize),
+                col(t as isize - hist as isize + 1),
+                col(t as isize - hist as isize + 2),
+                col(t as isize),
+            ];
+            for ch in 0..channels {
+                let mut s = 0.0f32;
+                for ki in 0..kconv {
+                    s += cols[ki][ch] * conv_w[ch * kconv + ki];
+                }
+                conv_out[t * channels + ch] = silu(s);
+            }
+        }
+        let cs = dn_state.conv_state_mut(dn_idx);
+        for hi in 0..hist {
+            let src_t = m as isize - hist as isize + hi as isize;
+            let src = col(src_t);
+            cs[hi * channels..(hi + 1) * channels].copy_from_slice(src);
+        }
+    }
+
+    let mut q = vec![0.0f32; m * qd];
+    for t in 0..m {
+        q[t * qd..(t + 1) * qd].copy_from_slice(&conv_out[t * channels..t * channels + qd]);
+    }
+    for t in 0..m {
+        for gi in 0..g {
+            l2_norm_in_place(&mut q[t * qd + gi * d..t * qd + (gi + 1) * d], eps);
+        }
+    }
+    let mut k = vec![0.0f32; m * kd];
+    for t in 0..m {
+        k[t * kd..(t + 1) * kd]
+            .copy_from_slice(&conv_out[t * channels + qd..t * channels + qd + kd]);
+    }
+    for t in 0..m {
+        for j in 0..r {
+            for gi in 0..g {
+                let off = t * kd + j * qd + gi * d;
+                l2_norm_in_place(&mut k[off..off + d], eps);
+            }
+        }
+    }
+    let mut v = vec![0.0f32; m * vd];
+    for t in 0..m {
+        v[t * vd..(t + 1) * vd]
+            .copy_from_slice(&conv_out[t * channels + qd + kd..t * channels + channels]);
+    }
+
+    let state = dn_state.state_mut(dn_idx);
+    debug_assert_eq!(state.len(), g * d * d);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let mut gdn_out = vec![0.0f32; m * g * vpw];
+    let mut k_d = vec![0.0f32; d];
+    let mut v_pad = vec![0.0f32; d];
+    let mut delta = vec![0.0f32; d];
+    for t in 0..m {
+        for j in 0..r {
+            let read = j == r - 1;
+            for gi in 0..g {
+                let s_off = gi * d * d;
+                if j == 0 {
+                    let dec = decay[t * g + gi].exp();
+                    for s in &mut state[s_off..s_off + d * d] {
+                        *s *= dec;
+                    }
+                }
+                let k_src = &k[t * kd + j * qd + gi * d..t * kd + j * qd + (gi + 1) * d];
+                k_d.copy_from_slice(k_src);
+                v_pad.fill(0.0);
+                let v_src = &v[t * vd + j * (g * vpw) + gi * vpw
+                    ..t * vd + j * (g * vpw) + (gi + 1) * vpw];
+                v_pad[..vpw].copy_from_slice(v_src);
+                let beta_val = beta[t * (g * r) + j * g + gi];
+                for jj in 0..d {
+                    let row = &state[s_off + jj * d..s_off + (jj + 1) * d];
+                    let sum = sve_vec_dot_f32(row, &k_d);
+                    delta[jj] = beta_val * (v_pad[jj] - sum);
+                }
+                for jj in 0..d {
+                    let row = &mut state[s_off + jj * d..s_off + (jj + 1) * d];
+                    let dj = delta[jj];
+                    for i in 0..d {
+                        row[i] = dj.mul_add(k_d[i], row[i]);
+                    }
+                }
+                if read {
+                    let q_src = &q[t * qd + gi * d..t * qd + (gi + 1) * d];
+                    let out_off = t * (g * vpw) + gi * vpw;
+                    for jj in 0..vpw {
+                        let row = &state[s_off + jj * d..s_off + (jj + 1) * d];
+                        gdn_out[out_off + jj] = sve_vec_dot_f32(row, q_src) * scale;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut z = vec![0.0f32; m * nx.gdp_inner];
+    qmm(qw, x, &format!("{prefix}.ssm.gate_proj.weight"), &mut z, m, nx.gdp_inner, h);
+    for (o, zv) in gdn_out.iter_mut().zip(z.iter()) {
+        *o *= silu(*zv);
+    }
+    // ssm_norm REPLICATES full-width — the local group gi_local is the
+    // GLOBAL group dims.gdp_lo + gi_local.
+    let ssm_norm = weight_f32(qw, &format!("{prefix}.ssm.norm.weight"));
+    for t in 0..m {
+        for gi in 0..g {
+            let off = t * nx.gdp_inner + gi * vpw;
+            CpuRMSNormGgml
+                .forward(
+                    &mut gdn_out[off..off + vpw],
+                    &ssm_norm[(dims.gdp_lo + gi) * vpw..(dims.gdp_lo + gi + 1) * vpw],
+                    vpw,
+                    nx.rms_eps,
+                )
+                .unwrap();
+        }
+    }
+    // the gather: per-rank group windows are CONTIGUOUS and rank-ordered,
+    // so rank-major envelope assembly IS global group-major order.
+    let inner_loc = nx.gdp_inner; // dims.gdp_len * dims.gdp_vpw
+    let envelope = tp_gather(ep, &gdn_out, &format!("gdp L{layer}"));
+    let inner_global = dims.gdp_groups * dims.gdp_vpw;
+    let mut full = vec![0.0f32; m * inner_global];
+    for t in 0..m {
+        for r_ in 0..dims.base.world as usize {
+            let src = r_ * m * inner_loc + t * inner_loc;
+            let dst = t * inner_global + r_ * inner_loc;
+            full[dst..dst + inner_loc].copy_from_slice(&envelope[src..src + inner_loc]);
+        }
+    }
+    qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, inner_global);
+}
+
+/// The composed sparse-MQA sublayer — mono [`mqa_sublayer`]'s body with
+/// the q-head WINDOW and the attn_out gather + replicated full-width
+/// o_proj; KV + indexer REPLICATE (every rank appends identical bytes).
+#[allow(clippy::too_many_arguments)]
+fn mqa_sublayer_tp(
+    qw: &QuantizedWeights,
+    nx: &NemoChonkExtras,
+    cfg: &ModelConfig,
+    layer: usize,
+    attn_idx: usize,
+    x: &[f32],
+    m: usize,
+    session: &mut InferenceSession,
+    ep: &mut dyn crate::ep::EpExchange,
+    dims: &crate::tp::NemoTpDims,
+    out: &mut [f32],
+) {
+    let h = cfg.hidden_size;
+    let n_heads = nx.mqa_heads; // the rank's padded envelope
+    let hd = nx.mqa_head_dim;
+    let prefix = format!("model.layers.{layer}");
+    let pos0 = session.position;
+    let idx_dim = nx.idx_head_dim;
+    let mut q = vec![0.0f32; m * n_heads * hd];
+    let mut k_cur = vec![0.0f32; m * hd];
+    let mut v_cur = vec![0.0f32; m * hd];
+    let mut idx_k_cur = vec![0.0f32; m * idx_dim];
+    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
+    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
+    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
+    qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
+    for v in k_cur.iter_mut() {
+        *v = f16_to_f32(f32_to_f16(*v));
+    }
+    for v in v_cur.iter_mut() {
+        *v = f16_to_f32(f32_to_f16(*v));
+    }
+    let k_norm_w = weight_f32(qw, &format!("{prefix}.self_attn.indexer_k_norm.weight"));
+    let k_norm_b = weight_f32(qw, &format!("{prefix}.self_attn.indexer_k_norm.bias"));
+    for t in 0..m {
+        let row = &mut idx_k_cur[t * idx_dim..(t + 1) * idx_dim];
+        let src = row.to_vec();
+        layer_norm_bias(&src, &k_norm_w, &k_norm_b, nx.norm_eps, row);
+        for val in row.iter_mut() {
+            *val = f16_to_f32(f32_to_f16(*val));
+        }
+    }
+    let cl = cfg.cache_layer_map()[layer].expect("nemochonk: attention layer cache slot");
+    let n_past = session.cache.seq_len;
+    session.cache.append_kv(cl, &k_cur, &v_cur, m);
+    let n_kv_total = n_past + m;
+    {
+        let nstate = session
+            .nemochonk_state
+            .as_mut()
+            .expect("nemochonk: session state missing");
+        let cache = &mut nstate.idx_keys[attn_idx];
+        cache.reserve(m * idx_dim);
+        for t in 0..m {
+            cache.extend_from_slice(&idx_k_cur[t * idx_dim..(t + 1) * idx_dim]);
+        }
+    }
+    let top_k = nx.idx_top_k;
+    let engage = n_kv_total > top_k;
+    let mut unmask: Vec<Vec<u32>> = Vec::new();
+    if engage {
+        let n_h = nx.idx_heads;
+        let q_norm_w = weight_f32(qw, &format!("{prefix}.self_attn.indexer_q_norm.weight"));
+        let q_norm_b = weight_f32(qw, &format!("{prefix}.self_attn.indexer_q_norm.bias"));
+        let mut qn = vec![0.0f32; m * h];
+        for t in 0..m {
+            layer_norm_bias(
+                &x[t * h..(t + 1) * h],
+                &q_norm_w,
+                &q_norm_b,
+                nx.norm_eps,
+                &mut qn[t * h..(t + 1) * h],
+            );
+        }
+        let mut iq = vec![0.0f32; m * n_h * idx_dim];
+        qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+        let mut w_raw = vec![0.0f32; m * n_h];
+        qmm(qw, x, &format!("{prefix}.self_attn.indexer_proj.weight"), &mut w_raw, m, n_h, h);
+        let wscale = 1.0f32 / ((idx_dim * n_h) as f32).sqrt();
+        for w in w_raw.iter_mut() {
+            *w *= wscale;
+        }
+        let nstate = session
+            .nemochonk_state
+            .as_ref()
+            .expect("nemochonk: session state missing");
+        let keys = &nstate.idx_keys[attn_idx];
+        debug_assert_eq!(keys.len(), n_kv_total * idx_dim);
+        let mut scores = vec![0.0f32; n_kv_total];
+        for t in 0..m {
+            let pos = pos0 + t;
+            for cell in 0..n_kv_total {
+                if cell > pos {
+                    scores[cell] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let krow = &keys[cell * idx_dim..(cell + 1) * idx_dim];
+                let mut score = 0.0f32;
+                for hh in 0..n_h {
+                    let qrow = &iq[t * n_h * idx_dim + hh * idx_dim
+                        ..t * n_h * idx_dim + (hh + 1) * idx_dim];
+                    let mut dot = 0.0f32;
+                    for i in 0..idx_dim {
+                        dot += qrow[i] * krow[i];
+                    }
+                    let relu = if dot > 0.0 { dot } else { 0.0 };
+                    score += relu * w_raw[t * n_h + hh];
+                }
+                scores[cell] = score;
+            }
+            let mut idx: Vec<u32> = (0..n_kv_total as u32).collect();
+            idx.sort_unstable_by(|a, b| {
+                scores[*b as usize]
+                    .partial_cmp(&scores[*a as usize])
+                    .unwrap()
+                    .then(a.cmp(b))
+            });
+            let mut cells: Vec<u32> = idx[..top_k].to_vec();
+            if top_k > 1 {
+                cells.swap(0, 1);
+            }
+            unmask.push(cells);
+        }
+    }
+
+    // attention over the window with the (causal ∩ top-k) mask — the
+    // rank's head window only (per-head rows are independent).
+    let kq_scale = 1.0f32 / (hd as f32).sqrt();
+    let mut attn_out = vec![0.0f32; m * n_heads * hd];
+    {
+        let k_cache = session.cache.k_data(cl, n_kv_total).into_owned();
+        let v_cache = session.cache.v_data(cl, n_kv_total).into_owned();
+        let mut mask = vec![0.0f32; m * n_kv_total];
+        for t in 0..m {
+            let pos = pos0 + t;
+            let row = &mut mask[t * n_kv_total..(t + 1) * n_kv_total];
+            let empty: [u32; 0] = [];
+            let cells: &[u32] = if engage { &unmask[t] } else { &empty };
+            build_mqa_mask_row(row, pos, engage, cells);
+        }
+        tempura_kernels::attention::naive_attention_masked(
+            &q,
+            &k_cache,
+            &v_cache,
+            &mut attn_out,
+            1,
+            m,
+            n_kv_total,
+            n_heads,
+            1,
+            hd,
+            kq_scale,
+            Some(&mask),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    // the COPY GATHER + replicated full-width o_proj (uniform windows
+    // are rank-ordered; each rank contributes its real-head prefix).
+    let q_env = n_heads * hd;
+    let envelope = tp_gather(ep, &attn_out, &format!("mqa L{layer}"));
+    let q_global = dims.mqa_global() * hd;
+    let mut full = vec![0.0f32; m * q_global];
+    for t in 0..m {
+        for r_ in 0..dims.base.world as usize {
+            let real_ch = q_env.min(q_global.saturating_sub(r_ * q_env));
+            let src = r_ * m * q_env + t * q_env;
+            let dst = t * q_global + r_ * q_env;
+            full[dst..dst + real_ch].copy_from_slice(&envelope[src..src + real_ch]);
+        }
+    }
+    qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_global);
+}
+
+/// The composed latent-shortcut MoE — mono [`latent_moe`]'s replicated
+/// head (router, latent_down, routed_norm, latent_up, shared expert)
+/// with the EP expert block + the dense (token, slot) cell table
+/// gathered and folded in mono's exact ascending-slot order.
+#[allow(clippy::too_many_arguments)]
+fn latent_moe_tp(
+    qw: &QuantizedWeights,
+    nx: &NemoChonkExtras,
+    h: usize,
+    layer: usize,
+    x: &[f32],
+    routed: &[f32],
+    m: usize,
+    ep: &mut dyn crate::ep::EpExchange,
+    out: &mut [f32],
+) {
+    let e = nx.n_experts; // GLOBAL (routing stays global)
+    let k = nx.n_experts_used;
+    let latent = nx.moe_latent;
+    let f = *nx.ffn_exp_len.get(layer).unwrap_or(&0);
+    let prefix = format!("model.layers.{layer}");
+    let (rank, world) = ep.rank_world();
+
+    let mut logits = vec![0.0f32; m * e];
+    let probs_b = weight_f32(qw, &format!("{prefix}.mlp.exp_probs_bias.weight"));
+    let mut lat = vec![0.0f32; m * latent];
+    qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
+    qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+
+    let mut weights_per_tok: Vec<Vec<f32>> = Vec::with_capacity(m);
+    let mut experts_per_tok: Vec<Vec<u32>> = Vec::with_capacity(m);
+    for t in 0..m {
+        let lrow = &logits[t * e..(t + 1) * e];
+        let mut scores = vec![0.0f32; e];
+        for (s, l) in scores.iter_mut().zip(lrow) {
+            *s = sigmoid(*l);
+        }
+        let mut sel = vec![0.0f32; e];
+        for (i, s) in sel.iter_mut().enumerate() {
+            *s = if nx.router_bias_on_logits {
+                lrow[i] + probs_b[i]
+            } else {
+                scores[i] + probs_b[i]
+            };
+        }
+        let mut idx: Vec<u32> = (0..e as u32).collect();
+        idx.sort_unstable_by(|a, b| {
+            sel[*b as usize]
+                .partial_cmp(&sel[*a as usize])
+                .unwrap()
+                .then(a.cmp(b))
+        });
+        let top: Vec<u32> = idx[..k].to_vec();
+        let mut w: Vec<f32> = top.iter().map(|&i| scores[i as usize]).collect();
+        let mut sum: f32 = w.iter().sum();
+        if sum < 6.103515625e-5 {
+            sum = 6.103515625e-5;
+        }
+        for wv in w.iter_mut() {
+            *wv = *wv / sum * nx.routed_scale;
+        }
+        weights_per_tok.push(w);
+        experts_per_tok.push(top);
+    }
+
+    // my block's (token, slot) cells: the dense table [m][k][latent],
+    // zeros for cells this rank does not own (mono computes every cell;
+    // a row-slice of a 1-row GEMM is bit-identical, so the owner's cell
+    // IS mono's cell).
+    let mut table = vec![0.0f32; m * k * latent];
+    let mut act = vec![0.0f32; f];
+    let mut down = vec![0.0f32; latent];
+    for t in 0..m {
+        let lat_row = &lat[t * latent..(t + 1) * latent];
+        for (slot, (&eid, &wv)) in experts_per_tok[t]
+            .iter()
+            .zip(&weights_per_tok[t])
+            .enumerate()
+        {
+            if tp_ring::alltoall::owns_expert(e, eid as usize, rank, world) {
+                let up_name = format!("{prefix}.mlp.experts.{eid}.up_proj.weight");
+                let down_name = format!("{prefix}.mlp.experts.{eid}.down_proj.weight");
+                qmm(qw, lat_row, &up_name, &mut act, 1, f, latent);
+                for a in act.iter_mut() {
+                    *a = relu_clamp_sq(*a, nx.relu_clamp);
+                }
+                qmm(qw, &act, &down_name, &mut down, 1, latent, f);
+                let dst = &mut table[(t * k + slot) * latent..(t * k + slot + 1) * latent];
+                for (o, dv) in dst.iter_mut().zip(&down) {
+                    *o = wv * dv;
+                }
+            }
+        }
+    }
+
+    // the dense-table gather: every rank sees every (token, slot) cell.
+    let envelope = tp_gather(ep, &table, &format!("moe L{layer}"));
+    let seg = m * k * latent;
+
+    // mono's exact fold: ascending slot, slot-0 SET.
+    let mut moe = vec![0.0f32; m * latent];
+    for t in 0..m {
+        let dst = &mut moe[t * latent..(t + 1) * latent];
+        for (slot, &eid) in experts_per_tok[t].iter().enumerate() {
+            let owner = tp_ring::alltoall::expert_owner(e, eid as usize, world) as usize;
+            let cell = &envelope[owner * seg + (t * k + slot) * latent
+                ..owner * seg + (t * k + slot + 1) * latent];
+            if slot == 0 {
+                for (o, cv) in dst.iter_mut().zip(cell) {
+                    *o = *cv;
+                }
+            } else {
+                for (o, cv) in dst.iter_mut().zip(cell) {
+                    *o += *cv;
+                }
+            }
+        }
+    }
+
+    let routed_norm = weight_f32(qw, &format!("{prefix}.mlp.routed_norm.weight"));
+    for t in 0..m {
+        CpuRMSNormGgml
+            .forward(
+                &mut moe[t * latent..(t + 1) * latent],
+                &routed_norm,
+                latent,
+                nx.rms_eps,
+            )
+            .unwrap();
+    }
+    // shared expert OUTSIDE the latent + the final add — replicated,
+    // mono's exact sequence.
+    let mut shared = vec![0.0f32; m * h];
+    let mut s_up = vec![0.0f32; m * f];
+    qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
+    for a in s_up.iter_mut() {
+        *a = relu_clamp_sq(*a, nx.relu_clamp);
+    }
+    qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
+    qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
+    for (o, s) in out.iter_mut().zip(&shared) {
+        *o += s;
+    }
+}
+
+/// The composed-TP nemochonk forward (single sequence, CPU arm):
+/// bit-exact vs [`forward_nemochonk`] by construction — every sharded
+/// site is a row/element slice of the mono arithmetic (identical
+/// per-element ops) and every cross-rank exchange is a COPY.
+pub fn forward_nemochonk_tp(
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    nx: &NemoChonkExtras,
+    session: &mut InferenceSession,
+    token_ids: &[u32],
+    ep: &mut dyn crate::ep::EpExchange,
+    dims: &crate::tp::NemoTpDims,
+) -> Vec<f32> {
+    debug_assert!(
+        nx.gdp_groups == dims.gdp_len && nx.mqa_heads == dims.base.heads_loc,
+        "forward_nemochonk_tp: build the session with the LOCAL config (local_config_nemo)"
+    );
+    let m = token_ids.len();
+    let h = cfg.hidden_size;
+    let hc = nx.hc;
+    let eps = nx.rms_eps;
+    let world = dims.base.world as usize;
+
+    // embedding: vocab-parallel — each rank contributes its OWNED rows
+    // (zeros elsewhere), the copy gather assembles, each token picks
+    // its owner's row (the picked row IS mono's embed_token row).
+    let mut streams = vec![0.0f32; hc * m * h];
+    {
+        let mut seg = vec![0.0f32; m * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let tok = tok as usize;
+            if tok >= dims.base.vocab_lo && tok < dims.base.vocab_lo + dims.base.vocab_loc {
+                qw.embed_token((tok - dims.base.vocab_lo) as u32, h, &mut seg[t * h..(t + 1) * h]);
+            }
+        }
+        let envelope = tp_gather(ep, &seg, "embedding");
+        let mut emb_row = vec![0.0f32; h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let owner = ((tok as usize) / dims.base.vocab_loc).min(world - 1);
+            let src = owner * m * h + t * h;
+            emb_row.copy_from_slice(&envelope[src..src + h]);
+            for s in 0..hc {
+                streams[(s * m + t) * h..(s * m + t + 1) * h].copy_from_slice(&emb_row);
+            }
+        }
+    }
+
+    let mut mixer_out = vec![0.0f32; m * h];
+    let mut ffn_in = vec![0.0f32; m * h];
+    let mut shortcut = vec![0.0f32; m * h];
+    let mut cur = vec![0.0f32; m * h];
+    let mut sub_out = vec![0.0f32; m * h];
+
+    let mut dn_idx = 0usize;
+    let mut attn_idx = 0usize;
+    for layer in 0..cfg.num_layers {
+        let is_recr = cfg
+            .layer_kinds
+            .as_ref()
+            .map(|k| k[layer] == LayerKind::DeltaNet)
+            .unwrap_or(true);
+        let prefix = format!("model.layers.{layer}");
+
+        let attn_norm = weight_f32(qw, &format!("{prefix}.input_layernorm.weight"));
+        let attn_read = weight_f32(qw, &format!("{prefix}.hc_attn_read.weight"));
+        hc_read(&streams, &attn_read, &attn_norm, eps, m, h, hc, &mut cur);
+        let need_shortcut = nx.ffn_exp_len.get(layer).copied().unwrap_or(0) > 0;
+        if need_shortcut {
+            let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
+            let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
+            hc_read(&streams, &moe_read, &pre_exp_norm, eps, m, h, hc, &mut shortcut);
+        }
+        if is_recr {
+            let deltanet = session
+                .deltanet_state
+                .as_mut()
+                .expect("nemochonk: deltanet state");
+            gdp_sublayer_tp(qw, nx, h, layer, dn_idx, &cur, m, deltanet, ep, dims, &mut mixer_out);
+            dn_idx += 1;
+        } else {
+            mqa_sublayer_tp(qw, nx, cfg, layer, attn_idx, &cur, m, session, ep, dims, &mut mixer_out);
+            attn_idx += 1;
+        }
+        let attn_mix = weight_f32(qw, &format!("{prefix}.hc_attn_mix.weight"));
+        let attn_write = weight_f32(qw, &format!("{prefix}.hc_attn_write.weight"));
+        hc_write(&mut streams, &attn_mix, &attn_write, &mixer_out, m, h, hc);
+
+        let ffn = *nx.ffn_len.get(layer).unwrap_or(&0);
+        let ffn_exp = *nx.ffn_exp_len.get(layer).unwrap_or(&0);
+        if ffn == 0 && ffn_exp == 0 {
+            continue;
+        }
+        let ffn_norm = weight_f32(qw, &format!("{prefix}.post_attention_layernorm.weight"));
+        let ffn_read = weight_f32(qw, &format!("{prefix}.hc_ffn_read.weight"));
+        hc_read(&streams, &ffn_read, &ffn_norm, eps, m, h, hc, &mut ffn_in);
+        if ffn > 0 {
+            dense_ffn(qw, nx, h, layer, &ffn_in, m, &mut sub_out);
+        } else {
+            latent_moe_tp(qw, nx, h, layer, &ffn_in, &shortcut, m, ep, &mut sub_out);
+        }
+        let ffn_mix = weight_f32(qw, &format!("{prefix}.hc_ffn_mix.weight"));
+        let ffn_write = weight_f32(qw, &format!("{prefix}.hc_ffn_write.weight"));
+        hc_write(&mut streams, &ffn_mix, &ffn_write, &sub_out, m, h, hc);
+    }
+
+    // final read + vocab-parallel lm_head
+    let output_norm = weight_f32(qw, "model.norm.weight");
+    let head_read = weight_f32(qw, "model.hc_head_read.weight");
+    hc_read(&streams, &head_read, &output_norm, eps, m, h, hc, &mut cur);
+    let last = &cur[(m - 1) * h..m * h];
+    let mut seg = vec![0.0f32; dims.base.vocab_loc];
+    qmm(qw, last, "lm_head.weight", &mut seg, 1, dims.base.vocab_loc, h);
+    let envelope = tp_gather(ep, &seg, "lm_head");
+    let vocab_padded = world * dims.base.vocab_loc;
+    let mut padded = vec![0.0f32; vocab_padded];
+    for r in 0..world {
+        padded[r * dims.base.vocab_loc..(r + 1) * dims.base.vocab_loc]
+            .copy_from_slice(&envelope[r * seg.len()..(r + 1) * seg.len()]);
+    }
+    let mut logits = vec![0.0f32; cfg.vocab_size];
+    logits.copy_from_slice(&padded[..cfg.vocab_size]);
+    session.cache.advance(m);
+    session.position += m;
+    logits
+}
+
 fn ladder() -> bool {
     std::env::var("NEMO_LADDER").is_ok()
 }
@@ -1415,6 +2137,390 @@ fn dump_last(name: &str, x: &[f32], m: usize, h: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- composed TP+EP (R7c, #50) -----------------------------------------
+
+    /// A tiny nemochonk config: 6 blocks (5 GDP + 1 MQA at block 3),
+    /// 4 groups / state 8 / vpw 64 (the family's 64·groups inner law),
+    /// 4 MQA heads x 8, 8 experts top-2, latent 16, indexer top-4
+    /// (ENGAGES inside a 12-token prompt — the masked path gates too).
+    /// FFN plan: dense on block 1, MoE on 0/2/3/5, mixer-only on 4.
+    fn nemo_tiny_tp_config() -> ModelConfig {
+        let blocks = 6usize;
+        let groups = 4usize;
+        let heads = 4usize;
+        let h = 32usize;
+        let e = 8usize;
+        let c = ModelConfig {
+            hidden_size: h,
+            num_attention_heads: heads,
+            num_kv_heads: 1,
+            head_dim: 8,
+            intermediate_size: 20,
+            num_layers: blocks,
+            vocab_size: 64,
+            max_seq_len: 64,
+            rope_theta: 10000.0,
+            rope_attn_factor: 1.0,
+            layer_norm_eps: 1e-5,
+            hidden_act: crate::config::HiddenAct::SiluGate,
+            rope_type: crate::config::RopeType::Norm,
+            quantization: None,
+            tensor_parallel_size: 1,
+            use_qk_norm: false,
+            use_f16_kv: false,
+            sliding_window: None,
+            sliding_window_pattern: None,
+            rope_theta_swa: None,
+            attn_scale_denominator: None,
+            no_rope_layer_step: None,
+            layer_kinds: Some(
+                (0..blocks)
+                    .map(|b| {
+                        if b == 3 {
+                            LayerKind::Attention
+                        } else {
+                            LayerKind::DeltaNet
+                        }
+                    })
+                    .collect(),
+            ),
+            deltanet_num_heads: Some(groups),
+            deltanet_head_dim: Some(8),
+            ssm_a: None,
+            dt_bias: None,
+            rope_dim: None,
+            architecture: crate::config::Architecture::Llama,
+            n_experts: e,
+            mla: None,
+            deepseek_moe: None,
+            n_experts_used: 2,
+            use_layernorm: false,
+            use_alibi: false,
+            alibi_max_bias: 0.0,
+            parallel_attn_ffn: false,
+            rmsnorm_offset: false,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            embedding_scale: false,
+            rope_scaling: None,
+            gemma4: None,
+            qwen4: None,
+            nemochonk: Some(crate::config::NemoChonkExtras {
+                hc: 2,
+                gdp_groups: groups,
+                gdp_state: 8,
+                gdp_inner: 64 * groups,
+                gdp_conv: 3,
+                gdp_householder: 2,
+                gdp_dt_rank: groups,
+                mqa_heads: heads,
+                mqa_head_dim: 8,
+                idx_heads: 2,
+                idx_head_dim: 8,
+                idx_top_k: 4,
+                norm_eps: 1e-6,
+                rms_eps: 1e-6,
+                n_experts: e,
+                n_experts_used: 2,
+                n_experts_shared: 1,
+                moe_latent: 16,
+                routed_scale: 3.16,
+                weights_norm: true,
+                router_bias_on_logits: false,
+                relu_clamp: 16.0,
+                ffn_len: vec![0, 20, 0, 0, 0, 0],
+                ffn_exp_len: vec![24, 0, 24, 24, 0, 24],
+            }),
+        };
+        c
+    }
+
+    fn prng(seed: u64) -> u64 {
+        seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    }
+
+    fn rands(n: usize, seed: &mut u64) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed = prng(*seed);
+                ((*seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+            })
+            .collect()
+    }
+
+    /// Every tensor the mono forward touches, f32, random.
+    fn nemo_tiny_weights(cfg: &ModelConfig, mut seed: u64) -> std::collections::HashMap<String, Vec<f32>> {
+        use std::collections::HashMap;
+        let mut w: HashMap<String, Vec<f32>> = HashMap::new();
+        let h = cfg.hidden_size;
+        let hc = 2usize;
+        let nx = cfg.nemochonk.as_ref().unwrap();
+        let g = nx.gdp_groups;
+        let d = nx.gdp_state;
+        let vpw = nx.gdp_inner / g;
+        let r = nx.gdp_householder;
+        let kconv = nx.gdp_conv;
+        let channels = g * (d + r * (d + vpw));
+        let heads = nx.mqa_heads;
+        let hd = nx.mqa_head_dim;
+        let idx_dim = nx.idx_head_dim;
+        let n_h = nx.idx_heads;
+        let e = nx.n_experts;
+        let latent = nx.moe_latent;
+        let mut ins = |name: String, n: usize, s: &mut u64| {
+            w.insert(name, rands(n, s));
+        };
+        ins("model.embed_tokens.weight".into(), cfg.vocab_size * h, &mut seed);
+        ins("lm_head.weight".into(), cfg.vocab_size * h, &mut seed);
+        ins("model.norm.weight".into(), h, &mut seed);
+        ins("model.hc_head_read.weight".into(), hc, &mut seed);
+        for layer in 0..cfg.num_layers {
+            let p = format!("model.layers.{layer}");
+            let is_mqa = cfg.layer_kinds.as_ref().unwrap()[layer] == LayerKind::Attention;
+            let f = nx.ffn_len[layer];
+            let fe = nx.ffn_exp_len[layer];
+            ins(format!("{p}.input_layernorm.weight"), h, &mut seed);
+            ins(format!("{p}.hc_attn_read.weight"), hc, &mut seed);
+            ins(format!("{p}.hc_attn_write.weight"), hc, &mut seed);
+            ins(format!("{p}.hc_attn_mix.weight"), hc * hc, &mut seed);
+            if is_mqa {
+                ins(format!("{p}.self_attn.q_proj.weight"), heads * hd * h, &mut seed);
+                ins(format!("{p}.self_attn.k_proj.weight"), hd * h, &mut seed);
+                ins(format!("{p}.self_attn.v_proj.weight"), hd * h, &mut seed);
+                ins(format!("{p}.self_attn.indexer_attn_k.weight"), idx_dim * h, &mut seed);
+                ins(format!("{p}.self_attn.indexer_attn_q_b.weight"), n_h * idx_dim * h, &mut seed);
+                ins(format!("{p}.self_attn.indexer_proj.weight"), n_h * h, &mut seed);
+                ins(format!("{p}.self_attn.indexer_k_norm.weight"), idx_dim, &mut seed);
+                ins(format!("{p}.self_attn.indexer_k_norm.bias"), idx_dim, &mut seed);
+                ins(format!("{p}.self_attn.indexer_q_norm.weight"), h, &mut seed);
+                ins(format!("{p}.self_attn.indexer_q_norm.bias"), h, &mut seed);
+                ins(format!("{p}.self_attn.o_proj.weight"), h * heads * hd, &mut seed);
+            } else {
+                ins(format!("{p}.self_attn.q_proj.weight"), g * d * h, &mut seed);
+                ins(format!("{p}.self_attn.k_proj.weight"), g * d * r * h, &mut seed);
+                ins(format!("{p}.self_attn.v_proj.weight"), g * vpw * r * h, &mut seed);
+                ins(format!("{p}.ssm.beta.weight"), g * r * h, &mut seed);
+                ins(format!("{p}.ssm.alpha.weight"), g * h, &mut seed);
+                ins(format!("{p}.ssm.dt_proj.bias"), g, &mut seed);
+                ins(format!("{p}.ssm.A_log.weight"), g, &mut seed);
+                ins(format!("{p}.ssm.conv1d.weight"), kconv * channels, &mut seed);
+                ins(format!("{p}.ssm.gate_proj.weight"), g * vpw * h, &mut seed);
+                ins(format!("{p}.ssm.norm.weight"), g * vpw, &mut seed);
+                ins(format!("{p}.self_attn.o_proj.weight"), h * g * vpw, &mut seed);
+            }
+            if f > 0 {
+                ins(format!("{p}.mlp.up_proj.weight"), f * h, &mut seed);
+                ins(format!("{p}.mlp.down_proj.weight"), h * f, &mut seed);
+            }
+            if fe > 0 {
+                ins(format!("{p}.hc_moe_read.weight"), hc, &mut seed);
+                ins(format!("{p}.mlp.pre_exp_norm.weight"), h, &mut seed);
+                ins(format!("{p}.mlp.gate.weight"), e * h, &mut seed);
+                ins(format!("{p}.mlp.latent_down.weight"), latent * h, &mut seed);
+                ins(format!("{p}.mlp.exp_probs_bias.weight"), e, &mut seed);
+                ins(format!("{p}.mlp.routed_norm.weight"), latent, &mut seed);
+                ins(format!("{p}.mlp.latent_up.weight"), h * latent, &mut seed);
+                ins(format!("{p}.mlp.shared_experts.up_proj.weight"), fe * h, &mut seed);
+                ins(format!("{p}.mlp.shared_experts.down_proj.weight"), h * fe, &mut seed);
+                for eid in 0..e {
+                    ins(format!("{p}.mlp.experts.{eid}.up_proj.weight"), fe * latent, &mut seed);
+                    ins(format!("{p}.mlp.experts.{eid}.down_proj.weight"), latent * fe, &mut seed);
+                }
+            }
+            if f > 0 || fe > 0 {
+                ins(format!("{p}.post_attention_layernorm.weight"), h, &mut seed);
+                ins(format!("{p}.hc_ffn_read.weight"), hc, &mut seed);
+                ins(format!("{p}.hc_ffn_write.weight"), hc, &mut seed);
+                ins(format!("{p}.hc_ffn_mix.weight"), hc * hc, &mut seed);
+            }
+        }
+        w
+    }
+
+    /// Slice the full f32 map to the rank's windows THROUGH THE PLAN
+    /// (`NemoTpDims::slice` — the same single source of truth the shard
+    /// exporter used); experts filter to the EP block; everything the
+    /// plan doesn't name replicates. `ne0` (the row width / flat flag)
+    /// comes from the family's shape law: every sliced projection is
+    /// `[*_rows, h]`, conv1d is `[channels, kconv]`, A_log/dt.bias are
+    /// 1-D.
+    fn nemo_tp_sliced(
+        full: &std::collections::HashMap<String, Vec<f32>>,
+        cfg: &ModelConfig,
+        dims: &crate::tp::NemoTpDims,
+    ) -> std::collections::HashMap<String, Vec<f32>> {
+        use std::collections::HashMap;
+        let kinds = cfg.layer_kinds.as_ref().unwrap();
+        let nx = cfg.nemochonk.as_ref().unwrap();
+        let h = cfg.hidden_size;
+        let mut out: HashMap<String, Vec<f32>> = HashMap::new();
+        for (name, w) in full {
+            if let Some((_, rest)) = name.split_once(".mlp.experts.") {
+                let eid: usize = rest.split('.').next().unwrap().parse().unwrap();
+                if eid >= dims.ep_lo && eid < dims.ep_lo + dims.ep_len {
+                    out.insert(name.clone(), w.clone());
+                }
+                continue;
+            }
+            let Some(s) = dims.slice(name, kinds) else {
+                out.insert(name.clone(), w.clone());
+                continue;
+            };
+            if s.flat {
+                let mut v = vec![0.0f32; s.out_len];
+                let mut off = 0usize;
+                for (lo, len) in &s.ranges {
+                    v[off..off + len].copy_from_slice(&w[*lo..*lo + len]);
+                    off += len;
+                }
+                out.insert(name.clone(), v);
+            } else {
+                let ne0 = if name.ends_with(".ssm.conv1d.weight") {
+                    nx.gdp_conv
+                } else {
+                    h
+                };
+                // out_len INCLUDES the envelope pad rows (zero tail)
+                let mut v = vec![0.0f32; s.out_len * ne0];
+                let mut dst_row = 0usize;
+                for (lo, len) in &s.ranges {
+                    v[dst_row * ne0..(dst_row + len) * ne0]
+                        .copy_from_slice(&w[lo * ne0..(lo + len) * ne0]);
+                    dst_row += len;
+                }
+                debug_assert_eq!(dst_row + s.pad_rows, s.out_len);
+                out.insert(name.clone(), v);
+            }
+        }
+        out
+    }
+
+    /// R7c: the composed-TP nemochonk forward is BIT-EXACT vs the mono
+    /// forward — every sharded site a row/element slice of the mono
+    /// arithmetic, every exchange a copy, the MoE fold mono's exact
+    /// ascending-slot sequence. Worlds 2 (the gate's shape) and 3 (the
+    /// uneven 2/1/1 expert blocks + 2/1/1 group windows); prefill +
+    /// decode steps, all ranks identical. The x86 f32-m=1 n-slice
+    /// instability scopes the DECODE asserts to a ulp band off
+    /// aarch64 (the deployment arch gates on bits; the qwen4
+    /// composed-test precedent).
+    #[test]
+    fn test_nemochonk_tp_bit_exact_tiny() {
+        use crate::ep::{EpExchange, EpRun};
+        use crate::tp::{local_config_nemo, stamp_rank_nemo, validate_nemochonk_composed_tp_ep, TpShard};
+        use tp_ring::alltoall::MemA2aWorld;
+
+        let cfg = nemo_tiny_tp_config();
+        let full = nemo_tiny_weights(&cfg, 7);
+        let nx = cfg.nemochonk.clone().unwrap();
+        let prompt: Vec<u32> = (0..12).collect();
+        let decode_tokens: Vec<u32> = vec![5, 9, 2, 40, 7];
+        let h = cfg.hidden_size;
+        let n_experts = nx.n_experts;
+
+        for world in [2u32, 3] {
+            let base = validate_nemochonk_composed_tp_ep(&cfg, world).unwrap();
+            // mono reference chain
+            let mut mono = InferenceSession::new(&cfg, crate::trace::TraceLevel::Off, 1);
+            let mut mono_logits = Vec::new();
+            mono_logits.push(forward_nemochonk(
+                &QuantizedWeights::new_typed(Default::default(), full.clone()),
+                &cfg,
+                &nx,
+                &mut mono,
+                &prompt,
+            ));
+            for tok in &decode_tokens {
+                mono_logits.push(forward_nemochonk(
+                    &QuantizedWeights::new_typed(Default::default(), full.clone()),
+                    &cfg,
+                    &nx,
+                    &mut mono,
+                    &[*tok],
+                ));
+            }
+
+            let wires = MemA2aWorld::new(world).split();
+            let results = std::thread::scope(|s| {
+                let handles: Vec<_> = wires
+                    .into_iter()
+                    .enumerate()
+                    .map(|(r, wire)| {
+                        let full = &full;
+                        let cfg = &cfg;
+                        let nx = &nx;
+                        let prompt = &prompt;
+                        let decode_tokens = &decode_tokens;
+                        let base = base.clone();
+                        s.spawn(move || {
+                            let dims = stamp_rank_nemo(base, cfg, TpShard::new(r as u32, world))
+                                .unwrap();
+                            let qw = QuantizedWeights::new_typed(
+                                Default::default(),
+                                nemo_tp_sliced(full, cfg, &dims),
+                            );
+                            let mut ep: EpRun<_> =
+                                EpRun::new(wire, r as u32, world, n_experts, h, 16, 1024, 64);
+                            let local = local_config_nemo(cfg, &dims);
+                            let mut sess = InferenceSession::new(&local, crate::trace::TraceLevel::Off, 1);
+                            let mut out = Vec::new();
+                            out.push(forward_nemochonk_tp(
+                                &qw, &local, nx, &mut sess, prompt, &mut ep, &dims,
+                            ));
+                            for tok in decode_tokens {
+                                out.push(forward_nemochonk_tp(
+                                    &qw,
+                                    &local,
+                                    nx,
+                                    &mut sess,
+                                    &[*tok],
+                                    &mut ep,
+                                    &dims,
+                                ));
+                            }
+                            let (posted, _recv) = ep.wire_bytes();
+                            (out, dims, posted)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            for (r, (logits, dims, posted)) in results.iter().enumerate() {
+                for (step, lm) in logits.iter().enumerate() {
+                    assert_eq!(lm.len(), cfg.vocab_size, "tp logits shape rank {r} step {step}");
+                    assert!(
+                        lm.iter().all(|v| v.is_finite()),
+                        "TP rank {r} step {step}: NaN/Inf"
+                    );
+                    if step == 0 || cfg!(target_arch = "aarch64") {
+                        assert_eq!(
+                            lm, &mono_logits[step],
+                            "nemo TP world {world} rank {r} step {step} must be BIT-EXACT vs mono"
+                        );
+                    } else {
+                        let max_abs = lm
+                            .iter()
+                            .zip(mono_logits[step].iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_abs <= 5e-6,
+                            "nemo TP world {world} rank {r} step {step}: x86 f32-m1 drift {max_abs} beyond the ulp band"
+                        );
+                    }
+                }
+                let _ = (dims, posted);
+            }
+            println!(
+                "nemo TP world {world}: wire posted {:?} B",
+                results.iter().map(|x| x.2).collect::<Vec<_>>()
+            );
+        }
+    }
 
     /// The engaged-mask semantics (#50, the intersection round): the
     /// model's own reference (the vLLM fork's sparse MQA backend) attends
