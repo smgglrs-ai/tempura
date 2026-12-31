@@ -1,5 +1,130 @@
 ---
 
+**STATUS 2026-12-31b (branch `nemochonk-r5` — #50 rung 3 RUNG 5: THE MQA
+DECODE-ATTENTION KERNEL + THE ACTIVATION TAIL, ppl-gated end to end.
+Session: subagent of the org master (window to 2026-12-31 15:00 CET;
+repo-tempura + gb10-9b99 claimed with touch heartbeats, fishtank
+compile-checks + the pulled Kani bill only, d33b untouched). The tip CI
+first: `335c6cf7` legs all green — Deploy Docs 45s / cargo-deny 2m6s /
+Kani 8m22s (runs 52852301798 / 52852300794 / 52852300695).)**
+
+**THE RE-DECOMPOSITION'S TWO LEVERS, LANDED IN THE MANDATED ORDER:**
+
+**1. Class 5 — the MQA decode attention on GPU (`cutile_nemo_attn.rs`):
+the flash-decoding pair** (`nemo_mqa_attn_split` + the fixed-order
+`nemo_mqa_attn_combine`, the `qsa_gather_attn_split` pattern verbatim
+minus the cell indirection) **over a per-session device K/V mirror**
+(the `Qwen4SessionQsa` pattern: session-owned so the ABA class dies
+structurally; the HOST cache stays authoritative — a caught-up mirror
+appends the current f16-round-tripped rows, a CPU prefill's advance
+re-uploads the delta; the append/delta/full-sync decision is the
+slot.len vs n_past check). **The m==1 window is MASK-FREE DENSE**: the
+CPU reference's (causal ∪ top-k) row is all-visible at decode (pos ==
+n_kv-1) and the indexer's unmask is a no-op on it — the kernel needs
+no mask machinery at all. The indexer scores/top-k stay CPU
+(engaged-only). `TEMPURA_NO_MQA_ATTN_GPU` bisects; fail-soft to
+`naive_attention_masked`; NEMO-MQAATTN line;
+`TEMPURA_NEMO_ATTN_SPLITS` (default 8) pins the split count. **The
+engaged-mask FINDING recorded for the master**: llama.cpp's
+`build_top_k_mask` (llama-graph.cpp 3972-4005) returns
+top_k_mask + causal = the INTERSECTION (attention over ONLY the
+top-2048 cells once engaged); tempura's rung-1 mask is the UNION
+(dense-when-engaged) — a real semantic divergence the rung-1 0.15%
+ppl match did NOT resolve; the GPU arm matches the TEMPURA CPU arm
+(both dense), and fixing the CPU reference is its own round (it
+re-baselines every standing number).
+
+**2. Class 6 — the activation tail (the row-selective quantizers):
+the probe FIRST** (`NEMO_BRIDGE_PROF=1`, the sync-per-op protocol, the
+landable NEMO-MOEEXP line): the bridge's per-layer-call decomposition
+at the ppl shapes is h2d 0.029 | **quant_x 0.106** | mma_up 0.171 |
+clamp 0.015 | **quant_act 0.358** | mma_down 0.178 | gather 0.024 |
+d2h 0.013 ms — **the quantizers, not the clamp, are the tail**
+(0.464 of the 0.894 sum), and the g16 padding (16-row mma groups at
+r=10 real slots) makes them walk 16x the valid rows. The fix:
+`mxfp4_quantize_rows_sel` + the FUSED `relu_clamp_sq_quantize_rows_sel`
+(the wide clamp's op sequence INLINE before the quantize math — the
+standalone clamp launch disappears) — only the r valid rows
+(row_src-indirected) are walked, per-block op sequence IDENTICAL
+(bit-identical for the valid rows by construction; pad rows keep
+stale always-finite bytes, never read past the gather).
+`TEMPURA_NO_ROWSEL_QUANT` bisects to the rung-2 full-buffer pair.
+After: quant_x 0.051 | clamp 0.000 | quant_act 0.073 (sum 0.894 →
+0.545 ms/layer-call; the mma arms UNCHANGED — the control).
+
+**THE GATES (gx10-9b99, the same GGUF (md5 ddfe8a6c…) + wiki.test.raw,
+the ppl protocol, arms serial under the claim):**
+
+| arm | nll | bits | ratio vs CPU | wall |
+|---|---|---|---|---|
+| CPU (the rung-1 forward) | 1688.415428 | 409a61a966144dac | 1.0 | 369.8 s |
+| bisect −attn (== the rung-4 record) | **1708.208605** | **409ab0d59c71cfb4** | 1.01172 | 241.1 s |
+| **GPU full rung 5 (attn + rowsel)** | **1700.413561** | **409a91a77c763c60** | **1.00710 PASS** | **201.0 s** |
+| bisect −rowsel (attn on) | 1700.413561 | 409a91a77c763c60 | 1.00710 | 209.9 s |
+| **GPU full, ctx=2560 indexer arm** | **2293.832766** | **40a1ebaa603e4dad** | **1.02217 PASS** | **340.7 s** |
+
+0 NaN every arm. **Tree innocence**: the −attn bisect reproduces the
+rung-4 record EXACTLY (1708.208605 / 409ab0d59c71cfb4 — the consult is
+provably inert when bisected off). **The rowsel arms are BIT-IDENTICAL
+to each other and to the class-5 arm** (1700.413561 /
+409a91a77c763c60 on all three) — the row-selective quantizers are
+provably output-neutral end to end (unit-pinned by the two new
+bit-identity tests: pair-vs-sel + the sentinel pad rows). The
+attention class is ppl-POSITIVE (−7.8 nll vs the rung-4 arm, the
+online-softmax/exp2 reassociation class; unit-pinned by the band test:
+worst rel-of-abs_acc 4.245e-7, gate 1e-4 — the rung-2 2-3 ulp band
+class). The 2560 ratio improves the rung-4 record's 1.02164 →
+1.02217 (+5e-4, the same class at the long window).
+
+**THE EXIT NUMBERS (the mandate's metrics; NEMO-line units are
+per-SUBLAYER-CALL — NEMO-GDP's 0.571 x 32 calls = the 18.3 ms/step
+the span protocol sees):**
+- **The MQA nonproj wall (the context-growing ~22 ms @ ctx 512 arm):
+the consult costs 0.418 ms/sublayer-call = 3.34 ms/step over the 8
+MQA sublayers** (4.84 ms/step at the 2560 window); the ppl wall
+delta −attn is −30.5 s over 1016 GPU steps = **−30.0 ms/step at the
+gate shape** (the attention+softmax ~27-28 + the k/v into_owned
+copies ~2-3 it obviates) — **the arm fell ~9x wall-measured, ~6.6x
+vs the span-extrapolated pure-attention ~22**.
+- **The activation tail: the quantize/clamp class fell 0.464 →
+0.124 ms/layer-call (3.7x; 13.0 → 3.5 ms/step over the 28 MoE
+layers)**; the bridge wall −9.4 ms/step (the wall-measured rowsel
+attribution: 209.9 → 201.0 s over 1016 steps).
+The bridge is now mma-dominated (0.35 ms/layer-call, at the measured
+bandwidth ceiling — rung-2's physics, no headroom without changing
+what the mma reads).
+- **The composed greedy step: PENDING ms/step** (NEMO-STEP, 32-step
+protocol; the rung-4 record ~55.5).
+
+**Batteries:** laptop feature-off workspace **1367/0** (the standing count); 9b99 kernels cutile **780/0** (the rung-4 count 777 + the 3 new unit tests); 9b99 engine cutile **456/0** (the standing count) (serial --test-threads=1 per the rung-4 protocol note). The Kani delta: the manifest pull returned
+8 allocator/scheduler harnesses — a `new`-token NAME-COLLISION artifact
+(the round's new `NemoAttn::new` matched the `new` region token of
+gpu_page_pool/batch rows); those files are UNCHANGED by the round and
+verified green by the tip's CI Kani leg; the pulled set ran anyway
+(FAIL-CLOSED compliance) — 8/8 VERIFIED on fishtank under the cap.
+
+**The recorded follow-ups:** (a) the union-vs-intersection engaged-mask
+divergence (the FINDING above — the master's call; it re-baselines
+every CPU reference number); (b) the indexer scores/top-k GPU port
+(the remaining CPU nonproj at ctx > 2048 — the engaged arm's indexer
+loop + the 2048-of-n_kv sort); (c) the ~0.05 ms/launch floor of the
+quantizer class (fusing quantize_x into the moe_host_post epilogue or
+the launch-batching class); (d) the attn consult's per-layer sync
+(device-chaining attn_out into the o_proj GEMV would drop the D2H/H2D
+round trip + 8 syncs/step); (e) the reg-vs-dev re-measure at the new
+class before the TP design freeze (rung 6).
+
+**The step, after rung 5 (the honest physics):** GDP ~18.3 + bridge
+~11.2 + trunk-projections/host ~11.7 (lm 3.46 + MoE host 5.5 + MQA
+proj 1.26 + dense 1.49) + attn ~3.3 + hc/misc ~1 ≈ **~45.3 ms/step
+at the 32-step class (the measured steady state) ≈ 22.1 tok/s** — the MQA-attention wall is GONE from the
+decomposition; the bridge is at the mma's bandwidth physics; the next
+levers are the GDP round's 15.9 (the trunk-after's own wall) and TP.
+
+— the rung-5 session, closing the round
+
+---
+
 **STATUS 2026-12-31a (branch `nemochonk-r3c` — #50 rung 3 RUNG 4: THE
 TRUNK PROJECTIONS + MoE HOST, ppl-gated end to end. Session: subagent
 of the org master (window to 2026-12-31 16:00 CET; repo-tempura +

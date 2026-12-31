@@ -60,6 +60,13 @@ pub struct InferenceSession {
     /// warm-up/unsupported state. Dropped on prefill/state re-sync.
     #[cfg(feature = "cutile")]
     pub q4_graph: Option<crate::cutile_gpu_forward::Qwen4SessionGraph>,
+    /// NemoChonk #50 rung 5: the per-session device K/V mirrors for
+    /// the sparse-MQA decode attention (the Qwen4SessionQsa pattern —
+    /// the host cache stays authoritative; decode steps append their
+    /// f16-round-tripped rows, a CPU prefill advances the host cache
+    /// past the mirror and the next consult re-uploads the delta).
+    #[cfg(feature = "cutile")]
+    pub nemo_kv_dev: Option<crate::nemochonk_gpu::NemoSessionKv>,
     pub trace: InferenceTrace,
     pub trace_level: TraceLevel,
     pub position: usize,
@@ -104,6 +111,8 @@ impl InferenceSession {
             q4_ple_dev_stale: false,
             #[cfg(feature = "cutile")]
             q4_graph: None,
+            #[cfg(feature = "cutile")]
+            nemo_kv_dev: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -151,6 +160,8 @@ impl InferenceSession {
             q4_ple_dev_stale: false,
             #[cfg(feature = "cutile")]
             q4_graph: None,
+            #[cfg(feature = "cutile")]
+            nemo_kv_dev: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -179,6 +190,8 @@ impl InferenceSession {
             q4_ple_dev_stale: false,
             #[cfg(feature = "cutile")]
             q4_graph: None,
+            #[cfg(feature = "cutile")]
+            nemo_kv_dev: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -334,6 +347,8 @@ impl InferenceSession {
             q4_ple_dev_stale: false,
             #[cfg(feature = "cutile")]
             q4_graph: None,
+            #[cfg(feature = "cutile")]
+            nemo_kv_dev: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), transfer.seed),
             trace_level,
             position: transfer.position,
@@ -416,6 +431,8 @@ impl InferenceSession {
                 q4_ple_dev_stale: false,
                 #[cfg(feature = "cutile")]
                 q4_graph: None,
+                #[cfg(feature = "cutile")]
+                nemo_kv_dev: None,
                 trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
                 trace_level,
                 position: paged.position,
@@ -456,6 +473,8 @@ impl InferenceSession {
             // initialiser missed the round's-earlier qwen4-graph field
             #[cfg(feature = "cutile")]
             q4_graph: None,
+            #[cfg(feature = "cutile")]
+            nemo_kv_dev: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: paged.position,
