@@ -1156,20 +1156,24 @@ impl NemoGpuModel {
                 ));
             }
             // #50 R7g (composed): ssm_norm REPLICATES full-width; the
-            // device norm kernel indexes LOCALLY (gi) -- upload the rank's
-            // GLOBAL-indexed slice so local gi reads the global row.
+            // device norm kernel indexes LOCALLY (gi) -- upload EXACTLY
+            // the rank's GLOBAL-indexed window rows [gdp_lo, gdp_lo+g)
+            // so local gi reads the global row (a suffix slice would
+            // carry the trailing ranks' rows past the window -- never
+            // read, but the exact-window upload keeps the device tensor
+            // the size the kernel walks).
             let ssm_norm: Vec<f32> = match dims {
                 Some(d) => {
                     let vpw = nx.gdp_inner / g;
-                    let s = &ssm_norm_full[d.gdp_lo * vpw..];
-                    if s.len() != nx.gdp_inner {
+                    let lo = d.gdp_lo * vpw;
+                    let hi = (d.gdp_lo + d.gdp_len) * vpw;
+                    if hi > ssm_norm_full.len() {
                         return Err(format!(
-                            "gdp ssm.norm slice len {} != local inner {} (replicated norm expected)",
-                            s.len(),
-                            nx.gdp_inner
+                            "gdp ssm.norm window [{lo},{hi}) exceeds the replicated len {}",
+                            ssm_norm_full.len()
                         ));
                     }
-                    s.to_vec()
+                    ssm_norm_full[lo..hi].to_vec()
                 }
                 None => ssm_norm_full,
             };
