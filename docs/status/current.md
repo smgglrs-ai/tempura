@@ -5,7 +5,7 @@ the composed TP=2 ppl equals the mono ladder BIT-EXACTLY — nll
 1688.415428 / bits 409a61a966144dac, the standing re-baselined
 anchor, reproduced by the composed ranks on BOTH nodes; AND the ctx=2560
 indexer arm gates BIT-EXACTLY TOO — nll 2245.192049 / 40a18a62544055a1
-(432 s/rank = 1.56× mono's 673 s, count 1279, 0 NaN). Session: subagent of the org master
+(432 s/rank, count 1279, 0 NaN; the standing anchor's wall not re-measured this round). Session: subagent of the org master
 (window to ~17:00 CET; repo-tempura + gb10-9b99 + gb10-a772 held,
 d33b untouched; the R7b shards consumed verbatim — no re-export).)**
 
