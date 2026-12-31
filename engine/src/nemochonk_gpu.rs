@@ -168,6 +168,9 @@ struct NemoMoeHostLayer {
 struct NemoMqaLayer {
     qkv: Arc<Tensor<u32>>,
     o: Arc<Tensor<u32>>,
+    /// The o blob's K width (the GLOBAL q width on a shard — the
+    /// composed gather lands the full attn_out before the GEMV).
+    o_k: usize,
     iq: Arc<Tensor<u32>>,
 }
 
@@ -189,6 +192,9 @@ struct NemoGdpLayer {
     blob: Arc<Tensor<u32>>,
     /// The o_proj Q6K blob [3072, 12, 53 u32].
     o_proj: Arc<Tensor<u32>>,
+    /// The o_proj blob's K width (the GLOBAL inner on a shard -- the
+    /// composed gather assembles the full window read before the GEMV).
+    o_k: usize,
     /// transposed conv weights [ks, channels] (the GGUF's [channels, ks]
     /// transposed at init -- the gdp_conv w_t layout).
     conv_w_t: Arc<Tensor<f32>>,
@@ -397,10 +403,28 @@ static NEMO_GPU: OnceLock<Arc<NemoGpuModel>> = OnceLock::new();
 /// when the GPU path was requested but cannot be built -- the harness
 /// decides whether that is fatal (gate arms fail closed).
 pub fn init_nemo_gpu(qw: &QuantizedWeights, cfg: &ModelConfig) -> Result<Arc<NemoGpuModel>, String> {
+    init_nemo_gpu_tp(qw, cfg, None)
+}
+
+/// #50 R7g (the composed-GPU arm): the TP-shard twin of
+/// [`init_nemo_gpu`]. `dims` = the loader's STAMPED plan for this rank's
+/// shard; the blob builders read the rank's EP block / group window /
+/// vocab window through it. `None` = the mono model (the global set).
+/// The per-rank geometry is LOAD-BEARING for bit-exactness vs the
+/// mono-GPU arm: every sharded GEMV is per-row n-slice exact, so the
+/// rank's rows must BE the mono tensor's corresponding rows -- the
+/// R7b exporter's slicing contract. The full-width o_proj blobs and the
+/// global-indexed ssm_norm slice are the two deltas the composed
+/// consults depend on.
+pub fn init_nemo_gpu_tp(
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    dims: Option<&crate::tp::NemoTpDims>,
+) -> Result<Arc<NemoGpuModel>, String> {
     if NEMO_GPU.get().is_some() {
         return Ok(NEMO_GPU.get().unwrap().clone());
     }
-    let model = Arc::new(NemoGpuModel::new(qw, cfg)?);
+    let model = Arc::new(NemoGpuModel::new(qw, cfg, dims)?);
     let _ = NEMO_GPU.set(model.clone());
     Ok(model)
 }
@@ -411,7 +435,11 @@ pub fn nemo_gpu() -> Option<Arc<NemoGpuModel>> {
 }
 
 impl NemoGpuModel {
-    pub fn new(qw: &QuantizedWeights, cfg: &ModelConfig) -> Result<Self, String> {
+    pub fn new(
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        dims: Option<&crate::tp::NemoTpDims>,
+    ) -> Result<Self, String> {
         let nx = cfg
             .nemochonk
             .as_ref()
@@ -460,7 +488,18 @@ impl NemoGpuModel {
         // Collect the per-MoE-layer fused blob host ranges from the
         // per-expert mmap-typed views (expert e's slice is contiguous
         // with expert 0's: the loader split one fused tensor).
-        let e_count = nx.n_experts;
+        //
+        // #50 R7g (the composed-GPU arm): a TP shard's expert tensors
+        // carry GLOBAL ids over the rank's EP block only -- the blob
+        // builds over the block [ep_lo, ep_lo+ep_len) and the staging
+        // rows REBASE to local expert order (row r = global expert
+        // ep_lo + r). Mono (`dims == None`) keeps the global set; a
+        // rank-1 shard has no `experts.0`, which is exactly where the
+        // global-set build fail-closed before this.
+        let (e_first, e_count) = match dims {
+            Some(d) => (d.ep_lo, d.ep_len),
+            None => (0, nx.n_experts),
+        };
         let mut moe_layers = Vec::new();
         // (base, len, kb, n_rows, e_count) per projection; up,down per layer
         let mut blob_meta: Vec<(*const u8, usize, usize, usize, usize)> = Vec::new();
@@ -469,12 +508,14 @@ impl NemoGpuModel {
                 continue;
             }
             let f = nx.ffn_exp_len[layer];
-            let up_name = format!("model.layers.{layer}.mlp.experts.0.up_proj.weight");
+            let up_name = format!("model.layers.{layer}.mlp.experts.{e_first}.up_proj.weight");
             let up_last =
-                format!("model.layers.{layer}.mlp.experts.{}.up_proj.weight", e_count - 1);
-            let down_name = format!("model.layers.{layer}.mlp.experts.0.down_proj.weight");
-            let down_last =
-                format!("model.layers.{layer}.mlp.experts.{}.down_proj.weight", e_count - 1);
+                format!("model.layers.{layer}.mlp.experts.{}.up_proj.weight", e_first + e_count - 1);
+            let down_name = format!("model.layers.{layer}.mlp.experts.{e_first}.down_proj.weight");
+            let down_last = format!(
+                "model.layers.{layer}.mlp.experts.{}.down_proj.weight",
+                e_first + e_count - 1
+            );
             let (up_dtype, up0) = qw
                 .get_typed(&up_name)
                 .ok_or_else(|| format!("nemo_gpu: missing {up_name}"))?;
@@ -627,13 +668,24 @@ impl NemoGpuModel {
             for (li, &layer) in moe_layers.iter().enumerate() {
                 let f = nx.ffn_exp_len[layer];
                 let latent = nx.moe_latent;
-                let e_count = nx.n_experts;
+                // the probe ids are LOCAL blob rows; the GGUF name is the
+                // GLOBAL expert id (e_first + row) -- beyond the block the
+                // probe set falls off (skip, the same way a missing name
+                // skips) and the block's LAST row joins the set.
+                let mut probes: Vec<usize> =
+                    [0usize, 1, 7, 144, 313, 511].into_iter().filter(|&p| p < e_count).collect();
+                if e_count > 0 && !probes.contains(&(e_count - 1)) {
+                    probes.push(e_count - 1);
+                }
                 for (proj, kb, n_rows) in [
                     ("up", latent / 32, f),
                     ("down", f / 32, latent),
                 ] {
-                    for &e_probe in &[0usize, 1, 7, 144, 313, 511] {
-                        let name = format!("model.layers.{layer}.mlp.experts.{e_probe}.{proj}_proj.weight");
+                    for &e_probe in &probes {
+                        let name = format!(
+                            "model.layers.{layer}.mlp.experts.{}.{proj}_proj.weight",
+                            e_first + e_probe
+                        );
                         let Some((_, view)) = qw.get_typed(&name) else {
                             continue;
                         };
@@ -801,14 +853,14 @@ impl NemoGpuModel {
         let gdp_layers = if std::env::var("TEMPURA_NO_GDP_GPU").is_ok() {
             Vec::new()
         } else {
-            Self::build_gdp_layers(qw, cfg, nx, &stream)?
+            Self::build_gdp_layers(qw, cfg, nx, &stream, dims)?
         };
         // -- #50 rung 4: the trunk blobs (lm_head first; the q6k module
         //    serves every kpar arm, so its load condition widens) ------
         let lm_head_blob = if std::env::var("TEMPURA_NO_LM_HEAD_GPU").is_ok() {
             None
         } else {
-            Some(Self::build_lm_head_blob(qw, cfg, &stream)?)
+            Some(Self::build_lm_head_blob(qw, cfg, &stream, dims)?)
         };
         // -- #50 rung 4 class 2: the MoE-host blobs --------------------
         let moe_host_layers = if std::env::var("TEMPURA_NO_MOE_HOST").is_ok() {
@@ -820,7 +872,7 @@ impl NemoGpuModel {
         let (mqa_layers, mqa_layer_ids) = if std::env::var("TEMPURA_NO_MQA_GPU").is_ok() {
             (Vec::new(), Vec::new())
         } else {
-            Self::build_mqa_layers(qw, cfg, nx, &stream)?
+            Self::build_mqa_layers(qw, cfg, nx, &stream, dims)?
         };
         // -- #50 rung 4 class 4: the dense-FFN blobs -------------------
         let (dense_layers, dense_layer_ids) = if std::env::var("TEMPURA_NO_DENSE_GPU").is_ok() {
@@ -948,11 +1000,22 @@ impl NemoGpuModel {
     /// buffers. Fail-closed layout probes on every layer (the r2
     /// discipline: 8 sampled elements reconstructed from the packed
     /// bytes must match the f32 source within the Q6K step).
+    ///
+    /// #50 R7g (composed): `dims` = the stamped plan on a shard. The
+    /// shard's GDP tensors are the rank's GROUP WINDOW (the local nx
+    /// already carries it), but o_proj REPLICATES full-width -- the
+    /// composed gather assembles the GLOBAL inner width before it, so
+    /// the o_proj blob builds at `dims.gdp_groups * dims.gdp_vpw`
+    /// (mono's nx.gdp_inner -- the same number), and ssm_norm (also
+    /// replicated) uploads the rank's GLOBAL-indexed slice so the
+    /// device norm kernel's LOCAL gi reads the global row (the R7c
+    /// composed forward's ssm_norm delta).
     fn build_gdp_layers(
         qw: &QuantizedWeights,
         cfg: &ModelConfig,
         nx: &NemoChonkExtras,
         stream: &Arc<Stream>,
+        dims: Option<&crate::tp::NemoTpDims>,
     ) -> Result<Vec<NemoGdpLayer>, String> {
         use crate::nemochonk::weight_f32;
         let h = cfg.hidden_size;
@@ -1030,13 +1093,19 @@ impl NemoGpuModel {
                 .sync_on(stream)
                 .map_err(|e| format!("gdp blob upload: {e}"))?
                 .into();
-            // o_proj [h, gdp_inner]
+            // o_proj [h, o_k]: the GLOBAL inner width on a shard
+            // (replicated full-width; the gather lands the full window
+            // read before it), the local == global inner on mono.
+            let o_k = match dims {
+                Some(d) => d.gdp_groups * d.gdp_vpw,
+                None => nx.gdp_inner,
+            };
             let o_w = weight_f32(qw, &format!("{prefix}.self_attn.o_proj.weight"));
-            if o_w.len() != h * nx.gdp_inner {
-                return Err(format!("gdp o_proj: len {}", o_w.len()));
+            if o_w.len() != h * o_k {
+                return Err(format!("gdp o_proj: len {} != {}x{}", o_w.len(), h, o_k));
             }
             let o_packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
-                &o_w, h, nx.gdp_inner, nx.gdp_inner,
+                &o_w, h, o_k, o_k,
             )
             .map_err(|e| format!("gdp layer {layer} o encode: {e:?}"))?;
             let o_proj: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(o_packed))
@@ -1067,7 +1136,32 @@ impl NemoGpuModel {
                     .map_err(|e| format!("gdp aux upload: {e}"))
                     .map(|t| t.into())
             };
-            let ssm_norm = up(weight_f32(qw, &format!("{prefix}.ssm.norm.weight")))?;
+            let ssm_norm_full = weight_f32(qw, &format!("{prefix}.ssm.norm.weight"));
+            if ssm_norm_full.len() % (nx.gdp_inner / g) != 0 {
+                return Err(format!(
+                    "gdp ssm.norm: len {} not a multiple of vpw",
+                    ssm_norm_full.len()
+                ));
+            }
+            // #50 R7g (composed): ssm_norm REPLICATES full-width; the
+            // device norm kernel indexes LOCALLY (gi) -- upload the rank's
+            // GLOBAL-indexed slice so local gi reads the global row.
+            let ssm_norm: Vec<f32> = match dims {
+                Some(d) => {
+                    let vpw = nx.gdp_inner / g;
+                    let s = &ssm_norm_full[d.gdp_lo * vpw..];
+                    if s.len() != nx.gdp_inner {
+                        return Err(format!(
+                            "gdp ssm.norm slice len {} != local inner {} (replicated norm expected)",
+                            s.len(),
+                            nx.gdp_inner
+                        ));
+                    }
+                    s.to_vec()
+                }
+                None => ssm_norm_full,
+            };
+            let ssm_norm = up(ssm_norm)?;
             let dt_b = up(weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias")))?;
             let a_log = up(weight_f32(qw, &format!("{prefix}.ssm.A_log.weight")))?;
             let state: Arc<Tensor<f32>> = api::zeros::<f32>(&[g * d * d])
@@ -1092,6 +1186,7 @@ impl NemoGpuModel {
             out.push(NemoGdpLayer {
                 blob,
                 o_proj,
+                o_k,
                 conv_w_t,
                 ssm_norm,
                 dt_b,
@@ -1114,14 +1209,22 @@ impl NemoGpuModel {
     /// reconstructed straight from the packed bytes must match the f32
     /// source within the Q6K step — a nibble/byte-layout bug blows far
     /// past the bound).
+    ///
+    /// #50 R7g (composed): a shard's lm_head is the VOCAB WINDOW
+    /// [vocab_loc, h] (vocab-parallel) — the blob builds at the window
+    /// and the consult's `vocab` param carries it (the caller gathers).
     fn build_lm_head_blob(
         qw: &QuantizedWeights,
         cfg: &ModelConfig,
         stream: &Arc<Stream>,
+        dims: Option<&crate::tp::NemoTpDims>,
     ) -> Result<Arc<Tensor<u32>>, String> {
         use crate::nemochonk::weight_f32;
         let h = cfg.hidden_size;
-        let n = cfg.vocab_size;
+        let n = match dims {
+            Some(d) => d.base.vocab_loc,
+            None => cfg.vocab_size,
+        };
         let w = weight_f32(qw, "lm_head.weight");
         if w.len() != n * h {
             return Err(format!("lm_head: len {} != {n}x{h}", w.len()));
@@ -1292,11 +1395,19 @@ impl NemoGpuModel {
     /// the block input), o_proj, and the engaged-only
     /// [indexer_attn_q_b | indexer_proj] concat. Fail-closed probes on
     /// every blob.
+    ///
+    /// #50 R7g (composed): the shard's q_proj is the rank's q-head
+    /// WINDOW (the local nx carries the envelope — the concat rows
+    /// follow), k/v/indexer replicate, and o_proj REPLICATES
+    /// FULL-WIDTH at the GLOBAL q width (the composed gather lands the
+    /// full attn_out before it) — `o_k` records the width the consult
+    /// must pass.
     fn build_mqa_layers(
         qw: &QuantizedWeights,
         cfg: &ModelConfig,
         nx: &NemoChonkExtras,
         stream: &Arc<Stream>,
+        dims: Option<&crate::tp::NemoTpDims>,
     ) -> Result<(Vec<NemoMqaLayer>, Vec<usize>), String> {
         use crate::nemochonk::weight_f32;
         let h = cfg.hidden_size;
@@ -1364,7 +1475,13 @@ impl NemoGpuModel {
                 }
                 upload(packed)
             };
-            let o = build(format!("{prefix}.self_attn.o_proj.weight"), h, qd)?;
+            // o_proj: the GLOBAL q width on a shard (replicated
+            // full-width), the local qd on mono (== the global width).
+            let o_k = match dims {
+                Some(d) => d.mqa_global() * hd,
+                None => qd,
+            };
+            let o = build(format!("{prefix}.self_attn.o_proj.weight"), h, o_k)?;
             // the engaged-only indexer_attn_q_b (reads the LN'd input —
             // NOT concat-able with indexer_proj, which reads the raw x
             // and stays CPU at 4 rows: engaged-only, µs-scale)
@@ -1373,7 +1490,7 @@ impl NemoGpuModel {
                 nx.idx_heads * idx_dim,
                 h,
             )?;
-            out.push(NemoMqaLayer { qkv, o, iq });
+            out.push(NemoMqaLayer { qkv, o, o_k, iq });
             ids.push(layer);
         }
         Ok((out, ids))
@@ -1426,14 +1543,14 @@ impl NemoGpuModel {
         &self.stream
     }
 
-    /// The GDP decode sublayer on device (#50 rung 3 rung 1). m==1 only
-    /// (TEMPURA_NEMO_GDP_MAX_M, default 1); m>1 falls back to the CPU
-    /// path (the m-gate keeps prefill on the rung-1 forward). The state
-    /// epoch: the first decode after a CPU forward uploads the state +
-    /// conv history; the CPU prefill consults [`Self::gdp_sync_back`]
-    /// first. Returns None when the arm is off/refuses the shape.
+    /// The GDP window core (#50 R7g split out of `gdp_sublayer_gpu` so
+    /// the composed arm can consult it WITHOUT the o_proj — the composed
+    /// gather intervenes): the state epoch + the concat GEMV + conv +
+    /// norms + recurrence + the z-gate/RMSNorm chain, returning the
+    /// DEVICE `normed` buffer ([m, gdp_inner_LOCAL] — the rank's window
+    /// read). Steps 1-6 of the mono consult verbatim; m==1 only.
     #[allow(clippy::too_many_arguments)]
-    pub fn gdp_sublayer_gpu(
+    fn gdp_window_dev(
         &self,
         layer: usize,
         dn_idx: usize,
@@ -1441,7 +1558,7 @@ impl NemoGpuModel {
         m: usize,
         nx: &NemoChonkExtras,
         dn_state: &mut crate::deltanet_state::DeltaNetState,
-    ) -> Option<Vec<f32>> {
+    ) -> Option<Arc<Tensor<f32>>> {
         if self.gdp_layers.is_empty() || self.q6k.is_none() {
             return None;
         }
@@ -1454,7 +1571,6 @@ impl NemoGpuModel {
         }
         let h = nx.gdp_groups * nx.gdp_state; // concat k == hidden (checked at build)
         debug_assert_eq!(h, x.len() / m);
-        let t0 = std::time::Instant::now();
         let g = nx.gdp_groups;
         let d = nx.gdp_state;
         let r = nx.gdp_householder;
@@ -1770,6 +1886,33 @@ impl NemoGpuModel {
             )
             .expect("gdp norm_z");
         }
+        Some(normed_arc)
+    }
+
+    /// The GDP decode sublayer on device (#50 rung 3 rung 1). m==1 only
+    /// (TEMPURA_NEMO_GDP_MAX_M, default 1); m>1 falls back to the CPU
+    /// path (the m-gate keeps prefill on the rung-1 forward). The state
+    /// epoch: the first decode after a CPU forward uploads the state +
+    /// conv history; the CPU prefill consults [`Self::gdp_sync_back`]
+    /// first. Returns None when the arm is off/refuses the shape.
+    /// #50 R7g: the window core ([`Self::gdp_window_dev`]) + the
+    /// o_proj GEMV straight off the DEVICE normed buffer (no crossing
+    /// between — mono's shape).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_sublayer_gpu(
+        &self,
+        layer: usize,
+        dn_idx: usize,
+        x: &[f32],
+        m: usize,
+        nx: &NemoChonkExtras,
+        dn_state: &mut crate::deltanet_state::DeltaNetState,
+    ) -> Option<Vec<f32>> {
+        let t0 = std::time::Instant::now();
+        let h = nx.gdp_groups * nx.gdp_state;
+        let normed_arc = self.gdp_window_dev(layer, dn_idx, x, m, nx, dn_state)?;
+        let stream = &self.stream;
+        let L = &self.gdp_layers[dn_idx];
 
         // -- 7. the o_proj GEMV ----------------------------------------
         let o_out = {
@@ -1802,7 +1945,7 @@ impl NemoGpuModel {
                         &L.o_proj,
                         out_v,
                         h,
-                        nx.gdp_inner / 256, // Q6K_QK
+                        L.o_k / 256, // Q6K_QK
                         stream.cu_stream(),
                     )
                     .expect("gdp o_proj kpar");
@@ -1835,6 +1978,178 @@ impl NemoGpuModel {
         self.gdp_micros
             .set(self.gdp_micros.get() + t0.elapsed().as_micros() as u64);
         self.gdp_steps.set(self.gdp_steps.get() + 1);
+        Some(out_vec)
+    }
+
+    /// #50 R7g (composed-GPU arm): the GDP WINDOW consult — the core
+    /// chain over the rank's group window, D2H'd at the z-gated +
+    /// ssm-normed read ([m, gdp_inner_LOCAL]) for the composed
+    /// forward's gather. The full-width o_proj runs SEPARATELY after
+    /// the gather ([`Self::gdp_o_gpu`]) — the gather intervenes in the
+    /// composed arm, so mono's in-consult o_proj cannot run here. The
+    /// ssm_norm slice was global-index shifted at BUILD (the composed
+    /// forward's ssm_norm delta), so the device norm's local gi reads
+    /// the global row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_window_gpu(
+        &self,
+        layer: usize,
+        dn_idx: usize,
+        x: &[f32],
+        m: usize,
+        nx: &NemoChonkExtras,
+        dn_state: &mut crate::deltanet_state::DeltaNetState,
+    ) -> Option<Vec<f32>> {
+        let t0 = std::time::Instant::now();
+        let normed_arc = self.gdp_window_dev(layer, dn_idx, x, m, nx, dn_state)?;
+        let stream = &self.stream;
+        let inner = nx.gdp_inner;
+        let host = {
+            let mut po = self.pinned_gdp_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < inner).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, inner)
+                        .expect("gdp pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    normed_arc.device_pointer().cu_deviceptr(),
+                    inner,
+                    stream,
+                )
+                .expect("gdp window D2H");
+                stream.synchronize().expect("gdp window sync");
+            }
+            buf.as_slice()[..inner].to_vec()
+        };
+        self.gdp_dev_dirty.set(true);
+        self.gdp_micros
+            .set(self.gdp_micros.get() + t0.elapsed().as_micros() as u64);
+        self.gdp_steps.set(self.gdp_steps.get() + 1);
+        Some(host)
+    }
+
+    /// #50 R7g (composed-GPU arm): the GDP o_proj GEMV over the
+    /// GATHERED full window read ([m, inner_GLOBAL]) — the replicated
+    /// full-width blob (built at `o_k`) through the same kpar8_db
+    /// class as mono's in-consult o_proj. Per-row n-slice exact: the
+    /// gathered read is bit-identical to mono's normed buffer (every
+    /// rank's window cells are mono's corresponding cells), so the
+    /// GEMV bits match mono-GPU's. m==1 only; TEMPURA_NO_GDP_GPU
+    /// bisects the whole GDP arm.
+    pub fn gdp_o_gpu(
+        &self,
+        dn_idx: usize,
+        full: &[f32],
+        m: usize,
+        h: usize,
+    ) -> Option<Vec<f32>> {
+        if std::env::var("TEMPURA_NO_GDP_GPU").is_ok() || m != 1 {
+            return None;
+        }
+        let L = self.gdp_layers.get(dn_idx)?;
+        let q6k = self.q6k.as_ref()?;
+        let k = L.o_k;
+        if k % 256 != 0 || full.len() != m * k {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let stream = &self.stream;
+        // the input cell: sized k (>= any window width seen so far)
+        let x_dev = {
+            let mut slot = self.x_dev.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < k).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[k])
+                        .sync_on(stream)
+                        .expect("gdp o x alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let mut px = self.pinned_gdp_x.borrow_mut();
+            if px.as_ref().map(|b| b.len() < k).unwrap_or(true) {
+                *px = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, k)
+                        .expect("gdp pinned x"),
+                );
+            }
+            let buf = px.as_mut().unwrap();
+            buf.as_mut_slice()[..k].copy_from_slice(&full[..k]);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    x_dev.device_pointer().cu_deviceptr(),
+                    buf.as_ptr(),
+                    k,
+                    stream,
+                )
+                .expect("gdp o x H2D");
+            }
+        }
+        let x_v = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                x_dev.device_pointer().cu_deviceptr(),
+                x_dev.context().clone(),
+                vec![k as i32],
+                vec![1],
+            )
+        };
+        let o_out = {
+            let mut slot = self.o_out.borrow_mut();
+            if slot.as_ref().map(|t| t.size() < h).unwrap_or(true) {
+                *slot = Some(
+                    api::zeros::<f32>(&[h])
+                        .sync_on(stream)
+                        .expect("gdp o_out alloc")
+                        .into(),
+                );
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        {
+            let out_v = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    o_out.device_pointer().cu_deviceptr(),
+                    o_out.context().clone(),
+                    vec![h as i32],
+                    vec![1],
+                )
+            };
+            unsafe {
+                q6k.submit_kpar_d2d_into_on(&x_v, &L.o_proj, out_v, h, k / 256, stream.cu_stream())
+                    .expect("gdp o kpar");
+            }
+        }
+        let out_vec = {
+            let mut po = self.pinned_gdp_out.borrow_mut();
+            if po.as_ref().map(|b| b.len() < h).unwrap_or(true) {
+                *po = Some(
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
+                        .expect("gdp pinned out"),
+                );
+            }
+            let buf = po.as_mut().unwrap();
+            unsafe {
+                cuda_core::memcpy_dtoh_async::<f32>(
+                    buf.as_mut_ptr(),
+                    o_out.device_pointer().cu_deviceptr(),
+                    h,
+                    stream,
+                )
+                .expect("gdp o D2H");
+                stream.synchronize().expect("gdp o sync");
+            }
+            buf.as_slice()[..h].to_vec()
+        };
+        // the o_proj tail rides the GDP arm's timing bucket; the STEP
+        // count stays with the window consult (one sublayer, two calls)
+        self.gdp_micros
+            .set(self.gdp_micros.get() + t0.elapsed().as_micros() as u64);
         Some(out_vec)
     }
 
@@ -2415,6 +2730,9 @@ impl NemoGpuModel {
     }
 
     /// #50 rung 4 class 3: the o_proj GEMV on the attention output.
+    /// #50 R7g (composed): `k` is the GATHERED full q width (the
+    /// replicated full-width blob) — mono's local width is the same
+    /// number there.
     pub fn mqa_o_gpu(
         &self,
         layer: usize,
@@ -2428,6 +2746,12 @@ impl NemoGpuModel {
         }
         let ord = self.mqa_layer_ids.iter().position(|&l| l == layer)?;
         let l = self.mqa_layers.get(ord)?;
+        if k != l.o_k {
+            // fail-soft would silently read garbage rows; refuse the
+            // mismatch loudly-shape instead (the caller falls back to
+            // the CPU qmm — visible in the missing consult line)
+            return None;
+        }
         let t0 = std::time::Instant::now();
         let v = self.mqa_gemv_rt(&l.o, attn_out, h, k, "mqa o")?;
         self.mqa_micros
@@ -2814,6 +3138,12 @@ impl NemoGpuModel {
         (self.dense_micros.get(), self.dense_steps.get())
     }
 
+    /// The grouped routed-expert MoE (stage 2b): the entry point mono
+    /// [`crate::nemochonk::latent_moe`] consults — ALL m*top_k slots,
+    /// GLOBAL expert ids, mono's ascending-slot weighted fold (slot-0
+    /// SET) on the D2H'd rows. The GEMV chain lives in
+    /// [`Self::moe_gemm_rows`]; the composed twin is
+    /// [`Self::moe_experts_cells`].
     pub fn moe_experts(
         &self,
         layer: usize,
@@ -2839,14 +3169,141 @@ impl NemoGpuModel {
         if m > max_m {
             return None;
         }
+        // mono: the identity slot map, global expert ids
+        let slot_idx: Vec<usize> = (0..r).collect();
+        let slot_expert: Vec<u32> = experts_per_tok.iter().flatten().copied().collect();
+        let slot_w: Vec<f32> = weights_per_tok.iter().flatten().copied().collect();
+        let rows = self.moe_gemm_rows(blob, lat, &slot_idx, &slot_expert, m, topk, latent, f, relu_clamp)?;
+        // mono's fold: ascending slot, slot-0 SET — the D2H'd row i is
+        // slot i (the identity map)
+        let mut out = vec![0.0f32; m * latent];
+        for t in 0..m {
+            let dst = &mut out[t * latent..(t + 1) * latent];
+            for s in 0..topk {
+                let slot = t * topk + s;
+                let src = &rows[slot * latent..(slot + 1) * latent];
+                let wv = weights_per_tok[t][s];
+                if s == 0 {
+                    for (o, v) in dst.iter_mut().zip(src) {
+                        *o = wv * v;
+                    }
+                } else {
+                    for (o, v) in dst.iter_mut().zip(src) {
+                        *o += wv * v;
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// #50 R7g (composed-GPU arm): the per-rank EP-block cells consult
+    /// — [`Self::moe_experts`]'s GEMV chain over ONLY this rank's OWNED
+    /// (token, slot) cells, with the GLOBAL expert ids REBASED to the
+    /// staging blob's local rows (id - ep_lo). Returns the PRE-WEIGHTED
+    /// per-slot cells — `(slot = t*top_k + s, w * down_row)` — for the
+    /// composed forward's dense-table writer; the FOLD STAYS CPU in
+    /// mono's exact slot order (the R7c MoE-fold record: mono folds
+    /// slot-major, so the composed arm gathers the dense table and
+    /// folds locally — never a chain combine). Per-row n-slice exact:
+    /// a slot's cell bits do not depend on which other slots share the
+    /// launch (the per-row independence that makes the rank's blob
+    /// rows bit-identical to mono's corresponding rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_experts_cells(
+        &self,
+        layer: usize,
+        lat: &[f32],
+        experts_per_tok: &[Vec<u32>],
+        weights_per_tok: &[Vec<f32>],
+        m: usize,
+        latent: usize,
+        f: usize,
+        relu_clamp: f32,
+        ep_lo: usize,
+        ep_len: usize,
+    ) -> Option<Vec<(usize, Vec<f32>)>> {
+        let ord = self.moe_layers.iter().position(|&l| l == layer)?;
+        let blob = self.blobs.get(ord)?;
+        let topk = experts_per_tok.first()?.len();
+        if m == 0 || topk == 0 {
+            return None;
+        }
+        let max_m = std::env::var("TEMPURA_NEMO_GPU_MAX_M")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        if m > max_m {
+            return None;
+        }
+        // filter the (t, slot) selection to the EP block + rebase the
+        // global ids to blob rows (mono's blob row for expert e is this
+        // rank's row e - ep_lo — the same GGUF bytes, the same repack)
+        let mut slot_idx: Vec<usize> = Vec::new();
+        let mut slot_expert: Vec<u32> = Vec::new();
+        let mut slot_w: Vec<f32> = Vec::new();
+        for t in 0..m {
+            for s in 0..topk {
+                let e = experts_per_tok[t][s] as usize;
+                if e >= ep_lo && e < ep_lo + ep_len {
+                    slot_idx.push(t * topk + s);
+                    slot_expert.push((e - ep_lo) as u32);
+                    slot_w.push(weights_per_tok[t][s]);
+                }
+            }
+        }
+        if slot_idx.is_empty() {
+            // fired, but this step routes nothing into the rank's block:
+            // the dense table's owned cells are zeros by construction
+            return Some(Vec::new());
+        }
+        let rows =
+            self.moe_gemm_rows(blob, lat, &slot_idx, &slot_expert, m, topk, latent, f, relu_clamp)?;
+        Some(
+            slot_idx
+                .into_iter()
+                .zip(slot_w)
+                .zip(rows.chunks(latent))
+                .map(|((slot, wv), row)| {
+                    (
+                        slot,
+                        row.iter().map(|&v| wv * v).collect::<Vec<f32>>(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The grouped routed-expert GEMV chain shared by
+    /// [`Self::moe_experts`] (mono) and [`Self::moe_experts_cells`]
+    /// (composed): the slot-major activation pack, the scalar or mma
+    /// tier over `slot_expert`'s BLOB-ROW ids, and the D2H'd [r, latent]
+    /// rows in row-i order (row i ↔ `slot_idx[i]`). The caller folds.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemm_rows(
+        &self,
+        blob: &NemoMoeBlobs,
+        lat: &[f32],
+        slot_idx: &[usize],
+        slot_expert: &[u32],
+        m: usize,
+        topk: usize,
+        latent: usize,
+        f: usize,
+        relu_clamp: f32,
+    ) -> Option<Vec<f32>> {
+        let r = slot_idx.len();
+        if r == 0 || m == 0 || topk == 0 {
+            return None;
+        }
         let stream = &self.stream;
         let use_mma = std::env::var("TEMPURA_NEMO_MMA").as_deref() == Ok("1");
         if !use_mma {
             return self.moe_experts_scalar(
                 blob,
                 lat,
-                experts_per_tok,
-                weights_per_tok,
+                slot_idx,
+                slot_expert,
                 m,
                 topk,
                 r,
@@ -2857,33 +3314,27 @@ impl NemoGpuModel {
         }
 
         // -- group the slots by expert (stable, ascending expert id) ------
-        let mut group_of: Vec<usize> = vec![usize::MAX; r];
         let mut group_expert: Vec<i32> = Vec::new();
         let mut group_rows: Vec<Vec<usize>> = Vec::new();
         {
-            // slot index = t*topk + s
             let mut seen: std::collections::BTreeMap<u32, usize> = Default::default();
-            for t in 0..m {
-                for s in 0..topk {
-                    let slot = t * topk + s;
-                    let e = experts_per_tok[t][s];
-                    let g = *seen.entry(e).or_insert_with(|| {
-                        group_expert.push(e as i32);
-                        group_rows.push(Vec::new());
-                        group_expert.len() - 1
-                    });
-                    group_of[slot] = g;
-                    group_rows[g].push(slot);
-                }
+            for i in 0..r {
+                let e = slot_expert[i];
+                let g = *seen.entry(e).or_insert_with(|| {
+                    group_expert.push(e as i32);
+                    group_rows.push(Vec::new());
+                    group_expert.len() - 1
+                });
+                group_rows[g].push(i);
             }
         }
         let g = group_expert.len();
         let g16 = g * 16;
-        // padded row of each slot: group*16 + position-in-group
+        // padded row of each row i: group*16 + position-in-group
         let mut row_src: Vec<i32> = vec![0; r];
         for (gi, rows) in group_rows.iter().enumerate() {
-            for (pos, &slot) in rows.iter().enumerate() {
-                row_src[slot] = (gi * 16 + pos) as i32;
+            for (pos, &i) in rows.iter().enumerate() {
+                row_src[i] = (gi * 16 + pos) as i32;
             }
         }
 
@@ -2927,13 +3378,11 @@ impl NemoGpuModel {
             {
                 let slice = buf.as_mut_slice();
                 slice[..g16 * latent].fill(0.0);
-                for t in 0..m {
-                    for s in 0..topk {
-                        let slot = t * topk + s;
-                        let base = row_src[slot] as usize * latent;
-                        slice[base..base + latent]
-                            .copy_from_slice(&lat[t * latent..(t + 1) * latent]);
-                    }
+                for i in 0..r {
+                    let base = row_src[i] as usize * latent;
+                    let t_of = slot_idx[i] / topk;
+                    slice[base..base + latent]
+                        .copy_from_slice(&lat[t_of * latent..(t_of + 1) * latent]);
                 }
             }
             let mut pi = self.pinned_ids.borrow_mut();
@@ -3027,17 +3476,14 @@ impl NemoGpuModel {
         let act_packed_v = typed(&act_packed, f / 2);
         let act_scales_v = typed_s(&act_scales, f / 32);
 
-        let lad = std::env::var("NEMO_LADDER").is_ok() && ord == 0;
+        let lad = std::env::var("NEMO_LADDER").is_ok();
         if lad {
             let lat0: Vec<String> = lat[..8.min(lat.len())]
                 .iter()
                 .map(|v| format!("{v:.5}"))
                 .collect();
             eprintln!("NEMO-BRIDGE lat-3: [{}]", lat0.join(","));
-            eprintln!(
-                "NEMO-BRIDGE ids-3: {:?} w-3: {:?}",
-                experts_per_tok[0], weights_per_tok[0]
-            );
+            eprintln!("NEMO-BRIDGE ids-3: {:?}", &slot_expert[..slot_expert.len().min(4)]);
         }
         // -- quantize + up mma + clamp --------------------------------------
         // #50 rung 5 lever 2: the ROW-SELECTIVE quantizers — the g16
@@ -3237,7 +3683,7 @@ impl NemoGpuModel {
             eprintln!("NEMO-BRIDGE act-3 slot0: [{}]", a.join(","));
         }
 
-        // -- pinned D2H + the host fold (original slot order) ---------------
+        // -- pinned D2H of the [r, latent] rows (row i ↔ slot_idx[i]) ------
         let routed_host: Vec<f32> = {
             let mut pr = self.pinned_routed.borrow_mut();
             let buf = pr.as_mut().expect("pinned routed");
@@ -3259,39 +3705,22 @@ impl NemoGpuModel {
             self.bx_steps.set(self.bx_steps.get() + 1);
             t_prof = std::time::Instant::now();
         }
-        let mut out = vec![0.0f32; m * latent];
-        for t in 0..m {
-            let dst = &mut out[t * latent..(t + 1) * latent];
-            for s in 0..topk {
-                let slot = t * topk + s;
-                let src = &routed_host[slot * latent..(slot + 1) * latent];
-                let wv = weights_per_tok[t][s];
-                if s == 0 {
-                    for (o, v) in dst.iter_mut().zip(src) {
-                        *o = wv * v;
-                    }
-                } else {
-                    for (o, v) in dst.iter_mut().zip(src) {
-                        *o += wv * v;
-                    }
-                }
-            }
-        }
-        Some(out)
+        Some(routed_host)
     }
 
     /// The scalar accurate tier (the default): slot-major pack -> the
     /// repacked-layout scalar rows-GEMV per projection -> device clamp ->
-    /// pinned D2H -> the host fold. No grouping, no activation
-    /// quantization -- f32 activations, the ggml-faithful per-row scales,
-    /// the probe-verified numerics class.
+    /// pinned D2H. No grouping, no activation quantization -- f32
+    /// activations, the ggml-faithful per-row scales, the probe-verified
+    /// numerics class. Returns the [r, latent] rows (row i ↔
+    /// slot_idx[i]); the caller folds.
     #[allow(clippy::too_many_arguments)]
     fn moe_experts_scalar(
         &self,
         blob: &NemoMoeBlobs,
         lat: &[f32],
-        experts_per_tok: &[Vec<u32>],
-        weights_per_tok: &[Vec<f32>],
+        slot_idx: &[usize],
+        slot_expert: &[u32],
         m: usize,
         topk: usize,
         r: usize,
@@ -3299,6 +3728,7 @@ impl NemoGpuModel {
         f: usize,
         relu_clamp: f32,
     ) -> Option<Vec<f32>> {
+        let _ = m;
         let stream = &self.stream;
         self.ensure_mma_scratch(r.max(1) * 16, r, latent, f)?;
         let x_f32 = self.mma_x_f32.borrow().clone();
@@ -3318,12 +3748,11 @@ impl NemoGpuModel {
             let buf = px.as_mut().expect("pinned x");
             {
                 let slice = buf.as_mut_slice();
-                for t in 0..m {
-                    for s_i in 0..topk {
-                        let base = (t * topk + s_i) * latent;
-                        slice[base..base + latent]
-                            .copy_from_slice(&lat[t * latent..(t + 1) * latent]);
-                    }
+                for i in 0..r {
+                    let base = i * latent;
+                    let t_of = slot_idx[i] / topk;
+                    slice[base..base + latent]
+                        .copy_from_slice(&lat[t_of * latent..(t_of + 1) * latent]);
                 }
             }
             let mut pi = self.pinned_ids.borrow_mut();
@@ -3336,10 +3765,8 @@ impl NemoGpuModel {
             let ibuf = pi.as_mut().expect("pinned ids");
             {
                 let slice = ibuf.as_mut_slice();
-                for t in 0..m {
-                    for (s_i, &e) in experts_per_tok[t].iter().enumerate() {
-                        slice[t * topk + s_i] = e as i32;
-                    }
+                for (i, &e) in slot_expert.iter().enumerate() {
+                    slice[i] = e as i32;
                 }
             }
             unsafe {
@@ -3414,7 +3841,7 @@ impl NemoGpuModel {
             };
             eprintln!(
                 "NEMO-XPACK lat={lat_first:?}\n  pinned={pinned_first:?}\n  dev={dev_first:?}\n  ids={ids_dev_first:?} (want {:?})",
-                &experts_per_tok[0][..r.min(4)]
+                &slot_expert[..r.min(4)]
             );
         }
         // exact act/routed views
@@ -3456,7 +3883,7 @@ impl NemoGpuModel {
             // kernel's own computed offsets
             let kb = blob.up_kb;
             let row_bytes = kb * 17;
-            let e0 = experts_per_tok[0][0] as usize;
+            let e0 = slot_expert[0] as usize;
             for nn in 0..2usize {
                 // the kernel's byte offsets for (e0, nn): data at
                 // layer_base + e0*n*f*row_bytes... we need layer_base --
@@ -3480,7 +3907,9 @@ impl NemoGpuModel {
                     )
                 };
                 // dequant row (repacked: data at [0..kb*16], scales at
-                // [kb*16..]) and dot with lat[0..latent]
+                // [kb*16..]) and dot with the row-0 activation
+                let t_of = slot_idx[0] / topk;
+                let lat_row = &lat[t_of * latent..(t_of + 1) * latent];
                 let mut expect_vals = vec![0f32; 1];
                 let mut acc = 0.0f64;
                 for b in 0..kb {
@@ -3501,8 +3930,8 @@ impl NemoGpuModel {
                             let sign = if nib & 8 != 0 { -1.0f32 } else { 1.0 };
                             sign * (f32::from_bits(0x4B000000 | v) - 8388608.0)
                         };
-                        acc += (kv(lo) * d * lat[b * 32 + j]) as f64;
-                        acc += (kv(hi) * d * lat[b * 32 + 16 + j]) as f64;
+                        acc += (kv(lo) * d * lat_row[b * 32 + j]) as f64;
+                        acc += (kv(hi) * d * lat_row[b * 32 + 16 + j]) as f64;
                     }
                 }
                 expect_vals[0] = acc as f32;
@@ -3533,7 +3962,7 @@ impl NemoGpuModel {
             .mxfp4
             .rows_gemm_repacked_into(&routed_v, &up, &blob.down_flat, &ids_v, r, latent, f)
             .expect("nemo-gpu: scalar down");
-        // pinned D2H + fold
+        // pinned D2H of the [r, latent] rows (row i ↔ slot_idx[i])
         let routed_host: Vec<f32> = {
             let mut pr = self.pinned_routed.borrow_mut();
             if pr.as_ref().map(|b| b.len() < r * latent).unwrap_or(true) {
@@ -3555,24 +3984,7 @@ impl NemoGpuModel {
             stream.synchronize().expect("nemo-gpu: stream sync");
             buf.as_slice()[..r * latent].to_vec()
         };
-        let mut out_v = vec![0.0f32; m * latent];
-        for t in 0..m {
-            let dst = &mut out_v[t * latent..(t + 1) * latent];
-            for s_i in 0..topk {
-                let src = &routed_host[(t * topk + s_i) * latent..(t * topk + s_i + 1) * latent];
-                let wv = weights_per_tok[t][s_i];
-                if s_i == 0 {
-                    for (o, v) in dst.iter_mut().zip(src) {
-                        *o = wv * v;
-                    }
-                } else {
-                    for (o, v) in dst.iter_mut().zip(src) {
-                        *o += wv * v;
-                    }
-                }
-            }
-        }
-        Some(out_v)
+        Some(routed_host)
     }
 
     fn ensure_mma_scratch(

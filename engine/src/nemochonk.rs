@@ -1458,174 +1458,205 @@ fn gdp_sublayer_tp(
     let eps = 1e-6f32;
     let prefix = format!("model.layers.{layer}");
 
-    let qd = g * d;
-    let kd = g * d * r;
-    let vd = g * vpw * r;
-    let mut q_seg = vec![0.0f32; m * qd];
-    let mut k_seg = vec![0.0f32; m * kd];
-    let mut v_seg = vec![0.0f32; m * vd];
-    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q_seg, m, qd, h);
-    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_seg, m, kd, h);
-    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_seg, m, vd, h);
-    let mut qkv = vec![0.0f32; m * channels];
-    for t in 0..m {
-        let row = &mut qkv[t * channels..(t + 1) * channels];
-        row[..qd].copy_from_slice(&q_seg[t * qd..(t + 1) * qd]);
-        row[qd..qd + kd].copy_from_slice(&k_seg[t * kd..(t + 1) * kd]);
-        row[qd + kd..].copy_from_slice(&v_seg[t * vd..(t + 1) * vd]);
-    }
-
-    let mut beta = vec![0.0f32; m * g * r];
-    qmm(qw, x, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, g * r, h);
-    for b in beta.iter_mut() {
-        *b = sigmoid(*b);
-    }
-    let mut alpha = vec![0.0f32; m * g];
-    qmm(qw, x, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, g, h);
-    let dt_b = weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias"));
-    let ssm_a = weight_f32(qw, &format!("{prefix}.ssm.A_log.weight"));
-    let mut decay = vec![0.0f32; m * g];
-    for t in 0..m {
-        for gi in 0..g {
-            let idx = t * g + gi;
-            let a = alpha[idx] + dt_b[gi];
-            decay[idx] = (1.0 + a.exp()).ln() * ssm_a[gi];
-        }
-    }
-
-    let conv_w = weight_f32(qw, &format!("{prefix}.ssm.conv1d.weight"));
-    debug_assert_eq!(conv_w.len(), kconv * channels);
-    dn_state.ensure_conv_state_len(dn_idx, hist * channels);
-    let hist_cols: Vec<f32> = dn_state.conv_state(dn_idx).to_vec();
-    let mut conv_out = vec![0.0f32; m * channels];
+    // #50 R7g (the composed-GPU arm): the WINDOW consult at m==1 —
+    // mono `gdp_sublayer_gpu`'s steps 1-6 over the rank's group window
+    // (the ssm_norm slice was global-index shifted at BRIDGE BUILD, so
+    // the device norm's local gi reads the global row — this forward's
+    // own ssm_norm delta). The o_proj runs AFTER the gather (below) —
+    // the gather intervenes in the composed arm.
+    let mut gdn_out = vec![0.0f32; m * nx.gdp_inner];
+    #[cfg(feature = "cutile")]
+    let mut window_done = false;
+    #[cfg(feature = "cutile")]
     {
-        let col = |t: isize| -> &[f32] {
-            if t < 0 {
-                let hi = (hist as isize + t) as usize;
-                &hist_cols[hi * channels..(hi + 1) * channels]
-            } else {
-                &qkv[t as usize * channels..(t as usize + 1) * channels]
+        if m == 1 && crate::nemochonk_gpu::nemo_gpu_enabled() {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                if let Some(normed) = gpu.gdp_window_gpu(layer, dn_idx, x, m, nx, dn_state) {
+                    gdn_out.copy_from_slice(&normed);
+                    window_done = true;
+                }
             }
-        };
+        }
+        if !window_done && m > 1 {
+            // the CPU prefill must see the device-resident state first
+            // (mono's epoch protocol — the composed CPU arm ran this as
+            // a no-op with the bridge absent)
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                gpu.gdp_sync_back(dn_state, nx);
+            }
+        }
+    }
+    #[cfg(not(feature = "cutile"))]
+    let window_done = false;
+    if !window_done {
+        let qd = g * d;
+        let kd = g * d * r;
+        let vd = g * vpw * r;
+        let mut q_seg = vec![0.0f32; m * qd];
+        let mut k_seg = vec![0.0f32; m * kd];
+        let mut v_seg = vec![0.0f32; m * vd];
+        qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q_seg, m, qd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_seg, m, kd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_seg, m, vd, h);
+        let mut qkv = vec![0.0f32; m * channels];
         for t in 0..m {
-            let cols = [
-                col(t as isize - hist as isize),
-                col(t as isize - hist as isize + 1),
-                col(t as isize - hist as isize + 2),
-                col(t as isize),
-            ];
-            for ch in 0..channels {
-                let mut s = 0.0f32;
-                for ki in 0..kconv {
-                    s += cols[ki][ch] * conv_w[ch * kconv + ki];
-                }
-                conv_out[t * channels + ch] = silu(s);
+            let row = &mut qkv[t * channels..(t + 1) * channels];
+            row[..qd].copy_from_slice(&q_seg[t * qd..(t + 1) * qd]);
+            row[qd..qd + kd].copy_from_slice(&k_seg[t * kd..(t + 1) * kd]);
+            row[qd + kd..].copy_from_slice(&v_seg[t * vd..(t + 1) * vd]);
+        }
+
+        let mut beta = vec![0.0f32; m * g * r];
+        qmm(qw, x, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, g * r, h);
+        for b in beta.iter_mut() {
+            *b = sigmoid(*b);
+        }
+        let mut alpha = vec![0.0f32; m * g];
+        qmm(qw, x, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, g, h);
+        let dt_b = weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias"));
+        let ssm_a = weight_f32(qw, &format!("{prefix}.ssm.A_log.weight"));
+        let mut decay = vec![0.0f32; m * g];
+        for t in 0..m {
+            for gi in 0..g {
+                let idx = t * g + gi;
+                let a = alpha[idx] + dt_b[gi];
+                decay[idx] = (1.0 + a.exp()).ln() * ssm_a[gi];
             }
         }
-        let cs = dn_state.conv_state_mut(dn_idx);
-        for hi in 0..hist {
-            let src_t = m as isize - hist as isize + hi as isize;
-            let src = col(src_t);
-            cs[hi * channels..(hi + 1) * channels].copy_from_slice(src);
-        }
-    }
 
-    let mut q = vec![0.0f32; m * qd];
-    for t in 0..m {
-        q[t * qd..(t + 1) * qd].copy_from_slice(&conv_out[t * channels..t * channels + qd]);
-    }
-    for t in 0..m {
-        for gi in 0..g {
-            l2_norm_in_place(&mut q[t * qd + gi * d..t * qd + (gi + 1) * d], eps);
-        }
-    }
-    let mut k = vec![0.0f32; m * kd];
-    for t in 0..m {
-        k[t * kd..(t + 1) * kd]
-            .copy_from_slice(&conv_out[t * channels + qd..t * channels + qd + kd]);
-    }
-    for t in 0..m {
-        for j in 0..r {
-            for gi in 0..g {
-                let off = t * kd + j * qd + gi * d;
-                l2_norm_in_place(&mut k[off..off + d], eps);
+        let conv_w = weight_f32(qw, &format!("{prefix}.ssm.conv1d.weight"));
+        debug_assert_eq!(conv_w.len(), kconv * channels);
+        dn_state.ensure_conv_state_len(dn_idx, hist * channels);
+        let hist_cols: Vec<f32> = dn_state.conv_state(dn_idx).to_vec();
+        let mut conv_out = vec![0.0f32; m * channels];
+        {
+            let col = |t: isize| -> &[f32] {
+                if t < 0 {
+                    let hi = (hist as isize + t) as usize;
+                    &hist_cols[hi * channels..(hi + 1) * channels]
+                } else {
+                    &qkv[t as usize * channels..(t as usize + 1) * channels]
+                }
+            };
+            for t in 0..m {
+                let cols = [
+                    col(t as isize - hist as isize),
+                    col(t as isize - hist as isize + 1),
+                    col(t as isize - hist as isize + 2),
+                    col(t as isize),
+                ];
+                for ch in 0..channels {
+                    let mut s = 0.0f32;
+                    for ki in 0..kconv {
+                        s += cols[ki][ch] * conv_w[ch * kconv + ki];
+                    }
+                    conv_out[t * channels + ch] = silu(s);
+                }
+            }
+            let cs = dn_state.conv_state_mut(dn_idx);
+            for hi in 0..hist {
+                let src_t = m as isize - hist as isize + hi as isize;
+                let src = col(src_t);
+                cs[hi * channels..(hi + 1) * channels].copy_from_slice(src);
             }
         }
-    }
-    let mut v = vec![0.0f32; m * vd];
-    for t in 0..m {
-        v[t * vd..(t + 1) * vd]
-            .copy_from_slice(&conv_out[t * channels + qd + kd..t * channels + channels]);
-    }
 
-    let state = dn_state.state_mut(dn_idx);
-    debug_assert_eq!(state.len(), g * d * d);
-    let scale = 1.0f32 / (d as f32).sqrt();
-    let mut gdn_out = vec![0.0f32; m * g * vpw];
-    let mut k_d = vec![0.0f32; d];
-    let mut v_pad = vec![0.0f32; d];
-    let mut delta = vec![0.0f32; d];
-    for t in 0..m {
-        for j in 0..r {
-            let read = j == r - 1;
+        let mut q = vec![0.0f32; m * qd];
+        for t in 0..m {
+            q[t * qd..(t + 1) * qd].copy_from_slice(&conv_out[t * channels..t * channels + qd]);
+        }
+        for t in 0..m {
             for gi in 0..g {
-                let s_off = gi * d * d;
-                if j == 0 {
-                    let dec = decay[t * g + gi].exp();
-                    for s in &mut state[s_off..s_off + d * d] {
-                        *s *= dec;
+                l2_norm_in_place(&mut q[t * qd + gi * d..t * qd + (gi + 1) * d], eps);
+            }
+        }
+        let mut k = vec![0.0f32; m * kd];
+        for t in 0..m {
+            k[t * kd..(t + 1) * kd]
+                .copy_from_slice(&conv_out[t * channels + qd..t * channels + qd + kd]);
+        }
+        for t in 0..m {
+            for j in 0..r {
+                for gi in 0..g {
+                    let off = t * kd + j * qd + gi * d;
+                    l2_norm_in_place(&mut k[off..off + d], eps);
+                }
+            }
+        }
+        let mut v = vec![0.0f32; m * vd];
+        for t in 0..m {
+            v[t * vd..(t + 1) * vd]
+                .copy_from_slice(&conv_out[t * channels + qd + kd..t * channels + channels]);
+        }
+
+        let state = dn_state.state_mut(dn_idx);
+        debug_assert_eq!(state.len(), g * d * d);
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let mut k_d = vec![0.0f32; d];
+        let mut v_pad = vec![0.0f32; d];
+        let mut delta = vec![0.0f32; d];
+        for t in 0..m {
+            for j in 0..r {
+                let read = j == r - 1;
+                for gi in 0..g {
+                    let s_off = gi * d * d;
+                    if j == 0 {
+                        let dec = decay[t * g + gi].exp();
+                        for s in &mut state[s_off..s_off + d * d] {
+                            *s *= dec;
+                        }
                     }
-                }
-                let k_src = &k[t * kd + j * qd + gi * d..t * kd + j * qd + (gi + 1) * d];
-                k_d.copy_from_slice(k_src);
-                v_pad.fill(0.0);
-                let v_src = &v[t * vd + j * (g * vpw) + gi * vpw
-                    ..t * vd + j * (g * vpw) + (gi + 1) * vpw];
-                v_pad[..vpw].copy_from_slice(v_src);
-                let beta_val = beta[t * (g * r) + j * g + gi];
-                for jj in 0..d {
-                    let row = &state[s_off + jj * d..s_off + (jj + 1) * d];
-                    let sum = sve_vec_dot_f32(row, &k_d);
-                    delta[jj] = beta_val * (v_pad[jj] - sum);
-                }
-                for jj in 0..d {
-                    let row = &mut state[s_off + jj * d..s_off + (jj + 1) * d];
-                    let dj = delta[jj];
-                    for i in 0..d {
-                        row[i] = dj.mul_add(k_d[i], row[i]);
-                    }
-                }
-                if read {
-                    let q_src = &q[t * qd + gi * d..t * qd + (gi + 1) * d];
-                    let out_off = t * (g * vpw) + gi * vpw;
-                    for jj in 0..vpw {
+                    let k_src = &k[t * kd + j * qd + gi * d..t * kd + j * qd + (gi + 1) * d];
+                    k_d.copy_from_slice(k_src);
+                    v_pad.fill(0.0);
+                    let v_src = &v[t * vd + j * (g * vpw) + gi * vpw
+                        ..t * vd + j * (g * vpw) + (gi + 1) * vpw];
+                    v_pad[..vpw].copy_from_slice(v_src);
+                    let beta_val = beta[t * (g * r) + j * g + gi];
+                    for jj in 0..d {
                         let row = &state[s_off + jj * d..s_off + (jj + 1) * d];
-                        gdn_out[out_off + jj] = sve_vec_dot_f32(row, q_src) * scale;
+                        let sum = sve_vec_dot_f32(row, &k_d);
+                        delta[jj] = beta_val * (v_pad[jj] - sum);
+                    }
+                    for jj in 0..d {
+                        let row = &mut state[s_off + jj * d..s_off + (jj + 1) * d];
+                        let dj = delta[jj];
+                        for i in 0..d {
+                            row[i] = dj.mul_add(k_d[i], row[i]);
+                        }
+                    }
+                    if read {
+                        let q_src = &q[t * qd + gi * d..t * qd + (gi + 1) * d];
+                        let out_off = t * (g * vpw) + gi * vpw;
+                        for jj in 0..vpw {
+                            let row = &state[s_off + jj * d..s_off + (jj + 1) * d];
+                            gdn_out[out_off + jj] = sve_vec_dot_f32(row, q_src) * scale;
+                        }
                     }
                 }
             }
         }
-    }
 
-    let mut z = vec![0.0f32; m * nx.gdp_inner];
-    qmm(qw, x, &format!("{prefix}.ssm.gate_proj.weight"), &mut z, m, nx.gdp_inner, h);
-    for (o, zv) in gdn_out.iter_mut().zip(z.iter()) {
-        *o *= silu(*zv);
-    }
-    // ssm_norm REPLICATES full-width — the local group gi_local is the
-    // GLOBAL group dims.gdp_lo + gi_local.
-    let ssm_norm = weight_f32(qw, &format!("{prefix}.ssm.norm.weight"));
-    for t in 0..m {
-        for gi in 0..g {
-            let off = t * nx.gdp_inner + gi * vpw;
-            CpuRMSNormGgml
-                .forward(
-                    &mut gdn_out[off..off + vpw],
-                    &ssm_norm[(dims.gdp_lo + gi) * vpw..(dims.gdp_lo + gi + 1) * vpw],
-                    vpw,
-                    nx.rms_eps,
-                )
-                .unwrap();
+        let mut z = vec![0.0f32; m * nx.gdp_inner];
+        qmm(qw, x, &format!("{prefix}.ssm.gate_proj.weight"), &mut z, m, nx.gdp_inner, h);
+        for (o, zv) in gdn_out.iter_mut().zip(z.iter()) {
+            *o *= silu(*zv);
+        }
+        // ssm_norm REPLICATES full-width — the local group gi_local is the
+        // GLOBAL group dims.gdp_lo + gi_local.
+        let ssm_norm = weight_f32(qw, &format!("{prefix}.ssm.norm.weight"));
+        for t in 0..m {
+            for gi in 0..g {
+                let off = t * nx.gdp_inner + gi * vpw;
+                CpuRMSNormGgml
+                    .forward(
+                        &mut gdn_out[off..off + vpw],
+                        &ssm_norm[(dims.gdp_lo + gi) * vpw..(dims.gdp_lo + gi + 1) * vpw],
+                        vpw,
+                        nx.rms_eps,
+                    )
+                    .unwrap();
+            }
         }
     }
     // the gather: the GROUP WINDOWS ARE NON-UNIFORM at world 3 (the
@@ -1654,6 +1685,20 @@ fn gdp_sublayer_tp(
             let src = r_ * m * seg_width + t * seg_width;
             let dst = t * inner_global + lo_r * vpw;
             full[dst..dst + len_r * vpw].copy_from_slice(&envelope[src..src + len_r * vpw]);
+        }
+    }
+    // #50 R7g: the composed o_proj consult — the REPLICATED full-width
+    // blob over the gathered window read (mono's in-consult o_proj
+    // class; per-row n-slice exact, so the bits match mono-GPU's).
+    #[cfg(feature = "cutile")]
+    {
+        if window_done {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                if let Some(o) = gpu.gdp_o_gpu(dn_idx, &full, m, h) {
+                    out[..m * h].copy_from_slice(&o);
+                    return;
+                }
+            }
         }
     }
     qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, inner_global);
@@ -1686,10 +1731,36 @@ fn mqa_sublayer_tp(
     let mut k_cur = vec![0.0f32; m * hd];
     let mut v_cur = vec![0.0f32; m * hd];
     let mut idx_k_cur = vec![0.0f32; m * idx_dim];
-    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
-    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
-    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
-    qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
+    // #50 R7g (the composed-GPU arm): the concat [q | k | v |
+    // indexer_attn_k] GEMV at the rank's WINDOW widths (mono's consult
+    // class — the shard's q rows ARE mono's window rows, k/v/idx_k
+    // replicate). m==1 decode only.
+    #[allow(unused_mut)]
+    let mut qkv_done = false;
+    #[cfg(feature = "cutile")]
+    if m == 1 && crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(concat) = gpu.mqa_qkv_gpu(layer, x, m, n_heads * hd + 2 * hd + idx_dim, h) {
+                let mut off = 0;
+                for (dst, len) in [
+                    (&mut q, n_heads * hd),
+                    (&mut k_cur, hd),
+                    (&mut v_cur, hd),
+                    (&mut idx_k_cur, idx_dim),
+                ] {
+                    dst.copy_from_slice(&concat[off..off + len]);
+                    off += len;
+                }
+                qkv_done = true;
+            }
+        }
+    }
+    if !qkv_done {
+        qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
+        qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
+    }
     for v in k_cur.iter_mut() {
         *v = f16_to_f32(f32_to_f16(*v));
     }
@@ -1739,7 +1810,22 @@ fn mqa_sublayer_tp(
             );
         }
         let mut iq = vec![0.0f32; m * n_h * idx_dim];
-        qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+        // #50 R7g: the engaged-only indexer_attn_q_b consult (replicated
+        // tensor — the identical-input invariant; mono's consult class)
+        #[allow(unused_mut)]
+        let mut iq_done = false;
+        #[cfg(feature = "cutile")]
+        if crate::nemochonk_gpu::nemo_gpu_enabled() {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                if let Some(iqv) = gpu.mqa_iq_gpu(layer, &qn, m, n_h * idx_dim, h) {
+                    iq.copy_from_slice(&iqv);
+                    iq_done = true;
+                }
+            }
+        }
+        if !iq_done {
+            qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+        }
         let mut w_raw = vec![0.0f32; m * n_h];
         qmm(qw, x, &format!("{prefix}.self_attn.indexer_proj.weight"), &mut w_raw, m, n_h, h);
         let wscale = 1.0f32 / ((idx_dim * n_h) as f32).sqrt();
@@ -1793,7 +1879,36 @@ fn mqa_sublayer_tp(
     // rank's head window only (per-head rows are independent).
     let kq_scale = 1.0f32 / (hd as f32).sqrt();
     let mut attn_out = vec![0.0f32; m * n_heads * hd];
-    {
+    // #50 R7g: the decode-attention consult at the rank's head window
+    // (mono's flash-decoding class; K/V replicate so every rank's
+    // mirror holds identical bytes — the window's head rows ARE mono's
+    // corresponding rows). DENSE-WINDOW only (!engage), same as mono;
+    // engaged rows stay on the CPU masked reference below.
+    #[allow(unused_mut)]
+    let mut attn_done = false;
+    #[cfg(feature = "cutile")]
+    if !engage && m == 1 && crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.mqa_attn_gpu(
+                layer,
+                cl,
+                &q,
+                &k_cur,
+                &v_cur,
+                n_past,
+                n_kv_total,
+                n_heads,
+                hd,
+                kq_scale,
+                &session.cache,
+                &mut session.nemo_kv_dev,
+            ) {
+                attn_out[..n_heads * hd].copy_from_slice(&o);
+                attn_done = true;
+            }
+        }
+    }
+    if !attn_done {
         let k_cache = session.cache.k_data(cl, n_kv_total).into_owned();
         let v_cache = session.cache.v_data(cl, n_kv_total).into_owned();
         let mut mask = vec![0.0f32; m * n_kv_total];
@@ -1836,6 +1951,20 @@ fn mqa_sublayer_tp(
             full[dst..dst + real_ch].copy_from_slice(&envelope[src..src + real_ch]);
         }
     }
+    // #50 R7g: the composed o_proj consult over the GATHERED full
+    // attn_out (the replicated full-width blob — mono's o_proj consult
+    // class at the global q width; the bits match mono-GPU's).
+    #[cfg(feature = "cutile")]
+    {
+        if crate::nemochonk_gpu::nemo_gpu_enabled() {
+            if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+                if let Some(o) = gpu.mqa_o_gpu(layer, &full, m, h, q_global) {
+                    out[..m * h].copy_from_slice(&o);
+                    return;
+                }
+            }
+        }
+    }
     qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_global);
 }
 
@@ -1865,8 +1994,26 @@ fn latent_moe_tp(
     let mut logits = vec![0.0f32; m * e];
     let probs_b = weight_f32(qw, &format!("{prefix}.mlp.exp_probs_bias.weight"));
     let mut lat = vec![0.0f32; m * latent];
-    qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
-    qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+    // #50 R7g (the composed-GPU arm): the pre consult — ONE concat
+    // [gate | latent_down] kpar GEMV over the REPLICATED full-width
+    // tensors (identical inputs -> identical bytes on every rank; the
+    // same class mono consults). m==1 decode only.
+    #[allow(unused_mut)]
+    let mut pre_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some((gl, la)) = gpu.moe_host_pre(layer, routed, m, e, latent, h) {
+                logits.copy_from_slice(&gl);
+                lat.copy_from_slice(&la);
+                pre_done = true;
+            }
+        }
+    }
+    if !pre_done {
+        qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
+        qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+    }
 
     let mut weights_per_tok: Vec<Vec<f32>> = Vec::with_capacity(m);
     let mut experts_per_tok: Vec<Vec<u32>> = Vec::with_capacity(m);
@@ -1909,26 +2056,60 @@ fn latent_moe_tp(
     // a row-slice of a 1-row GEMM is bit-identical, so the owner's cell
     // IS mono's cell).
     let mut table = vec![0.0f32; m * k * latent];
+    // #50 R7g: the CELLS consult — the grouped expert GEMV chain over
+    // ONLY this rank's EP block (global ids REBASED to the blob's local
+    // rows), returning the PRE-WEIGHTED per-slot cells; the fold stays
+    // CPU in mono's exact slot order (the R7c MoE-fold record).
+    #[allow(unused_mut)]
+    let mut cells_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            // the EP block from the SAME expert_block the plan stamped
+            // (tp_ring's single source of truth)
+            let (elo, ehi) = tp_ring::alltoall::expert_block(e, rank, world);
+            if let Some(cells) = gpu.moe_experts_cells(
+                layer,
+                &lat,
+                &experts_per_tok,
+                &weights_per_tok,
+                m,
+                latent,
+                f,
+                nx.relu_clamp,
+                elo,
+                ehi - elo,
+            ) {
+                for (slot, cell) in cells {
+                    let dst = &mut table[slot * latent..(slot + 1) * latent];
+                    dst.copy_from_slice(&cell);
+                }
+                cells_done = true;
+            }
+        }
+    }
     let mut act = vec![0.0f32; f];
     let mut down = vec![0.0f32; latent];
-    for t in 0..m {
-        let lat_row = &lat[t * latent..(t + 1) * latent];
-        for (slot, (&eid, &wv)) in experts_per_tok[t]
-            .iter()
-            .zip(&weights_per_tok[t])
-            .enumerate()
-        {
-            if tp_ring::alltoall::owns_expert(e, eid as usize, rank, world) {
-                let up_name = format!("{prefix}.mlp.experts.{eid}.up_proj.weight");
-                let down_name = format!("{prefix}.mlp.experts.{eid}.down_proj.weight");
-                qmm(qw, lat_row, &up_name, &mut act, 1, f, latent);
-                for a in act.iter_mut() {
-                    *a = relu_clamp_sq(*a, nx.relu_clamp);
-                }
-                qmm(qw, &act, &down_name, &mut down, 1, latent, f);
-                let dst = &mut table[(t * k + slot) * latent..(t * k + slot + 1) * latent];
-                for (o, dv) in dst.iter_mut().zip(&down) {
-                    *o = wv * dv;
+    if !cells_done {
+        for t in 0..m {
+            let lat_row = &lat[t * latent..(t + 1) * latent];
+            for (slot, (&eid, &wv)) in experts_per_tok[t]
+                .iter()
+                .zip(&weights_per_tok[t])
+                .enumerate()
+            {
+                if tp_ring::alltoall::owns_expert(e, eid as usize, rank, world) {
+                    let up_name = format!("{prefix}.mlp.experts.{eid}.up_proj.weight");
+                    let down_name = format!("{prefix}.mlp.experts.{eid}.down_proj.weight");
+                    qmm(qw, lat_row, &up_name, &mut act, 1, f, latent);
+                    for a in act.iter_mut() {
+                        *a = relu_clamp_sq(*a, nx.relu_clamp);
+                    }
+                    qmm(qw, &act, &down_name, &mut down, 1, latent, f);
+                    let dst = &mut table[(t * k + slot) * latent..(t * k + slot + 1) * latent];
+                    for (o, dv) in dst.iter_mut().zip(&down) {
+                        *o = wv * dv;
+                    }
                 }
             }
         }
@@ -1971,16 +2152,32 @@ fn latent_moe_tp(
     }
     // shared expert OUTSIDE the latent + the final add — replicated,
     // mono's exact sequence.
-    let mut shared = vec![0.0f32; m * h];
-    let mut s_up = vec![0.0f32; m * f];
-    qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
-    for a in s_up.iter_mut() {
-        *a = relu_clamp_sq(*a, nx.relu_clamp);
+    // #50 R7g: the post consult — latent_up + the shared chain + the
+    // final add in ONE device round-trip over the REPLICATED
+    // full-width tensors (mono's consult class). m==1 decode only.
+    #[allow(unused_mut)]
+    let mut post_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(o) = gpu.moe_host_post(layer, &moe, x, m, h, latent, f, nx.relu_clamp) {
+                out[..m * h].copy_from_slice(&o);
+                post_done = true;
+            }
+        }
     }
-    qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
-    qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
-    for (o, s) in out.iter_mut().zip(&shared) {
-        *o += s;
+    if !post_done {
+        let mut shared = vec![0.0f32; m * h];
+        let mut s_up = vec![0.0f32; m * f];
+        qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
+        for a in s_up.iter_mut() {
+            *a = relu_clamp_sq(*a, nx.relu_clamp);
+        }
+        qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
+        qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
+        for (o, s) in out.iter_mut().zip(&shared) {
+            *o += s;
+        }
     }
 }
 
@@ -2098,7 +2295,24 @@ pub fn forward_nemochonk_tp(
     hc_read(&streams, &head_read, &output_norm, eps, m, h, hc, &mut cur);
     let last = &cur[(m - 1) * h..m * h];
     let mut seg = vec![0.0f32; dims.base.vocab_loc];
-    qmm(qw, last, "lm_head.weight", &mut seg, 1, dims.base.vocab_loc, h);
+    // #50 R7g: the lm_head consult at the VOCAB WINDOW (the shard's
+    // [vocab_loc, h] blob; mono's consult class — per-row n-slice exact,
+    // the window's logits rows ARE mono's corresponding rows). The
+    // gather below assembles the full row.
+    #[allow(unused_mut)]
+    let mut lm_done = false;
+    #[cfg(feature = "cutile")]
+    if crate::nemochonk_gpu::nemo_gpu_enabled() {
+        if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
+            if let Some(v) = gpu.lm_head_gpu(last, dims.base.vocab_loc, h) {
+                seg.copy_from_slice(&v);
+                lm_done = true;
+            }
+        }
+    }
+    if !lm_done {
+        qmm(qw, last, "lm_head.weight", &mut seg, 1, dims.base.vocab_loc, h);
+    }
     let envelope = tp_gather(ep, &seg, "lm_head");
     let vocab_padded = world * dims.base.vocab_loc;
     let mut padded = vec![0.0f32; vocab_padded];
