@@ -51,7 +51,6 @@ ssh -o ConnectTimeout=8 "$R1" "[ -f '$SHARD1' ]" 2>/dev/null \
 
 if [ -n "${STAGE:-}" ]; then
     echo "== staging the shards + the mono GGUF from fishtank (/dev/shm = RAM)"
-    for spec in "nano-r0.gguf:$SHARD0" ; do :; done
     rsync -a --inplace "$FISHTANK:/data/nemo-tp2/nano-r0.gguf" "$SHARD0"
     rsync -a --inplace "$FISHTANK:/data/nemo-tp2/nano-r1.gguf" "/tmp/opencode/nano-r1.gguf"
     rsync -a --inplace /tmp/opencode/nano-r1.gguf "$R1:$SHARD1" && rm -f /tmp/opencode/nano-r1.gguf
