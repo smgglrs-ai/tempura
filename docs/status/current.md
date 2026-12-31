@@ -159,6 +159,23 @@ arm's.
      the composed arm's wall was 257 s/rank vs mono's 497.5 s
      (1.9×/rank). The R7d Flash GPU arm inherits this decomposition
      at 2× widths.
+  7. **THE 2560 INDEXER ARM — the mono draw + the honest anchor
+     delta**: the mono-GPU 2560×1 arm on this tree drew **nll
+     2252.901437 / bits 40a199cd89178d6e** (3000.4 s, 0 NaN, count
+     1279) vs the standing mask-round anchor 2253.658471 /
+     40a19b5123117ff5 — a **-0.034% delta**, the NEAR-TIE CLASS at
+     the engaged top-2048 selection boundary (the mask round's own
+     record: the 2560 arm is the one whose r5-session draw did not
+     reproduce — the "GPU-conditions class"; the 512 arms reproduce
+     bit-exactly everywhere). The run also sat at 121 GB used / 2 GB
+     available (GDP 8.57 ms/step — pressure-slowed, numerics-neutral)
+     — the arm needs the qwen4-style N>=3-run mean ± spread
+     re-baseline protocol before its anchors are treated as
+     single-draw-exact (recorded as the follow-up; the mono-512 arm
+     DID reproduce bit-exactly on this tree, so the code changes are
+     not the suspect class). The composed-2560 arm gates against the
+     SAME-SESSION mono draw — the apples-to-apples comparison the
+     criterion names.
 
 ---
 
