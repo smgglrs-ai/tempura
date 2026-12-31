@@ -1,5 +1,90 @@
 ---
 
+**STATUS 2026-12-31c (branches `nemochonk-r6` @ tempura + `tp-uv-composite-probe`
+@ collectives — #50 rung 6 OPENING: THE REG-VS-DEV RE-MEASURE AT THE
+RUNG-2/5 KERNEL CLASSES + THE TP=2/3 PAIRING DESIGN FREEZE. Session:
+subagent of the org master (window to 2026-12-31 17:30 CET;
+repo-tempura + gb10-9b99 + gb10-a772 claimed with touch heartbeats,
+fishtank compile-checks only, d33b untouched). The tip CI first:
+main `45185cb3` — Deploy Docs 34s + cargo-deny 2m30s green (runs
+52879859876 / 52879859090); Kani (52879859019) 63/64 jobs green with
+the kani-kernels shard anomalously long at record time (3.5 h vs the
+~100-min norm), conclusion appended below when it lands. The design
+record: #50 issuecomment-8241982887 (+ the #53 cross-ref
+issuecomment-8241987268).)**
+
+**THE RE-MEASURE (the discriminator's caveat — "a ≤5% delta could grow
+at the new class" — answered at the classes the engine runs today; the
+probe's third layout comp = anon mmap → ibv reg_mr →
+cuMemHostRegister(DEVICEMAP), the round-32/33 composite, reg_mr BEFORE
+the CUDA registration; both nodes, 3 runs, X925-pinned, binaries
+md5-identical across nodes; same-bytes bit-identity gates fail-closed):**
+
+1. **The EXPERT class (fat128 mma, cold): comp ≡ dev** — up: comp
+   117.4/117.2 vs dev 118.5/120.3 (9b99/a772); down: comp 107.8/111.1
+   vs dev 91.4/94.3 — **the composite is +18% AHEAD on the down shape,
+   both nodes**. The rung-2 verdict HOLDS at the new class: the expert
+   home stays host-registered composite, fabric-reachable AND
+   SM-readable, at zero SM-read cost.
+2. **The TRUNK class (kpar8_db Q6K GEMV, n=18528 kb=24): the host-page
+   tax is −20…−25%** (9b99: dev 188.6-197.8 vs reg 148.0-158.6; a772:
+   190.8 vs 152.8; comp ≡ reg) — **the tax GROWS with achieved
+   bandwidth** (±5-7% @ 9-13 GB/s; −4…+18% @ 91-120; −20-25% @
+   ~190-200). Design consequence: the trunk Q6K blobs stay
+   DEVICE-resident at TP (they cross no wire at decode).
+3. **The ACTIVATION tail (rowsel quantizers, r=10 of rows=160):
+   layout-neutral** (k=768: 1.98-2.12 GB/s; k=4096 fused: 4.24-4.53;
+   all layouts, both nodes; zero bit mismatches) — the wire's
+   stage slots and the SMs share one page class at zero cost. The
+   linear-stream reader reproduces the recorded 17% dev-ahead class
+   (reg 4.04-4.10 / comp 4.18-4.25 / dev 4.83-4.86); the ibv pinning
+   HELPS (+4% over plain reg).
+4. **THE KPAR8 OOB FINDING (routed to the kernels owner):** the
+   bit-identity gate caught the kernel reading non-blob bytes at
+   (n=18528, kb=24) — arithmetically-impossible output values (NaN,
+   ~1e38 vs a legit max ~4e10), rows 0-287 only, count varies per run
+   (0-84), garbage differs by memory class. The engine's
+   device-resident blobs carry the same UB class (deterministic per
+   allocation, gate-absorbed to date). The timings stand; the probe's
+   kpar8 gate is the standing regression catch.
+5. **THE FABRIC RAIL (the #53 protocol A/B'd plain vs composite on BOTH
+   ends, 9b99↔a772): ZERO fabric cost** — 256 KiB: 11.56-11.74 vs
+   11.48-11.85 GB/s; 64 KiB: 10.84-11.50 vs 11.09-11.13; 4 KiB:
+   3.73-4.01; the small-write latency IDENTICAL (3.5/3.5 µs p50 at
+   64 B; 4.1/4.1 at 4 KiB). The round-32 "9.1 GB/s cross-node RDMA"
+   was its window-1 protocol's serialization, never a composite cost.
+   The R1/R2 fresh-QP freeze class hit 3/24 legs (the recorded 2/3-clean
+   class); every leg re-ran clean.
+
+**THE TP=2/3 PAIRING DESIGN — THE FREEZE (the full record on #50):
+TP=3 on the official 240.57-GiB class (80.2 GiB/rank, fits at FULL 1M
+ctx ≈ 100.7 GiB/rank vs 123 usable) + TP=2 on the MXFP4-GGUF class
+(108.7 GiB/rank) as the reduced-fabric arm; experts EP-split 171/171/170
+on host-registered composite; GDP state 13/13/14 groups; Q-heads
+11/11/10 with replicated KV+indexer (the 1-KV-head MQA); lm_head
+vocab-sharded 87,382×3 (V'=262,146 padded); trunk blobs device-resident;
+per-STEP collectives over the uverbs wire (decode bill ≈ 0.55 ms/step =
+1.3% of the projected 38-44 ms/step/rank ≈ 23-26 tok/s at TP=3 — the
+Nano's single-node class at 4.4× the model). Two Flash port-surface
+deltas found in the staged params.json: `router_bias_space=logit` (the
+Nano's is SCORE) + `dsa.sharing` with 12 'full' entries (every 6th
+attention layer shares KV — the Nano's U2 read no sharing key). The
+honest long-context caveat: the indexer score pass is O(ctx) (~13
+GB/step at 1M, DERIVED) — the 1M arm is the memory-existence proof;
+the serving arm anchors at ≤262K ctx until the indexer GPU port lands.**
+
+**Artifacts:** the probe extensions (`NEMO_PROBE_LAYOUT=1` + the comp
+arm in `NEMO_PROBE_BW`; `UV_COMPOSITE=1` in tp-uv pair-server/bw/lat,
+fail-closed) on the two branches, NOT merged — the master integrates
+per the r3c/r5 handoff pattern. Raw: `/tmp/opencode/r6-{layout,bw}-{9b99,a772}.log`
+(nodes), `/tmp/opencode/r6-fabric/` + the A/B driver (laptop), the
+fabric server logs `/tmp/opencode/srv-*.log` (a772). Follow-ups:
+the kpar8 OOB (kernels owner), the engaged-mask divergence (the
+master's call), the indexer GPU port, the MTP sidecar, the d33b
+third-rank bring-up (its legs already pair-map-measured).
+
+---
+
 **STATUS 2026-12-31b (branch `nemochonk-r5` — #50 rung 3 RUNG 5: THE MQA
 DECODE-ATTENTION KERNEL + THE ACTIVATION TAIL, ppl-gated end to end.
 Session: subagent of the org master (window to 2026-12-31 15:00 CET;
