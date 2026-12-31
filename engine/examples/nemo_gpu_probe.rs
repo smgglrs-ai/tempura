@@ -14,8 +14,8 @@
 
 use cuda_core::CudaContext;
 use cutile::prelude::{DeviceOp, IntoPartition, TileKernel, ToHostVec};
-use std::ffi::CString;
 use cutile::tensor::Tensor;
+use std::ffi::CString;
 use std::sync::Arc;
 use tempura_kernels::cutile_mxfp4::CutileMxfp4Gemm;
 
@@ -56,6 +56,15 @@ fn main() {
     // cudaMalloc'd, cold and L2-hot, at the recorded decode shapes.
     if std::env::var("NEMO_PROBE_BW").is_ok() {
         bw_ladder(&gemm, &stream, &ctx);
+        return;
+    }
+
+    // #50 rung 6 — the LAYOUT MATRIX (NEMO_PROBE_LAYOUT=1): the rung-2/5
+    // kernel classes (the kpar8_db Q6K GEMV, the row-selective activation
+    // tail) against reg / comp / dev memory — the TP design freeze's
+    // reg-vs-dev re-measure at the classes the engine runs today.
+    if std::env::var("NEMO_PROBE_LAYOUT").is_ok() {
+        layout_matrix(&gemm, &stream, &ctx);
         return;
     }
 
@@ -122,9 +131,8 @@ fn main() {
 
     // -- the CPU reference (ggml-faithful dequant + f64 dot) ---------------
     use tempura_kernels::ggml::blocks::BlockMxfp4;
-    let blob_blocks: &[BlockMxfp4] = unsafe {
-        std::slice::from_raw_parts(blob.as_ptr() as *const BlockMxfp4, blob_bytes / 17)
-    };
+    let blob_blocks: &[BlockMxfp4] =
+        unsafe { std::slice::from_raw_parts(blob.as_ptr() as *const BlockMxfp4, blob_bytes / 17) };
     let mut deq = vec![0.0f32; K];
     let mut expect = vec![0.0f32; R * N];
     for (r, &e) in ids_host.iter().enumerate() {
@@ -142,11 +150,10 @@ fn main() {
 
     // -- upload + run the kernel ------------------------------------------
     let blob_words = blob_bytes / 4;
-    let blob_dev =
-        cuda_core::DeviceBuffer::<u32>::from_host(&stream, unsafe {
-            std::slice::from_raw_parts(blob.as_ptr() as *const u32, blob_words)
-        })
-        .expect("blob alloc+H2D");
+    let blob_dev = cuda_core::DeviceBuffer::<u32>::from_host(&stream, unsafe {
+        std::slice::from_raw_parts(blob.as_ptr() as *const u32, blob_words)
+    })
+    .expect("blob alloc+H2D");
     let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
         Tensor::borrow_raw_parts(
             blob_dev.cu_deviceptr(),
@@ -167,12 +174,7 @@ fn main() {
     let ids_dev =
         cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_host).expect("ids alloc+H2D");
     let ids: Arc<Tensor<i32>> = Arc::new(unsafe {
-        Tensor::borrow_raw_parts(
-            ids_dev.cu_deviceptr(),
-            ctx.clone(),
-            vec![R as i32],
-            vec![1],
-        )
+        Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![R as i32], vec![1])
     });
 
     let t0 = std::time::Instant::now();
@@ -208,15 +210,25 @@ fn main() {
                 "0",
                 got[nn],
                 expect[nn],
-                if expect[nn] != 0.0 { got[nn] / expect[nn] } else { 0.0 }
+                if expect[nn] != 0.0 {
+                    got[nn] / expect[nn]
+                } else {
+                    0.0
+                }
             );
         }
         // block 0 of expert 1 row 0: the exact bytes both sides decode
         let b0 = &blob[(1 * N + 0) * K_BLOCKS * 17..][..17];
         println!("  block bytes: {:02x?}", b0);
-        println!("  b0[0] dec={} hex={:02x} blob[13056] dec={}", b0[0], b0[0], blob[13056]);
+        println!(
+            "  b0[0] dec={} hex={:02x} blob[13056] dec={}",
+            b0[0], b0[0], blob[13056]
+        );
         for nn in 0..2.min(N) {
-            println!("  got[0..8] for nn={nn}: {:?}", &got[nn*N..nn*N+8].to_vec());
+            println!(
+                "  got[0..8] for nn={nn}: {:?}",
+                &got[nn * N..nn * N + 8].to_vec()
+            );
         }
         println!(
             "  scale={} half={:e} qs0={:02x} lo_kv={} hi_kv={}",
@@ -239,21 +251,23 @@ fn main() {
         use cuda_core::CudaContext;
         let file = std::fs::File::open(&gguf_path).expect("open gguf");
         let map = unsafe { memmap2::MmapOptions::new().map(&file).expect("mmap") };
-        println!("gguf mmapped {} bytes; raw VA {:#x}", map.len(), map.as_ptr() as usize);
+        println!(
+            "gguf mmapped {} bytes; raw VA {:#x}",
+            map.len(),
+            map.as_ptr() as usize
+        );
         // the layer-3 up blob: parse via the loader to get the expert-0 ptr
-        let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(std::path::Path::new(&gguf_path))
-            .expect("loader");
+        let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(
+            std::path::Path::new(&gguf_path),
+        )
+        .expect("loader");
         let cfg = loader.config.clone();
         let qw = loader.to_quantized_weights();
         let nx = cfg.nemochonk.as_ref().unwrap();
         let (dtype, e0) = qw
             .get_typed("model.layers.3.mlp.experts.0.up_proj.weight")
             .expect("expert tensor");
-        println!(
-            "layer.3 experts.0.up: dtype={:?} len={}",
-            dtype,
-            e0.len()
-        );
+        println!("layer.3 experts.0.up: dtype={:?} len={}", dtype, e0.len());
         // ONE FULL expert (4096 rows) -- the timing arm launches N=4096
         // rows, so the copied blob must cover them (the earlier 512-row
         // copy caused OOB reads: bounds warnings, then 719)
@@ -300,12 +314,14 @@ fn main() {
             p as *mut u8
         };
         let blob_bytes = e2_bytes;
-        let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
-            sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
-                  ["cuMemHostRegister_v2", "cuMemHostRegister"]);
-        let sym_gdp: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
-            sym2!(unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
-                  ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]);
+        let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 = sym2!(
+            unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+            ["cuMemHostRegister_v2", "cuMemHostRegister"]
+        );
+        let sym_gdp: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 = sym2!(
+            unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+            ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]
+        );
         // REGISTER FIRST (zero pages), WRITE SECOND -- the composite
         // protocol; registering pre-written pages races the device PTEs
         let rc = unsafe { sym_reg(reg_buf as *mut _, blob_bytes, 0x2) };
@@ -328,7 +344,12 @@ fn main() {
             // the repacked verify below are unaffected).
             if std::env::var("NEMO_PROBE_NO_RAW").is_err() {
                 let w_view: Arc<Tensor<u32>> = Arc::new(unsafe {
-                    Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
+                    Tensor::borrow_raw_parts(
+                        reg_buf as u64,
+                        ctx.clone(),
+                        vec![(blob_bytes / 4) as i32],
+                        vec![1],
+                    )
                 });
                 let mut xt = vec![0.0f32; 2 * 768];
                 for k in 0..768 {
@@ -344,14 +365,21 @@ fn main() {
                 };
                 let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
                 let x_v: Arc<Tensor<f32>> = Arc::new(unsafe {
-                    Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 768) as i32], vec![1])
+                    Tensor::borrow_raw_parts(
+                        x_dev.cu_deviceptr(),
+                        ctx.clone(),
+                        vec![(2 * 768) as i32],
+                        vec![1],
+                    )
                 });
                 let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
                 let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
                     Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
                 });
                 eprintln!("verify: launching");
-                let out = gemm.rows_gemm(&x_v, &w_view, &ids_v, 2, 4096, 768).expect("verify rows_gemm");
+                let out = gemm
+                    .rows_gemm(&x_v, &w_view, &ids_v, 2, 4096, 768)
+                    .expect("verify rows_gemm");
                 eprintln!("verify: kernel done");
                 let got = out.clone().to_host_vec().sync_on(&stream).unwrap();
                 eprintln!("verify: d2h done");
@@ -393,7 +421,10 @@ fn main() {
                     }
                 }
                 println!("registered-buffer verify: max_rel={max_rel:.3e} worst={worst} (row {} nn {}) zero_got={n_zero_got} doubled={n_doubled}", worst / 4096, worst % 4096);
-                println!("  worst got={:.6e} expect={:.6e}", got[worst], expect[worst]);
+                println!(
+                    "  worst got={:.6e} expect={:.6e}",
+                    got[worst], expect[worst]
+                );
                 // per-row-block pattern: count mismatches per 512-neuron chunk
                 let mut by_chunk = vec![0usize; 8];
                 for i in 0..2 * 4096 {
@@ -407,17 +438,20 @@ fn main() {
                 println!("  expect[0..4] = {:?}", &expect[..4]);
                 // driver-copy view: cuMemcpyDtoH through the registered dptr
                 {
-                    let memcpy_dtoh: unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32 =
-                        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32,
-                              ["cuMemcpyDtoH_v2", "cuMemcpyDtoH"]);
+                    let memcpy_dtoh: unsafe extern "C" fn(
+                        *mut std::ffi::c_void,
+                        u64,
+                        usize,
+                    ) -> i32 = sym2!(
+                        unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32,
+                        ["cuMemcpyDtoH_v2", "cuMemcpyDtoH"]
+                    );
                     let mut dptr2 = 0u64;
                     let rc2 = unsafe { get_dev_ptr_of(&mut dptr2, reg_buf as *mut _) };
                     println!("  get_dev_ptr rc={rc2} dptr={dptr2:#x}");
                     let mut buf = vec![0u8; 64];
                     let rc3 = unsafe { memcpy_dtoh(buf.as_mut_ptr() as *mut _, dptr2, 64) };
-                    let host_first: Vec<u8> = (0..64)
-                        .map(|i| unsafe { *reg_buf.add(i) })
-                        .collect();
+                    let host_first: Vec<u8> = (0..64).map(|i| unsafe { *reg_buf.add(i) }).collect();
                     println!(
                         "  DtoH rc={rc3} match={} (dev {:02x?} host {:02x?})",
                         buf == host_first,
@@ -432,7 +466,12 @@ fn main() {
                 println!("PASS: the registered-buffer read path is faithful");
             }
             let weights: Arc<Tensor<u32>> = Arc::new(unsafe {
-                Tensor::borrow_raw_parts(reg_buf as u64, ctx.clone(), vec![(blob_bytes / 4) as i32], vec![1])
+                Tensor::borrow_raw_parts(
+                    reg_buf as u64,
+                    ctx.clone(),
+                    vec![(blob_bytes / 4) as i32],
+                    vec![1],
+                )
             });
             // up: R=10 N=4096 K=768 ; down: R=10 N=768 K=4096
             let mut xt = vec![0.0f32; 10 * 4096];
@@ -442,13 +481,21 @@ fn main() {
             let ids_t: Vec<i32> = vec![0; 10];
             let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
             let x_t: Arc<Tensor<f32>> = Arc::new(unsafe {
-                Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(10 * 4096) as i32], vec![1])
+                Tensor::borrow_raw_parts(
+                    x_dev.cu_deviceptr(),
+                    ctx.clone(),
+                    vec![(10 * 4096) as i32],
+                    vec![1],
+                )
             });
             let ids_dev = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
             let ids_v: Arc<Tensor<i32>> = Arc::new(unsafe {
                 Tensor::borrow_raw_parts(ids_dev.cu_deviceptr(), ctx.clone(), vec![10], vec![1])
             });
-            for (r, n, k, label) in [(10usize, 4096usize, 768usize, "up"), (10, 768, 4096, "down")] {
+            for (r, n, k, label) in [
+                (10usize, 4096usize, 768usize, "up"),
+                (10, 768, 4096, "down"),
+            ] {
                 // warmup (JIT)
                 let _ = gemm.rows_gemm(&x_t, &weights, &ids_v, r, n, k);
                 let t0 = std::time::Instant::now();
@@ -469,18 +516,13 @@ fn main() {
                     *v = (i as f32 * 0.11).sin();
                 }
                 let ids_host: Vec<i32> = vec![0; 10];
-                let x_pool =
-                    cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).unwrap();
-                let act_pool = cuda_core::DeviceBuffer::<f32>::from_host(
-                    &stream,
-                    &vec![0.0f32; 10 * 4096],
-                )
-                .unwrap();
-                let routed_pool = cuda_core::DeviceBuffer::<f32>::from_host(
-                    &stream,
-                    &vec![0.0f32; 10 * 768],
-                )
-                .unwrap();
+                let x_pool = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &x_host).unwrap();
+                let act_pool =
+                    cuda_core::DeviceBuffer::<f32>::from_host(&stream, &vec![0.0f32; 10 * 4096])
+                        .unwrap();
+                let routed_pool =
+                    cuda_core::DeviceBuffer::<f32>::from_host(&stream, &vec![0.0f32; 10 * 768])
+                        .unwrap();
                 let mk_view = |buf: &cuda_core::DeviceBuffer<f32>, len: usize| -> Tensor<f32> {
                     unsafe {
                         Tensor::borrow_raw_parts(
@@ -494,7 +536,8 @@ fn main() {
                 let x_v = mk_view(&x_pool, 10 * k);
                 let act_v = mk_view(&act_pool, 10 * 4096);
                 let routed_v = mk_view(&routed_pool, 10 * 768);
-                let ids_arc: Arc<Tensor<i32>> = Arc::new(mk_view_i32(&ids_dev_for(&stream, &ids_host), &ctx));
+                let ids_arc: Arc<Tensor<i32>> =
+                    Arc::new(mk_view_i32(&ids_dev_for(&stream, &ids_host), &ctx));
                 let mut acc = std::time::Duration::ZERO;
                 let mut t_h2d = std::time::Duration::ZERO;
                 let mut t_up = std::time::Duration::ZERO;
@@ -559,118 +602,155 @@ fn main() {
                 );
             }
 
-                // -- the repacked-kernel verify (the accurate tier's kernel
-                // over the repacked layout, vs the CPU dequant reference) --
-                // self-contained: own repacked buffer, own registration
-                {
-                    let row_b = 24 * 17;
-                    let data_b = 24 * 16;
-                    let rep_bytes = E2 * 4096 * row_b;
-                    let rep = unsafe {
-                        let p = libc::mmap(
-                            std::ptr::null_mut(),
-                            rep_bytes + (64 * 1024),
-                            libc::PROT_READ | libc::PROT_WRITE,
-                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
-                            -1,
-                            0,
-                        );
-                        if p == libc::MAP_FAILED {
-                            println!("repacked verify: mmap failed");
-                            std::process::exit(1);
-                        }
-                        p as *mut u8
-                    };
-                    let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
-                    if rc_r == 0 {
-                        for e in 0..E2 {
-                            for n_i in 0..4096usize {
-                                let src = unsafe {
-                                    std::slice::from_raw_parts(reg_buf.add((e * 4096 + n_i) * row_b), row_b)
-                                };
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(rep.add((e * 4096 + n_i) * row_b), row_b)
-                                };
-                                for b in 0..24 {
-                                    dst[b * 16..b * 16 + 16].copy_from_slice(&src[b * 17 + 1..b * 17 + 17]);
-                                    dst[data_b + b] = src[b * 17];
-                                }
-                            }
-                        }
-                        let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
-                            Tensor::borrow_raw_parts(rep as u64, ctx.clone(), vec![(rep_bytes / 4) as i32], vec![1])
-                        });
-                        let mut xt = vec![0.0f32; 2 * 768];
-                        for k in 0..768 {
-                            xt[k] = (k as f32 * 0.21).sin() * 0.5;
-                            xt[768 + k] = (k as f32 * 0.13).cos();
-                        }
-                        let ids_t: Vec<i32> = vec![0, 1];
-                        let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
-                        let x_v2: Arc<Tensor<f32>> = Arc::new(unsafe {
-                            Tensor::borrow_raw_parts(x_dev.cu_deviceptr(), ctx.clone(), vec![(2 * 768) as i32], vec![1])
-                        });
-                        let ids_dev2 = cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
-                        let ids_v2: Arc<Tensor<i32>> = Arc::new(unsafe {
-                            Tensor::borrow_raw_parts(ids_dev2.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
-                        });
-                        let out_pool = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &vec![0.0f32; 2 * 4096]).unwrap();
-                        let out_v2: Tensor<f32> = unsafe {
-                            Tensor::borrow_raw_parts(out_pool.cu_deviceptr(), ctx.clone(), vec![(2 * 4096) as i32], vec![1])
-                        };
-                        let out2 = gemm
-                            .rows_gemm_repacked_into(&out_v2, &x_v2, &flat, &ids_v2, 2, 4096, 768)
-                            .expect("repacked rows_gemm");
-                        let got2 = out2.clone().to_host_vec().sync_on(&stream).unwrap();
-                        use tempura_kernels::ggml::blocks::BlockMxfp4;
-                        let mut deq2 = vec![0.0f32; 32];
-                        let mut expect2 = vec![0.0f32; 2 * 4096];
-                        for (r, &e) in ids_t.iter().enumerate() {
-                            let e = e as usize;
-                            for nn in 0..4096 {
-                                let row_base = (e * 4096 + nn) * row_b;
-                                let row = unsafe {
-                                    std::slice::from_raw_parts(rep.add(row_base), row_b)
-                                };
-                                let mut blk_bytes = [0u8; 17];
-                                for b in 0..24 {
-                                    blk_bytes[0] = row[data_b + b];
-                                    blk_bytes[1..17].copy_from_slice(&row[b * 16..b * 16 + 16]);
-                                    let rb = unsafe {
-                                        std::slice::from_raw_parts(
-                                            &blk_bytes as *const u8 as *const BlockMxfp4,
-                                            1,
-                                        )
-                                    };
-                                    tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(rb, &mut deq2);
-                                    for k in 0..32 {
-                                        expect2[r * 4096 + nn] += deq2[k] * xt[r * 768 + b * 32 + k];
-                                    }
-                                }
-                            }
-                        }
-                        let mut max_rel2 = 0.0f32;
-                        let mut worst2 = 0usize;
-                        for i in 0..2 * 4096 {
-                            let d = (got2[i] - expect2[i]).abs();
-                            let rel = d / expect2[i].abs().max(1e-2);
-                            if rel > max_rel2 {
-                                max_rel2 = rel;
-                                worst2 = i;
-                            }
-                        }
-                        println!(
-                            "repacked verify: max_rel={max_rel2:.3e} worst={worst2} (row {} nn {})",
-                            worst2 / 4096,
-                            worst2 % 4096
-                        );
-                        println!("  worst got={:.6e} expect={:.6e}", got2[worst2], expect2[worst2]);
-                        let a: Vec<String> = got2[..4].iter().map(|v| format!("{v:.6}")).collect();
-                        let b: Vec<String> = expect2[..4].iter().map(|v| format!("{v:.6}")).collect();
-                        println!("  got[0..4]=[{}] expect[0..4]=[{}]", a.join(","), b.join(","));
+            // -- the repacked-kernel verify (the accurate tier's kernel
+            // over the repacked layout, vs the CPU dequant reference) --
+            // self-contained: own repacked buffer, own registration
+            {
+                let row_b = 24 * 17;
+                let data_b = 24 * 16;
+                let rep_bytes = E2 * 4096 * row_b;
+                let rep = unsafe {
+                    let p = libc::mmap(
+                        std::ptr::null_mut(),
+                        rep_bytes + (64 * 1024),
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                        -1,
+                        0,
+                    );
+                    if p == libc::MAP_FAILED {
+                        println!("repacked verify: mmap failed");
+                        std::process::exit(1);
                     }
+                    p as *mut u8
+                };
+                let rc_r = unsafe { sym_reg(rep as *mut _, rep_bytes, 0x2) };
+                if rc_r == 0 {
+                    for e in 0..E2 {
+                        for n_i in 0..4096usize {
+                            let src = unsafe {
+                                std::slice::from_raw_parts(
+                                    reg_buf.add((e * 4096 + n_i) * row_b),
+                                    row_b,
+                                )
+                            };
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    rep.add((e * 4096 + n_i) * row_b),
+                                    row_b,
+                                )
+                            };
+                            for b in 0..24 {
+                                dst[b * 16..b * 16 + 16]
+                                    .copy_from_slice(&src[b * 17 + 1..b * 17 + 17]);
+                                dst[data_b + b] = src[b * 17];
+                            }
+                        }
+                    }
+                    let flat: Arc<Tensor<u32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(
+                            rep as u64,
+                            ctx.clone(),
+                            vec![(rep_bytes / 4) as i32],
+                            vec![1],
+                        )
+                    });
+                    let mut xt = vec![0.0f32; 2 * 768];
+                    for k in 0..768 {
+                        xt[k] = (k as f32 * 0.21).sin() * 0.5;
+                        xt[768 + k] = (k as f32 * 0.13).cos();
+                    }
+                    let ids_t: Vec<i32> = vec![0, 1];
+                    let x_dev = cuda_core::DeviceBuffer::<f32>::from_host(&stream, &xt).unwrap();
+                    let x_v2: Arc<Tensor<f32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(
+                            x_dev.cu_deviceptr(),
+                            ctx.clone(),
+                            vec![(2 * 768) as i32],
+                            vec![1],
+                        )
+                    });
+                    let ids_dev2 =
+                        cuda_core::DeviceBuffer::<i32>::from_host(&stream, &ids_t).unwrap();
+                    let ids_v2: Arc<Tensor<i32>> = Arc::new(unsafe {
+                        Tensor::borrow_raw_parts(
+                            ids_dev2.cu_deviceptr(),
+                            ctx.clone(),
+                            vec![2],
+                            vec![1],
+                        )
+                    });
+                    let out_pool =
+                        cuda_core::DeviceBuffer::<f32>::from_host(&stream, &vec![0.0f32; 2 * 4096])
+                            .unwrap();
+                    let out_v2: Tensor<f32> = unsafe {
+                        Tensor::borrow_raw_parts(
+                            out_pool.cu_deviceptr(),
+                            ctx.clone(),
+                            vec![(2 * 4096) as i32],
+                            vec![1],
+                        )
+                    };
+                    let out2 = gemm
+                        .rows_gemm_repacked_into(&out_v2, &x_v2, &flat, &ids_v2, 2, 4096, 768)
+                        .expect("repacked rows_gemm");
+                    let got2 = out2.clone().to_host_vec().sync_on(&stream).unwrap();
+                    use tempura_kernels::ggml::blocks::BlockMxfp4;
+                    let mut deq2 = vec![0.0f32; 32];
+                    let mut expect2 = vec![0.0f32; 2 * 4096];
+                    for (r, &e) in ids_t.iter().enumerate() {
+                        let e = e as usize;
+                        for nn in 0..4096 {
+                            let row_base = (e * 4096 + nn) * row_b;
+                            let row =
+                                unsafe { std::slice::from_raw_parts(rep.add(row_base), row_b) };
+                            let mut blk_bytes = [0u8; 17];
+                            for b in 0..24 {
+                                blk_bytes[0] = row[data_b + b];
+                                blk_bytes[1..17].copy_from_slice(&row[b * 16..b * 16 + 16]);
+                                let rb = unsafe {
+                                    std::slice::from_raw_parts(
+                                        &blk_bytes as *const u8 as *const BlockMxfp4,
+                                        1,
+                                    )
+                                };
+                                tempura_kernels::ggml::dequantize::dequantize_row_mxfp4(
+                                    rb, &mut deq2,
+                                );
+                                for k in 0..32 {
+                                    expect2[r * 4096 + nn] += deq2[k] * xt[r * 768 + b * 32 + k];
+                                }
+                            }
+                        }
+                    }
+                    let mut max_rel2 = 0.0f32;
+                    let mut worst2 = 0usize;
+                    for i in 0..2 * 4096 {
+                        let d = (got2[i] - expect2[i]).abs();
+                        let rel = d / expect2[i].abs().max(1e-2);
+                        if rel > max_rel2 {
+                            max_rel2 = rel;
+                            worst2 = i;
+                        }
+                    }
+                    println!(
+                        "repacked verify: max_rel={max_rel2:.3e} worst={worst2} (row {} nn {})",
+                        worst2 / 4096,
+                        worst2 % 4096
+                    );
+                    println!(
+                        "  worst got={:.6e} expect={:.6e}",
+                        got2[worst2], expect2[worst2]
+                    );
+                    let a: Vec<String> = got2[..4].iter().map(|v| format!("{v:.6}")).collect();
+                    let b: Vec<String> = expect2[..4].iter().map(|v| format!("{v:.6}")).collect();
+                    println!(
+                        "  got[0..4]=[{}] expect[0..4]=[{}]",
+                        a.join(","),
+                        b.join(",")
+                    );
                 }
-
+            }
         }
     }
 }
@@ -708,8 +788,10 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
         let p = 1158usize;
         macro_rules! time_ceiling {
             ($kern:ident, $src:expr, $tiles:expr, $c:expr, $total:expr, $label:expr) => {{
-                let out_buf: Arc<Tensor<f32>> =
-                    cutile::api::zeros::<f32>(&[p]).sync_on(stream).expect("out").into();
+                let out_buf: Arc<Tensor<f32>> = cutile::api::zeros::<f32>(&[p])
+                    .sync_on(stream)
+                    .expect("out")
+                    .into();
                 let mk_view = || unsafe {
                     Tensor::<f32>::borrow_raw_parts(
                         out_buf.device_pointer().cu_deviceptr(),
@@ -751,9 +833,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                 );
             }};
         }
-        let arm_bytes = |elem_bytes: usize, c: usize, tiles: usize| {
-            p * tiles * c * elem_bytes
-        };
+        let arm_bytes = |elem_bytes: usize, c: usize, tiles: usize| p * tiles * c * elem_bytes;
         let mut mk_buf = |n_bytes: usize| -> Vec<u8> {
             let mut buf = vec![0u8; n_bytes];
             let mut seed = 0xCE1C1u64;
@@ -783,7 +863,10 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             let (c, tiles) = (128usize, 416usize);
             let total = arm_bytes(1, c, tiles);
             let src: Arc<Tensor<i8>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
-                mk_buf(total).into_iter().map(|b| b as i8).collect::<Vec<i8>>(),
+                mk_buf(total)
+                    .into_iter()
+                    .map(|b| b as i8)
+                    .collect::<Vec<i8>>(),
             ))
             .sync_on(stream)
             .expect("up")
@@ -833,7 +916,14 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .sync_on(stream)
             .expect("up")
             .into();
-            time_ceiling!(gdp_stream_read_u32_int, src, tiles, c, total, "u32_int_C128");
+            time_ceiling!(
+                gdp_stream_read_u32_int,
+                src,
+                tiles,
+                c,
+                total,
+                "u32_int_C128"
+            );
         }
         // f16 [128]: SKIPPED -- the f16 tile load is outside this DSL
         // build's grammar (the load_view_tko typeck rejection, same class
@@ -851,7 +941,14 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .sync_on(stream)
             .expect("up")
             .into();
-            time_ceiling!(gdp_stream_read_bcast, src, tiles, c, total, "bcast_f32_C128");
+            time_ceiling!(
+                gdp_stream_read_bcast,
+                src,
+                tiles,
+                c,
+                total,
+                "bcast_f32_C128"
+            );
         }
         // reduce arm (f32 [128], +1 reduce_sum per tile)
         {
@@ -866,7 +963,14 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .sync_on(stream)
             .expect("up")
             .into();
-            time_ceiling!(gdp_stream_read_reduce, src, tiles, c, total, "reduce_f32_C128");
+            time_ceiling!(
+                gdp_stream_read_reduce,
+                src,
+                tiles,
+                c,
+                total,
+                "reduce_f32_C128"
+            );
         }
     }
 
@@ -945,7 +1049,9 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 33) as i32
         };
-        let data: Vec<i8> = (0..n * kb * 32).map(|_| (rnd() % 256 - 128) as i8).collect();
+        let data: Vec<i8> = (0..n * kb * 32)
+            .map(|_| (rnd() % 256 - 128) as i8)
+            .collect();
         let scales: Vec<f32> = (0..n * kb)
             .map(|_| {
                 let e = rnd() % 12 - 6;
@@ -956,23 +1062,21 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
             .collect();
         let x: Vec<f32> = (0..k).map(|_| rnd() as f32 / 1e6).collect();
 
-        let data_t: Arc<Tensor<i8>> = cutile::api::copy_host_vec_to_device(
-            &std::sync::Arc::new(data.clone()),
-        )
-        .sync_on(stream)
-        .expect("data upload")
-        .into();
+        let data_t: Arc<Tensor<i8>> =
+            cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(data.clone()))
+                .sync_on(stream)
+                .expect("data upload")
+                .into();
         let scales_t: Arc<Tensor<f32>> =
             cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(scales.clone()))
                 .sync_on(stream)
                 .expect("scales upload")
                 .into();
-        let x_t: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(
-            x.clone(),
-        ))
-        .sync_on(stream)
-        .expect("x upload")
-        .into();
+        let x_t: Arc<Tensor<f32>> =
+            cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(x.clone()))
+                .sync_on(stream)
+                .expect("x upload")
+                .into();
 
         let bytes = n * kb * 32 + n * kb * 4 + k * 4;
         for &rows in &rows_sweep {
@@ -994,18 +1098,8 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
                     let start = stream.record_event(timing()).expect("event");
                     for _ in 0..iters {
                         let out_view = gd.proj_out_view(stream, n).expect("out buf");
-                        gd.proj_gemm(
-                            stream,
-                            out_view,
-                            &x_t,
-                            &data_t,
-                            &scales_t,
-                            n,
-                            kb,
-                            rows,
-                            c,
-                        )
-                        .expect("launch");
+                        gd.proj_gemm(stream, out_view, &x_t, &data_t, &scales_t, n, kb, rows, c)
+                            .expect("launch");
                     }
                     let end = stream.record_event(timing()).expect("event");
                     times.push(start.elapsed_ms(&end).expect("elapsed") as f64 / iters as f64);
@@ -1020,10 +1114,7 @@ fn gdp_probe(stream: &Arc<cuda_core::Stream>) {
 
                 // numerics on sampled rows (every swept combo -- cheap)
                 let owner = gd.take_proj_out().unwrap();
-                let got = owner
-                    .to_host_vec()
-                    .sync_on(stream)
-                    .expect("out download");
+                let got = owner.to_host_vec().sync_on(stream).expect("out download");
                 let mut checked = 0usize;
                 let mut worst_rel = 0.0f64;
                 for row in (0..n).step_by((n / 32).max(1)) {
@@ -1099,8 +1190,10 @@ fn bw_ladder(
         .collect();
 
     // L0: the sm_121 memory-system facts (dlsym; stable CUdevice_attribute values)
-    let getattr: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 =
-        sym2!(unsafe extern "C" fn(*mut i32, i32, i32) -> i32, ["cuDeviceGetAttribute"]);
+    let getattr: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 = sym2!(
+        unsafe extern "C" fn(*mut i32, i32, i32) -> i32,
+        ["cuDeviceGetAttribute"]
+    );
     let attr = |id: i32| -> i64 {
         let mut v = 0i32;
         unsafe { getattr(&mut v as *mut i32, id, 0) };
@@ -1112,14 +1205,14 @@ fn bw_ladder(
     );
     let l2_bytes = attr(38) as usize;
 
-    let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
-        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
-              ["cuMemHostRegister_v2", "cuMemHostRegister"]);
+    let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 = sym2!(
+        unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+        ["cuMemHostRegister_v2", "cuMemHostRegister"]
+    );
     let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
 
     // (label, n, k, kb) at the recorded rung-2 decode shapes
-    let shapes: &[(&str, usize, usize, usize)] =
-        &[("up", 4096, 768, 24), ("down", 768, 4096, 128)];
+    let shapes: &[(&str, usize, usize, usize)] = &[("up", 4096, 768, 24), ("down", 768, 4096, 128)];
     let want: Vec<String> = std::env::var("NEMO_PROBE_BW_SHAPES")
         .unwrap_or_default()
         .split(',')
@@ -1247,6 +1340,71 @@ fn bw_ladder(
         let (reg_data, reg_scales) = mk_views(base as u64, ctx);
         let (dev_data, dev_scales) = mk_views(dev.cu_deviceptr(), ctx);
 
+        // -- layout comp: a FRESH anon mmap -> ibv reg_mr (tp-ring
+        //    uverbs) -> cuMemHostRegister(DEVICEMAP) — the round-32/33
+        //    composite, the TP expert-home class (fabric-reachable AND
+        //    SM-readable). ORDER MATTERS: reg_mr BEFORE the CUDA
+        //    registration (CUDA-first breaks reg_mr, EFAULT); the bytes
+        //    land SECOND. The uverbs context is HELD for the pool's
+        //    lifetime (dropping it tears the MR down). Fail-closed:
+        //    registration failure aborts, never silently skips the arm.
+        #[cfg(feature = "uverbs")]
+        let (comp_base, comp_views, _comp_uv): (
+            Option<usize>,
+            Option<(Arc<Tensor<f4e2m1fnx2>>, Arc<Tensor<f8e8m0fnu>>)>,
+            Option<tp_ring::uverbs::UvContext>,
+        ) = {
+            let devname = std::env::var("NEMO_PROBE_UVDEV").unwrap_or_else(|_| "mlx5_0".into());
+            match tp_ring::uverbs::UvContext::open(&devname) {
+                Ok(uv) => {
+                    let raw2 = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            reg_len + 131072,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                            -1,
+                            0,
+                        )
+                    };
+                    assert!(raw2 != libc::MAP_FAILED, "bw: composite mmap failed");
+                    let base2 = ((raw2 as usize) + 65535) & !65535;
+                    uv.reg_mr(
+                        base2 as *mut u8,
+                        reg_len,
+                        tp_ring::uverbs::ACCESS_LOCAL_WRITE,
+                    )
+                    .expect("bw: composite reg_mr (fail closed)");
+                    let rc = unsafe { sym_reg(base2 as *mut std::ffi::c_void, reg_len, 0x2) };
+                    assert_eq!(
+                        rc, 0,
+                        "bw: composite cuMemHostRegister rc={rc} (fail closed)"
+                    );
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            pool.as_ptr(),
+                            base2 as *const u8 as *mut u8,
+                            pool_bytes,
+                        );
+                    }
+                    println!(
+                        "BWLADDER|{label}|composite|reg_mr+DEVICEMAP|base={base2:#x}|len={reg_len}|pool={pool_bytes}"
+                    );
+                    let v = mk_views(base2 as u64, ctx);
+                    (Some(base2), Some(v), Some(uv))
+                }
+                Err(e) => {
+                    println!("BWLADDER|{label}|composite|UNAVAILABLE|{e}");
+                    (None, None, None)
+                }
+            }
+        };
+        #[cfg(not(feature = "uverbs"))]
+        let (comp_base, comp_views): (
+            Option<usize>,
+            Option<(Arc<Tensor<f4e2m1fnx2>>, Arc<Tensor<f8e8m0fnu>>)>,
+        ) = (None, None);
+
         // -- activations: 160 rows, valid at group-first rows 0,16,..,144 -
         let mut xh = vec![0.0f32; g16 * k];
         for gi in 0..g {
@@ -1260,7 +1418,9 @@ fn bw_ladder(
         let xs_dev =
             DeviceBuffer::<u8>::from_host(stream, &vec![0u8; g16 * k / 32]).expect("bw: s alloc");
         let flat_u8 = |b: &DeviceBuffer<u8>, len: usize| -> Tensor<u8> {
-            unsafe { Tensor::borrow_raw_parts(b.cu_deviceptr(), ctx.clone(), vec![len as i32], vec![1]) }
+            unsafe {
+                Tensor::borrow_raw_parts(b.cu_deviceptr(), ctx.clone(), vec![len as i32], vec![1])
+            }
         };
         let x_v = unsafe {
             Tensor::<f32>::borrow_raw_parts(
@@ -1270,15 +1430,14 @@ fn bw_ladder(
                 vec![1],
             )
         };
-        gemm
-            .quantize_rows(
-                &x_v,
-                &flat_u8(&packed_dev, g16 * k / 2),
-                &flat_u8(&xs_dev, g16 * k / 32),
-                g16,
-                k,
-            )
-            .expect("bw: quantize");
+        gemm.quantize_rows(
+            &x_v,
+            &flat_u8(&packed_dev, g16 * k / 2),
+            &flat_u8(&xs_dev, g16 * k / 32),
+            g16,
+            k,
+        )
+        .expect("bw: quantize");
         let typed = |b: &DeviceBuffer<u8>, rows: usize, cols: usize| -> Arc<Tensor<f4e2m1fnx2>> {
             Arc::new(unsafe {
                 Tensor::<f4e2m1fnx2>::borrow_raw_parts(
@@ -1325,8 +1484,10 @@ fn bw_ladder(
                 }
             }
             let x2 = DeviceBuffer::<f32>::from_host(stream, &x2h).expect("x2 alloc");
-            let p2 = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; 32 * k / 2]).expect("p2 alloc");
-            let s2 = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; 32 * k / 32]).expect("s2 alloc");
+            let p2 =
+                DeviceBuffer::<u8>::from_host(stream, &vec![0u8; 32 * k / 2]).expect("p2 alloc");
+            let s2 =
+                DeviceBuffer::<u8>::from_host(stream, &vec![0u8; 32 * k / 32]).expect("s2 alloc");
             let x2_v = unsafe {
                 Tensor::<f32>::borrow_raw_parts(
                     x2.cu_deviceptr(),
@@ -1335,22 +1496,22 @@ fn bw_ladder(
                     vec![1],
                 )
             };
-            gemm
-                .quantize_rows(
-                    &x2_v,
-                    &flat_u8(&p2, 32 * k / 2),
-                    &flat_u8(&s2, 32 * k / 32),
-                    32,
-                    k,
-                )
-                .expect("quantize2");
+            gemm.quantize_rows(
+                &x2_v,
+                &flat_u8(&p2, 32 * k / 2),
+                &flat_u8(&s2, 32 * k / 32),
+                32,
+                k,
+            )
+            .expect("quantize2");
             let lp2 = typed(&p2, 32, k / 2);
             let ls2 = typed_s(&s2, 32, k / 32);
             let ids2d = DeviceBuffer::<i32>::from_host(stream, &ids2).expect("ids2 alloc");
             let ids2a = Arc::new(unsafe {
                 Tensor::<i32>::borrow_raw_parts(ids2d.cu_deviceptr(), ctx.clone(), vec![2], vec![1])
             });
-            let out2 = DeviceBuffer::<f32>::from_host(stream, &vec![0.0f32; 32 * n]).expect("out2 alloc");
+            let out2 =
+                DeviceBuffer::<f32>::from_host(stream, &vec![0.0f32; 32 * n]).expect("out2 alloc");
             let out2_v = Arc::new(unsafe {
                 Tensor::<f32>::borrow_raw_parts(
                     out2.cu_deviceptr(),
@@ -1359,12 +1520,15 @@ fn bw_ladder(
                     vec![1],
                 )
             });
-            for (tag, data, scales) in [
+            let mut sanity_arms: Vec<(&str, Arc<Tensor<f4e2m1fnx2>>, Arc<Tensor<f8e8m0fnu>>)> = vec![
                 ("reg", reg_data.clone(), reg_scales.clone()),
                 ("dev", dev_data.clone(), dev_scales.clone()),
-            ] {
-                gemm
-                    .mma_grouped(&out2_v, &lp2, &ls2, &data, &scales, &ids2a, 32, n, kb)
+            ];
+            if let Some((d, s)) = &comp_views {
+                sanity_arms.push(("comp", d.clone(), s.clone()));
+            }
+            for (tag, data, scales) in sanity_arms {
+                gemm.mma_grouped(&out2_v, &lp2, &ls2, &data, &scales, &ids2a, 32, n, kb)
                     .expect("sanity mma");
                 stream.synchronize().expect("sync");
                 let got = out2_v.clone().to_host_vec().sync_on(stream).expect("d2h");
@@ -1383,7 +1547,10 @@ fn bw_ladder(
                             blk[0] = pool[row + kb * 16 + b];
                             blk[1..17].copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
                             let rb: &[BlockMxfp4] = unsafe {
-                                std::slice::from_raw_parts(&blk as *const u8 as *const BlockMxfp4, 1)
+                                std::slice::from_raw_parts(
+                                    &blk as *const u8 as *const BlockMxfp4,
+                                    1,
+                                )
                             };
                             dequantize_row_mxfp4(rb, &mut deq);
                             for kk in 0..32 {
@@ -1414,11 +1581,8 @@ fn bw_ladder(
                     if n % bn != 0 {
                         continue;
                     }
-                    let outf = DeviceBuffer::<f32>::from_host(
-                        stream,
-                        &vec![0.0f32; 32 * n],
-                    )
-                    .expect("outf alloc");
+                    let outf = DeviceBuffer::<f32>::from_host(stream, &vec![0.0f32; 32 * n])
+                        .expect("outf alloc");
                     let outf_v = Arc::new(unsafe {
                         Tensor::<f32>::borrow_raw_parts(
                             outf.cu_deviceptr(),
@@ -1428,16 +1592,7 @@ fn bw_ladder(
                         )
                     });
                     gemm.mma_grouped_fat(
-                        &outf_v,
-                        &lp2,
-                        &ls2,
-                        &data,
-                        &scales,
-                        &ids2a,
-                        32,
-                        n,
-                        kb,
-                        *bn,
+                        &outf_v, &lp2, &ls2, &data, &scales, &ids2a, 32, n, kb, *bn,
                     )
                     .expect("sanity mma fat");
                     stream.synchronize().expect("sync");
@@ -1465,7 +1620,10 @@ fn bw_ladder(
                                 blk[0] = pool[row + kb * 16 + b];
                                 blk[1..17].copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
                                 let rb: &[BlockMxfp4] = unsafe {
-                                    std::slice::from_raw_parts(&blk as *const u8 as *const BlockMxfp4, 1)
+                                    std::slice::from_raw_parts(
+                                        &blk as *const u8 as *const BlockMxfp4,
+                                        1,
+                                    )
                                 };
                                 dequantize_row_mxfp4(rb, &mut deq);
                                 for kk in 0..32 {
@@ -1483,7 +1641,8 @@ fn bw_ladder(
                             let idx = gi * 16 * n + nn;
                             if got[idx].to_bits() != got8[idx].to_bits() {
                                 ab_mism += 1;
-                                ab_worst = ab_worst.max((got[idx] - got8[idx]).abs() as f64 / (abs_acc + 1e-9));
+                                ab_worst = ab_worst
+                                    .max((got[idx] - got8[idx]).abs() as f64 / (abs_acc + 1e-9));
                             }
                         }
                     }
@@ -1554,16 +1713,31 @@ fn bw_ladder(
         let launch = |data: &Arc<Tensor<f4e2m1fnx2>>,
                       scales: &Arc<Tensor<f8e8m0fnu>>,
                       ids: &Arc<Tensor<i32>>| {
-            gemm.mma_grouped_async(&out_v, &lhs_packed, &lhs_scales, data, scales, ids, g16, n, kb)
-                .expect("bw mma");
+            gemm.mma_grouped_async(
+                &out_v,
+                &lhs_packed,
+                &lhs_scales,
+                data,
+                scales,
+                ids,
+                g16,
+                n,
+                kb,
+            )
+            .expect("bw mma");
         };
+
+        let mut timing_arms: Vec<(&str, &Arc<Tensor<f4e2m1fnx2>>, &Arc<Tensor<f8e8m0fnu>>)> = vec![
+            ("reg", &reg_data, &reg_scales),
+            ("dev", &dev_data, &dev_scales),
+        ];
+        if let Some((d, s)) = &comp_views {
+            timing_arms.push(("comp", d, s));
+        }
 
         for run in 0..runs {
             let base_idx = run * (warmup + iters);
-            for (tag, data, scales) in [
-                ("reg", &reg_data, &reg_scales),
-                ("dev", &dev_data, &dev_scales),
-            ] {
+            for &(tag, data, scales) in &timing_arms {
                 // cold: fresh experts every launch (ids rotate through the pool)
                 for j in 0..warmup {
                     launch(data, scales, &ids_view(&cold_dev, (base_idx + j) * g));
@@ -1654,10 +1828,16 @@ fn bw_ladder(
         //    elementwise reader (16.6 MB read, 2.2 MB write) per layout ---
         {
             let rows_q = 130_500usize; // * 32 * 4 B = 16.64 MB read
-            let qp = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; rows_q * 16]).expect("qp alloc");
+            let qp =
+                DeviceBuffer::<u8>::from_host(stream, &vec![0u8; rows_q * 16]).expect("qp alloc");
             let qs = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; rows_q]).expect("qs alloc");
             let read_bytes = rows_q * 32 * 4;
-            for (tag, pool_ptr) in [("reg", base as u64), ("dev", dev.cu_deviceptr())] {
+            let mut rc_arms: Vec<(&str, u64)> =
+                vec![("reg", base as u64), ("dev", dev.cu_deviceptr())];
+            if let Some(cb) = comp_base {
+                rc_arms.push(("comp", cb as u64));
+            }
+            for (tag, pool_ptr) in rc_arms {
                 let xv = unsafe {
                     Tensor::<f32>::borrow_raw_parts(
                         pool_ptr,
@@ -1669,13 +1849,15 @@ fn bw_ladder(
                 let pv = flat_u8(&qp, rows_q * 16);
                 let sv = flat_u8(&qs, rows_q);
                 for _ in 0..warmup {
-                    gemm.quantize_rows(&xv, &pv, &sv, rows_q, 32).expect("quantize warm");
+                    gemm.quantize_rows(&xv, &pv, &sv, rows_q, 32)
+                        .expect("quantize warm");
                 }
                 stream.synchronize().expect("sync");
                 let mut t = Vec::with_capacity(iters);
                 for _ in 0..iters {
                     let start = stream.record_event(timing()).expect("event");
-                    gemm.quantize_rows_async(&xv, &pv, &sv, rows_q, 32).expect("quantize timed");
+                    gemm.quantize_rows_async(&xv, &pv, &sv, rows_q, 32)
+                        .expect("quantize timed");
                     let end = stream.record_event(timing()).expect("event");
                     t.push(start.elapsed_ms(&end).expect("elapsed"));
                 }
@@ -1721,13 +1903,414 @@ fn mk_view_i32(
     ctx: &std::sync::Arc<cuda_core::Context>,
 ) -> Tensor<i32> {
     unsafe {
-        Tensor::borrow_raw_parts(buf.cu_deviceptr(), ctx.clone(), vec![buf.len() as i32], vec![1])
+        Tensor::borrow_raw_parts(
+            buf.cu_deviceptr(),
+            ctx.clone(),
+            vec![buf.len() as i32],
+            vec![1],
+        )
     }
 }
 
-fn ids_dev_for(
-    stream: &cuda_core::Stream,
-    ids: &[i32],
-) -> cuda_core::DeviceBuffer<i32> {
+fn ids_dev_for(stream: &cuda_core::Stream, ids: &[i32]) -> cuda_core::DeviceBuffer<i32> {
     cuda_core::DeviceBuffer::<i32>::from_host(stream, ids).unwrap()
+}
+
+/// #50 rung 6 — the LAYOUT MATRIX (NEMO_PROBE_LAYOUT=1): the rung-2/5
+/// kernel classes against the three memory layouts the TP design chooses
+/// between:
+///   reg  — anon mmap + cuMemHostRegister(DEVICEMAP) (the engine path),
+///   comp — + ibv reg_mr BEFORE the CUDA registration (the round-32/33
+///          composite, the TP expert-home class; needs the uverbs
+///          feature),
+///   dev  — cudaMalloc'd (DeviceBuffer).
+/// Kernels: the kpar8_db Q6K GEMV at the GDP concat shape (n=18528,
+/// kb=24 — the trunk-projection class, 203 GB/s recorded at rung 1) and
+/// the row-selective activation tail (quantize_rows_sel + the FUSED
+/// relu_clamp_sq_quantize_rows_sel at the bridge shapes, r=10 of
+/// rows=160). The rung-3 discriminator measured reg ≡ dev at ±5% at the
+/// 8-wide mma class; its recorded caveat stands: a page-class tax could
+/// grow at the classes the engine runs today. Same-bytes bit-identity
+/// gates every arm against the dev arm — timings on garbage are void.
+fn layout_matrix(
+    gemm: &CutileMxfp4Gemm,
+    stream: &Arc<cuda_core::Stream>,
+    ctx: &Arc<cuda_core::Context>,
+) {
+    use cuda_core::DeviceBuffer;
+
+    let getenv_num = |k: &str, d: usize| -> usize {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(d)
+    };
+    let iters = getenv_num("NEMO_PROBE_LAYOUT_ITERS", 20);
+    let runs = getenv_num("NEMO_PROBE_LAYOUT_RUNS", 3);
+    let warmup = 3usize;
+    let timing = || Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+    let sym_reg: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 = sym2!(
+        unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+        ["cuMemHostRegister_v2", "cuMemHostRegister"]
+    );
+
+    // a page-aligned anon MAP_POPULATE pool + cuMemHostRegister(DEVICEMAP).
+    // register FIRST, write SECOND (the round-33 composite protocol).
+    let mk_reg_pool = |len: usize| -> usize {
+        let reg_len = len.div_ceil(4096) * 4096;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reg_len + 131072,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                -1,
+                0,
+            )
+        };
+        assert!(raw != libc::MAP_FAILED, "layout: mmap failed");
+        let base = ((raw as usize) + 65535) & !65535;
+        let rc = unsafe { sym_reg(base as *mut std::ffi::c_void, reg_len, 0x2) };
+        assert_eq!(rc, 0, "layout: cuMemHostRegister rc={rc} (fail closed)");
+        base
+    };
+    // the composite: the same pool, but ibv reg_mr runs BEFORE the CUDA
+    // registration (CUDA-first breaks reg_mr, EFAULT). The uverbs context
+    // is stashed for the process lifetime — dropping it tears the MR down.
+    #[cfg(feature = "uverbs")]
+    let mut uv_hold: Vec<tp_ring::uverbs::UvContext> = Vec::new();
+    #[cfg(feature = "uverbs")]
+    let mut mk_comp_pool = |len: usize| -> usize {
+        let reg_len = len.div_ceil(4096) * 4096;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reg_len + 131072,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                -1,
+                0,
+            )
+        };
+        assert!(raw != libc::MAP_FAILED, "layout: composite mmap failed");
+        let base = ((raw as usize) + 65535) & !65535;
+        let devname = std::env::var("NEMO_PROBE_UVDEV").unwrap_or_else(|_| "mlx5_0".into());
+        let uv = tp_ring::uverbs::UvContext::open(&devname)
+            .expect("layout: composite UvContext::open (fail closed)");
+        uv.reg_mr(
+            base as *mut u8,
+            reg_len,
+            tp_ring::uverbs::ACCESS_LOCAL_WRITE,
+        )
+        .expect("layout: composite reg_mr (fail closed)");
+        let rc = unsafe { sym_reg(base as *mut std::ffi::c_void, reg_len, 0x2) };
+        assert_eq!(
+            rc, 0,
+            "layout: composite cuMemHostRegister rc={rc} (fail closed)"
+        );
+        uv_hold.push(uv);
+        base
+    };
+
+    let flat_u32 = |p: u64, len: usize| -> Arc<Tensor<u32>> {
+        Arc::new(unsafe {
+            Tensor::<u32>::borrow_raw_parts(p, ctx.clone(), vec![len as i32], vec![1])
+        })
+    };
+    let flat_f32 = |p: u64, len: usize| -> Arc<Tensor<f32>> {
+        Arc::new(unsafe {
+            Tensor::<f32>::borrow_raw_parts(p, ctx.clone(), vec![len as i32], vec![1])
+        })
+    };
+    let flat_u8 = |p: u64, len: usize| -> Arc<Tensor<u8>> {
+        Arc::new(unsafe {
+            Tensor::<u8>::borrow_raw_parts(p, ctx.clone(), vec![len as i32], vec![1])
+        })
+    };
+
+    // ---- part 1: the kpar8_db Q6K GEMV at the concat shape ----------------
+    let n = 18528usize;
+    let kb = 24usize; // k=3072 padded to 128-blocks (encode_q6k_padded)
+    let blob_u32 = n * kb * 53;
+    let blob_bytes = blob_u32 * 4;
+    let q6k = tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv::try_load(stream.clone());
+    if let Some(q6k) = &q6k {
+        let mut seed = 0x9696u64;
+        let packed: Vec<u32> = (0..blob_u32)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) as u32
+            })
+            .collect();
+        let dev_blob: Arc<Tensor<u32>> =
+            cutile::api::copy_host_vec_to_device(&Arc::new(packed.clone()))
+                .sync_on(stream)
+                .expect("layout: blob up")
+                .into();
+        let x: Vec<f32> = (0..3072).map(|i| i as f32 * 1e-3).collect();
+        let x_dev: Arc<Tensor<f32>> = cutile::api::copy_host_vec_to_device(&Arc::new(x))
+            .sync_on(stream)
+            .expect("layout: x up")
+            .into();
+        let reg_base = mk_reg_pool(blob_bytes);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                packed.as_ptr() as *const u8,
+                reg_base as *mut u8,
+                blob_bytes,
+            );
+        }
+        let reg_blob = flat_u32(reg_base as u64, blob_u32);
+        #[cfg(feature = "uverbs")]
+        let comp_blob: Option<Arc<Tensor<u32>>> = {
+            let b = mk_comp_pool(blob_bytes);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    packed.as_ptr() as *const u8,
+                    b as *mut u8,
+                    blob_bytes,
+                );
+            }
+            println!("LAYOUT|kpar8_db_q6k|composite|base={b:#x}|len={blob_bytes}");
+            Some(flat_u32(b as u64, blob_u32))
+        };
+        #[cfg(not(feature = "uverbs"))]
+        let comp_blob: Option<Arc<Tensor<u32>>> = None;
+
+        let mut arms: Vec<(&str, Arc<Tensor<u32>>)> =
+            vec![("dev", dev_blob.clone()), ("reg", reg_blob)];
+        if let Some(cb) = &comp_blob {
+            arms.push(("comp", cb.clone()));
+        }
+
+        // timing: the part-0b protocol (Instant around the launch loop —
+        // incl_alloc_sync_overhead, comparable with the 203.2 GB/s record)
+        let bytes = (blob_bytes + 3072 * 4) as f64;
+        let mut outputs: Vec<(&str, Vec<f32>)> = Vec::new();
+        for (tag, blob) in &arms {
+            for _ in 0..warmup {
+                let _ = q6k.forward_ptx_db_d2d(&x_dev, blob, n, kb);
+            }
+            for run in 0..runs {
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = q6k.forward_ptx_db_d2d(&x_dev, blob, n, kb);
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+                let gbps = bytes / (ms * 1e-3) / 1e9;
+                println!(
+                    "LAYOUT|kpar8_db_q6k|{tag}|run{run}|mean_ms={ms:.4}|GBps={gbps:.1}|incl_alloc_sync_overhead=true|n={n}|kb={kb}"
+                );
+            }
+            // the gate call: one synced launch, keep the output
+            let out = q6k
+                .forward_ptx_db_d2d(&x_dev, blob, n, kb)
+                .expect("layout: gate gemv");
+            stream.synchronize().expect("sync");
+            let got = out.clone().to_host_vec().sync_on(stream).expect("d2h");
+            outputs.push((*tag, got));
+        }
+        // bit-identity gate vs the dev arm (same kernel, same bytes ->
+        // same bits; a layout that changes them voids the timings)
+        let dev_out = &outputs[0].1;
+        for (tag, got) in &outputs[1..] {
+            let mism: Vec<(usize, f32, f32)> = got
+                .iter()
+                .zip(dev_out.iter())
+                .enumerate()
+                .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
+            println!(
+                "LAYOUT|kpar8_db_q6k|{tag}|gate|mismatches={}/{}|{}",
+                mism.len(),
+                got.len(),
+                if mism.is_empty() { "PASS" } else { "FAIL" }
+            );
+            // diagnostic (the gate's triage): WHERE the mismatches land —
+            // a tail cluster = the OOB-overfetch class; scattered = a
+            // coherence/race class. NEMO_PROBE_LAYOUT_DUMP=1 prints rows.
+            if !mism.is_empty() {
+                let idx: Vec<usize> = mism.iter().map(|(i, _, _)| *i).collect();
+                let bucket = |i: usize| i * 8 / got.len();
+                let mut hist = vec![0usize; 8];
+                for &i in &idx {
+                    hist[bucket(i)] += 1;
+                }
+                let spread = idx.last().unwrap() - idx[0];
+                println!(
+                    "LAYOUT|kpar8_db_q6k|{tag}|gate|first={} last={} spread={}|hist8={:?}|firstvals={:?}",
+                    idx[0],
+                    idx.last().unwrap(),
+                    spread,
+                    hist,
+                    if std::env::var("NEMO_PROBE_LAYOUT_DUMP").is_ok() {
+                        mism.iter().take(6).cloned().collect::<Vec<_>>()
+                    } else {
+                        vec![]
+                    }
+                );
+            }
+            if !mism.is_empty() {
+                println!("FAIL: layout gate — timings on garbage are void");
+                // NEMO_PROBE_LAYOUT_STRICT=0: record-and-continue (the
+                // diagnostic mode for the mismatch triage); the default
+                // stays fail-closed.
+                if std::env::var("NEMO_PROBE_LAYOUT_STRICT")
+                    .map(|v| v != "0")
+                    .unwrap_or(true)
+                {
+                    std::process::exit(1);
+                }
+            }
+        }
+    } else {
+        println!("LAYOUT|kpar8_db_q6k|NOT-LOADED");
+    }
+
+    // ---- part 2: the row-selective activation tail at the bridge shapes --
+    // quant_x (k=768, the latent) and the FUSED clamp+quantize (k=4096,
+    // the up output) — r=10 valid rows of the g16=160 padding, tb=8 (the
+    // shipped class). All-uniform arms: x + packed + scales on the SAME
+    // layout (the whole activation working set on one page class).
+    let rows = 160usize;
+    let r = 10usize;
+    let tb = 8usize;
+    let row_src: Vec<i32> = (0..r).map(|i| (i * 16) as i32).collect();
+    let row_src_dev = DeviceBuffer::<i32>::from_host(stream, &row_src).expect("layout: rs");
+    let row_src_t = Arc::new(unsafe {
+        Tensor::<i32>::borrow_raw_parts(
+            row_src_dev.cu_deviceptr(),
+            ctx.clone(),
+            vec![r as i32],
+            vec![1],
+        )
+    });
+    for &(k, fused) in &[(768usize, false), (4096usize, true)] {
+        let x_bytes = rows * k * 4;
+        let p_bytes = rows * k / 2;
+        let s_bytes = rows * k / 32;
+        let pool_bytes = x_bytes + p_bytes + s_bytes;
+        let mk_xh = || -> Vec<f32> {
+            (0..rows * k)
+                .map(|i| ((i % 997) as f32 * 0.017).sin() * 0.9)
+                .collect()
+        };
+        // dev arm
+        let xh = mk_xh();
+        let dev_x = cutile::api::copy_host_vec_to_device(&Arc::new(xh.clone()))
+            .sync_on(stream)
+            .expect("layout: dev x")
+            .into();
+        let dev_p = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; p_bytes]).expect("dp");
+        let dev_s = DeviceBuffer::<u8>::from_host(stream, &vec![0u8; s_bytes]).expect("ds");
+        let dev_pv = Arc::new(unsafe {
+            Tensor::<u8>::borrow_raw_parts(
+                dev_p.cu_deviceptr(),
+                ctx.clone(),
+                vec![p_bytes as i32],
+                vec![1],
+            )
+        });
+        let dev_sv = Arc::new(unsafe {
+            Tensor::<u8>::borrow_raw_parts(
+                dev_s.cu_deviceptr(),
+                ctx.clone(),
+                vec![s_bytes as i32],
+                vec![1],
+            )
+        });
+        // reg arm: one pool [x | packed | scales]
+        let reg_base = mk_reg_pool(pool_bytes);
+        unsafe {
+            std::ptr::copy_nonoverlapping(xh.as_ptr() as *const u8, reg_base as *mut u8, x_bytes);
+        }
+        let reg_x = flat_f32(reg_base as u64, rows * k);
+        let reg_p = flat_u8(reg_base as u64 + x_bytes as u64, p_bytes);
+        let reg_s = flat_u8(reg_base as u64 + (x_bytes + p_bytes) as u64, s_bytes);
+        // comp arm
+        #[cfg(feature = "uverbs")]
+        let comp_arm: Option<(Arc<Tensor<f32>>, Arc<Tensor<u8>>, Arc<Tensor<u8>>)> = {
+            let b = mk_comp_pool(pool_bytes);
+            unsafe {
+                std::ptr::copy_nonoverlapping(xh.as_ptr() as *const u8, b as *mut u8, x_bytes);
+            }
+            println!("LAYOUT|rowsel|k={k}|composite|base={b:#x}|len={pool_bytes}");
+            Some((
+                flat_f32(b as u64, rows * k),
+                flat_u8(b as u64 + x_bytes as u64, p_bytes),
+                flat_u8(b as u64 + (x_bytes + p_bytes) as u64, s_bytes),
+            ))
+        };
+        #[cfg(not(feature = "uverbs"))]
+        let comp_arm: Option<(Arc<Tensor<f32>>, Arc<Tensor<u8>>, Arc<Tensor<u8>>)> = None;
+
+        let mut arms: Vec<(&str, Arc<Tensor<f32>>, Arc<Tensor<u8>>, Arc<Tensor<u8>>)> =
+            vec![("dev", dev_x, dev_pv, dev_sv), ("reg", reg_x, reg_p, reg_s)];
+        if let Some((cx, cp, cs)) = &comp_arm {
+            arms.push(("comp", cx.clone(), cp.clone(), cs.clone()));
+        }
+
+        let read_bytes = (r * k * 4) as f64;
+        let launch_quant = |x: &Tensor<f32>, p: &Tensor<u8>, s: &Tensor<u8>, fused: bool| {
+            if fused {
+                gemm.relu_clamp_sq_quantize_rows_sel_async(
+                    x, p, s, &row_src_t, r, rows, k, 16.0, tb,
+                )
+            } else {
+                gemm.quantize_rows_sel_async(x, p, s, &row_src_t, r, rows, k, tb)
+            }
+        };
+        for (tag, x, p, s) in &arms {
+            for _ in 0..warmup {
+                launch_quant(x, p, s, fused).expect("warm");
+            }
+            stream.synchronize().expect("sync");
+            for run in 0..runs {
+                let mut t = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let start = stream.record_event(timing()).expect("event");
+                    launch_quant(x, p, s, fused).expect("quant timed");
+                    let end = stream.record_event(timing()).expect("event");
+                    t.push(start.elapsed_ms(&end).expect("elapsed"));
+                }
+                let mut sorted = t.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let mean = sorted.iter().sum::<f32>() / sorted.len() as f32;
+                let gbps = read_bytes / (mean as f64 * 1e-3) / 1e9;
+                println!(
+                    "LAYOUT|rowsel|k={k}|fused={fused}|{tag}|run{run}|mean_ms={mean:.4}|med_ms={:.4}|read_gbps={gbps:.2}|r={r}|rows={rows}",
+                    sorted[sorted.len() / 2]
+                );
+            }
+        }
+        // bit-identity gate: every arm's packed+scales == the dev arm's
+        let mut gate: Vec<(&str, Vec<u8>, Vec<u8>)> = Vec::new();
+        for (tag, x, p, s) in &arms {
+            launch_quant(x, p, s, fused).expect("gate quant");
+            stream.synchronize().expect("sync");
+            let gp = p.clone().to_host_vec().sync_on(stream).expect("d2h p");
+            let gs = s.clone().to_host_vec().sync_on(stream).expect("d2h s");
+            gate.push((*tag, gp, gs));
+        }
+        let (dp, ds) = (&gate[0].1, &gate[0].2);
+        for (tag, gp, gs) in &gate[1..] {
+            let mism = gp.iter().zip(dp.iter()).filter(|(a, b)| a != b).count()
+                + gs.iter().zip(ds.iter()).filter(|(a, b)| a != b).count();
+            println!(
+                "LAYOUT|rowsel|k={k}|fused={fused}|{tag}|gate|mismatches={mism}|{}",
+                if mism == 0 { "PASS" } else { "FAIL" }
+            );
+            if mism != 0 {
+                println!("FAIL: layout gate — timings on garbage are void");
+                if std::env::var("NEMO_PROBE_LAYOUT_STRICT")
+                    .map(|v| v != "0")
+                    .unwrap_or(true)
+                {
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    println!("LAYOUT DONE");
 }
