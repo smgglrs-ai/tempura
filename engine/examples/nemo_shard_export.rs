@@ -788,11 +788,18 @@ fn verify(
 
     // The served BYTES of a tensor (f32 values as LE bits — the
     // dequantized classes compare bit-for-bit against each other).
+    // Q4K/Q6K ride their OWN maps (get_q4k/get_q6k — the round-27 loader
+    // split), not get_typed: the Q6KTRUNK official-class source
+    // (#50 R8) carries a Q6_K trunk, and its shards must verify through
+    // this path (the raw stage-1 comparison is dtype-blind; the loader
+    // stages need every registry accessor).
     fn sq_bytes(qw: &QuantizedWeights, engine: &str) -> Vec<u8> {
         qw.get_typed(engine)
             .map(|(_dt, b)| b.to_vec())
             .or_else(|| qw.get_bf16(engine).map(|b| b.to_vec()))
             .or_else(|| qw.get_f16(engine).map(|b| b.to_vec()))
+            .or_else(|| qw.get_q4k(engine).map(|b| b.to_vec()))
+            .or_else(|| qw.get_q6k(engine).map(|b| b.to_vec()))
             .or_else(|| {
                 qw.get_f32(engine).map(|v| {
                     let mut b = Vec::with_capacity(v.len() * 4);
@@ -990,6 +997,8 @@ fn verify(
             .map(|(_dt, b)| b.len())
             .or_else(|| sq.get_bf16(&engine).map(|b| b.len()))
             .or_else(|| sq.get_f16(&engine).map(|b| b.len()))
+            .or_else(|| sq.get_q4k(&engine).map(|b| b.len()))
+            .or_else(|| sq.get_q6k(&engine).map(|b| b.len()))
             .or_else(|| sq.get_f32(&engine).map(|v| v.len() * 4))
             .unwrap_or_else(|| panic!("shard missing served tensor {engine} ({})", out.name));
         assert!(served_len >= logical, "{engine}: served {served_len} < logical {logical}");
