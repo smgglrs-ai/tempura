@@ -586,48 +586,9 @@ fn qwen4_blob_view_q4k(
 /// 53-u32-per-block layout (the per-block body of `upload_q6k_bytes`,
 /// extracted so the qwen4 MoE down blob can concat the IDENTICAL
 /// per-expert encoding).
-fn pack_q6k_gguf_bytes(bytes: &[u8], n: usize, k: usize) -> Vec<u32> {
-    debug_assert!(k % Q6K_QK == 0);
-    let k_blocks = k / Q6K_QK;
-    let mut packed: Vec<u32> = Vec::with_capacity(n * k_blocks * Q6K_PACKED_U32S);
-    const Q6K_BYTES: usize = 210;
-    for row in 0..n {
-        for blk in 0..k_blocks {
-            let off = (row * k_blocks + blk) * Q6K_BYTES;
-            let block = &bytes[off..off + Q6K_BYTES];
-            let ql = &block[0..128];
-            let qh = &block[128..192];
-            let scales = &block[192..208];
-            let d_bits = u16::from_le_bytes([block[208], block[209]]);
-            let d_f32 = f16_bits_to_f32_inline(d_bits);
-            packed.push(d_f32.to_bits());
-            for w in 0..4usize {
-                let b0 = ((scales[w * 4] as i8) as i32 + 128) as u8;
-                let b1 = ((scales[w * 4 + 1] as i8) as i32 + 128) as u8;
-                let b2 = ((scales[w * 4 + 2] as i8) as i32 + 128) as u8;
-                let b3 = ((scales[w * 4 + 3] as i8) as i32 + 128) as u8;
-                packed.push(
-                    (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24),
-                );
-            }
-            for i in 0..32usize {
-                let w = (ql[i * 4] as u32)
-                    | ((ql[i * 4 + 1] as u32) << 8)
-                    | ((ql[i * 4 + 2] as u32) << 16)
-                    | ((ql[i * 4 + 3] as u32) << 24);
-                packed.push(w);
-            }
-            for i in 0..16usize {
-                let w = (qh[i * 4] as u32)
-                    | ((qh[i * 4 + 1] as u32) << 8)
-                    | ((qh[i * 4 + 2] as u32) << 16)
-                    | ((qh[i * 4 + 3] as u32) << 24);
-                packed.push(w);
-            }
-        }
-    }
-    packed
-}
+///
+/// Moved to crate::q6k_encode (the staging converter shares it).
+use crate::q6k_encode::pack_q6k_gguf_bytes;
 
 /// Q8_1 quantize scratch keyed by k_total (the oxide q4k moe host
 /// wrapper's sizing: qs k_total/4 u32s, ds ceil(k_total/32)) --
@@ -3154,102 +3115,9 @@ impl CutileGpuModel {
         k: usize,
         k_store: usize,
     ) -> Result<Vec<u32>, tempura_kernels::KernelError> {
-        if k_store % Q6K_QK != 0 || k_store < k || weights.len() != n * k {
-            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                "encode_q6k_padded: n={n} k={k} k_store={k_store} len={}",
-                weights.len()
-            )));
-        }
-        let k_blocks = k_store / Q6K_QK;
-        let total_u32s = n * k_blocks * Q6K_PACKED_U32S;
-        let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
-
-        let mut vals = [0.0f32; Q6K_QK];
-        let mut scales = [0i8; 16];
-        let mut ql = [0u8; 128];
-        let mut qh = [0u8; 64];
-        for row in 0..n {
-            for blk in 0..k_blocks {
-                let base = blk * Q6K_QK;
-                for (i, v) in vals.iter_mut().enumerate() {
-                    let idx = base + i;
-                    *v = if idx < k { weights[row * k + idx] } else { 0.0 };
-                }
-                // Per-block super-scale + 16 group scales.
-                let mut amax = 0.0f32;
-                for &v in vals.iter() {
-                    amax = amax.max(v.abs());
-                }
-                let d = if amax > 0.0 { amax / (31.0 * 127.0) } else { 0.0 };
-                for g in 0..16usize {
-                    let mut gmax = 0.0f32;
-                    for l in 0..16usize {
-                        gmax = gmax.max(vals[g * 16 + l].abs());
-                    }
-                    // CEIL, not nearest: a nearest-rounded sc can leave a
-                    // group's values outside the +/-31 code range, and the
-                    // clamped encode then CLIPS them (found on the real
-                    // V2-Lite expert downs: outlier blocks produced ~12%
-                    // output errors).  ceil guarantees no clipping at a
-                    // slightly coarser step for small groups.
-                    let sc = if d > 0.0 {
-                        (gmax / (31.0 * d)).ceil().clamp(1.0, 127.0) as i8
-                    } else {
-                        1
-                    };
-                    scales[g] = sc;
-                }
-                // Codes + ql/qh packing (the ggml Q6_K byte layout this
-                // repo's dequantizer reads: element `within` ->
-                // half=within/128, sub=(within%128)/32, l=within%32).
-                for within in 0..Q6K_QK {
-                    let half = within / 128;
-                    let sub = (within % 128) / 32;
-                    let l = within % 32;
-                    let g = within / 16;
-                    let step = d * scales[g] as f32;
-                    let q = if step > 0.0 {
-                        ((vals[within] / step).round() as i64 + 32).clamp(0, 63) as u8
-                    } else {
-                        32
-                    };
-                    let ql_idx = half * 64 + l + (sub % 2) * 32;
-                    let nibble = q & 0xF;
-                    let shift = (sub / 2) * 4;
-                    // Two subs share one ql byte at nibbles 0 and 4.
-                    ql[ql_idx] |= nibble << shift;
-                    let qh_idx = half * 32 + l;
-                    qh[qh_idx] |= (q >> 4) << (sub * 2);
-                }
-                // GPU packed layout (see upload_q6k_bytes).
-                packed.push(d.to_bits());
-                for w in 0..4usize {
-                    let b0 = ((scales[w * 4] as i32 + 128) as u8) as u32;
-                    let b1 = ((scales[w * 4 + 1] as i32 + 128) as u8) as u32;
-                    let b2 = ((scales[w * 4 + 2] as i32 + 128) as u8) as u32;
-                    let b3 = ((scales[w * 4 + 3] as i32 + 128) as u8) as u32;
-                    packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-                }
-                for i in 0..32usize {
-                    let w = (ql[i * 4] as u32)
-                        | ((ql[i * 4 + 1] as u32) << 8)
-                        | ((ql[i * 4 + 2] as u32) << 16)
-                        | ((ql[i * 4 + 3] as u32) << 24);
-                    packed.push(w);
-                }
-                for i in 0..16usize {
-                    let w = (qh[i * 4] as u32)
-                        | ((qh[i * 4 + 1] as u32) << 8)
-                        | ((qh[i * 4 + 2] as u32) << 16)
-                        | ((qh[i * 4 + 3] as u32) << 24);
-                    packed.push(w);
-                }
-                ql.fill(0);
-                qh.fill(0);
-            }
-        }
-        debug_assert_eq!(packed.len(), total_u32s);
-        Ok(packed)
+        // Moved verbatim to crate::q6k_encode (the staging converter
+        // shares the encoder; the byte stream is unchanged).
+        crate::q6k_encode::encode_q6k_packed(weights, n, k, k_store)
     }
 
     fn upload_q6k_requant_padded(
