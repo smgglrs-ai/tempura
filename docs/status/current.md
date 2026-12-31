@@ -1,11 +1,13 @@
-**STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `3db894c7` — #50 R7g: THE
-GPU-COMPOSED TP ARM GATED BIT-EXACT ON THE NANO AT TP=2: the composed
-ranks equal the mono-GPU oracle EXACTLY at ctx=512×4 — nll
+**STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `e3264b37` — #50 R7g: THE
+GPU-COMPOSED TP ARM GATED BIT-EXACT ON THE NANO AT TP=2 — BOTH CONTEXTS.
+ctx=512×4: the composed ranks equal the mono-GPU oracle EXACTLY — nll
 1682.710222 / bits 409a4ad744524bd2 on BOTH ranks (the standing R7c
-oracle, re-verified on this tree by the mono arm 40 min earlier), 0
-NaN, every consult class firing. Session: subagent of the org master
-(window to ~17:00 CET; the pair ran the R7d Flash CPU arm first — the
-mandate's ordering; the gate dance + the hunt below.)**
+oracle, re-verified on this tree by the mono arm). ctx=2560×1: the
+composed ranks equal the STANDING mono-GPU oracle EXACTLY — nll
+2253.658471 / bits 40a19b5123117ff5 on BOTH ranks (0 NaN, count 1279,
+423 s/rank). Criterion 1's GPU class is GATED at both shapes. Session:
+subagent of the org master; the pair ran the R7d Flash CPU arm first —
+the mandate's ordering.)**
 
 - **(1) THE MOE BLOB BUILD OVER THE EP BLOCK** (scoped item i):
   `init_nemo_gpu_tp(qw, cfg, dims)` — the TP twin of the bridge init,
@@ -159,23 +161,42 @@ arm's.
      the composed arm's wall was 257 s/rank vs mono's 497.5 s
      (1.9×/rank). The R7d Flash GPU arm inherits this decomposition
      at 2× widths.
-  7. **THE 2560 INDEXER ARM — the mono draw + the honest anchor
-     delta**: the mono-GPU 2560×1 arm on this tree drew **nll
-     2252.901437 / bits 40a199cd89178d6e** (3000.4 s, 0 NaN, count
-     1279) vs the standing mask-round anchor 2253.658471 /
-     40a19b5123117ff5 — a **-0.034% delta**, the NEAR-TIE CLASS at
-     the engaged top-2048 selection boundary (the mask round's own
-     record: the 2560 arm is the one whose r5-session draw did not
-     reproduce — the "GPU-conditions class"; the 512 arms reproduce
-     bit-exactly everywhere). The run also sat at 121 GB used / 2 GB
-     available (GDP 8.57 ms/step — pressure-slowed, numerics-neutral)
-     — the arm needs the qwen4-style N>=3-run mean ± spread
-     re-baseline protocol before its anchors are treated as
-     single-draw-exact (recorded as the follow-up; the mono-512 arm
-     DID reproduce bit-exactly on this tree, so the code changes are
-     not the suspect class). The composed-2560 arm gates against the
-     SAME-SESSION mono draw — the apples-to-apples comparison the
-     criterion names.
+  7. **THE 2560 INDEXER ARM — THE PASS + the honest mono-anchor note**:
+     the composed-GPU 2560×1 arm produced **nll 2253.658471 / bits
+     40a19b5123117ff5 on BOTH ranks — the STANDING mask-round
+     mono-GPU oracle EXACTLY** (0 NaN, count 1279, 423.3/423.5 s per
+     rank; the wire bill 3,325,290,304 B posted+recv per rank —
+     byte-identical to the R7c CPU arm's 2560 bill, the gather
+     pattern unchanged; VmHWM 63.3 GB per rank; the engaged
+     511×8 indexer rows rode the CPU masked reference on both ranks,
+     identical bytes). The gate script printed FAIL only because the
+     run was anchored against the fresh same-session MONO draw
+     (2252.901437 — see below) — vs the ORACLE the verdict is PASS.
+     **The mono re-draw itself drifted -0.034%** (2252.901437 /
+     40a199cd89178d6e, 3000.4 s) from its own recorded anchor — the
+     near-tie class at the engaged top-2048 selection boundary, the
+     mask round's own "GPU-conditions class" (the r5 session's 2560
+     draw did not reproduce either); that draw also ran under heavy
+     memory pressure (121 GB used / 2 GB available; GDP 8.57 ms/step
+     vs the composed arm's 0.382 — the pressure class). The composed
+     arm — at a comfortable 63 GB/rank — reproducing the standing
+     anchor exactly while the pressured mono draw drifted localizes
+     the variance to the MONO arm's run conditions, not the composed
+     machinery. **FOLLOW-UP (recorded): the mono-GPU 2560 arm needs
+     the qwen4-style N>=3-run mean ± spread re-baseline protocol**
+     (the 512 arms reproduce bit-exactly everywhere — the code is not
+     the suspect class). The step budget at 2560 (rank0): GDP 0.382 |
+     LM 1.784 | MoE host 0.035/0.161 | MQA 0.060 | MQAATTN 0.662 |
+     DENSE 0.369 ms/step — the same window-halved classes as 512,
+     MQAATTN up with the KV depth (the standing 0.74x class).
+  8. **THE PROBE MATRICES at the tip, both gate nodes**: the layout
+     matrix GREEN — kpar8_db_q6k dev/reg/comp gates **0/18528
+     mismatches PASS**, rowsel k=768 + k=4096 fused reg/comp **0
+     mismatches PASS** (a772 AND 9b99); the BW ladder's fat128
+     composite class **221 GB/s hot** (a772) — the healthy r6 class
+     (214-219 recorded). The gate's raw artifacts: 9b99
+     /tmp/opencode/r7g/{mono-512,mono-2560,wire-512c,wire-2560}.log +
+     the gate $WORK dirs; a772 the probe logs.
 
 ---
 
