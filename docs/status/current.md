@@ -1,3 +1,27 @@
+**STATUS 2026-12-31i (branch `nemochonk-tp3` @ `1083bcd0` — #50 R8 RUNG 1:
+THE D33B BRING-UP + THE TRIANGLE PROVISIONED + THE PROBE MATRICES ×3.
+The stale 49.77-GiB /dev/shm GGUF drained (holder-scan clean), the 82G
+tmpfs remount + the swappiness sysctl pair applied (the R7d OOM law),
+the triangle provisioned at the R8 tip (worktrees via 72-K incremental
+bundles, the PTX + corpus md5-gated, md5-identical binaries across all
+three nodes). THE a772↔d33b FABRIC LEG: 11.89/11.60/11.73 GB/s 3/3
+clean, composite on BOTH ends — d33b's FIRST composite registration
+(the frozen sequence's rung-1 gate; the #53 pair class reproduced
+at/above it). THE PROBE MATRICES ×3: layout bit-identity 6/6 PASS on
+every node (kpar8 reg/comp 0/18528 — the OOB fix holds cluster-wide;
+rowsel k=768/k=4096 all 0); the BW fat128 composite class d33b
+223.06 / 9b99 220.8/216.1 / a772 222.6/221.4 GB/s hot. HONEST FINDING:
+9b99's first BW ladder HUNG at the down-half quantize-ceiling arm (36+
+min CPU-spin, GPU 0%, dmesg `NVRM irq 206 unhandled interrupt
+threshold` ×4 — the GB10 driver storm class under NO memory pressure);
+the re-run completed the FULL ladder clean end-to-end — TRANSIENT,
+recorded-not-fought, restart-hygiene is the lever if it fires in the
+gates. Record: #50 issuecomment-8267206248 + the #53 cross-ref
+8267208255. Next: the NANO world=3 export → the three-way wire gate vs
+the four standing anchors (fishtank queues behind the official-class
+converter child holding its claim). — the R8 session (subagent of the
+org master; gb10×3 claimed, touch heartbeats)**
+
 **STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `e3264b37` — #50 R7g: THE
 GPU-COMPOSED TP ARM GATED BIT-EXACT ON THE NANO AT TP=2 — BOTH CONTEXTS.
 ctx=512×4: the composed ranks equal the mono-GPU oracle EXACTLY — nll
