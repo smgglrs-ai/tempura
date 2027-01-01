@@ -8571,9 +8571,6 @@ impl CutileGpuModel {
     #[cfg(feature = "cutile")]
     fn pf_dump_op(&self, tag: &str, layer: usize, t: &Arc<Tensor<f32>>) {
         if let Ok(dir) = std::env::var("TEMPURA_PF_DUMP_OPS") {
-            if layer > 0 {
-                return;
-            }
             use std::io::Write;
             let host = t
                 .clone()
