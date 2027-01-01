@@ -1415,6 +1415,25 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       engine gate: gguf_loader::tq_gate_tests (crafted-GGUF both
       routes + encoder pin bit-exact vs the tests-ggml C vectors)
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
+- [x] W4A16 packed safetensors (GPTQ/AWQ, #57 rungs 1+2a):
+      `engine/src/w4a16.rs` parses + dequantizes (bit-exact vs llama.cpp
+      `dequant_gptq` and vLLM 0.36's `awq_dequantize_triton` -- frozen
+      oracle fixtures in engine/tests/w4a16_oracle.rs); the constraint
+      matrix enforced fail-closed (bits=4, groups {-1,32,64,128}, AWQ
+      gemm only, desc_act rejected, compressed-tensors recognized but
+      unwired); serving routes through QuantizedWeights
+      (from_safetensors_w4a16_dir; tied lm_head synthesized; CPU quantized
+      forward + Qwen2 q/k/v biases) and the GPU upload requants the f32
+      projections >256k elems to Q6K (upload_q6k_requant_padded, the
+      kpar8/mmq serving class; TEMPURA_NO_W4A16_Q6K=1 bisects to f32);
+      ppl-gated vs vLLM as the external oracle (scripts/vllm-ppl.py +
+      the ppl-gate `vllm` engine arm; llama.cpp cannot gate this family).
+      GPU-forward fixes the class forced: the kpar shared-scratch
+      aliasing (per-site slot submits) and apply_qkv_bias's silent skip
+      on pooled-clone tensors. Tier-0 Kani shards born split
+      (w4a16_*_bounded). The m>=2 ragged-batch path at 0.5B-class dims
+      (14 heads/896/q_pad 1024) is broken for GGUF and W4A16 alike
+      (routed finding, not this round).
 - [x] Tokenizer: HF tokenizer.json, GGUF-metadata extraction, chat templates
       (Jinja2/HF), special-token registration
 - [x] 7 architecture families (6 + DeepSeek-MLA), 29+ model_types
