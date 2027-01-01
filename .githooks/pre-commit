@@ -25,23 +25,21 @@
 #   - actionlint (1.7.7) on staged .github/workflows/*.yml
 #   - zola build in docs/ (Zola 0.19.2, the adidoks submodule) when
 #     docs/** is staged — pages.yml's Build site step.
-#   - clippy: NOT WIRED — 1,051 standing findings at the wiring round
-#     (480 numerics-adjacent, 225 structural, 346 mechanically-safe;
-#     among them 3 deny-by-default correctness errors in kernels that
-#     ABORT the workspace clippy build: erasing_op iqp_llama.rs,
-#     approx_constant ops_llama.rs — a verbatim llama.cpp translation
-#     constant — not_unsafe_ptr_arg_deref repack_llama2.rs), recorded
-#     on smgglrs-ai/org#10 as the debt round; a guaranteed-red gate is
-#     never landed. That round clears them per-class — the
-#     numerics-adjacent classes pay the byte-gate battery — then wires
-#     cargo clippy --workspace --all-targets --exclude
-#     tempura-bench-gpu -- -D warnings TOUCHED-CRATE-SCOPED per commit
-#     (-p <crate> per staged file's crate; full-workspace is too heavy
-#     for per-commit use). DEFAULT features only: bench-gpu (cutile
-#     default) and the cuda/cutile/npu-intel/nixl opt-in arms need the
-#     CUDA toolkit / their hosts and lint there, never this hook's
-#     laptop surface; the default-features measurement is x86-only
-#     (kernels' NEON arms are GB10-class).
+#   - clippy, TOUCHED-CRATE-SCOPED (one -p per staged file's crate;
+#     full-workspace is too heavy for per-commit use): DEFAULT features,
+#     --all-targets, -D warnings. The org#10 clippy debt round
+#     (2027-01-02, branch clippy-debt) cleared the 1,051-finding census
+#     per-class first — the three deny-by-default correctness sites
+#     root-caused (two recorded allows, one real fix) — then wired this
+#     arm; a guaranteed-red gate is never landed. The clippy SUBCOMMAND
+#     resolves cargo-clippy via PATH: on hosts where /usr/bin shadows
+#     the rustup shim (this laptop's Fedora 1.100 — the org #9 class),
+#     the arm PREPENDS the pinned toolchain's bin dir so the PINNED
+#     clippy runs; fmt is immune (rustfmt is resolved directly).
+#     bench-gpu (cutile default = the CUDA toolkit) and the
+#     cuda/cutile/npu-intel/nixl opt-in arms lint on their own hosts,
+#     never this hook's laptop surface; the default-features run is
+#     x86-only (kernels' NEON arms are GB10-class).
 #
 # Fail closed: a missing tool blocks with its install one-liner. The
 # fmt arm loads the workspace manifests, which resolve the git-dep
@@ -133,4 +131,42 @@ if grep -qE '^docs/' <<<"$staged"; then
   (cd docs && zola build >/dev/null) || fail "zola build (pages.yml mirror; needs the adidoks submodule: git submodule update --init --recursive docs/themes/adidoks)"
 fi
 
-echo "tempura pre-commit gates green (fmt always; actionlint/zola per staged scope; clippy deferred to the debt round — smgglrs-ai/org#10)"
+# clippy arm — touched-crate-scoped: one -p per staged .rs file's crate
+# (the org#10 debt round's wiring plan; full-workspace is too heavy for
+# per-commit use). DEFAULT features, --all-targets, -D warnings.
+clippy_pkgs=""
+add_clippy_pkg() {
+  case " $clippy_pkgs " in
+    *" $1 "*) ;;
+    *) clippy_pkgs="$clippy_pkgs -p $1" ;;
+  esac
+}
+while IFS= read -r f; do
+  case "$f" in
+    kernel-api/*.rs) add_clippy_pkg tempura-kernel-api ;;
+    kernels/*.rs) add_clippy_pkg tempura-kernels ;;
+    kernel-verify/*.rs) add_clippy_pkg tempura-kernel-verify ;;
+    engine/*.rs) add_clippy_pkg tempura-engine ;;
+    model/*.rs) add_clippy_pkg tempura-model ;;
+    server/*.rs) add_clippy_pkg tempura-server ;;
+    cli/*.rs) add_clippy_pkg tempura ;;
+    crates/staticpar/*.rs) add_clippy_pkg staticpar ;;
+    tools/bench/*.rs) add_clippy_pkg tempura-bench ;;
+    tools/bench-gpu/*.rs) ;; # cutile default needs nvcc — its host lints it
+    tools/compare/*.rs) add_clippy_pkg tempura-compare ;;
+    tools/integration/*.rs) add_clippy_pkg tempura-integration ;;
+    tools/trace-cli/*.rs) add_clippy_pkg tempura-trace ;;
+    tools/fp8-sim/*.rs) add_clippy_pkg tempura-fp8-sim ;;
+  esac
+done <<<"$staged"
+if [ -n "$clippy_pkgs" ]; then
+  # The clippy subcommand resolves cargo-clippy via PATH — prepend the
+  # pinned toolchain's bin dir so the pin governs (the org #9 shadow:
+  # this laptop's /usr/bin cargo-clippy is Fedora 1.100 and would
+  # otherwise lint a DIFFERENT baseline than the census/CI).
+  clippy_bin_dir="$(dirname "$CARGO")"
+  PATH="$clippy_bin_dir:$PATH" "$CARGO" clippy $clippy_pkgs --all-targets -- -D warnings \
+    || fail "cargo clippy (touched crates:$clippy_pkgs) --all-targets -- -D warnings — fix the findings; the gate mirrors the census invocation, never bypass"
+fi
+
+echo "tempura pre-commit gates green (fmt always; clippy per staged crate; actionlint/zola per staged scope)"

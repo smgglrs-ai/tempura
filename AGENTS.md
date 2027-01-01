@@ -1363,19 +1363,22 @@ pin):
 - `zola build` in `docs/` (pages.yml's Build site step; the adidoks
   submodule) — when `docs/**` is staged.
 
-clippy is NOT WIRED: 1,051 standing findings (480 numerics-adjacent,
-225 structural, 346 mechanically-safe — among them 3 deny-by-default
-correctness errors in kernels that ABORT the workspace clippy
-build), measured over DEFAULT features with tempura-bench-gpu
-excluded (its cutile default needs the CUDA toolkit; the
-cuda/cutile/npu-intel/nixl opt-in arms lint on their own hosts; the
-x86-only measurement does not see kernels' NEON arms), are recorded
-on smgglrs-ai/org#10 as the debt round — a guaranteed-red gate is
-never landed. That round clears them per-class — the
-numerics-adjacent classes pay the byte-gate battery — then wires
-`cargo clippy --workspace --all-targets --exclude tempura-bench-gpu
--- -D warnings` touched-crate-scoped per commit (`-p <crate>` per
-staged file's crate; full-workspace is too heavy for per-commit use).
+clippy — TOUCHED-CRATE-SCOPED per commit: `cargo clippy -p <crate>
+--all-targets -- -D warnings`, one `-p` per staged `.rs` file's crate
+(full-workspace is too heavy for per-commit use), DEFAULT features.
+The org#10 debt round (2027-01-02) cleared the 1,051-finding census
+per-class first — the three deny-by-default correctness sites
+root-caused (two recorded allows: erasing_op's structured-offset
+idiom, the verbatim vec.h SQRT_2_INV; one real fix: repack_llama2's
+pub-unsafe-fn contract) — then wired this arm; a guaranteed-red gate
+is never landed. The clippy SUBCOMMAND resolves cargo-clippy via
+PATH: the hook PREPENDS the pinned toolchain's bin dir (this
+laptop's /usr/bin cargo-clippy is Fedora 1.100 and would lint a
+different baseline — the org #9 shadow; fmt is immune, its binary is
+resolved directly). tempura-bench-gpu (cutile default = the CUDA
+toolkit) and the cuda/cutile/npu-intel/nixl opt-in arms lint on
+their own hosts, never this hook's laptop surface; the
+default-features run is x86-only (kernels' NEON arms are GB10-class).
 
 What stays CI-class or battery-class: cargo-deny (supply-chain),
 Kani (CI shards / fishtank — NEVER the laptop, the absolute ban),
