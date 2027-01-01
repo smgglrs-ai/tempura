@@ -126,7 +126,7 @@ impl HadamardRuntime {
     pub fn transform_named(
         &self,
         a: &[f32],
-        name: &str,
+        _name: &str,
         m: usize,
         width: usize,
         gdn_v: bool,

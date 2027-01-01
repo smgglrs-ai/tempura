@@ -1765,7 +1765,7 @@ fn forward_qwen4_exec(
     #[cfg(feature = "cutile")]
     let gdn_pf = exec.gpu.map(|g| g.q4_gdn_prefill_ok(m)).unwrap_or(false);
     #[cfg(not(feature = "cutile"))]
-    let gdn_pf = false;
+    let _gdn_pf = false;
     // mutated only under cfg(feature = "cutile")
     #[allow(unused_mut)]
     let mut gdn_dev_ran = false;
@@ -2929,6 +2929,8 @@ pub(crate) fn moe_ffn(
     // the shared expert's width (needed by the full device arm)
     let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");
     let has_shared = qw.get_f32(&sh_gate_name).is_some() || qw.get_typed(&sh_gate_name).is_some();
+    // read only under cfg(feature = "cutile")
+    #[allow(unused_variables)]
     let s_inter_opt = if has_shared {
         Some(
             qw.typed_out_cols(&format!("{prefix}.mlp.shared_experts.up_proj.weight"), h)

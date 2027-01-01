@@ -3150,7 +3150,6 @@ mod tests {
                     .map(|(r, wire)| {
                         let full = &full;
                         let cfg = &cfg;
-                        let nx = &nx;
                         let prompt = &prompt;
                         let decode_tokens = &decode_tokens;
                         let base = base.clone();

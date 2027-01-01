@@ -3064,7 +3064,7 @@ mod tests {
         let shards: Vec<ShardedWeights> = (0..world)
             .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
             .collect();
-        let dims = *shards[1].dims(); // rank 1's stamped vocab range
+        let _dims = *shards[1].dims(); // rank 1's stamped vocab range
         let max_elems = world as usize * 8 * config.hidden_size;
         let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
 

@@ -108,7 +108,7 @@ impl SessionHeader {
         let flagged = rd_u32(36);
         let has_state = flagged & BLOCK_SIZE_STATE_FLAG != 0;
         let block_size = flagged & !BLOCK_SIZE_STATE_FLAG;
-        let (state_pages, total_len) = if has_state {
+        let (state_pages, _total_len) = if has_state {
             // round-20 shape: 52 fixed + logits + one trailing u32
             if block_size == 0 || bytes.len() != 56 + n_logits * 4 {
                 return None;

@@ -947,7 +947,7 @@ where
         let mut deltanet_layer_idx = 0usize;
 
         for layer in 0..cfg.num_layers {
-            let layer_theta = cfg.layer_rope_theta(layer);
+            let _layer_theta = cfg.layer_rope_theta(layer);
             let layer_start = Instant::now();
             let prefix = format!("model.layers.{layer}");
 
@@ -3122,7 +3122,7 @@ where
                 };
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && m > 1 {
                 use std::io::Write;
-                if let (Some(rt), PreIndexedWeight::Typed(_, bytes)) = (&hd_rt, w) {
+                if let (Some(_rt), PreIndexedWeight::Typed(_, bytes)) = (&hd_rt, w) {
                     if let Some(hd_name) = hd_ptr_names.get(&(bytes.as_ptr() as usize)) {
                         if hd_name.ends_with("model.layers.0.mlp.gate_proj.weight") {
                             let d: &[f32] = match &hd_t {
@@ -3709,7 +3709,7 @@ where
                 let kv_cache_ptr = &mut session.cache as *mut crate::kv_cache::KvCache as usize;
                 // kv_len after each layer's append -- written by ith==0, read by all after barrier
                 let mut layer_kv_lens = vec![0usize; cfg.num_layers];
-                let kv_len_ptr = layer_kv_lens.as_mut_ptr() as usize;
+                let _kv_len_ptr = layer_kv_lens.as_mut_ptr() as usize;
 
                 let n_layers_cap = cfg.num_layers;
                 let h_cap = h;
@@ -3794,7 +3794,7 @@ where
                             let total = q_dim_cap + kv_dim_cap + kv_dim_cap;
                             let s = ith * total / nth;
                             let e = (ith + 1) * total / nth;
-                            let normed_f32p = unsafe {
+                            let _normed_f32p = unsafe {
                                 (*((np_ptr as *const Option<PreQuantizedActivations>).add(layer)))
                                     .as_ref()
                                     .unwrap()
@@ -14746,7 +14746,7 @@ mod tests {
         let mut full_cfg = swa_cfg.clone();
         full_cfg.sliding_window = None;
 
-        let pipeline = KernelPipeline::cpu_verified();
+        let _pipeline = KernelPipeline::cpu_verified();
         let loader = RandomWeightLoader::from_config(&swa_cfg, 7);
         let mut swa_model = TransformerModel::new(swa_cfg.clone(), KernelPipeline::cpu_verified());
         swa_model.load_weights(&loader).unwrap();
@@ -17186,7 +17186,6 @@ mod tests {
                     .into_iter()
                     .enumerate()
                     .map(|(r, wire)| {
-                        let full = &full;
                         let cfg = &cfg;
                         let q4 = &q4;
                         let prompt = &prompt;
@@ -18662,7 +18661,7 @@ mod tests {
         let mut cfg2 = cfg.clone();
         cfg2.rope_theta_swa = Some(1000.0);
 
-        let pipeline = KernelPipeline::cpu_verified();
+        let _pipeline = KernelPipeline::cpu_verified();
         let loader = RandomWeightLoader::from_config(&cfg, 9);
         let mut m1 = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         m1.load_weights(&loader).unwrap();

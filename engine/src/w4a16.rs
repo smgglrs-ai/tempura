@@ -692,7 +692,7 @@ mod tests {
         let n = 8usize;
         let k = 16usize;
         let qweight = vec![0x11111111u32; k * (n / 8)];
-        let one = f16_b32(1.0);
+        let _one = f16_b32(1.0);
         let two = f16_b32(2.0);
         let scales = vec![two; n]; // [1][n], all 2.0
         let qzeros = vec![0x11111111u32; 1 * (n / 8)];
@@ -830,7 +830,7 @@ mod tests {
         }
         for j in 0..n {
             for i in 0..k {
-                let grp = i / g as usize;
+                let _grp = i / g as usize;
                 let q: u8 = rng.random_range(0..=15);
                 w_q[j * k + i] = q;
                 qweight[(i / 8) * n + j] |= (q as u32) << ((i % 8) * 4);

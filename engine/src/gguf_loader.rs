@@ -1556,7 +1556,7 @@ fn detect_and_apply_hybrid_layers(
 /// runtime. Weight names are GGUF names -- mapped to tempura HF-style names.
 fn build_hadamard_runtime(
     metadata: &HashMap<String, GgufValue>,
-    config: &ModelConfig,
+    _config: &ModelConfig,
 ) -> Option<crate::hadamard::HadamardRuntime> {
     if metadata.get("prism.hadamard.version").is_none() {
         return None;
@@ -3841,9 +3841,9 @@ impl GgufLoader {
 
     pub fn q2_tensor_shapes(&self) -> HashMap<String, (usize, usize)> {
         let shapes = HashMap::new();
-        let arch = self.arch_name();
-        let q2_count = 0usize;
-        for (name, &(_, _, dtype)) in &self.mmap_ranges {
+        let _arch = self.arch_name();
+        let _q2_count = 0usize;
+        for (_name, &(_, _, dtype)) in &self.mmap_ranges {
             if dtype == GgmlType::Q2_0 {
                 // Type 42 is the UPSTREAM ggml Q2_0 (QK=64, 18 B) since
                 // Bonsai 2 -- served through the typed registry path. The
