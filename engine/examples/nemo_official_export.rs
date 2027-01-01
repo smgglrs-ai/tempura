@@ -550,8 +550,9 @@ fn f32_to_bf16(x: f32) -> u16 {
 /// ported from sleef/src/libm/sleefsimdsp.c. Bit-exact per lane at every
 /// vector width; validated against the template's transform outputs.
 // SLEEF's literals verbatim (sleefsimdsp.c); the extra digits are the
-// source citation, not noise.
-#[allow(clippy::excessive_precision)]
+// source citation, not noise — and R_LN2F is deliberately NOT the std
+// LOG2_E (the C source spells it out).
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
 fn sleef_expf_u10(d: f32) -> f32 {
     // The C literals parse as double then narrow — the f64-spelled
     // constants reproduce that double rounding exactly.

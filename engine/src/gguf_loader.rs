@@ -3838,7 +3838,7 @@ impl GgufLoader {
         let shapes = HashMap::new();
         let _arch = self.arch_name();
         let _q2_count = 0usize;
-        for (_name, &(_, _, dtype)) in &self.mmap_ranges {
+        for &(_, _, dtype) in self.mmap_ranges.values() {
             if dtype == GgmlType::Q2_0 {
                 // Type 42 is the UPSTREAM ggml Q2_0 (QK=64, 18 B) since
                 // Bonsai 2 -- served through the typed registry path. The
@@ -5303,7 +5303,7 @@ mod tq_gate_tests {
         (0..n)
             .map(|i| {
                 let phase = (i as f32 + seed as f32) * 0.1;
-                (phase.sin() * 0.5 + 0.1)
+                phase.sin() * 0.5 + 0.1
             })
             .collect()
     }

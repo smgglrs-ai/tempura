@@ -812,7 +812,7 @@ mod tests {
         let n = 32usize;
         let k = 64usize;
         let g = 32i64;
-        let n_groups = (k / g as usize);
+        let n_groups = k / g as usize;
         let mut qweight = vec![0u32; (k / 8) * n];
         let mut qzeros = vec![0u32; n_groups * (n / 8)];
         let scales: Vec<u16> = (0..n_groups * n)

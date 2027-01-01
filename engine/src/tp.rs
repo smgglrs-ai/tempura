@@ -1376,7 +1376,7 @@ impl ShardedQuantWeights {
                 )),
             );
         } else {
-            return err(format!("missing norm tensor model.norm.weight"));
+            return err("missing norm tensor model.norm.weight".to_string());
         }
 
         // vocab tables: row ranges (quantized or f32)
