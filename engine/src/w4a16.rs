@@ -630,8 +630,8 @@ pub fn nvfp4_dequant_f32(
     let gs_raw = pt
         .g_idx
         .as_ref()
-        .and_then(|b| b.chunks_exact(4).next())
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .and_then(|b| b.as_chunks::<4>().0.first())
+        .map(|c| f32::from_le_bytes(*c))
         .unwrap_or(1.0);
     let gs = if gs_raw > 1.0 { 1.0 / gs_raw } else { gs_raw };
     let e2m1 = |nib: u8| -> f32 {
@@ -721,9 +721,7 @@ pub fn read_packed_dir(
                         entry.scales_shape = shape;
                     }
                     ("weight_global_scale", safetensors::Dtype::F32) => {
-                        let gs = f32::from_le_bytes(
-                            data.chunks_exact(4).next().unwrap().try_into().unwrap(),
-                        );
+                        let gs = f32::from_le_bytes(*data.as_chunks::<4>().0.first().unwrap());
                         gs_map.insert(stem, gs);
                     }
                     (s, dt) => {

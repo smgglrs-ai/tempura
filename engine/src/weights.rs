@@ -618,10 +618,12 @@ impl QuantizedWeights {
             };
             // qweight [k/8, n] u32: column gather
             let k8 = p.qweight.len() / 4 / n_rows;
-            let mut src = p
+            let src = p
                 .qweight
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect::<Vec<u32>>();
             let mut dst = vec![0u32; k8 * n_rows];
             for r in 0..k8 {
@@ -632,10 +634,12 @@ impl QuantizedWeights {
             p.qweight = dst.iter().flat_map(|w| w.to_le_bytes()).collect();
             // scales [k/g, n] f16-bits: column gather
             let rows = p.scales.len() / 2 / n_rows;
-            let mut s16 = p
+            let s16 = p
                 .scales
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect::<Vec<u16>>();
             let mut d16 = vec![0u16; rows * n_rows];
             for r in 0..rows {
@@ -648,8 +652,10 @@ impl QuantizedWeights {
             // repack (load-time, once per tensor)
             if let Some(qz) = p.qzeros.take() {
                 let words: Vec<u32> = qz
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
                     .collect();
                 let n8 = n_rows / 8;
                 if words.len() == rows * n8 {

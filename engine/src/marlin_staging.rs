@@ -125,7 +125,7 @@ pub fn marlin_permute_scales_bits(
     let grouped = group_size > 0 && (group_size as usize) < k;
     let perm: &[usize] = if grouped { &perm64 } else { &perm32 };
     check(
-        n > 0 && s.len() % perm.len() == 0 && s.len() % n == 0,
+        n > 0 && s.len().is_multiple_of(perm.len()) && s.len().is_multiple_of(n),
         || {
             format!(
                 "permute_scales: len {} not divisible by {} / n={n}",
@@ -153,9 +153,10 @@ pub fn marlin_zero_points(zp: &[u8], num_groups: usize, n: usize) -> Result<Vec<
     check(zp.len() == num_groups * n, || {
         format!("zero_points: len {} != {num_groups}x{n}", zp.len())
     })?;
-    check(num_groups * n % 64 == 0 && n % 8 == 0, || {
-        format!("zero_points: {num_groups}x{n} not 64- and 8-divisible")
-    })?;
+    check(
+        (num_groups * n).is_multiple_of(64) && n.is_multiple_of(8),
+        || format!("zero_points: {num_groups}x{n} not 64- and 8-divisible"),
+    )?;
     // scale_perm gather over flat 64-blocks
     let mut gathered = vec![0u8; zp.len()];
     for (blk, chunk) in zp.chunks(64).enumerate() {
@@ -265,7 +266,7 @@ pub fn nvfp4_process_scales(s_f16_bits: &[u16], act_is_bf16: bool) -> Result<(Ve
     // the [0,2,1,3] fp8-dequant-layout interleave over flat 4-blocks
     // (elementwise value transforms commute with it; the byte positions
     // are what the odd-drop selects)
-    check(s_f16_bits.len() % 4 == 0, || {
+    check(s_f16_bits.len().is_multiple_of(4), || {
         "nvfp4 scales not 4-divisible".to_string()
     })?;
     let mut interleaved = vec![0u16; s_f16_bits.len()];
@@ -311,7 +312,7 @@ pub fn nvfp4_process_global_scale(global_scale: f32, act_is_bf16: bool) -> f32 {
 /// the value stream) -> the [0,2,1,3]-interleaved e8m0 bytes. No shift,
 /// no column drop, no global scale (group 32; bf16 activations only).
 pub fn mxfp4_process_scales(s_e8m0: &[u8]) -> Result<Vec<u8>> {
-    check(s_e8m0.len() % 4 == 0, || {
+    check(s_e8m0.len().is_multiple_of(4), || {
         format!("mxfp4 scales: len {} not 4-divisible", s_e8m0.len())
     })?;
     let mut out = vec![0u8; s_e8m0.len()];
@@ -370,14 +371,20 @@ pub fn marlin_pad_scales(
     if (padded_n, padded_k) == (n, k) {
         return Ok(s.to_vec());
     }
-    let pad_rows = if group_size > 0 {
+    // The guard runs BEFORE the subtraction: `rows > scale rows` would
+    // WRAP usize (the old `pad_rows >= 0` check was vacuous for usize and
+    // ran after the wrap — the latent-bug find this round's lint surfaced,
+    // recorded on org#10; the marlin fixtures + Kani harnesses gate the
+    // legal domain unchanged).
+    let scale_rows = if group_size > 0 {
         padded_k / group_size as usize
     } else {
         1
-    } - rows;
-    check(pad_rows >= 0, || {
-        format!("pad_scales: negative pad_rows ({pad_rows})").to_string()
+    };
+    check(rows <= scale_rows, || {
+        format!("pad_scales: rows {rows} > scale rows {scale_rows}")
     })?;
+    let pad_rows = scale_rows - rows;
     let mut out = vec![0u16; (rows + pad_rows) * padded_n];
     for r in 0..rows {
         out[r * padded_n..r * padded_n + n].copy_from_slice(&s[r * n..(r + 1) * n]);
@@ -421,15 +428,19 @@ mod tests {
 
     fn u32s(name: &str) -> Vec<u32> {
         fixture(name)
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     }
 
     fn u16s(name: &str) -> Vec<u16> {
         fixture(name)
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect()
     }
 
@@ -510,20 +521,18 @@ mod tests {
         assert_eq_bytes(&mine, &fixture("nvfp4_b_scales.bin"), "nvfp4 scales");
         assert!((sf - 1.0).abs() < 1e-6, "scale_factor {sf}");
         let gs = f32::from_le_bytes(
-            fixture("nvfp4_global_scale.bin")
-                .chunks_exact(4)
-                .next()
-                .unwrap()
-                .try_into()
+            *fixture("nvfp4_global_scale.bin")
+                .as_chunks::<4>()
+                .0
+                .first()
                 .unwrap(),
         );
         let mine_gs = nvfp4_process_global_scale(gs, false) / sf;
         let golden_gs = f32::from_le_bytes(
-            fixture("nvfp4_b_global_scale.bin")
-                .chunks_exact(4)
-                .next()
-                .unwrap()
-                .try_into()
+            *fixture("nvfp4_b_global_scale.bin")
+                .as_chunks::<4>()
+                .0
+                .first()
                 .unwrap(),
         );
         assert!(

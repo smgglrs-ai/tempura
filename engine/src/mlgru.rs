@@ -213,7 +213,7 @@ impl MlgruWeights {
                     expect * 4
                 } else {
                     // TQ2_0: 256-element blocks of 66 bytes.
-                    if expect % 256 != 0 {
+                    if !expect.is_multiple_of(256) {
                         return Err(format!(
                             "{name}: TQ2_0 element count {expect} is not a 256 multiple \
                              (the ggml block geometry)"
@@ -462,7 +462,7 @@ impl MlgruModel {
                 rmsnorm_f32(&op, &lw.o.gain, eps, &mut no);
                 matvec(&lw.o.w, &no, d, &mut o_row);
                 for e in 0..d {
-                    x[t * d + e] = x[t * d + e] + (o_row[e] + lw.o.bias[e]);
+                    x[t * d + e] += o_row[e] + lw.o.bias[e];
                 }
 
                 // n2 = RMSNorm_ffn(resid)
@@ -479,7 +479,7 @@ impl MlgruModel {
                 rmsnorm_f32(&p_val, &lw.down.gain, eps, &mut nd);
                 matvec(&lw.down.w, &nd, ffn, &mut d_row);
                 for e in 0..d {
-                    x[t * d + e] = x[t * d + e] + d_row[e];
+                    x[t * d + e] += d_row[e];
                 }
             }
         }
