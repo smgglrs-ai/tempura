@@ -19,6 +19,7 @@ pub mod hadamard;
 pub mod kv_cache;
 pub mod loader;
 pub mod lora;
+pub mod marlin_staging;
 pub mod mla;
 pub mod model;
 pub mod moe;
