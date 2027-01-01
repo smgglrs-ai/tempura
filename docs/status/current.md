@@ -75,9 +75,10 @@ the hunts. Baseline: main 6cd437da CI-green.)**
   Tier-0 is for). The awq DEQUANT shard OOMs CBMC at every cap tried
   (33/56 GB -- the per-element round_via_f16 subnormal tree; the gptq
   twin verifies in 20s) -> verification-debt.md with the holding gates.
-  **Sanitizer: memcheck over probe-q4k + probe-q6k (incl. the requant
-  arms) + decode-ops: 0 errors on all three; racecheck probe-q4k: 0
-  hazards; racecheck probe-q6k + initcheck tails [pending]**. **CI on
+  **Sanitizer gate PASS (complete)**: memcheck over probe-q4k + probe-q6k
+  (incl. the requant arms) + decode-ops -- 0 errors on all three;
+  racecheck probe-q4k + probe-q6k -- 0 hazards; initcheck probe-q6k -- 0
+  errors. **CI on
   PR #61 GREEN at the tip 87946340** (the awq roundtrip shard moved to
   the debt file after a runner-shutdown casualty exposed that its f16
   conversion tree OOMs CI's smaller runners -- it VERIFIED locally
