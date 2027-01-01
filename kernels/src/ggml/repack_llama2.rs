@@ -121,7 +121,7 @@ pub fn repack_q4_0_to_q4_0_8_bl(
     assert_eq!(interleave_block, 8);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 

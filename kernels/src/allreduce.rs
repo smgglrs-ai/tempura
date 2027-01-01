@@ -175,7 +175,7 @@ impl<S: tp_ring::driver::RingWire + Send> AllReduce for RingAllReduce<S> {
             )));
         }
         let world = self.base.world as usize;
-        if data.len() % world != 0 {
+        if !data.len().is_multiple_of(world) {
             return Err(crate::KernelError::InvalidConfig(format!(
                 "RingAllReduce: allgather len {} not divisible by world {}",
                 data.len(),

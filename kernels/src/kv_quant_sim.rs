@@ -90,7 +90,7 @@ pub fn kv_sim_roundtrip(buf: &mut [f32], head_dim: usize) {
     let Some((bits, group_size)) = kv_sim_config() else {
         return;
     };
-    debug_assert!(head_dim > 0 && buf.len() % head_dim == 0);
+    debug_assert!(head_dim > 0 && buf.len().is_multiple_of(head_dim));
     for row in buf.chunks_mut(head_dim) {
         for group in row.chunks_mut(group_size) {
             roundtrip_group(group, bits);

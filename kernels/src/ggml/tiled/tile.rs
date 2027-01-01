@@ -164,7 +164,7 @@ impl<const ROWS: usize, const SLABS: usize, const NB: usize> TileSrc0<ROWS, SLAB
     /// tile itself -- a wrong instantiation is a compile error, not a
     /// silent corruption.)
     pub const fn spec_asserts(spec: TiledFormatSpec) {
-        assert!(TILE_K % spec.subblk == 0);
+        assert!(TILE_K.is_multiple_of(spec.subblk));
         assert!(NB == TILE_K / spec.subblk);
         assert!(spec.bias + spec.wmax <= 255);
         // the no-wrap pin applies to the DEBIAS formats (codes stored as

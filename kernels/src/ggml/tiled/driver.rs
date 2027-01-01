@@ -248,7 +248,7 @@ pub(crate) fn macrotile_of(
     n: usize,
     m: usize,
 ) -> (usize, usize, usize, usize) {
-    debug_assert!(win_n > 0 && win_n % MICRO == 0);
+    debug_assert!(win_n > 0 && win_n.is_multiple_of(MICRO));
     let wn = idx / wm_count;
     let wm = idx % wm_count;
     let col0 = wn * win_n;

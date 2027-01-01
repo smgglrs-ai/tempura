@@ -113,7 +113,7 @@ pub fn repack_q4_k_to_q4_k_8_bl(
     assert!(interleave_block == 8 || interleave_block == 4);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -1330,7 +1330,7 @@ pub fn repack_q2_k_to_q2_k_8_bl(
     const NROWS_INTERLEAVED: usize = 8;
     const INTERLEAVE_BLOCK: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -1450,7 +1450,7 @@ pub fn repack_q5_k_to_q5_k_8_bl(
     assert!(interleave_block == 4 || interleave_block == 8);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -1537,7 +1537,7 @@ pub fn repack_q6_k_to_q6_k_8_bl(
     assert!(interleave_block == 4 || interleave_block == 8);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 

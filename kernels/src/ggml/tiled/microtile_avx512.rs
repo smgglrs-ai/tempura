@@ -91,7 +91,7 @@ pub fn repack_src1_band_scalar<const ROWS: usize, const SLABS: usize>(
     j0: usize,
 ) {
     debug_assert!(SLABS == 1, "the repack serves the SLABS=1 standard path");
-    debug_assert!(j0 % MICRO == 0 && j0 + MICRO <= ROWS);
+    debug_assert!(j0.is_multiple_of(MICRO) && j0 + MICRO <= ROWS);
     let mut band = [[0u8; TILE_K]; MICRO];
     for (t, row) in band.iter_mut().enumerate() {
         for (e, dst) in row.iter_mut().enumerate() {
@@ -128,7 +128,7 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
     j0: usize,
 ) {
     debug_assert!(SLABS == 1, "the repack serves the SLABS=1 standard path");
-    debug_assert!(j0 % MICRO == 0 && j0 + MICRO <= ROWS);
+    debug_assert!(j0.is_multiple_of(MICRO) && j0 + MICRO <= ROWS);
     let q_ptr = t1.q.as_mut_ptr() as *mut u8;
     const ROW_STRIDE: usize = TILE_K; // SLABS == 1
     let band_base = j0 * ROW_STRIDE;
