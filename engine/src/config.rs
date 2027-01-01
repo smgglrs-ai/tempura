@@ -127,6 +127,7 @@ pub struct ModelConfig {
 ///   norm at 768, latent_up back to 3072, shared expert computed OUTSIDE
 ///   the latent from the ffn_norm read; sigmoid gating, score-space
 ///   router bias, weight normalization, routed_scale.
+///
 /// Per-layer arrays come from the GGUF (head_count_kv: 0 = GDP block).
 #[derive(Debug, Clone)]
 pub struct NemoChonkExtras {

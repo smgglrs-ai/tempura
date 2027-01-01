@@ -17295,11 +17295,11 @@ mod tests {
 
     /// ROUND 20 — qwen4 on the PD path: a tiny-config qwen4 session's KV
     /// + QSA pools + GDN state cross the transfer boundary (loopback
-    /// wire, pages REVERSED + one duplicate — the assembler contract)
-    /// and decode continues BIT-EXACTLY vs the monolithic session. This
-    /// is the gate for the state serialization: without the QSA/GDN
-    /// state riding the wire the decode either asserts ("session state
-    /// lost mid-sequence") or silently diverges.
+    ///   wire, pages REVERSED + one duplicate — the assembler contract)
+    ///   and decode continues BIT-EXACTLY vs the monolithic session. This
+    ///   is the gate for the state serialization: without the QSA/GDN
+    ///   state riding the wire the decode either asserts ("session state
+    ///   lost mid-sequence") or silently diverges.
     #[test]
     fn test_qwen4_pd_transfer_bitexact() {
         use crate::net_transfer::{
@@ -19236,8 +19236,8 @@ mod tests {
     /// End-to-end MLA forward through forward_quantized with synthetic f32
     /// weights: lite q (no q_lora), absorbed attention, MoE (softmax, top-2)
     /// + shared expert + 1 leading dense layer, tied lm_head. Checks
-    /// finiteness, non-degeneracy, cross-step state (KV growth) and
-    /// determinism across identically-seeded sessions.
+    ///   finiteness, non-degeneracy, cross-step state (KV growth) and
+    ///   determinism across identically-seeded sessions.
     #[test]
     fn test_mla_forward_quantized_synthetic() {
         use crate::config::{DeepSeekMoeConfig, MlaConfig};

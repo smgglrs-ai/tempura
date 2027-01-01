@@ -5098,6 +5098,7 @@ mod tests {
 ///     register_mmap_typed -> get_typed -> mul_mat_q, the corrected
 ///     C-vector-gated ggml registry kernels), and
 ///   - the f32 route (from_path -> dequant_tq{1,2} -> exact f32 matmul).
+///
 /// The two arms must agree within the Q8K-activation band and produce no
 /// NaN; the typed arm must be bit-deterministic across sessions. The
 /// pre-alignment behavior (id-34 bytes decoded as bitnet 2-bit I2S,
