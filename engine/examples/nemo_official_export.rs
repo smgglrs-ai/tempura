@@ -1822,6 +1822,13 @@ fn run_gates(
     {
         let mut n_served = 0usize;
         for p in plan.iter() {
+            // The FUSED expert tensors have no engine name — the loader
+            // serves them as their 512 per-expert expansions
+            // (gate A validates the bytes bit-exact; the MXFP4 probe
+            // above checks expert 0's served form).
+            if matches!(&p.src, Source::Experts { .. }) {
+                continue;
+            }
             let engine = tempura_engine::tp::nemo_engine_name(&p.name)
                 .unwrap_or_else(|| panic!("GATE-E: unmapped physical name {} (drift)", p.name));
             let served = qw
@@ -1839,7 +1846,7 @@ fn run_gates(
             n_served += 1;
         }
         println!(
-            "GATE-E FULL-SERVE SWEEP: {n_served}/{} plan tensors served through the loader's accessor chain at their engine names",
+            "GATE-E FULL-SERVE SWEEP: {n_served}/{} plan tensors served through the loader's accessor chain at their engine names (the 72 fused expert tensors ride their per-expert expansions — gate A + the typed probe)",
             plan.len()
         );
     }
