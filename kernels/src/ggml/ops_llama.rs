@@ -272,6 +272,10 @@ pub fn soft_max_rows_f32(x: &[f32], out: &mut [f32], mask: Option<&[f32]>, n: us
 
 /// YaRN ramp function.
 /// Direct translation of `rope_yarn_ramp` (ops.cpp line 5951).
+// fmaxf/fminf semantics kept, not f32::clamp: the C pair silently maps NaN
+// (degenerate corr_dims make y = 0/0 reachable in principle) where clamp
+// panics — a translation-faithful hold, recorded on org#10.
+#[allow(clippy::manual_clamp)]
 #[inline]
 fn rope_yarn_ramp(low: f32, high: f32, i0: i64) -> f32 {
     let y = (i0 as f32 / 2.0 - low) / (high - low).max(0.001);

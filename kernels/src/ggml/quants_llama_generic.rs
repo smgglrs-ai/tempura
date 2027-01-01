@@ -1385,57 +1385,6 @@ mod tests {
         a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
     }
 
-    // Build a Q4K block from raw nibbles and scale parameters.
-    // Uses a uniform scale so we can verify the result analytically.
-    fn synthetic_q4k_q8k(n: usize) -> (Vec<BlockQ4K>, Vec<BlockQ8K>) {
-        assert_eq!(n, QK_K);
-        // Build a Q4K block: uniform scale d, zero min, all nibbles = 8 (midpoint)
-        // This gives zero dot product trivially; instead use a ramp.
-        let d_f = 0.01f32;
-        let dmin_f = 0.0f32;
-
-        // Pack nibbles: low = i % 16, high = (i/16) % 16 -- for i in 0..128 bytes
-        let mut qs = [0u8; 128];
-        for j in 0..128usize {
-            let lo = (j & 0xf) as u8;
-            let hi = ((j / 2) & 0xf) as u8;
-            qs[j] = lo | (hi << 4);
-        }
-
-        // Scales: 8 scale groups and 8 min groups packed into 12 bytes
-        // Use scales = [4,4,4,4, 4,4,4,4] and mins = [0; 8] encoded via get_scale_min_k4 inverse
-        // Simplest: pack scales[0..8] = 4 and mins[0..8] = 0 using the known encoding
-        // From ggml-common.h: for j < 4: scales[j] = scale | (min << 6)... complex.
-        // Use known-good 12-byte packing for all-4 scales, all-0 mins:
-        // scale=4 fits in 6 bits, min=0, so: for j<4: sc[j]=4, sc[j+4]=0|(0<<4)=0
-        // The 12-byte encoding: sc[0..4]=4, sc[4..8]=0, sc[8..12]=0 won't be right without
-        // the actual encoder. Instead, test via the existing vec_dot function.
-        let scales = {
-            // Encode: scales[0..8] = 4, mins[0..8] = 0
-            // From encode_scale_min_k4: if j<4: sc[j] = (sc & 0x3f) | ((mn & 3) << 6)
-            //                                  sc[j+4] = (sc >> 2) | ((mn & 0x3c) << 2)? No.
-            // Simplest: use all zeros for scales so the dot product is 0.
-            [0u8; 12]
-        };
-
-        let x = vec![BlockQ4K {
-            d: f32_to_f16(d_f),
-            dmin: f32_to_f16(dmin_f),
-            scales,
-            qs,
-        }];
-
-        // Q8K: uniform activation of 1 per element
-        let acts = vec![1.0f32; QK_K];
-        let mut y = vec![BlockQ8K {
-            d: 0.0,
-            qs: [0i8; 256],
-            bsums: [0i16; 16],
-        }];
-        quantize_row_q8_k(&acts, &mut y);
-        (x, y)
-    }
-
     #[test]
     fn q4k_generic_matches_existing() {
         // Construct a non-trivial Q4K block via known scale patterns and verify
