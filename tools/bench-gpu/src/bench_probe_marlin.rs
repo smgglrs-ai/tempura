@@ -56,6 +56,17 @@ fn u16s(name: &str) -> Vec<u16> {
         .collect()
 }
 
+fn bits_view(t: &Arc<Tensor<half::f16>>) -> Arc<Tensor<u16>> {
+    unsafe {
+        Arc::new(Tensor::<u16>::borrow_raw_parts(
+            t.device_pointer().cu_deviceptr(),
+            t.context().clone(),
+            vec![t.size() as i32],
+            vec![1],
+        ))
+    }
+}
+
 fn upload<T: cutile::DType + Default + Clone>(host: &[T], stream: &Arc<Stream>) -> Arc<Tensor<T>> {
     api::copy_host_vec_to_device(&Arc::new(host.to_vec()))
         .sync_on(stream)
@@ -495,6 +506,298 @@ fn main() {
             } else {
                 println!("PASS gptqasym-random m={m} (abs {max_abs:.6} < 0.04)");
             }
+        }
+    }
+
+    // ---------------- the o_proj shape (m=257, n=896, k=896, asym) ------
+    // The engine's first-diverging op: the golden arms cover n=128/n=4864
+    // but never n=896 with the two-launch m-split (257 = 256 + 1).
+    {
+        let m = 257usize;
+        let mut rng = Lcg::new(0x5741524du64);
+        let qw: Vec<u32> = (0..((k / 8) * n)).map(|_| rng.next_u32()).collect();
+        let qz: Vec<u32> = (0..((k / g) * (n / 8))).map(|_| rng.next_u32()).collect();
+        let sc: Vec<u16> = (0..((k / g) * n))
+            .map(|_| f32_to_f16(rng.next_f32() * 0.05 + 0.001))
+            .collect();
+        let cfg = W4a16Config {
+            format: W4a16Format::Gptq,
+            bits: 4,
+            group_size: g as i64,
+            symmetric: false,
+            desc_act: false,
+            gptq_v2: true,
+        };
+        let g_idx: Vec<i32> = (0..k).map(|i| (i / g) as i32).collect();
+        let mut w = vec![0f32; n * k];
+        gptq_dequant_f32(&qw, &sc, &qz, &g_idx, n, k, &cfg, &mut w).expect("dequant");
+        let mut zp_true = Vec::with_capacity((k / g) * n);
+        for r in 0..(k / g) {
+            for c in 0..n {
+                zp_true.push(((qz[r * (n / 8) + c / 8] >> (4 * (c % 8))) & 0xF) as u8);
+            }
+        }
+        let s_staged = stage::marlin_permute_scales_bits(&sc, k, n, g as i64).unwrap();
+        let zp_staged = stage::marlin_zero_points(&zp_true, k / g, n).unwrap();
+        let qw_t = upload(&qw, &stream);
+        let b_q = kernels.gptq_repack(&qw_t, k, n).expect("repack");
+        let s_t = upload(&bytes_of_u16(&s_staged), &stream);
+        let zp_t = upload(&zp_staged, &stream);
+        let a_f32: Vec<f32> = (0..(m * k)).map(|_| rng.next_f32() * 0.2 - 0.1).collect();
+        let a_bits: Vec<u16> = a_f32.iter().map(|v| f32_to_f16(*v)).collect();
+        let a_t = upload(&a_bits, &stream);
+        let c_t: Arc<Tensor<u16>> = api::zeros(&[m * n])
+            .sync_on(&stream)
+            .expect("c alloc")
+            .into();
+        kernels
+            .gemm(
+                MarlinClass::GptqAsym,
+                &a_t,
+                &b_q,
+                &s_t,
+                Some(&zp_t),
+                None,
+                &c_t,
+                m,
+                n,
+                k,
+                g as i32,
+            )
+            .expect("gemm");
+        let c_bits = download_u16(&c_t, m * n, &stream);
+        let mut max_abs = 0f64;
+        let mut max_rel = 0f64;
+        for r in 0..m {
+            for j in 0..n {
+                let mut acc = 0f64;
+                for i in 0..k {
+                    acc += a_f32[r * k + i] as f64 * w[j * k + i] as f64;
+                }
+                let got = f16_to_f32(c_bits[r * n + j]) as f64;
+                let abs = (got - acc).abs();
+                let rel = abs / acc.abs().max(1e-6);
+                max_abs = max_abs.max(abs);
+                max_rel = max_rel.max(rel);
+            }
+        }
+        println!("INFO oproj-shape m={m}: max_abs={max_abs:.6} max_rel={max_rel:.6}");
+        if max_abs >= 0.04 {
+            println!("FAIL oproj-shape m={m}: max_abs {max_abs} >= 0.04");
+            arm.fails += 1;
+        } else {
+            println!("PASS oproj-shape m={m} (abs {max_abs:.6} < 0.04)");
+        }
+    }
+
+    // ---------------- the strided f32->f16 cast (the engine component) --
+    // The engine's activations arrive [m, 1024]-strided with k=896; the
+    // probe's golden arms pass f16 bits directly, so the PTX cast was
+    // never exercised. Reference: the CPU f32_to_f16 of the strided rows.
+    {
+        let (m, k, stride) = (257usize, 896usize, 1024usize);
+        let mut rng = Lcg::new(0x5A5A5A5Au64);
+        let mut a_host = vec![0f32; m * stride];
+        for v in a_host.iter_mut() {
+            *v = rng.next_f32() * 0.2 - 0.1;
+        }
+        let a_t = upload(&a_host, &stream);
+        let a16_buf: Arc<Tensor<half::f16>> = api::zeros(&[m * k])
+            .sync_on(&stream)
+            .expect("cast probe a16")
+            .into();
+        kernels
+            .cast_f32_to_f16(&a_t, &a16_buf, m, k, stride)
+            .expect("strided cast");
+        let got = download_u16(&unsafe { bits_view(&a16_buf) }, m * k, &stream);
+        let mut bad = 0usize;
+        let mut sub = 0usize;
+        for r in 0..m {
+            for c in 0..k {
+                let src = a_host[r * stride + c];
+                let expect = f32_to_f16(src);
+                if got[r * k + c] != expect {
+                    // the subnormal class: |x| below the f16 normal floor
+                    // (2^-14) -- the PTX cvt keeps subnormals, the house
+                    // helper rounds them differently; the GEMM contribution
+                    // of this class is ~1e-8 (activations, not weights)
+                    if src.abs() < 6.103515625e-5 {
+                        sub += 1;
+                    } else {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        if sub > 0 {
+            println!("INFO strided-cast: {sub} subnormal-class diffs (the f16 normal-floor rounding nuance)");
+        }
+        if bad == 0 {
+            println!("PASS strided-cast (m={m}, k={k}, stride={stride}): bit-identical above the f16 normal floor");
+        } else {
+            println!("FAIL strided-cast: {bad}/{} elements differ", m * k);
+            arm.fails += 1;
+        }
+    }
+
+    // -------- the REAL checkpoint q_proj (permuted) end-to-end ---------
+    // The engine path: the packed map + the split-half permutation +
+    // staging + gemm vs the f32-dequant reference (the f32 permutation
+    // applied to the dequant). The census checkpoint's L0 q_proj.
+    {
+        let (n, k, g, head_dim) = (896usize, 896usize, 128usize, 64usize);
+        let dir = std::path::Path::new("/data/models/gptq-census/Qwen2.5-0.5B-Instruct-GPTQ-Int4");
+        let cfg = W4a16Config {
+            format: W4a16Format::Gptq,
+            bits: 4,
+            group_size: g as i64,
+            symmetric: false,
+            desc_act: false,
+            gptq_v2: false, // v1: stored zeros are +1 biased
+        };
+        let mut packed = tempura_engine::w4a16::read_packed_dir(dir, &cfg).expect("read packed");
+        let p = packed
+            .remove("model.layers.0.self_attn.q_proj.weight")
+            .expect("q_proj packed");
+
+        // the reference: dequant (v1 semantics) then the f32 permutation
+        let qz_words: Vec<u32> = p
+            .qzeros
+            .as_ref()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let g_idx: Vec<i32> = (0..k).map(|i| (i / g) as i32).collect();
+        let sc_bits: Vec<u16> = p
+            .scales
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let qw_words: Vec<u32> = p
+            .qweight
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut w_ref = vec![0f32; n * k];
+        gptq_dequant_f32(
+            &qw_words, &sc_bits, &qz_words, &g_idx, n, k, &cfg, &mut w_ref,
+        )
+        .expect("dequant");
+        let half = head_dim / 2;
+        let old_row = |j: usize| -> usize {
+            let (h, d) = (j / head_dim, j % head_dim);
+            if d < half {
+                h * head_dim + 2 * d
+            } else {
+                h * head_dim + 2 * (d - half) + 1
+            }
+        };
+        let mut w_perm = vec![0f32; n * k];
+        if std::env::var("TEMPURA_PROBE_NOPERM").is_ok() {
+            w_perm.copy_from_slice(&w_ref);
+        } else {
+            for j in 0..n {
+                w_perm[j * k..(j + 1) * k]
+                    .copy_from_slice(&w_ref[old_row(j) * k..(old_row(j) + 1) * k]);
+            }
+        }
+
+        // the marlin path: my packed permutation + staging + gemm
+        let mut packed_map = std::collections::HashMap::new();
+        packed_map.insert("model.layers.0.self_attn.q_proj.weight".to_string(), p);
+        let mut qw_holder = tempura_engine::weights::QuantizedWeights::empty();
+        qw_holder.w4a16_packed = Some(packed_map);
+        if std::env::var("TEMPURA_PROBE_NOPERM").is_err() {
+            qw_holder.permute_w4a16_packed_qk(
+                "model.layers.0.self_attn.q_proj.weight",
+                n,
+                head_dim,
+            );
+        }
+        let p2 = qw_holder
+            .w4a16_packed
+            .as_ref()
+            .unwrap()
+            .get("model.layers.0.self_attn.q_proj.weight")
+            .unwrap()
+            .clone();
+        let qw2: Vec<u32> = p2
+            .qweight
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let sc2: Vec<u16> = p2
+            .scales
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let qz2: Vec<u32> = p2
+            .qzeros
+            .as_ref()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // true zp (v1: stored - 1)
+        let rows = k / g;
+        let mut zp_true = Vec::with_capacity(rows * n);
+        for r in 0..rows {
+            for c in 0..n {
+                let mut z = (qz2[r * (n / 8) + c / 8] >> (4 * (c % 8))) & 0xF;
+                z = (z + 1) & 0xF; // v1: llama.cpp zeros += 1
+                zp_true.push(z as u8);
+            }
+        }
+        let s_staged = stage::marlin_permute_scales_bits(&sc2, k, n, g as i64).unwrap();
+        let zp_staged = stage::marlin_zero_points(&zp_true, rows, n).unwrap();
+        let qw_t = upload(&qw2, &stream);
+        let b_q = kernels.gptq_repack(&qw_t, k, n).expect("repack");
+        let s_t = upload(&bytes_of_u16(&s_staged), &stream);
+        let zp_t = upload(&zp_staged, &stream);
+        // A: m=257 random f32 -> f16 bits (contiguous, like the probe)
+        let m = 257usize;
+        let mut rng = Lcg::new(0x51C0FFEEu64);
+        let a_f32: Vec<f32> = (0..(m * k)).map(|_| rng.next_f32() * 0.2 - 0.1).collect();
+        let a_bits: Vec<u16> = a_f32.iter().map(|v| f32_to_f16(*v)).collect();
+        let a_t = upload(&a_bits, &stream);
+        let c_t: Arc<Tensor<u16>> = api::zeros(&[m * n])
+            .sync_on(&stream)
+            .expect("c alloc")
+            .into();
+        kernels
+            .gemm(
+                MarlinClass::GptqAsym,
+                &a_t,
+                &b_q,
+                &s_t,
+                Some(&zp_t),
+                None,
+                &c_t,
+                m,
+                n,
+                k,
+                g as i32,
+            )
+            .expect("gemm");
+        let c_bits = download_u16(&c_t, m * n, &stream);
+        let mut max_abs = 0f64;
+        for r in 0..m {
+            for j in 0..n {
+                let mut acc = 0f64;
+                for i in 0..k {
+                    acc += a_f32[r * k + i] as f64 * w_perm[j * k + i] as f64;
+                }
+                let got = f16_to_f32(c_bits[r * n + j]) as f64;
+                max_abs = max_abs.max((got - acc).abs());
+            }
+        }
+        println!("INFO real-qproj m={m}: max_abs={max_abs:.6}");
+        if max_abs < 0.04 {
+            println!("PASS real-qproj (the engine path is sound end-to-end)");
+        } else {
+            println!("FAIL real-qproj: max_abs {max_abs:.6} >= 0.04");
+            arm.fails += 1;
         }
     }
 

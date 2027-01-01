@@ -108,7 +108,11 @@ use tempura_kernels::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE};
 
 use crate::config::ModelConfig;
 use crate::cutile_kv_cache::CutileKvCache;
+use crate::marlin_staging;
+use crate::w4a16::{W4a16Format, W4a16PackedOut};
 use crate::weights::QuantizedWeights;
+use tempura_kernels::cutile_elementwise::{cast_f16_to_f32_dev, cast_f32_to_f16_dev, CAST_B};
+use tempura_kernels::marlin_dispatch::{MarlinClass, MarlinKernels};
 
 /// RAII wrapper for a CUDA graph executable.
 ///
@@ -536,6 +540,29 @@ struct DeviceWeightQ6K {
     n: usize,
     /// Number of Q6_K blocks per row (= k / Q6K_QK).
     k_blocks: usize,
+}
+
+/// Marlin-repacked W4A16 projection weight (#57 rung 2b): the vendored
+/// cubins' native format -- b_q [k/16, n*2] u32 (the repack output), the
+/// staged scales (f16 bits for int4, e4m3/e8m0 bytes for fp4), optional
+/// staged zero-points, the folded global scale (NVFP4 only). Served by
+/// `MarlinKernels::gemm` through the f32->f16 activation cast.
+struct DeviceWeightMarlin {
+    b_q: Arc<Tensor<u32>>,
+    /// f16 scale BITS (int4) or e4m3/e8m0 BYTES (fp4) in marlin layout.
+    s: Arc<Tensor<u8>>,
+    zp: Option<Arc<Tensor<u32>>>,
+    gs: Option<f32>,
+    n: usize,
+    k: usize,
+    group: i32,
+    class: MarlinClass,
+    /// per-site m=1 scratch (capture-legal: allocated at upload, written
+    /// by kernels only): the f16 activation cast buffer + the f16 output
+    /// buffer. Never returned to callers -- no aliasing with the slot pool.
+    a16: std::cell::RefCell<Option<Arc<Tensor<half::f16>>>>,
+    c16: std::cell::RefCell<Option<Arc<Tensor<half::f16>>>>,
+    c32: std::cell::RefCell<Option<Arc<Tensor<f32>>>>,
 }
 
 /// Q4_K quantized weight tensor resident on the GPU.
@@ -1982,6 +2009,12 @@ pub struct CutileGpuModel {
     device_weights_q2: HashMap<String, DeviceWeightQ2>,
     /// Q6_K-quantized projection weights stored in packed GPU format.
     device_weights_q6k: HashMap<String, DeviceWeightQ6K>,
+    /// #57 rung 2b: marlin-repacked native W4A16 projections (GPTQ/AWQ
+    /// int4; the fp4 classes land with their loader arms).
+    device_weights_marlin: HashMap<String, DeviceWeightMarlin>,
+    /// #57 rung 2b: the vendored kernel set (None on non-sm_120/121 --
+    /// callers fall back to the Q6K requant path).
+    marlin: Option<MarlinKernels>,
     /// MXFP4-quantized projection weights (E2M1 packed + UE8M0 block scales).
     /// Populated when original BF16/F16 safetensors weights are available.
     device_weights_mxfp4: HashMap<String, DeviceWeightMxfp4>,
@@ -4558,6 +4591,8 @@ impl CutileGpuModel {
         );
         // Load oxide Q4K kernel BEFORE weight upload so uses_raw_gguf can guide the format choice.
         let oxide_q4k_gemv_early = OxideQ4kGemv::try_load(matmul.stream().clone());
+        // #57 rung 2b: the vendored marlin kernels (None on non-sm_120/121).
+        let marlin = MarlinKernels::try_load(matmul.stream().clone());
         let upload_raw_q4k = oxide_q4k_gemv_early
             .as_ref()
             .map(|o| o.uses_raw_gguf)
@@ -4566,6 +4601,7 @@ impl CutileGpuModel {
         let mut dw_q4k: HashMap<String, DeviceWeightQ4K> = HashMap::new();
         let mut dw_q2: HashMap<String, DeviceWeightQ2> = HashMap::new();
         let mut dw_q6k: HashMap<String, DeviceWeightQ6K> = HashMap::new();
+        let mut dw_marlin: HashMap<String, DeviceWeightMarlin> = HashMap::new();
         let mut qwen4_moe_layers: HashMap<usize, Qwen4MoeLayerGpu> = HashMap::new();
         let mut dw_mxfp4_tiled: HashMap<String, DeviceWeightMxfp4Tiled> = HashMap::new();
         let mut nw: HashMap<String, Arc<Tensor<f32>>> = HashMap::new();
@@ -4603,6 +4639,18 @@ impl CutileGpuModel {
                     &format!("{p}.self_attn.k_proj.weight"),
                     kv_dim,
                     h,
+                    head_dim,
+                );
+                // #57 rung 2b: the SAME permutation on the packed forms
+                // (the marlin native path consumes them directly)
+                qw.permute_w4a16_packed_qk(
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    q_dim,
+                    head_dim,
+                );
+                qw.permute_w4a16_packed_qk(
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    kv_dim,
                     head_dim,
                 );
             }
@@ -4648,6 +4696,17 @@ impl CutileGpuModel {
                 let uploaded_q2 =
                     Self::maybe_upload_q2(matmul.stream(), &mut dw_q2, qw, &name, n, k)?;
                 if uploaded_q2 {
+                    return Ok(());
+                }
+                // #57 rung 2b: the NATIVE marlin path FIRST -- the packed
+                // checkpoint forms straight to the vendored kernels (no
+                // host f32 materialization, no requantization: the original
+                // quantization is kept). TEMPURA_NO_W4A16_MARLIN=1 bisects
+                // to the requant arm below (the 2a path).
+                if qw.w4a16_sourced
+                    && n * k > (1 << 18)
+                    && Self::try_upload_marlin(&marlin, &mut dw_marlin, &name, qw, n, k)?
+                {
                     return Ok(());
                 }
                 // W4A16-sourced f32 (#57 rung 2a): dequantized GPTQ/AWQ
@@ -6706,6 +6765,8 @@ impl CutileGpuModel {
             device_weights_q4k: dw_q4k,
             device_weights_q2: dw_q2,
             device_weights_q6k: dw_q6k,
+            device_weights_marlin: dw_marlin,
+            marlin,
             qwen4_moe: qwen4_moe_layers,
             qwen4s: RefCell::new(qwen4s_state),
             q4_res: RefCell::new(q4_res_state),
@@ -7215,6 +7276,8 @@ impl CutileGpuModel {
             device_weights_q4k: HashMap::new(),
             device_weights_q2: HashMap::new(),
             device_weights_q6k: HashMap::new(),
+            device_weights_marlin: HashMap::new(),
+            marlin: None,
             qwen4_moe: HashMap::new(),
             qwen4s: RefCell::new(None),
             q4_res: RefCell::new(None),
@@ -9095,7 +9158,494 @@ impl CutileGpuModel {
     ///
     /// Dispatches `cutile_q6k_gemv` which dequantizes on-GPU. Falls back
     /// silently to a zero tensor when the weight is absent in `device_weights_q6k`.
+    /// #57 rung 2b: stage + upload one W4A16 projection into the native
+    /// marlin format. Ok(false) = not marlin-eligible (fall back to the
+    /// Q6K requant arm); Err = the constraint matrix REJECTED a
+    /// marlin-claimed shape (fail closed, never silent).
+    fn try_upload_marlin(
+        marlin: &Option<MarlinKernels>,
+        dwm: &mut HashMap<String, DeviceWeightMarlin>,
+        name: &str,
+        qw: &QuantizedWeights,
+        n: usize,
+        k: usize,
+    ) -> Result<bool, tempura_kernels::KernelError> {
+        let err = |m: String| tempura_kernels::KernelError::InvalidConfig(m);
+        let Some(mk) = marlin else { return Ok(false) };
+        if std::env::var("TEMPURA_NO_W4A16_MARLIN").is_ok() {
+            return Ok(false);
+        }
+        let Some(packed_map) = qw.w4a16_packed.as_ref() else {
+            return Ok(false);
+        };
+        let Some(p) = packed_map.get(name) else {
+            return Ok(false);
+        };
+        let Some(cfg) = qw.w4a16_cfg.as_ref() else {
+            return Ok(false);
+        };
+        if p.n != n || p.k != k {
+            return Ok(false);
+        }
+        // the marlin constraint matrix (fail-closed on the outside, silent
+        // skip only for the FIRST-CUT scope guards -- unpadded shapes,
+        // 16-byte-alignable activation rows)
+        let g = cfg.group_size;
+        if !matches!(g, -1 | 32 | 64 | 128) {
+            return Ok(false);
+        }
+        let (pn, pk) = marlin_staging::marlin_padded_nk(n, k, g);
+        if (pn, pk) != (n, k) {
+            return Ok(false); // padded shapes: the Q6K arm serves them
+        }
+        if k % 8 != 0 {
+            return Ok(false);
+        }
+        // The class derives from the TENSORS, never the config (the
+        // round-27 rule): the census "sym: true" GPTQ checkpoint carries
+        // REAL varied zero points -- the config field lies, the tensors
+        // don't. qzeros present => asymmetric (vLLM's own execution
+        // applies them -- the rung-1 ppl oracle match proves it).
+        let has_zp = p.qzeros.is_some();
+        let class = match &cfg.format {
+            W4a16Format::Gptq => {
+                if has_zp {
+                    MarlinClass::GptqAsym
+                } else {
+                    MarlinClass::GptqSym
+                }
+            }
+            W4a16Format::Awq => {
+                if has_zp {
+                    MarlinClass::Awq
+                } else {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        };
+        let rows = if g > 0 { k / g as usize } else { 1 };
+        if n % 8 != 0 || rows * n % 64 != 0 || n % 64 != 0 {
+            return Ok(false); // the staging 64-block gather constraint
+        }
+        let qw_words: Vec<u32> = p
+            .qweight
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let scales_bits: Vec<u16> = p
+            .scales
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if scales_bits.len() != rows * n {
+            return Err(err(format!(
+                "marlin {name}: scales len {} != {rows}x{n}",
+                scales_bits.len()
+            )));
+        }
+        let s_staged = marlin_staging::marlin_permute_scales_bits(&scales_bits, k, n, g)
+            .map_err(|e| err(e.to_string()))?;
+        let s_bytes: Vec<u8> = s_staged.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let zp_dev: Option<Arc<Tensor<u32>>> = match class {
+            MarlinClass::GptqSym => None,
+            MarlinClass::GptqAsym => {
+                let qz_bytes = p.qzeros.as_ref().unwrap();
+                let qz_words: Vec<u32> = qz_bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                if qz_words.len() != rows * (n / 8) {
+                    return Err(err(format!(
+                        "marlin {name}: qzeros len {} != {rows}x{}/8",
+                        qz_words.len(),
+                        n
+                    )));
+                }
+                // TRUE zero points: v2 stores them unbiased; v1 (llama.cpp
+                // dequant_gptq's `zeros += 1`) means effective z = stored+1
+                // -- the rung-1 dequant's z_bias, mirrored exactly (the
+                // real-qproj probe caught the earlier inverted direction)
+                let mut zp = Vec::with_capacity(rows * n);
+                for r in 0..rows {
+                    for c in 0..n {
+                        let mut z = (qz_words[r * (n / 8) + c / 8] >> (4 * (c % 8))) & 0xF;
+                        if !cfg.gptq_v2 {
+                            z = (z + 1) & 0xF;
+                        }
+                        zp.push(z as u8);
+                    }
+                }
+                let staged = marlin_staging::marlin_zero_points(&zp, rows, n)
+                    .map_err(|e| err(e.to_string()))?;
+                Some(Self::upload_u32(&staged, Self::marlin_stream(mk)))
+            }
+            MarlinClass::Awq => {
+                let qz_bytes = p.qzeros.as_ref().unwrap();
+                let qz_words: Vec<u32> = qz_bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let staged = marlin_staging::awq_to_marlin_zero_points(&qz_words, rows, n)
+                    .map_err(|e| err(e.to_string()))?;
+                Some(Self::upload_u32(&staged, Self::marlin_stream(mk)))
+            }
+            _ => return Ok(false),
+        };
+        let stream = Self::marlin_stream(mk).clone();
+        let qw_t = Self::upload_u32(&qw_words, &stream);
+        let b_q = match class {
+            MarlinClass::Awq => mk.awq_repack(&qw_t, k, n),
+            _ => mk.gptq_repack(&qw_t, k, n),
+        }
+        .map_err(|e| err(e.to_string()))?;
+        let s_bytes_len = s_bytes.len();
+        let s_t: Arc<Tensor<u8>> = api::copy_host_vec_to_device(&Arc::new(s_bytes))
+            .sync_on(&stream)
+            .map_err(|e| err(e.to_string()))?
+            .into();
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!(
+                "[upload] marlin {name}: class={class:?} n={n} k={k} g={g} b_q={}u32 s={}B zp={}",
+                b_q.size(),
+                s_bytes_len,
+                zp_dev.as_ref().map(|z| z.size()).unwrap_or(0),
+            );
+        }
+        // capture-legal scratch: pre-allocate at UPLOAD time (the first
+        // captured decode must not alloc -- the 719-at-RoPE lesson)
+        let a16: Arc<Tensor<half::f16>> = api::zeros(&[k.div_ceil(CAST_B) * CAST_B])
+            .sync_on(&stream)
+            .map_err(|e| err(e.to_string()))?
+            .into();
+        let c16: Arc<Tensor<half::f16>> = api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+            .sync_on(&stream)
+            .map_err(|e| err(e.to_string()))?
+            .into();
+        let c32: Arc<Tensor<f32>> = api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+            .sync_on(&stream)
+            .map_err(|e| err(e.to_string()))?
+            .into();
+        dwm.insert(
+            name.to_string(),
+            DeviceWeightMarlin {
+                b_q,
+                s: s_t,
+                zp: zp_dev,
+                gs: None,
+                n,
+                k,
+                group: g as i32,
+                class,
+                a16: std::cell::RefCell::new(Some(a16)),
+                c16: std::cell::RefCell::new(Some(c16)),
+                c32: std::cell::RefCell::new(Some(c32)),
+            },
+        );
+        Ok(true)
+    }
+
+    /// marlin free helpers (file-local): the stream of a kernel set + the
+    /// host->device u32 upload + the half::f16 <-> u16-bits device view
+    /// (same bytes, no copy -- marlin consumes bits).
+    fn marlin_stream(mk: &MarlinKernels) -> &Arc<Stream> {
+        mk.stream()
+    }
+
+    fn dbg() -> bool {
+        std::env::var("TEMPURA_MARLIN_DEBUG").is_ok()
+    }
+
+    /// The row count of an activation tensor (rank-2 [m, s] -> m; else 1).
+    fn m_of(a: &Arc<Tensor<f32>>) -> usize {
+        if a.shape().len() == 2 {
+            a.shape()[0].max(1) as usize
+        } else {
+            1
+        }
+    }
+
+    fn upload_u32(host: &[u32], stream: &Arc<Stream>) -> Arc<Tensor<u32>> {
+        api::copy_host_vec_to_device(&Arc::new(host.to_vec()))
+            .sync_on(stream)
+            .expect("marlin u32 upload")
+            .into()
+    }
+
+    /// SAFETY: the u16 view aliases the half::f16 tensor's device memory
+    /// (same element size, same shape); both Arcs must stay alive for the
+    /// duration of any enqueued kernel reading/writing them.
+    unsafe fn bits_view_u16(t: &Arc<Tensor<half::f16>>) -> Arc<Tensor<u16>> {
+        Arc::new(Tensor::<u16>::borrow_raw_parts(
+            t.device_pointer().cu_deviceptr(),
+            t.context().clone(),
+            vec![t.size() as i32],
+            vec![1],
+        ))
+    }
+
+    /// The marlin m=1 decode arm (fresh scratch -- the non-captured paths:
+    /// warmup + the d2d fallback; the SLOT variant serves capture).
+    fn gemm_marlin_m1(&self, a: &Arc<Tensor<f32>>, w: &DeviceWeightMarlin) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        let n = w.n;
+        let k = w.k;
+        let n_cast = k.div_ceil(CAST_B) * CAST_B;
+        let a16_buf: Arc<Tensor<half::f16>> = api::zeros(&[n_cast])
+            .sync_on(stream)
+            .expect("marlin a16 alloc")
+            .into();
+        let a_stride = if a.shape().len() == 2 && Self::m_of(a) > 1 {
+            a.size() / Self::m_of(a)
+        } else {
+            k
+        };
+        self.marlin
+            .as_ref()
+            .expect("marlin kernels present")
+            .cast_f32_to_f16(a, &a16_buf, 1, k, a_stride)
+            .expect("marlin a cast");
+        let a16 = a16_buf;
+        let c16: Arc<Tensor<half::f16>> = api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+            .sync_on(stream)
+            .expect("marlin c16 alloc")
+            .into();
+        // marlin consumes u16-bit views of the half tensors
+        let a16_bits = unsafe { Self::bits_view_u16(&a16) };
+        let c16_bits = unsafe { Self::bits_view_u16(&c16) };
+        self.marlin
+            .as_ref()
+            .expect("marlin kernels present")
+            .gemm(
+                w.class,
+                &a16_bits,
+                &w.b_q,
+                &w.s,
+                w.zp.as_ref(),
+                w.gs,
+                &c16_bits,
+                1,
+                n,
+                k,
+                w.group,
+            )
+            .expect("marlin gemm");
+        let c32_buf: Arc<Tensor<f32>> = api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+            .sync_on(stream)
+            .expect("marlin c32 alloc")
+            .into();
+        self.marlin
+            .as_ref()
+            .expect("marlin kernels present")
+            .cast_f16_to_f32(&c16, &c32_buf, n)
+            .expect("marlin c cast");
+        let c32 = c32_buf;
+        Arc::new(unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                c32.device_pointer().cu_deviceptr(),
+                c32.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        })
+    }
+
+    /// The marlin m=1 arm on the SLOT path (capture-legal: per-site
+    /// scratch + the caller's slot buffer for the f32 output -- the #57
+    /// aliasing lesson enforced: two co-live marlin outputs never share).
+    fn gemm_marlin_m1_slot(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        w: &DeviceWeightMarlin,
+        weight_name: &str,
+        slot: usize,
+    ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        let n = w.n;
+        let k = w.k;
+        // per-site a16/c16 scratch (upload-sized, never returned)
+        // TAKE the scratch Arcs out (exclusive for the cast's try_unwrap),
+        // put the fresh ones back -- the RefCell must never hold a second
+        // live ref while the cast runs.
+        let a16_taken = w.a16.borrow_mut().take();
+        let c16_taken = w.c16.borrow_mut().take();
+        let a16_in = match a16_taken {
+            Some(t) => t,
+            None => api::zeros(&[k.div_ceil(CAST_B) * CAST_B])
+                .sync_on(stream)
+                .expect("marlin a16 scratch")
+                .into(),
+        };
+        let c16 = match c16_taken {
+            Some(t) => t,
+            None => api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+                .sync_on(stream)
+                .expect("marlin c16 scratch")
+                .into(),
+        };
+        let a_stride = if a.shape().len() == 2 && Self::m_of(a) > 1 {
+            a.size() / Self::m_of(a)
+        } else {
+            k
+        };
+        self.marlin
+            .as_ref()
+            .expect("marlin kernels present")
+            .cast_f32_to_f16(a, &a16_in, 1, k, a_stride)
+            .expect("marlin a cast");
+        let a16 = a16_in;
+        *w.a16.borrow_mut() = Some(a16.clone());
+        *w.c16.borrow_mut() = Some(c16.clone());
+        let a16_bits = unsafe { Self::bits_view_u16(&a16) };
+        let c16_bits = unsafe { Self::bits_view_u16(&c16) };
+        self.marlin
+            .as_ref()
+            .expect("marlin kernels present")
+            .gemm(
+                w.class,
+                &a16_bits,
+                &w.b_q,
+                &w.s,
+                w.zp.as_ref(),
+                w.gs,
+                &c16_bits,
+                1,
+                n,
+                k,
+                w.group,
+            )
+            .expect("marlin gemm");
+        // the output: cast c16 -> the private padded c32 scratch, then
+        // return a NON-OWNING [n] view. The per-site buffers make the
+        // #57 aliasing hazard structurally absent (gate/up never share),
+        // so the kpar slot-pool dance is unnecessary here -- and the slot
+        // tensors are n-sized where the house cast kernel needs
+        // CAST_B-padded buffers (the 896-vs-1024 reshape trap).
+        let c32_taken = w.c32.borrow_mut().take();
+        let c32_in = match c32_taken {
+            Some(t) => t,
+            None => api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+                .sync_on(stream)
+                .expect("marlin c32 scratch")
+                .into(),
+        };
+        self.marlin
+            .as_ref()
+            .expect("marlin kernels present")
+            .cast_f16_to_f32(&c16, &c32_in, n)
+            .expect("marlin c cast");
+        let c32 = c32_in;
+        *w.c32.borrow_mut() = Some(c32.clone());
+        // the [n] view (aliases the scratch; the callers reshape/read
+        // [n] and the scratch stays alive in w.c32)
+        let view = Arc::new(unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                c32.device_pointer().cu_deviceptr(),
+                c32.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        });
+        let _ = weight_name;
+        let _ = slot;
+        view
+    }
+
+    /// The marlin batch (prefill, m >= 2) arm -- fresh scratch (prefill is
+    /// not captured; the q6k prefill path allocs on demand the same way).
+    fn gemm_marlin_batch(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        w: &DeviceWeightMarlin,
+        weight_name: &str,
+        m: usize,
+        slot: usize,
+    ) -> Option<Arc<Tensor<f32>>> {
+        let stream = self.matmul.stream();
+        let n = w.n;
+        let k = w.k;
+        if Self::dbg() {
+            eprintln!(
+                "[marlin-dbg] batch enter {weight_name}: m={m} n={n} k={k} a.size()={}",
+                a.size()
+            );
+        }
+        if a.size() < m * k {
+            if Self::dbg() {
+                eprintln!(
+                    "[marlin-dbg] batch miss {weight_name}: a.size()={} < m*k={}",
+                    a.size(),
+                    m * k
+                );
+            }
+            return None;
+        }
+        if tempura_kernels::q4_capture_active() {
+            if Self::dbg() {
+                eprintln!("[marlin-dbg] batch miss {weight_name}: capture active");
+            }
+            return None; // fresh allocs are not capture-legal: fall back
+        }
+        let a_cast_n = (m * k).div_ceil(CAST_B) * CAST_B;
+        let a16_buf: Arc<Tensor<half::f16>> = api::zeros(&[a_cast_n])
+            .sync_on(stream)
+            .expect("marlin batch a16")
+            .into();
+        // the pad helper heuristic: rank-1 activations carry their row
+        // stride implicitly (size/m) -- the o_proj's [m*q_pad] flat input
+        // (the 38%-divergence root cause; rank-2 uses the same value)
+        let a_stride = if a.size() % m == 0 { a.size() / m } else { k };
+        self.marlin
+            .as_ref()?
+            .cast_f32_to_f16(a, &a16_buf, m, k, a_stride)
+            .ok()?;
+        let a16 = a16_buf;
+        let c16: Arc<Tensor<half::f16>> = api::zeros(&[(m * n).div_ceil(CAST_B) * CAST_B])
+            .sync_on(stream)
+            .expect("marlin batch c16")
+            .into();
+        let a16_bits = unsafe { Self::bits_view_u16(&a16) };
+        let c16_bits = unsafe { Self::bits_view_u16(&c16) };
+        self.marlin
+            .as_ref()?
+            .gemm(
+                w.class,
+                &a16_bits,
+                &w.b_q,
+                &w.s,
+                w.zp.as_ref(),
+                w.gs,
+                &c16_bits,
+                m,
+                n,
+                k,
+                w.group,
+            )
+            .ok()?;
+        // Fresh output per prefill call, sized EXACTLY m*n: the
+        // downstream ops (silu gate*up -> down_proj) derive row strides
+        // from the tensor size -- a CAST_B-padded size (4864 -> 5120)
+        // leaks a padded stride into the product and the down_proj
+        // misreads every row (the L4-NaN root cause). The PTX cast
+        // writes exactly m*n elements; the buffer needs no padding.
+        let c32_buf: Arc<Tensor<f32>> = api::zeros(&[m * n])
+            .sync_on(stream)
+            .expect("marlin batch c32 alloc")
+            .into();
+        self.marlin
+            .as_ref()?
+            .cast_f16_to_f32(&c16, &c32_buf, m * n)
+            .ok()?;
+        let _ = slot;
+        Some(c32_buf)
+    }
+
+    /// The marlin batch (prefill, m >= 2) arm -- fresh scratch (prefill is
+    /// not captured; the q6k prefill path allocs on demand the same way).
     fn gemm_q6k_d2d(&self, a: &Arc<Tensor<f32>>, weight_name: &str) -> Arc<Tensor<f32>> {
+        if let Some(mw) = self.device_weights_marlin.get(weight_name) {
+            return self.gemm_marlin_m1(a, mw);
+        }
         let dw = match self.device_weights_q6k.get(weight_name) {
             Some(d) => d,
             None => {
@@ -9285,6 +9835,9 @@ impl CutileGpuModel {
         weight_name: &str,
         slot: usize,
     ) -> Arc<Tensor<f32>> {
+        if let Some(mw) = self.device_weights_marlin.get(weight_name) {
+            return self.gemm_marlin_m1_slot(a, mw, weight_name, slot);
+        }
         let dw = match self.device_weights_q6k.get(weight_name) {
             Some(d) => d,
             None => {
@@ -11103,6 +11656,11 @@ impl CutileGpuModel {
         if m < 2 {
             return None;
         }
+        if let Some(mw) = self.device_weights_marlin.get(weight_name) {
+            if let Some(out) = self.gemm_marlin_batch(a, mw, weight_name, m, slot) {
+                return Some(out);
+            }
+        }
         // TEMPURA_PREFILL_PRECISION=exact: the tensor-core mma128 route
         // (weights once per launch; Q8_1 activations). TEMPURA_Q6K_PREFILL_
         // KERNEL=sm120 bisects back to the f32-activation batch GEMV.
@@ -11783,6 +12341,10 @@ impl CutileGpuModel {
         // and k_pad (e.g. [m, h_pad] against native k). Download once,
         // compact the valid k columns per row, zero-pad to k_pad.
         let stride = if a.size() % m == 0 { a.size() / m } else { k };
+        eprintln!(
+            "[marlin-dbg] f32-pad: m={m} k={k} k_pad={k_pad} a.size()={} stride={stride}",
+            a.size()
+        );
         debug_assert!(
             stride >= k,
             "prefill activation stride {stride} < k {k} (size {} m {m})",
@@ -12018,6 +12580,13 @@ impl CutileGpuModel {
                 return out;
             }
             return self.gemm_q4k_d2d_slot(a, weight_name, slot);
+        }
+        if m == 1 && self.device_weights_marlin.contains_key(weight_name) {
+            // #57 rung 2b: the native marlin arm (the q6k contains_key gate
+            // below would otherwise skip the dispatch entirely -- the
+            // marlin weights live in their own map)
+            let mw = self.device_weights_marlin.get(weight_name).unwrap();
+            return self.gemm_marlin_m1_slot(a, mw, weight_name, slot);
         }
         if m == 1 && self.device_weights_q6k.contains_key(weight_name) {
             return self.gemm_q6k_d2d_slot(a, weight_name, slot);
@@ -15041,6 +15610,9 @@ impl CutileGpuModel {
 
             // O-projection (GPU, pre-allocated slot).
             let o_dev = self.gemm_any_d2d_slot(&attn_padded_dev, o_w_name, seq_len, SLOT_O);
+            if self.debug_nan_trace {
+                self.nan_report(&format!("L{layer} o-proj"), &o_dev);
+            }
 
             // o_dev has h columns; pad to h_pad when h_pad > h (Qwen2.5:
             // 3584 -> 4096) via the capture-safe D->D path -- the raw
@@ -15178,6 +15750,9 @@ impl CutileGpuModel {
                     self.gemm_any_d2d_slot(&normed2_dev, gate_w_name, seq_len, SLOT_GATE);
                 let up_dev = self.gemm_any_d2d_slot(&normed2_dev, up_w_name, seq_len, SLOT_UP);
                 if self.debug_nan_trace {
+                    self.nan_report(&format!("L{layer} up-proj"), &up_dev);
+                }
+                if self.debug_nan_trace {
                     self.nan_report(&format!("L{layer} gate-dev"), &gate_dev);
                     self.nan_report(&format!("L{layer} up-dev"), &up_dev);
                 }
@@ -15242,6 +15817,9 @@ impl CutileGpuModel {
                 result
             };
             let down_dev = self.gemm_any_d2d_slot(&gate_silu_dev, down_w_name, seq_len, SLOT_DOWN);
+            if self.debug_nan_trace {
+                self.nan_report(&format!("L{layer} down-proj"), &down_dev);
+            }
 
             // When h_pad == h (power-of-2 models) no padding is needed.
             // Otherwise the capture-safe D->D pad -- the host round-trip this

@@ -349,7 +349,7 @@ fn is_valid_config(
 /// The loaded kernel set for one device + stream.
 pub struct MarlinKernels {
     modules: HashMap<String, sys::CUmodule>,
-    fn_cache: HashMap<KernelKey, sys::CUfunction>,
+    fn_cache: std::sync::Mutex<HashMap<KernelKey, sys::CUfunction>>,
     repack_fns: HashMap<&'static str, sys::CUfunction>,
     sm_count: i32,
     max_shared: i32,
@@ -360,6 +360,11 @@ pub struct MarlinKernels {
     /// persistent device slot for the fp4 global scale (4 bytes; written
     /// per call -- a 4-byte H2D beats a per-call allocation)
     gs: Arc<Tensor<f32>>,
+    /// the PTX f16->f32 cast kernel (the cutile twin has a latent DSL bug
+    /// on its first-ever execution path; this is the transparent fix).
+    cast_f16_f32: sys::CUfunction,
+    cast_f32_f16: sys::CUfunction,
+    cast_mod: sys::CUmodule,
     stream: Arc<Stream>,
 }
 
@@ -435,6 +440,43 @@ impl MarlinKernels {
             })
             .ok()?
             .into();
+        // the PTX f16->f32 cast
+        let cast_ptx = CString::new(crate::marlin_cast_ptx::PTX).unwrap_or_default();
+        let mut cast_mod = std::mem::MaybeUninit::uninit();
+        let mut cast_f16_f32: sys::CUfunction = std::ptr::null_mut();
+        let mut cast_f32_f16: sys::CUfunction = std::ptr::null_mut();
+        let rc = unsafe {
+            sys::cuModuleLoadData(
+                cast_mod.as_mut_ptr(),
+                cast_ptx.as_ptr() as *const std::ffi::c_void,
+            )
+        };
+        let cast_mod: sys::CUmodule = if rc == 0 {
+            let cm = unsafe { cast_mod.assume_init() };
+            let name = CString::new(crate::marlin_cast_ptx::ENTRY).unwrap_or_default();
+            let mut func = std::mem::MaybeUninit::uninit();
+            let frc = unsafe { sys::cuModuleGetFunction(func.as_mut_ptr(), cm, name.as_ptr()) };
+            if frc == 0 {
+                cast_f16_f32 = unsafe { func.assume_init() };
+                let name2 = CString::new(crate::marlin_cast_ptx::ENTRY_F32_F16).unwrap_or_default();
+                let mut func2 = std::mem::MaybeUninit::uninit();
+                let frc2 =
+                    unsafe { sys::cuModuleGetFunction(func2.as_mut_ptr(), cm, name2.as_ptr()) };
+                if frc2 == 0 {
+                    cast_f32_f16 = unsafe { func2.assume_init() };
+                } else {
+                    eprintln!("[marlin] cast f32->f16 symbol missing rc={frc2}");
+                }
+                cm
+            } else {
+                eprintln!("[marlin] cast symbol missing rc={frc}");
+                unsafe { sys::cuModuleUnload(cm) };
+                std::ptr::null_mut()
+            }
+        } else {
+            eprintln!("[marlin] cast PTX load failed rc={rc}");
+            std::ptr::null_mut()
+        };
         let mut repack_fns = HashMap::new();
         for (stem, sym) in [
             ("gptq_repack_device", "gptq_marlin_repack_kernel"),
@@ -461,13 +503,16 @@ impl MarlinKernels {
         }
         Some(Self {
             modules,
-            fn_cache: HashMap::new(),
+            fn_cache: std::sync::Mutex::new(HashMap::new()),
             repack_fns,
             sm_count: sm_count.max(1),
             max_shared,
             arch,
             locks,
             gs,
+            cast_f16_f32,
+            cast_f32_f16,
+            cast_mod,
             stream,
         })
     }
@@ -476,9 +521,123 @@ impl MarlinKernels {
         self.arch
     }
 
-    fn kernel(&mut self, key: KernelKey) -> Result<sys::CUfunction> {
-        if let Some(&f) = self.fn_cache.get(&key) {
-            return Ok(f);
+    /// The stream this kernel set launches on.
+    pub fn stream(&self) -> &Arc<Stream> {
+        &self.stream
+    }
+
+    /// f32 -> f16 element cast on-stream (the PTX kernel; `n` EVEN; the
+    /// EXACT-n contract replaces the cutile cast's CAST_B-padding
+    /// requirement -- the 257x4864 down_proj activation tripped it).
+    pub fn cast_f32_to_f16(
+        &self,
+        src: &Arc<Tensor<f32>>,
+        dst: &Arc<Tensor<half::f16>>,
+        m: usize,
+        k: usize,
+        src_stride: usize,
+    ) -> Result<()> {
+        if k % 2 != 0 {
+            return Err(MarlinError::InvalidConfig(format!(
+                "cast_f32_to_f16: odd k={k}"
+            )));
+        }
+        if self.cast_f32_f16.is_null() {
+            return Err(MarlinError::Unsupported(
+                "cast f32->f16 kernel not loaded".into(),
+            ));
+        }
+        let row_pairs = (k / 2) as u32;
+        let nrows = m as u32;
+        let stride = src_stride as u32;
+        let total = row_pairs * nrows;
+        let grid = total.div_ceil(256).max(1);
+        let mut p_src = src.device_pointer().cu_deviceptr() as u64;
+        let mut p_dst = dst.device_pointer().cu_deviceptr() as u64;
+        let mut p_rp = row_pairs;
+        let mut p_nr = nrows;
+        let mut p_st = stride;
+        let mut params: [*mut std::ffi::c_void; 5] = [
+            &mut p_src as *mut _ as *mut std::ffi::c_void,
+            &mut p_dst as *mut _ as *mut std::ffi::c_void,
+            &mut p_rp as *mut _ as *mut std::ffi::c_void,
+            &mut p_nr as *mut _ as *mut std::ffi::c_void,
+            &mut p_st as *mut _ as *mut std::ffi::c_void,
+        ];
+        let rc = unsafe {
+            sys::cuLaunchKernel(
+                self.cast_f32_f16,
+                grid,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.stream.cu_stream(),
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(MarlinError::Cuda(rc as i32, "cast f32->f16 launch"));
+        }
+        Ok(())
+    }
+
+    /// f16 -> f32 element cast on-stream (the PTX kernel; `n` must be
+    /// EVEN -- the kernel converts two elements per thread).
+    pub fn cast_f16_to_f32(
+        &self,
+        src: &Arc<Tensor<half::f16>>,
+        dst: &Arc<Tensor<f32>>,
+        n: usize,
+    ) -> Result<()> {
+        if n % 2 != 0 {
+            return Err(MarlinError::InvalidConfig(format!(
+                "cast_f16_to_f32: odd n={n}"
+            )));
+        }
+        if self.cast_f16_f32.is_null() {
+            return Err(MarlinError::Unsupported("cast kernel not loaded".into()));
+        }
+        let npairs = (n / 2) as u32;
+        let grid = npairs.div_ceil(256).max(1);
+        let mut p_src = src.device_pointer().cu_deviceptr() as u64;
+        let mut p_dst = dst.device_pointer().cu_deviceptr() as u64;
+        let mut p_n = npairs;
+        let mut params: [*mut std::ffi::c_void; 3] = [
+            &mut p_src as *mut _ as *mut std::ffi::c_void,
+            &mut p_dst as *mut _ as *mut std::ffi::c_void,
+            &mut p_n as *mut _ as *mut std::ffi::c_void,
+        ];
+        let rc = unsafe {
+            sys::cuLaunchKernel(
+                self.cast_f16_f32,
+                grid,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.stream.cu_stream(),
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(MarlinError::Cuda(rc as i32, "cast f16->f32 launch"));
+        }
+        Ok(())
+    }
+
+    fn kernel(&self, key: KernelKey) -> Result<sys::CUfunction> {
+        {
+            let cache = self.fn_cache.lock().unwrap();
+            if let Some(&f) = cache.get(&key) {
+                return Ok(f);
+            }
         }
         // class lookup by the type tuple for the cubin stem
         let stem = match (key.a, key.b, key.c, key.s) {
@@ -547,7 +706,7 @@ impl MarlinKernels {
             )));
         }
         let func = unsafe { func.assume_init() };
-        self.fn_cache.insert(key, func);
+        self.fn_cache.lock().unwrap().insert(key, func);
         Ok(func)
     }
 
@@ -555,7 +714,7 @@ impl MarlinKernels {
     /// override, ported faithfully.
     #[allow(clippy::too_many_arguments)]
     fn determine_exec_config(
-        &mut self,
+        &self,
         key_type: (i64, i64, i64, i64),
         thread_m_blocks: i32,
         m_block_size_8: bool,
@@ -667,7 +826,7 @@ impl MarlinKernels {
     /// the [m, n] output (f16/bf16 bits).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(
-        &mut self,
+        &self,
         class: MarlinClass,
         a: &Arc<Tensor<u16>>,
         b_q: &Arc<Tensor<u32>>,
@@ -943,6 +1102,9 @@ impl Drop for MarlinKernels {
     fn drop(&mut self) {
         for (_, m) in self.modules.drain() {
             unsafe { sys::cuModuleUnload(m) };
+        }
+        if !self.cast_mod.is_null() {
+            unsafe { sys::cuModuleUnload(self.cast_mod) };
         }
         // locks + gs are Arc<Tensor>s -- the house allocator frees them
     }

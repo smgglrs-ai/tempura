@@ -124,6 +124,7 @@ pub mod idiomatic;
 pub mod inference_pool;
 pub mod kv_quant_sim;
 pub mod layernorm;
+pub mod marlin_cast_ptx;
 #[cfg(feature = "cutile")]
 pub mod marlin_dispatch;
 pub mod matmul;

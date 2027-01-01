@@ -528,6 +528,118 @@ fn dequant_packed(
 /// tensors to f32 under their `.weight` names, convert F16/F32/BF16
 /// passthrough tensors (norms, embeddings, biases, lm_head) to f32.
 ///
+/// The packed (checkpoint-form) members of one projection, kept for the
+/// GPU marlin path (#57 rung 2b): the native upload consumes these
+/// directly -- no host f32 materialization, no requantization.
+#[derive(Debug, Clone)]
+pub struct W4a16PackedOut {
+    /// [k/8, n] LE u32 words (both GPTQ and the AWQ int32 view).
+    pub qweight: Vec<u8>,
+    /// GPTQ: [k/g, n/8] LE u32 words (N-packed, low nibble first).
+    /// AWQ: the gemm-interleaved packed form. None for symmetric GPTQ.
+    pub qzeros: Option<Vec<u8>>,
+    /// [k/g, n] LE f16 bits.
+    pub scales: Vec<u8>,
+    pub n: usize,
+    pub k: usize,
+}
+
+/// Read the packed groups of a W4A16 dir WITHOUT dequantizing (the marlin
+/// upload path). Shape facts derive from the tensors exactly as
+/// [`dequant_dir`]; the same fail-closed rules apply.
+pub fn read_packed_dir(
+    dir: &Path,
+    cfg: &W4a16Config,
+) -> Result<std::collections::HashMap<String, W4a16PackedOut>, W4a16Error> {
+    use safetensors::SafeTensors;
+    let mut out = std::collections::HashMap::new();
+    for shard_path in shard_paths(dir)? {
+        let bytes = std::fs::read(&shard_path)?;
+        let st = SafeTensors::deserialize(&bytes)
+            .map_err(|e| W4a16Error::Malformed(format!("{}: {e}", shard_path.display())))?;
+        let mut packed: std::collections::BTreeMap<String, PackedTensor> =
+            std::collections::BTreeMap::new();
+        for (name, view) in st.tensors() {
+            let suffix = name.rsplit('.').next().unwrap_or("");
+            if !matches!(suffix, "qweight" | "qzeros" | "scales") {
+                continue;
+            }
+            let stem = name[..name.len() - suffix.len() - 1].to_string();
+            let entry = packed.entry(stem).or_default();
+            let data = view.data().to_vec();
+            let shape = view.shape().to_vec();
+            match (suffix, view.dtype()) {
+                ("qweight", safetensors::Dtype::I32) => {
+                    entry.qweight = data;
+                    entry.qweight_shape = shape;
+                }
+                ("qzeros", safetensors::Dtype::I32) => entry.qzeros = data,
+                ("scales", safetensors::Dtype::F16) => {
+                    entry.scales = data;
+                    entry.scales_shape = shape;
+                }
+                (s, dt) => {
+                    return Err(W4a16Error::Tensor {
+                        name: name.clone(),
+                        reason: format!("{s} with dtype {dt:?} (expected I32/I32/F16)"),
+                    });
+                }
+            }
+        }
+        for (stem, pt) in &packed {
+            if pt.qweight.is_empty() || pt.scales.is_empty() {
+                return Err(W4a16Error::Tensor {
+                    name: format!("{stem}.weight"),
+                    reason: "packed group missing qweight/scales".into(),
+                });
+            }
+            if pt.qweight_shape.len() != 2 {
+                return Err(W4a16Error::Tensor {
+                    name: format!("{stem}.weight"),
+                    reason: format!("qweight rank {} != 2", pt.qweight_shape.len()),
+                });
+            }
+            let k = pt.qweight_shape[0] * PACK_FACTOR_4BIT;
+            let n = pt.qweight_shape[1];
+            let has_zp = !pt.qzeros.is_empty();
+            if !matches!(cfg.format, W4a16Format::Gptq) && !has_zp {
+                return Err(W4a16Error::Tensor {
+                    name: format!("{stem}.weight"),
+                    reason: "asymmetric format missing qzeros".into(),
+                });
+            }
+            out.insert(
+                format!("{stem}.weight"),
+                W4a16PackedOut {
+                    qweight: pt.qweight.clone(),
+                    qzeros: if has_zp {
+                        Some(pt.qzeros.clone())
+                    } else {
+                        None
+                    },
+                    scales: pt.scales.clone(),
+                    n,
+                    k,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn shard_paths(dir: &Path) -> Result<Vec<std::path::PathBuf>, W4a16Error> {
+    let mut shard_paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+        .collect();
+    shard_paths.sort();
+    if shard_paths.is_empty() {
+        return Err(W4a16Error::Malformed("no .safetensors files".into()));
+    }
+    Ok(shard_paths)
+}
+
 /// Shape facts are derived from the TENSORS, never the config (the
 /// round-27 shard-geometry rule). Packed groups missing a member or
 /// carrying a member of an unexpected dtype fail closed.
