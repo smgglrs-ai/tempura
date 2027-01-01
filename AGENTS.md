@@ -28,9 +28,11 @@ Hardware-agnostic core, Rust-native acceleration:
   - CPU SIMD for Intel, AMD and ARM processors (x86 AVX2/AVX-512/F16C/VNNI
     optimized today; ARM NEON/SVE pending),
   - NPU via zeolite (engine feature `npu-intel`, #26: the compiled-blob
-    ppl arm; kernels' `npu-intel` remains a stub — `npu-qualcomm`
-    was DELETED 2026-12-29 per the org#10 audit R8: zero consumers,
-    todo!()-only, no roadmap backing),
+    ppl arm; kernel-api's NPU graph traits + the kernels `npu-intel`
+    stub are DELETED (2027-01-01, owner ruling on org#10 R8/V4: zero
+    consumers, todo!()-only, the blob's argument table IS the graph
+    interface — restore with the first consumer, the prefill-chunk blob
+    form #52 names; `npu-qualcomm` went first, 2026-12-29),
   - NVIDIA via cuda-oxide (the org fork: git dep `smgglrs-ai/cuda-oxide`
     @ tag `v2026.12-capture`, upstream `NVLabs/cuda-oxide` + the
     capture-tolerance patches — org #10 R2).
@@ -585,10 +587,9 @@ tla/ (TLC model checking), tests-ggml/ (C-generated reference vectors),
 docs/ (Zola site, deployed by .github/workflows/pages.yml)
 ```
 
-- **kernel-api/** (`tempura-kernel-api`, ~800 lines) — Kernel traits:
+- **kernel-api/** (`tempura-kernel-api`, ~700 lines) — Kernel traits:
   `Attention`, `MatMul`, `MatMulQ`, `RMSNorm`, `LayerNorm`, `RoPE`, `Sampler`,
-  `AllReduce`, `KvCacheCompressor`, `GuidedDecoder`, `DeltaNet`, graph-level
-  `FusedTransformerLayer`/`CompiledPrefill` (NPU-shaped). Plus the shared
+  `AllReduce`, `KvCacheCompressor`, `GuidedDecoder`, `DeltaNet`. Plus the shared
   verification contracts: `VerifiedKvCache`, `VerifiedPageAllocator`,
   `VerifiedBlockTable`, `VerifiedSession`, `VerifiedPrefixCache`,
   `VerifiedDeltaNetState` (well-formedness specs implemented by both real
@@ -1355,7 +1356,7 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - Tests go in `#[cfg(test)] mod tests` at bottom of each file
 - Feature flags:
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
-    `oxide-gemv`, `npu-intel`, `openmp`
+    `oxide-gemv`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
     `nixl` (network KV transfer via the `nixl-sys` git dep from the
     tp-ring crate repo — the vendored seam's one home, pinned to
