@@ -111,7 +111,6 @@ fn mlgru_forward_deterministic() {
 fn mlgru_state_carries_across_chunks() {
     let model = load_f32();
     let cfg = model.config().clone();
-    let seq: Vec<u32> = vec![5, 9, 97, 33];
     let seq2: Vec<u32> = vec![5, 9, 97, 33, 61];
 
     let mut one_shot = InferenceSession::new(&cfg, TraceLevel::Off, 1);
