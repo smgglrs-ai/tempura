@@ -248,26 +248,42 @@ echo "PASS: TP streaming completion is text-identical to the TP non-stream path"
 # The stop is drawn from the model's own greedy continuation (the TP
 # server's own text) so it provably fires; the truncation reference is
 # the solo text's prefix at the stop's first occurrence (byte-safe: a
-# raw byte window could split a multi-byte char into invalid JSON;
-# leading spaces are skipped so the stop never lands at position 0).
-STOP=$(printf '%s' "$TP0" | tr -d '"\\' | sed 's/^ *//' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
-if [ ${#STOP} -lt 3 ]; then
-    echo "FAIL: no usable stop window in TP text '$TP0'"; exit 1
-fi
-echo "stop: '$STOP'"
-TP_STOP_STREAM=$(curl -sfN "http://127.0.0.1:$TP_PORT/v1/completions" \
-    -H 'Content-Type: application/json' \
-    -d "{\"model\":\"tp\",\"prompt\":\"${PROMPTS[0]}\",\"max_tokens\":$MAX_TOKENS,\"temperature\":0.0,\"seed\":42,\"stream\":true,\"stop\":\"$STOP\"}" \
-    | grep '^data: ' | grep -v '\[DONE\]' \
-    | grep -o '"text":"[^"]*"' | sed 's/"text":"//; s/"$//' | tr -d '\n')
-if [ -z "$TP_STOP_STREAM" ]; then
-    echo "FAIL: empty TP stop stream"; exit 1
-fi
-EXPECTED_STOP=$(python3 -c '
+# raw byte window could split a multi-byte char into invalid JSON).
+# POSITION-SAFE DRAW (#51): the window starts at char 13 — a window at
+# the text's head can fire at position 0 (Qwen3's chat content opens
+# with <think...), which truncates to an EMPTY stream and turns the
+# arm vacuous; past the head the truncation is always non-empty.
+draw_stop() {
+    printf '%s' "$1" | cut -c13- | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5
+}
+expected_prefix() {
+    python3 -c '
 import sys
 t, s = sys.argv[1], sys.argv[2]
 i = t.find(s)
-sys.stdout.write(t[:i] if i >= 0 else t)' "$TP0" "$STOP")
+sys.stdout.write(t[:i] if i >= 0 else t)' "$1" "$2"
+}
+STOP=$(draw_stop "$TP0")
+if [ ${#STOP} -lt 3 ]; then
+    echo "FAIL: no usable stop window in TP text '$TP0'"; exit 1
+fi
+if ! printf '%s' "$TP0" | grep -qF "$STOP"; then
+    echo "FAIL: the drawn stop '$STOP' does not occur in the TP text (vacuous arm)"; exit 1
+fi
+echo "stop: '$STOP'"
+STOP_BODY=$(python3 -c '
+import json, sys
+print(json.dumps({"model": "tp", "prompt": sys.argv[1], "max_tokens": int(sys.argv[2]),
+                  "temperature": 0.0, "seed": 42, "stream": True, "stop": sys.argv[3]}))' \
+    "${PROMPTS[0]}" "$MAX_TOKENS" "$STOP")
+TP_STOP_STREAM=$(curl -sfN "http://127.0.0.1:$TP_PORT/v1/completions" \
+    -H 'Content-Type: application/json' -d "$STOP_BODY" \
+    | grep '^data: ' | grep -v '\[DONE\]' \
+    | grep -o '"text":"[^"]*"' | sed 's/"text":"//; s/"$//' | tr -d '\n' || true)
+EXPECTED_STOP=$(expected_prefix "$TP0" "$STOP")
+if [ -z "$EXPECTED_STOP" ]; then
+    echo "FAIL: the stop occurs at position 0 (vacuous arm — the draw must move past the head)"; exit 1
+fi
 if [ "$EXPECTED_STOP" = "$TP0" ]; then
     echo "FAIL: the drawn stop did not occur in the TP text (vacuous arm)"; exit 1
 fi
@@ -292,7 +308,7 @@ chat_stream() {
     curl -sfN "http://127.0.0.1:$1/v1/chat/completions" \
         -H 'Content-Type: application/json' -d "$CHAT_STREAM_BODY" \
         | grep '^data: ' | grep -v '\[DONE\]' \
-        | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n'
+        | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n' || true
 }
 # the stream body = the non-stream body + stream:true (built via python3
 # so the prompt needs no JSON escaping)
@@ -314,9 +330,12 @@ echo "PASS: TP streaming chat is text-identical to the TP non-stream chat"
 # ---- arm 8: chat stop (stream vs stream, both TP) ----------------------
 # The stop is drawn from the chat stream's OWN no-stop text so it
 # provably fires; the truncation reference is the same prefix rule.
-CHAT_STOP=$(printf '%s' "$TP_CHAT_STREAM" | tr -d '"\\' | sed 's/^ *//' | LC_ALL=C grep -o '[ -~]\{5,\}' | head -1 | cut -c1-5)
+CHAT_STOP=$(draw_stop "$TP_CHAT_STREAM")
 if [ ${#CHAT_STOP} -lt 3 ]; then
     echo "FAIL: no usable stop window in TP chat text '$TP_CHAT_STREAM'"; exit 1
+fi
+if ! printf '%s' "$TP_CHAT_STREAM" | grep -qF "$CHAT_STOP"; then
+    echo "FAIL: the drawn chat stop '$CHAT_STOP' does not occur in the chat text (vacuous arm)"; exit 1
 fi
 echo "chat stop: '$CHAT_STOP'"
 CHAT_STOP_BODY=$(python3 -c '
@@ -329,17 +348,13 @@ chat_stop_stream() {
     curl -sfN "http://127.0.0.1:$1/v1/chat/completions" \
         -H 'Content-Type: application/json' -d "$CHAT_STOP_BODY" \
         | grep '^data: ' | grep -v '\[DONE\]' \
-        | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n'
+        | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n' || true
 }
 TP_CHAT_STOP=$(chat_stop_stream "$TP_PORT")
-if [ -z "$TP_CHAT_STOP" ]; then
-    echo "FAIL: empty TP chat stop stream"; exit 1
+EXPECTED_CHAT_STOP=$(expected_prefix "$TP_CHAT_STREAM" "$CHAT_STOP")
+if [ -z "$EXPECTED_CHAT_STOP" ]; then
+    echo "FAIL: the chat stop occurs at position 0 (vacuous arm — the draw must move past the head)"; exit 1
 fi
-EXPECTED_CHAT_STOP=$(python3 -c '
-import sys
-t, s = sys.argv[1], sys.argv[2]
-i = t.find(s)
-sys.stdout.write(t[:i] if i >= 0 else t)' "$TP_CHAT_STREAM" "$CHAT_STOP")
 if [ "$EXPECTED_CHAT_STOP" = "$TP_CHAT_STREAM" ]; then
     echo "FAIL: the drawn chat stop did not occur (vacuous arm)"; exit 1
 fi
