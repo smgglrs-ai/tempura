@@ -199,17 +199,56 @@ fn main() {
     println!("  Questions: {}", questions.len());
     assert!(!questions.is_empty(), "empty MMLU sample");
 
-    println!("\nLoading GGUF...");
-    let t0 = Instant::now();
-    let loader_gpu =
-        GgufLoader::from_file_quantized(&model_path).expect("failed to open GGUF file");
-    let config = loader_gpu.config.clone();
-    let metadata = loader_gpu.metadata.clone();
-    println!("  Parsed in {:.2}s", t0.elapsed().as_secs_f64());
+    // W4A16 safetensors dirs (#57) load through the dequantizing loader;
+    // GGUF keeps its path. bos semantics per arm.
+    let is_dir_model = model_path.is_dir();
+    let load_dir_or_gguf = || -> (tempura_engine::config::ModelConfig, Tokenizer, Option<u32>, tempura_engine::weights::QuantizedWeights) {
+        if is_dir_model {
+            let t = Instant::now();
+            let cfg = tempura_engine::config::ModelConfig::from_hf_config(
+                &model_path.join("config.json"),
+            )
+            .expect("failed to read config.json");
+            let tok = Tokenizer::from_file(&model_path.join("tokenizer.json"))
+                .expect("failed to load tokenizer.json");
+            let tc: serde_json::Value = std::fs::read_to_string(
+                model_path.join("tokenizer_config.json"),
+            )
+            .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
+            .unwrap_or(serde_json::Value::Null);
+            let add_bos = tc
+                .get("add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let bos = if add_bos {
+                Some(tc.get("bos_token_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32)
+            } else {
+                None
+            };
+            let qw = tempura_engine::weights::QuantizedWeights::from_safetensors_w4a16_dir(
+                &model_path,
+                cfg.w4a16.as_ref().expect("dir without quantization_config"),
+            )
+            .expect("failed to load W4A16 dir");
+            println!("  Loaded W4A16 dir in {:.2}s", t.elapsed().as_secs_f64());
+            (cfg, tok, bos, qw)
+        } else {
+            let loader =
+                GgufLoader::from_file_quantized(&model_path).expect("failed to open GGUF file");
+            let cfg = loader.config.clone();
+            let metadata = loader.metadata.clone();
+            let tok = Tokenizer::from_gguf_metadata(&metadata)
+                .expect("MMLU needs the real tokenizer");
+            let bos = tok.bos_token_id();
+            let qw = loader.to_quantized_weights();
+            (cfg, tok, bos, qw)
+        }
+    };
 
-    let tokenizer =
-        Tokenizer::from_gguf_metadata(&metadata).expect("MMLU needs the real tokenizer");
-    let bos = tokenizer.bos_token_id();
+    println!("\nLoading model...");
+    let t0 = Instant::now();
+    let (config, tokenizer, bos, qw_gpu) = load_dir_or_gguf();
+    println!("  Parsed in {:.2}s", t0.elapsed().as_secs_f64());
     let letters = letter_token_ids(&tokenizer, bos);
     println!("  Letter tokens: {letters:?}");
 
@@ -238,15 +277,12 @@ fn main() {
     .expect("failed to write llama prompt file");
 
     let t1 = Instant::now();
-    let qw_gpu = loader_gpu.to_quantized_weights();
     let mut wrapper = CutileInferenceWrapper::new(config.clone());
     wrapper.load_quantized(qw_gpu);
     println!("  GPU loaded in {:.2}s", t1.elapsed().as_secs_f64());
 
     let t2 = Instant::now();
-    let loader_cpu =
-        GgufLoader::from_file_quantized(&model_path).expect("failed to re-open GGUF file");
-    let qw_cpu = loader_cpu.to_quantized_weights();
+    let (_, _, _, qw_cpu) = load_dir_or_gguf();
     let mut cpu_model = TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
     cpu_model.quantized_weights = Some(qw_cpu);
     println!("  CPU ready in {:.2}s", t2.elapsed().as_secs_f64());
