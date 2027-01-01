@@ -1365,17 +1365,18 @@ fn main() {
             // arms above do not cover.
             {
                 let label = format!("requant-slot [n={n}, k={k}, k_store={k_store}]");
-                let out: Arc<Tensor<f32>> = api::zeros::<f32>(&[n])
+                let out_tensor: Tensor<f32> = api::zeros::<f32>(&[n])
                     .sync_on(&stream)
-                    .expect("slot out alloc")
-                    .into();
+                    .expect("slot out alloc");
                 let x1 = upload(&x_host, &stream);
+                let out_ptr = out_tensor.device_pointer().cu_deviceptr();
+                let out: Arc<Tensor<f32>> = Arc::new(out_tensor);
                 unsafe {
                     oxide
                         .submit_kpar_d2d_into_on(
                             &x1,
                             &packed,
-                            (*out).clone(),
+                            Arc::try_unwrap(Arc::clone(&out)).unwrap(),
                             n,
                             k_blocks,
                             stream.cu_stream(),
