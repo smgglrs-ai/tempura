@@ -375,7 +375,10 @@ pub fn awq_dequant_f32(
     };
 
     for i in 0..k {
-        let grp = i / g;
+        // Per-channel (-1): ONE group per output channel -- grp is always
+        // 0 (found by the w4a16_awq_roundtrip Kani shard: grp=i/g with
+        // g=1 indexed scales beyond the single group row).
+        let grp = if cfg.group_size < 0 { 0 } else { i / g };
         let qw_row = &qweight[i * (n / pf)..i * (n / pf) + n / pf];
         let sc_row = &scales[grp * n..grp * n + n];
         let qz_row = &qzeros[grp * (n / pf)..grp * (n / pf) + n / pf];
@@ -656,6 +659,32 @@ mod tests {
                 let s = if i < 4 { 1.0 } else { 2.0 };
                 assert_eq!(out[j * k + i], s * (i as f32 - 8.0));
             }
+        }
+    }
+
+    #[test]
+    fn awq_per_channel_pin() {
+        // group_size=-1: ONE group row; every k element reads scales[0]
+        // (the Kani roundtrip shard caught grp=i/1 indexing past it).
+        let n = 8usize;
+        let k = 16usize;
+        let qweight = vec![0x11111111u32; k * (n / 8)];
+        let one = f16_b32(1.0);
+        let two = f16_b32(2.0);
+        let scales = vec![two; n]; // [1][n], all 2.0
+        let qzeros = vec![0x11111111u32; 1 * (n / 8)];
+        let mut out = vec![0f32; n * k];
+        awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(-1), &mut out).unwrap();
+        // every nibble=1, zero=1 -> w = (1-1)*2 = 0
+        for v in &out {
+            assert_eq!(*v, 0.0);
+        }
+        // and a nonzero case: nibble 3, zero 1 -> w = (3-1)*2 = 4
+        let qweight2 = vec![0x33333333u32; k * (n / 8)];
+        let mut out2 = vec![0f32; n * k];
+        awq_dequant_f32(&qweight2, &scales, &qzeros, n, k, &cfg_awq(-1), &mut out2).unwrap();
+        for v in &out2 {
+            assert_eq!(*v, 4.0);
         }
     }
 
