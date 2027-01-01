@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# tempura — pre-commit gate (the owner's 2027-01-01 tool-gating ruling;
+# org AGENTS.md practice 22, org@e8b7581). Setup once per clone:
+#   git config core.hooksPath .githooks
+# --no-verify is FORBIDDEN for agent commits (org law): a red gate is
+# fixed, never bypassed.
+#
+# GATE SET — mirrors this repo's CI set, never invented, never weakened.
+# CI has NO lint arms (deny.yml = the cargo-deny supply-chain gate;
+# kani.yml = the Kani suites, CI/fishtank-class, NEVER local — the
+# laptop Kani ban; tlc.yml = TLA+ model checking; pages.yml = the zola
+# site build), so this hook IS tempura's first lint enforcement — the
+# repo recorded no fmt/clippy cadence before it:
+#   - fmt, ALWAYS (sub-second): rustfmt under the rust-toolchain.toml
+#     pin (1.101.0) over the 14 workspace members, plus a direct
+#     rustfmt --check on every staged *.rs (edition per owning
+#     manifest — covers what cargo fmt cannot enumerate: the
+#     standalone oxide tool crates, scripts/, verus-verified/, and
+#     not-yet-mod-declared sources). SCOPED -p, NEVER --all: cargo
+#     fmt --all also walks local path-based deps (the dashi lesson);
+#     in THIS repo the org #10 R2 git-dep conversion already removed
+#     the cross-repo path deps, so --all and -p enumerate identical
+#     sets today — the -p form is the invariant against a future
+#     path-dep reintroduction.
+#   - actionlint (1.7.7) on staged .github/workflows/*.yml
+#   - zola build in docs/ (Zola 0.19.2, the adidoks submodule) when
+#     docs/** is staged — pages.yml's Build site step.
+#   - clippy: NOT WIRED — 1,051 standing findings at the wiring round
+#     (480 numerics-adjacent, 225 structural, 346 mechanically-safe;
+#     among them 3 deny-by-default correctness errors in kernels that
+#     ABORT the workspace clippy build: erasing_op iqp_llama.rs,
+#     approx_constant ops_llama.rs — a verbatim llama.cpp translation
+#     constant — not_unsafe_ptr_arg_deref repack_llama2.rs), recorded
+#     on smgglrs-ai/org#10 as the debt round; a guaranteed-red gate is
+#     never landed. That round clears them per-class — the
+#     numerics-adjacent classes pay the byte-gate battery — then wires
+#     cargo clippy --workspace --all-targets --exclude
+#     tempura-bench-gpu -- -D warnings TOUCHED-CRATE-SCOPED per commit
+#     (-p <crate> per staged file's crate; full-workspace is too heavy
+#     for per-commit use). DEFAULT features only: bench-gpu (cutile
+#     default) and the cuda/cutile/npu-intel/nixl opt-in arms need the
+#     CUDA toolkit / their hosts and lint there, never this hook's
+#     laptop surface; the default-features measurement is x86-only
+#     (kernels' NEON arms are GB10-class).
+#
+# Fail closed: a missing tool blocks with its install one-liner. The
+# fmt arm loads the workspace manifests, which resolve the git-dep
+# tags (tp-ring/zeolite/openai-wire/cuda-oxide — cached in ~/.cargo; a
+# fresh clone fetches them on its first cargo invocation).
+#
+# core.hooksPath replaces the whole hooks directory, so a machine-local
+# pre-commit installed under .git/hooks/ (this host carries the RH
+# leaktk secret scanner) would silently stop firing — the gate chains
+# to it FIRST when present, never weakening an existing local check.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+fail() { echo "pre-commit gate FAILED: $*" >&2; exit 1; }
+
+local_hook="$(git rev-parse --git-common-dir)/hooks/pre-commit"
+if [ -x "$local_hook" ]; then
+  "$local_hook" "$@" || fail "the machine-local pre-commit hook (.git/hooks — the RH leaktk scanner on corp-managed hosts)"
+fi
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+
+# The pin governs: plain-PATH cargo is the host's ambient build and
+# ignores rust-toolchain.toml (this laptop's Fedora cargo does exactly
+# that — the org #9 toolchain round records it).
+command -v rustup >/dev/null 2>&1 \
+  || fail "rustup not installed — the gate runs under the rust-toolchain.toml pin; setup: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+CARGO="$(rustup which cargo)" \
+  || fail "rustup could not resolve the pinned cargo — setup: rustup toolchain install 1.101.0"
+RUSTFMT="$(rustup which rustfmt)" \
+  || fail "rustup could not resolve the pinned rustfmt — setup: rustup component add rustfmt --toolchain 1.101.0"
+
+# fmt arm 1 — the workspace invariant (sub-second, every commit)
+"$CARGO" fmt \
+  -p staticpar -p tempura -p tempura-bench -p tempura-bench-gpu \
+  -p tempura-compare -p tempura-engine -p tempura-fp8-sim \
+  -p tempura-integration -p tempura-kernel-api -p tempura-kernel-verify \
+  -p tempura-kernels -p tempura-model -p tempura-server -p tempura-trace \
+  -- --check \
+  || fail "cargo fmt --check (the 14 workspace members, scoped -p — never --all: it walks local path deps; fix with the same -p list, no --check)"
+
+# fmt arm 2 — staged .rs files (catches sources cargo fmt cannot
+# enumerate: not-yet-mod-declared files, the standalone oxide tool
+# crates, scripts/, verus-verified/)
+edition_for() {
+  # nearest owning manifest: a direct `edition = "20XX"`, else
+  # `edition.workspace = true` -> the root [workspace.package] edition,
+  # else 2021 (this repo's only non-inheriting standalone is mxf4-gemv
+  # at 2024; every other crate carries or inherits 2021)
+  local d e
+  d="$(dirname "$1")"
+  while :; do
+    if [ -f "$d/Cargo.toml" ]; then
+      e=$(sed -n 's/^edition *= *"\(20[0-9][0-9]\)"/\1/p' "$d/Cargo.toml" | head -1)
+      [ -n "$e" ] && { echo "$e"; return; }
+      if grep -q '^edition\.workspace' "$d/Cargo.toml"; then
+        sed -n '/^\[workspace\.package\]/,/^\[/{s/^edition *= *"\(20[0-9][0-9]\)"/\1/p}' Cargo.toml | head -1
+        return
+      fi
+      echo 2021; return
+    fi
+    [ "$d" = "." ] && { echo 2021; return; }
+    d="$(dirname "$d")"
+  done
+}
+while IFS= read -r f; do
+  case "$f" in
+    *.rs)
+      [ -f "$f" ] || continue
+      ed=$(edition_for "$f")
+      "$RUSTFMT" --check --edition "$ed" "$f" \
+        || fail "rustfmt --check: $f (fix: rustfmt --edition $ed $f)"
+      ;;
+  esac
+done <<<"$staged"
+
+# actionlint arm — staged workflow YAML
+if grep -qE '^\.github/workflows/[^/]+\.ya?ml$' <<<"$staged"; then
+  command -v actionlint >/dev/null 2>&1 || fail \
+    "actionlint not installed — setup: curl -sL https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz | tar xz -C ~/.local/bin actionlint"
+  mapfile -t yml < <(grep -E '^\.github/workflows/[^/]+\.ya?ml$' <<<"$staged")
+  actionlint "${yml[@]}" || fail "actionlint (workflow yml)"
+fi
+
+# zola arm — pages.yml's Build site step — when docs/** is staged
+if grep -qE '^docs/' <<<"$staged"; then
+  command -v zola >/dev/null 2>&1 || fail \
+    "zola not installed — setup: curl -sL https://github.com/getzola/zola/releases/download/v0.19.2/zola-v0.19.2-x86_64-unknown-linux-gnu.tar.gz | tar xz -C ~/.local/bin zola"
+  (cd docs && zola build >/dev/null) || fail "zola build (pages.yml mirror; needs the adidoks submodule: git submodule update --init --recursive docs/themes/adidoks)"
+fi
+
+echo "tempura pre-commit gates green (fmt always; actionlint/zola per staged scope; clippy deferred to the debt round — smgglrs-ai/org#10)"

@@ -1330,6 +1330,59 @@ rolls — the gdn-kernel round's bug). The branch also carries the fix
 for the tied-lm_head fold shadowing (the MLA merge broke every Bonsai
 CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 
+## The commit gate
+
+The tool-gating ruling (org practice 22, org@e8b7581): the
+fmt/actionlint/zola set gates COMMITS via the tracked `.githooks/`
+directory — the gate set mirrors this repo's CI set, never invented,
+never weakened. CI has no lint arms (deny.yml is the supply-chain
+gate, never a commit gate; kani.yml is CI/fishtank-class under the
+laptop Kani ban; tlc.yml is TLA+; pages.yml is the site build), so
+this gate IS tempura's first fmt-class enforcement. Setup once per
+clone:
+
+    git config core.hooksPath .githooks
+
+`.githooks/pre-commit`, everything under the `rust-toolchain.toml`
+pin (plain-PATH cargo is the host's ambient build and ignores the
+pin):
+
+- `cargo fmt -p <the 14 workspace members> -- --check` — always,
+  sub-second. SCOPED `-p`, NEVER `--all`: cargo fmt --all also walks
+  local path-based deps (the dashi lesson); this repo's git-dep
+  conversion already removed the cross-repo path deps, so the two
+  enumerate identical sets today — `-p` is the invariant against a
+  future path-dep reintroduction. Staged `*.rs` additionally gets a
+  direct `rustfmt --check` (edition per owning manifest) — the
+  standalone oxide tool crates, `scripts/`, and `verus-verified/`
+  are invisible to cargo fmt. A machine-local pre-commit under
+  `.git/hooks/` (the RH leaktk scanner on corp hosts) is chained to
+  first — core.hooksPath replaces the hooks dir, never a local check.
+- actionlint — when `.github/workflows/*.yml` is staged.
+- `zola build` in `docs/` (pages.yml's Build site step; the adidoks
+  submodule) — when `docs/**` is staged.
+
+clippy is NOT WIRED: 1,051 standing findings (480 numerics-adjacent,
+225 structural, 346 mechanically-safe — among them 3 deny-by-default
+correctness errors in kernels that ABORT the workspace clippy
+build), measured over DEFAULT features with tempura-bench-gpu
+excluded (its cutile default needs the CUDA toolkit; the
+cuda/cutile/npu-intel/nixl opt-in arms lint on their own hosts; the
+x86-only measurement does not see kernels' NEON arms), are recorded
+on smgglrs-ai/org#10 as the debt round — a guaranteed-red gate is
+never landed. That round clears them per-class — the
+numerics-adjacent classes pay the byte-gate battery — then wires
+`cargo clippy --workspace --all-targets --exclude tempura-bench-gpu
+-- -D warnings` touched-crate-scoped per commit (`-p <crate>` per
+staged file's crate; full-workspace is too heavy for per-commit use).
+
+What stays CI-class or battery-class: cargo-deny (supply-chain),
+Kani (CI shards / fishtank — NEVER the laptop, the absolute ban),
+TLC, and the GPU batteries (ppl / bench-fingerprint / sanitizer
+gates — fishtank). `--no-verify` is forbidden for agent commits; a
+red gate is fixed, never bypassed; a missing tool fails the gate
+closed with its install one-liner.
+
 ## Conventions
 
 - All commits must be signed off (`git commit -s`)
