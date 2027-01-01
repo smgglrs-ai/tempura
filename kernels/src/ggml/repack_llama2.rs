@@ -2628,7 +2628,15 @@ unsafe fn add4_maddubs(
 
 /// Direct translation of ggml_gemm_q4_K_8x4_q8_K_generic (ggml-cpu/repack.cpp line 1949).
 /// Scalar reference implementation: Q4_Kx8 weights x Q8_Kx4 activations, blocklen=4.
-pub fn ggml_gemm_q4_k_8x4_q8_k_generic(
+///
+/// # Safety
+///
+/// The C original's raw-pointer contract, made explicit: `s` must point to
+/// `nr * bs` valid f32 slots (rows written at `s + (y*4 + m)*bs`), `vx` to
+/// `n / QK_K` `BlockQ4Kx8` blocks and `vy` to `n / QK_K` `BlockQ8Kx4` blocks;
+/// `n % QK_K == 0`, `nr % 4 == 0`, `nc % 8 == 0` (the debug_asserts mirror
+/// the C asserts).
+pub unsafe fn ggml_gemm_q4_k_8x4_q8_k_generic(
     n: usize,
     s: *mut f32,
     bs: usize,
@@ -3245,7 +3253,17 @@ mod tests {
         let mut s = vec![0.0f32; nr * nc];
         let vx = vec![0u8; std::mem::size_of::<BlockQ4Kx8>()];
         let vy = vec![0u8; std::mem::size_of::<BlockQ8Kx4>()];
-        ggml_gemm_q4_k_8x4_q8_k_generic(n, s.as_mut_ptr(), nc, vx.as_ptr(), vy.as_ptr(), nr, nc);
+        unsafe {
+            ggml_gemm_q4_k_8x4_q8_k_generic(
+                n,
+                s.as_mut_ptr(),
+                nc,
+                vx.as_ptr(),
+                vy.as_ptr(),
+                nr,
+                nc,
+            );
+        }
         for &v in &s {
             assert_eq!(v, 0.0f32);
         }

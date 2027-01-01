@@ -11,6 +11,9 @@
 const GELU_COEF_A: f32 = 0.044715;
 const GELU_QUICK_COEF: f32 = -1.702;
 const SQRT_2_OVER_PI: f32 = 0.797_884_56;
+// Verbatim llama.cpp constant (ggml-cpu/vec.h:965: 0.70710678118654752440084436210484f),
+// truncated at f32 precision — bit-identical to std's FRAC_1_SQRT_2 (0x3f3504f3).
+#[allow(clippy::approx_constant)]
 const SQRT_2_INV: f32 = 0.707_106_78;
 
 // -- Scalar activation helpers (vec.h) ----------------------------------------

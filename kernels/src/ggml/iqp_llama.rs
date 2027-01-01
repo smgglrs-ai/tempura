@@ -644,6 +644,10 @@ pub unsafe fn iqp_decode_superblock(
 /// 8x8 int32 transpose of the 32-column group starting at column `off`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// The eight stores are the symmetric table `dst.add(r * 32)`, r = 0..7; row 0
+// spells its offset `0 * 32` to keep the table shape (0 * 32 = 0 IS the correct
+// row-0 offset at the 32-B AVX2 register stride).
+#[allow(clippy::erasing_op)]
 unsafe fn iqp_interleave_x8(dst: *mut i8, vals: &[[i8; QK_K]; IQP_NB_ROWS], off: usize) {
     let mut v = [_mm256_setzero_si256(); IQP_NB_ROWS];
     for r in 0..IQP_NB_ROWS {
