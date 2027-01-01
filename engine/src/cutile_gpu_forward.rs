@@ -14025,7 +14025,7 @@ impl CutileGpuModel {
                 v.len()
             );
         } else {
-            eprintln!("[nan-trace] {label}: ok bits_sum={bits_sum}");
+            eprintln!("[nan-trace] {label}: ok len={} bits_sum={bits_sum}", v.len());
         }
         // Per-1k-element slice sums: localizes WHICH region of a diverging
         // tensor moves (stale tail vs whole-tensor difference).
