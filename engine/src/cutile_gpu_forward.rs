@@ -8577,7 +8577,7 @@ impl CutileGpuModel {
                 .to_host_vec()
                 .sync_on(self.matmul.stream())
                 .expect("PF op dump dl");
-            let path = format!("{dir}/{tag}.bin");
+            let path = format!("{dir}/{tag}-L{layer}.bin");
             let mut f = std::fs::File::create(&path).unwrap();
             for v in host.iter() {
                 f.write_all(&v.to_le_bytes()).unwrap();
