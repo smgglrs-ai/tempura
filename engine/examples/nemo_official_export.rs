@@ -845,7 +845,7 @@ fn emit_tensor(p: &Plan, ctx: &Ctx) -> Vec<u8> {
             let vb = ctx.ckpt.bytes(v);
             let mut out = Vec::with_capacity((qr + kr + vr) * 4 * 4);
             let widen = |bytes: &[u8], out: &mut Vec<u8>| {
-                for chunk in bytes.chunks_exact(2) {
+                for chunk in bytes.as_chunks::<2>().0 {
                     out.extend_from_slice(
                         &bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))
                             .to_bits()
@@ -876,7 +876,7 @@ fn emit_tensor(p: &Plan, ctx: &Ctx) -> Vec<u8> {
                     // f32 result verbatim.
                     if *xform == Xform::None {
                         let mut out = Vec::with_capacity(src.len() * 2);
-                        for chunk in src.chunks_exact(2) {
+                        for chunk in src.as_chunks::<2>().0 {
                             out.extend_from_slice(
                                 &bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))
                                     .to_bits()

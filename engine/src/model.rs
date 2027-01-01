@@ -15697,7 +15697,9 @@ mod tests {
             let ref_hex = route_fp(&fps[1], route);
             let parse = |hex: &str| -> Vec<f32> {
                 hex.as_bytes()
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|c| {
                         let bits = u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16)
                             .expect("hex bits");
@@ -15933,7 +15935,9 @@ mod tests {
         // children lack at hd=16).
         let parse = |hex: &str| -> Vec<f32> {
             hex.as_bytes()
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|c| {
                     let bits =
                         u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).expect("hex bits");

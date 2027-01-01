@@ -190,15 +190,21 @@ impl SafetensorsLoader {
             let bytes = view.data();
             let floats = match view.dtype() {
                 safetensors::Dtype::F32 => bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect(),
                 safetensors::Dtype::BF16 => bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                     .collect(),
                 safetensors::Dtype::F16 => bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                     .collect(),
                 _ => bytes

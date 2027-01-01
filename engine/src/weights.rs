@@ -1240,7 +1240,9 @@ impl QuantizedWeights {
 
         fn bf16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
                     let bits = u16::from_le_bytes([c[0], c[1]]);
                     // BF16 -> f32: shift mantissa into high half.
@@ -1283,11 +1285,15 @@ impl QuantizedWeights {
                     let f32_data = match dtype {
                         safetensors::Dtype::BF16 => bf16_bytes_to_f32_vec(data),
                         safetensors::Dtype::F32 => data
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect(),
                         safetensors::Dtype::F16 => data
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
                             .collect(),
                         _ => continue,

@@ -1180,7 +1180,7 @@ fn verify(
                     0,
                     "{engine}: pad region not word-aligned"
                 );
-                for (wi, w) in pad_region.chunks_exact(4).enumerate() {
+                for (wi, w) in pad_region.as_chunks::<4>().0.iter().enumerate() {
                     let bits = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
                     if bits != 0 && bits != 0x8000_0000 {
                         panic!(

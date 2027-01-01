@@ -414,7 +414,9 @@ pub struct PackedTensor {
 /// Read a u32 word slice from raw LE bytes.
 pub fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -422,7 +424,9 @@ pub fn words(bytes: &[u8]) -> Vec<u32> {
 /// Read an f16-bits slice from raw LE bytes.
 pub fn f16_bits(bytes: &[u8]) -> Vec<u16> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect()
 }
@@ -435,15 +439,21 @@ fn f32_from(view: &safetensors::tensor::TensorView) -> Result<Vec<f32>, W4a16Err
     };
     Ok(match view.dtype() {
         safetensors::Dtype::F32 => data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
         safetensors::Dtype::F16 => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect(),
         safetensors::Dtype::BF16 => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
             .collect(),
         dt => {
@@ -472,7 +482,9 @@ fn dequant_packed(
     let sc_bits = f16_bits(&pt.scales);
     let qz_words = words(&pt.qzeros);
     let g_idx_words: Option<Vec<i32>> = pt.g_idx.as_ref().map(|b| {
-        b.chunks_exact(4)
+        b.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     });

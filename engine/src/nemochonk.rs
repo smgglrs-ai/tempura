@@ -171,7 +171,9 @@ fn relu_clamp_sq(x: f32, limit: f32) -> f32 {
 /// BF16 -> f32 (the hc mixes + indexer.proj are BF16 in the GGUF).
 fn bf16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
         .collect()
 }
@@ -186,7 +188,9 @@ pub(crate) fn weight_f32(qw: &QuantizedWeights, name: &str) -> Vec<f32> {
     }
     if let Some(b) = qw.get_f16(name) {
         return b
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect();
     }

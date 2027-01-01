@@ -162,7 +162,9 @@ impl Eagle3Weights {
                 ));
             }
             Ok(bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| bf16_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect())
         };
@@ -207,7 +209,9 @@ impl Eagle3Weights {
         let d2t_view = st.tensor("d2t").map_err(|e| format!("eagle: d2t: {e}"))?;
         let d2t: Vec<i64> = d2t_view
             .data()
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
             .collect();
         if d2t.len() != cfg.draft_vocab_size {
@@ -245,7 +249,9 @@ impl Eagle3Weights {
     pub(crate) fn embed_row_raw(embed_bf16: &[u8], token: u32, h: usize) -> Vec<f32> {
         let off = token as usize * h * 2;
         embed_bf16[off..off + h * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| bf16_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect()
     }
