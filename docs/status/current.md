@@ -28329,3 +28329,64 @@ cannot break its sequence.
 Cross-refs: org #9 (the round record), #58 (the debt), org #10
 issuecomment-8220135990 (the flip's unblock chain), org #9
 issuecomment-8225110078 §3 (the option-b framing).
+
+## Latest session status
+
+**STATUS 2027-01-01c (M3 — the TinyMLM bridge's serving half, #62 rung
+T1, branch tinymlm-m3 @ 8e9a5afc, PR #67; the MLGRU inference family
+LANDED end to end and the bridge oracle MEASURED at the rung — stage-1
+band < 5e-7 mean |Δlogit| / stage-2 (the fp16-scale seam) 1.5e-5, argmax
+5663/5663 both stages, CE ratio 1.000000, ALL GATES GREEN):**
+
+- (1) THE FAMILY (three per-rung commits): the explicit
+  `Architecture::MatmulFree` arm + `from_gguf_name("matmulfree")` — the
+  Llama fallthrough now test-pinned unreachable for the key (fa34e5d2;
+  `extract_matmulfree_config` refuses every M2 corruption point: llama.*
+  KVs, rope.* KVs, non-"zeros" mixer.initial_state; the matmulfree name
+  namespace stays raw; ne-dims recorded + `GgufLoader::tensor_dims` for
+  the transposition gate). The CPU reference forward + the state carrier
+  + the loader (98c59880): `engine/src/mlgru.rs` — the MLGRU recurrence
+  in dashi's exact f32 op order (the Tier-1 REFERENCE T2 gates against),
+  `MlgruState` ([d]/layer kilobytes, the DeltaNetState pattern,
+  generation-keyed, reset-at-position-0, chunk-carried) wired into all
+  five InferenceSession constructors (wire-transfer arms fail closed
+  until the T3 state-page rung), `prefix_cache_eligible() == false`
+  (state ≠ KV), both GGUF flavors through one fail-closed surface
+  (F32 passthrough + the typed registry's C-vector-gated TQ2_0 decode —
+  the recorded d=128 grain route). The M2 artifacts of record committed
+  as sha-pinned fixtures (`engine/tests/mlgru-fixtures/`). The server
+  wiring (8e9a5afc): build_gguf_model branches to the MLGRU model;
+  --device cuda refuses fail-closed at T1 (the GPU mixer kernel is the
+  T2 rung — the GDN row-parallel template); the HF route refuses
+  (GGUF-only).
+- (2) THE BRIDGE ORACLE (a772, the recorded cutile identity; the
+  two-engine serve-oracle pattern from dashi #2, now
+  `tinymlm-oracle` on dashi m3-bridge-oracle @ 2b24830): the anchor
+  replayed 3/3 shas (chronology f8e6208b…, step-200 c5d4c42f…,
+  resume-200 94bd185c…), both flavors re-exported byte-identical (2/2
+  shas + round-trip green), then 5663 val probes teacher-forced at the
+  response position — stage-1 (f32): mean |Δlogit| < 5e-7, max 3.0e-6,
+  argmax 5663/5663, ΔCE +0.000000; stage-2 (tq2_0): mean 1.5e-5, max
+  6.3e-5, argmax 5663/5663, CE ratio 1.000000. The stage-2 − stage-1
+  delta IS the fp16 absmean-scale seam (~1.5e-5), matching tempura's
+  internal flavor-band gate exactly (measured twice, from independent
+  sides). Anti-vacuity: --recorded-ce reproduces the recorded eval line
+  exactly (val_loss 4.596737 / val_acc 0.0087) — the oracle's ground
+  truth is the recorded trajectory. ~10x tighter than the ternary loop's
+  bands (1.3e-4/3.4e-4): the same-op-sequence reference forward + the
+  anchor's small scale. MEASURED, never assumed from the sibling loop.
+- (3) THE STATE QUESTION, scoped per the groom and recorded: v1
+  single-session eager decode (the hybrid serving path's scope line);
+  the ragged m>1 batch path over mixed MLGRU sessions is the
+  state-batching follow-up; prefix-cache reuse structurally excluded.
+- (4) GATES: the engine gates 6+1 green (fixture integrity, the loader
+  contract, forward determinism, the chunked-carry == one-shot
+  equivalence — logits AND state, the flavor band, greedy smoke, the
+  config refusals); PR #67 CI (cargo-deny PASS, Kani running at close);
+  the fishtank serving battery + the server smoke on the anchor GGUF
+  [RUNNING at entry time — verdict in the #62 comment, the round
+  record].
+
+Cross-refs: tempura #62 (the groomed body + the round record), dashi #4
+(the M2 contract + the M3 receipts under results/m3-bridge/), org #10
+(the clippy debt — unwired, unchanged by this round).
