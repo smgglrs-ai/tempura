@@ -109,7 +109,7 @@ pub fn ggml_vec_dot_q2_0_q8_0_generic(n: usize, x: &[BlockQ2_0], y: &[BlockQ8_0]
 
             for b in 0..8usize {
                 let byte = qs[b];
-                sumi_block += (((byte & 3) as i32) - 1) * qy[(b * 4)] as i32;
+                sumi_block += (((byte & 3) as i32) - 1) * qy[b * 4] as i32;
                 sumi_block += ((((byte >> 2) & 3) as i32) - 1) * qy[b * 4 + 1] as i32;
                 sumi_block += ((((byte >> 4) & 3) as i32) - 1) * qy[b * 4 + 2] as i32;
                 sumi_block += ((((byte >> 6) & 3) as i32) - 1) * qy[b * 4 + 3] as i32;
@@ -846,12 +846,12 @@ pub fn ggml_vec_dot_q6_k_q8_k_generic(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) 
         let mut j = 0usize;
         while j < QK_K {
             for l in 0..32usize {
-                aux8[(a_off + l)] =
-                    (((q4[(q4_off + l)] & 0xF) | ((qh[qh_off + l] & 3) << 4)) as i8) - 32;
+                aux8[a_off + l] =
+                    (((q4[q4_off + l] & 0xF) | ((qh[qh_off + l] & 3) << 4)) as i8) - 32;
                 aux8[a_off + l + 32] =
                     (((q4[q4_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i8) - 32;
                 aux8[a_off + l + 64] =
-                    (((q4[(q4_off + l)] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i8) - 32;
+                    (((q4[q4_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i8) - 32;
                 aux8[a_off + l + 96] =
                     (((q4[q4_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i8) - 32;
             }
@@ -1085,7 +1085,7 @@ pub fn ggml_vec_dot_iq3_xxs_q8_k_generic(n: usize, x: &[BlockIQ3XXS], y: &[Block
             let ls = 2 * (aux32 >> 28) + 1;
             let mut sumi = 0i32;
             for l in 0..4usize {
-                let grid1 = IQ3XXS_GRID[q3[(q3_off + 2 * l)] as usize].to_le_bytes();
+                let grid1 = IQ3XXS_GRID[q3[q3_off + 2 * l] as usize].to_le_bytes();
                 let grid2 = IQ3XXS_GRID[q3[q3_off + 2 * l + 1] as usize].to_le_bytes();
                 let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
                 for j in 0..4usize {
@@ -1099,7 +1099,7 @@ pub fn ggml_vec_dot_iq3_xxs_q8_k_generic(n: usize, x: &[BlockIQ3XXS], y: &[Block
                     } else {
                         1i32
                     };
-                    sumi += grid1[j] as i32 * q8[(q8_off + j)] as i32 * s0;
+                    sumi += grid1[j] as i32 * q8[q8_off + j] as i32 * s0;
                     sumi += grid2[j] as i32 * q8[q8_off + j + 4] as i32 * s4;
                 }
                 q8_off += 8;
@@ -1136,7 +1136,7 @@ pub fn ggml_vec_dot_iq3_s_q8_k_generic(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]
             let mut sumi = 0i32;
             for l in 0..4usize {
                 let g1_idx =
-                    (qs[(qs_off + 2 * l)] as usize) | (((qh[ib32] as usize) << (8 - 2 * l)) & 256);
+                    (qs[qs_off + 2 * l] as usize) | (((qh[ib32] as usize) << (8 - 2 * l)) & 256);
                 let g2_idx = (qs[qs_off + 2 * l + 1] as usize)
                     | (((qh[ib32] as usize) << (7 - 2 * l)) & 256);
                 let grid1 = IQ3S_GRID[g1_idx].to_le_bytes();
@@ -1152,7 +1152,7 @@ pub fn ggml_vec_dot_iq3_s_q8_k_generic(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]
                     } else {
                         1i32
                     };
-                    sumi += grid1[j] as i32 * q8[(q8_off + j)] as i32 * s0;
+                    sumi += grid1[j] as i32 * q8[q8_off + j] as i32 * s0;
                     sumi += grid2[j] as i32 * q8[q8_off + j + 4] as i32 * s4;
                 }
                 q8_off += 8;
@@ -1163,7 +1163,7 @@ pub fn ggml_vec_dot_iq3_s_q8_k_generic(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]
 
             sumi = 0;
             for l in 0..4usize {
-                let g1_idx = (qs[(qs_off + 2 * l)] as usize)
+                let g1_idx = (qs[qs_off + 2 * l] as usize)
                     | (((qh[ib32 + 1] as usize) << (8 - 2 * l)) & 256);
                 let g2_idx = (qs[qs_off + 2 * l + 1] as usize)
                     | (((qh[ib32 + 1] as usize) << (7 - 2 * l)) & 256);
@@ -1180,7 +1180,7 @@ pub fn ggml_vec_dot_iq3_s_q8_k_generic(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]
                     } else {
                         1i32
                     };
-                    sumi += grid1[j] as i32 * q8[(q8_off + j)] as i32 * s0;
+                    sumi += grid1[j] as i32 * q8[q8_off + j] as i32 * s0;
                     sumi += grid2[j] as i32 * q8[q8_off + j + 4] as i32 * s4;
                 }
                 q8_off += 8;
@@ -1225,7 +1225,7 @@ pub fn ggml_vec_dot_iq1_s_q8_k_generic(n: usize, x: &[BlockIQ1S], y: &[BlockQ8K]
                 q8_off += 8;
             }
             sumi += ls * lsum;
-            sumi1 += ls * delta * (y[i].bsums[(2 * ib)] as i32 + y[i].bsums[2 * ib + 1] as i32);
+            sumi1 += ls * delta * (y[i].bsums[2 * ib] as i32 + y[i].bsums[2 * ib + 1] as i32);
             qs_off += 4;
         }
 

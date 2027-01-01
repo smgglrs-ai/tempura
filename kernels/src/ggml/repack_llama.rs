@@ -1701,14 +1701,14 @@ pub unsafe fn ggml_gemv_q5_k_8x8_q8_k(
                 let u0 = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
                 let u1 = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
                 let u2 = u32::from_le_bytes([src[8], src[9], src[10], src[11]]);
-                utmp[(sb * 4)] = u0;
+                utmp[sb * 4] = u0;
                 utmp[sb * 4 + 1] = u1;
                 utmp[sb * 4 + 2] = u2;
                 let u3 = ((u2 >> 4) & KMASK2) | (((u1 >> 6) & KMASK3) << 4);
                 let uaux = u1 & KMASK1;
                 utmp[sb * 4 + 1] = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
                 utmp[sb * 4 + 2] = uaux;
-                utmp[(sb * 4)] &= KMASK1;
+                utmp[sb * 4] &= KMASK1;
                 utmp[sb * 4 + 3] = u3;
             }
 
@@ -1820,14 +1820,14 @@ pub unsafe fn ggml_gemm_q5_k_8x4_q8_k(
                     let u0 = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
                     let u1 = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
                     let u2 = u32::from_le_bytes([src[8], src[9], src[10], src[11]]);
-                    utmp[(sb * 4)] = u0;
+                    utmp[sb * 4] = u0;
                     utmp[sb * 4 + 1] = u1;
                     utmp[sb * 4 + 2] = u2;
                     let u3 = ((u2 >> 4) & KMASK2) | (((u1 >> 6) & KMASK3) << 4);
                     let uaux = u1 & KMASK1;
                     utmp[sb * 4 + 1] = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
                     utmp[sb * 4 + 2] = uaux;
-                    utmp[(sb * 4)] &= KMASK1;
+                    utmp[sb * 4] &= KMASK1;
                     utmp[sb * 4 + 3] = u3;
                 }
 

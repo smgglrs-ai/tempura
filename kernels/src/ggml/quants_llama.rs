@@ -752,7 +752,7 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) -
         let mut bit: i32 = 0;
 
         for j in 0..(256 / 64) {
-            let scale_0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4((2 * j)));
+            let scale_0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j));
             let scale_1 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
 
             let q5bits = _mm256_loadu_si256(q5 as *const __m256i);

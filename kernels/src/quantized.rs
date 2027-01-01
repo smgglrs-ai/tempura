@@ -11054,7 +11054,7 @@ mod preq_f32_family {
                     let v = unsafe { q6k_dot_block_avx2(&block, &a) };
                     if s.to_bits() != v.to_bits() {
                         n_diff += 1;
-                        let rel = ((s - v).abs() / s.abs().max(1e-30));
+                        let rel = (s - v).abs() / s.abs().max(1e-30);
                         worst = worst.max(rel);
                     }
                 }

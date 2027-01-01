@@ -1581,7 +1581,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ
         let sc2 = *sc.add(2);
         let sc3 = *sc.add(3);
         let scale_u16 =
-            ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
+            (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
         let mut sumi1_0 = _mm_setzero_si128();
         let mut sumi1_1 = _mm_setzero_si128();
         let mut sumi2_0 = _mm_setzero_si128();
