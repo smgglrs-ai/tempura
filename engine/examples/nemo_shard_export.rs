@@ -818,6 +818,10 @@ fn verify(
                     b
                 })
             })
+            // R8: the q4k/q6k typed accessors — the same chain gap as the
+            // loader-path serve check (the official-class Q6K trunk).
+            .or_else(|| qw.get_q6k(engine).map(|b| b.to_vec()))
+            .or_else(|| qw.get_q4k(engine).map(|b| b.to_vec()))
             .unwrap_or_else(|| panic!("unserved tensor {engine}"))
     }
 
@@ -1001,12 +1005,20 @@ fn verify(
     for out in kept {
         let engine = nemo_engine(out);
         let logical = logical_bytes(&out.dims, out.dtype);
+        // R8: the chain must include the q4k/q6k typed accessors — the
+        // R7b loader fix routes those types to get_q4k/get_q6k, NEVER
+        // get_typed ("Q4K/Q6K shards ride get_q4k/get_q6k, not
+        // get_typed"). The GGUF-class shards carry no Q6K so the gap
+        // was invisible; the official-class Q6K trunk exposed it as a
+        // false "missing served tensor" on o_proj.
         let served_len = sq
             .get_typed(&engine)
             .map(|(_dt, b)| b.len())
             .or_else(|| sq.get_bf16(&engine).map(|b| b.len()))
             .or_else(|| sq.get_f16(&engine).map(|b| b.len()))
             .or_else(|| sq.get_f32(&engine).map(|v| v.len() * 4))
+            .or_else(|| sq.get_q6k(&engine).map(|b| b.len()))
+            .or_else(|| sq.get_q4k(&engine).map(|b| b.len()))
             .unwrap_or_else(|| panic!("shard missing served tensor {engine} ({})", out.name));
         assert!(served_len >= logical, "{engine}: served {served_len} < logical {logical}");
         n_served += 1;
