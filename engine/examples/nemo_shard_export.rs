@@ -1081,10 +1081,18 @@ fn verify(
                     "{engine}: full served form not divisible"
                 );
                 let unit = fbytes.len() / src_len;
-                assert_eq!(
+                // >= not ==: the loader computes a tensor's served
+                // length from ADJACENT OFFSETS, so the exporter's 32-B
+                // inter-tensor alignment padding rides inside the slice
+                // (the Q6K rows are 4,620 B — mod 32 = 4; the Q8_0 rows
+                // the R7b surface ran were 32-divisible so the padding
+                // never appeared). The CONTENT compare below is the
+                // gate; this is the preflight.
+                assert!(
+                    sbytes.len() >= sl.out_len * unit,
+                    "{engine}: shard served form vs the plan ({} < {})",
                     sbytes.len(),
-                    sl.out_len * unit,
-                    "{engine}: shard served form vs the plan"
+                    sl.out_len * unit
                 );
                 let mut off = 0usize;
                 for (lo, rows) in &sl.ranges {
