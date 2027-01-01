@@ -549,7 +549,7 @@ fn main() {
                     let cfg = &config;
                     let qw = &qw;
                     tf_leg("mono", cfg, &tf_tokens, a.tokens, a.tf, |s, toks| {
-                        model.forward_quantized(s, toks, qw).unwrap()
+                        model.forward_quantized(s, toks, qw)
                     });
                 }
                 return;
@@ -600,7 +600,7 @@ fn main() {
             // server gate's cross-engine comparison).
             if a.tf > 0 {
                 tf_leg("mono", &config, &tf_tokens, a.tokens, a.tf, |s, toks| {
-                    model.forward(s, toks).unwrap()
+                    model.forward(s, toks)
                 });
             }
         }
