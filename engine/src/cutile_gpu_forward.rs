@@ -21512,6 +21512,12 @@ impl CutileGpuModel {
                 let q_dev = self.apply_qkv_bias(q_dev, &bias_of(q_w_name), SLOT_Q);
                 let k_dev = self.apply_qkv_bias(k_dev, &bias_of(k_w_name), SLOT_K);
                 let v_dev = self.apply_qkv_bias(v_dev, &bias_of(v_w_name), SLOT_V);
+                if self.debug_nan_trace {
+                    self.nan_report(&format!("PF L{layer} q-proj"), &q_dev);
+                    self.nan_report(&format!("PF L{layer} k-proj"), &k_dev);
+                    self.nan_report(&format!("PF L{layer} v-proj"), &v_dev);
+                    self.nan_report(&format!("PF L{layer} pre-attn-norm"), &normed_dev);
+                }
 
                 // -- 2c. RoPE (GPU) -- rotate Q and K entirely on device -----------
                 // Prefill uses the dedicated scratch pair: buffers grow to the
