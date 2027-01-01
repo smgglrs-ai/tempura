@@ -1735,7 +1735,7 @@ fn make_gemm_iq4xs_acts(m: usize, k: usize, seed: u64) -> Vec<u8> {
     let kblocks = k / 256;
     let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; m * kblocks];
     for r in 0..m {
-        let mut row = &mut blocks[r * kblocks..(r + 1) * kblocks];
+        let row = &mut blocks[r * kblocks..(r + 1) * kblocks];
         tempura_kernels::ggml::quantize::quantize_row_q8_k(&src[r * k..(r + 1) * k], row);
     }
     let bytes = blocks.len() * std::mem::size_of::<BlockQ8K>();
