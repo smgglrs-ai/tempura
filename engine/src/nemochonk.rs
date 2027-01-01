@@ -1136,6 +1136,8 @@ fn latent_moe(
         }
         let mut w: Vec<f32> = top.iter().map(|&i| scores[i as usize]).collect();
         let mut sum: f32 = w.iter().sum();
+        // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+        #[allow(clippy::excessive_precision)]
         if sum < 6.103515625e-5 {
             sum = 6.103515625e-5;
         }
@@ -2365,6 +2367,8 @@ fn latent_moe_tp(
         let top: Vec<u32> = idx[..k].to_vec();
         let mut w: Vec<f32> = top.iter().map(|&i| scores[i as usize]).collect();
         let mut sum: f32 = w.iter().sum();
+        // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+        #[allow(clippy::excessive_precision)]
         if sum < 6.103515625e-5 {
             sum = 6.103515625e-5;
         }

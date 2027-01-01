@@ -3066,7 +3066,11 @@ pub(crate) fn moe_ffn(
             for &e in &order {
                 wsum += probs[e];
             }
-            wsum = wsum.max(6.103515625e-5);
+            // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+            #[allow(clippy::excessive_precision)]
+            {
+                wsum = wsum.max(6.103515625e-5);
+            }
             // routed_scaling_factor (llama.cpp w_scale; absent/1.0 = skip)
             let w_scale = cfg
                 .deepseek_moe
@@ -3285,7 +3289,11 @@ fn moe_ffn_ep(
         for &e in &order {
             wsum += probs[e];
         }
-        wsum = wsum.max(6.103515625e-5);
+        // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+        #[allow(clippy::excessive_precision)]
+        {
+            wsum = wsum.max(6.103515625e-5);
+        }
         let w_scale = cfg
             .deepseek_moe
             .as_ref()

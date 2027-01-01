@@ -3085,7 +3085,7 @@ mod tests {
                 let mut xs: Vec<f32> = (0..4096)
                     .map(|i| 248.0f32 + (i as f32) * 0.048828125)
                     .collect();
-                xs.extend([248.0, 252.0, 255.9, 256.0, 264.0, 300.0, 341.333313, 447.9]);
+                xs.extend([248.0, 252.0, 255.9, 256.0, 264.0, 300.0, 341.3333, 447.9]);
                 for &x in &xs {
                     let x = if negative { -x } else { x };
                     let back = fp8_e4m3_to_f32(f32_to_fp8_e4m3(x));

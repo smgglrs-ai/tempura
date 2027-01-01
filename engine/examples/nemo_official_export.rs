@@ -549,6 +549,9 @@ fn f32_to_bf16(x: f32) -> u16 {
 /// SLEEF's `xexpf` (the expf u10) — ATen's `Vectorized<float>::exp()`,
 /// ported from sleef/src/libm/sleefsimdsp.c. Bit-exact per lane at every
 /// vector width; validated against the template's transform outputs.
+// SLEEF's literals verbatim (sleefsimdsp.c); the extra digits are the
+// source citation, not noise.
+#[allow(clippy::excessive_precision)]
 fn sleef_expf_u10(d: f32) -> f32 {
     // The C literals parse as double then narrow — the f64-spelled
     // constants reproduce that double rounding exactly.
