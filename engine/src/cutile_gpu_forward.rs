@@ -8568,6 +8568,26 @@ impl CutileGpuModel {
     /// n elements (the projection output width for m=1 decode).  On the first
     /// decode forward pass these buffers are zeroed and reused via
     /// `forward_bt_d2d_into` instead of calling `api::zeros` per GEMM.
+    #[cfg(feature = "cutile")]
+    fn pf_dump_op(&self, tag: &str, layer: usize, t: &Arc<Tensor<f32>>) {
+        if let Ok(dir) = std::env::var("TEMPURA_PF_DUMP_OPS") {
+            if layer > 0 {
+                return;
+            }
+            use std::io::Write;
+            let host = t
+                .clone()
+                .to_host_vec()
+                .sync_on(self.matmul.stream())
+                .expect("PF op dump dl");
+            let path = format!("{dir}/{tag}.bin");
+            let mut f = std::fs::File::create(&path).unwrap();
+            for v in host.iter() {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+    }
+
     fn preallocate_scratch(&self) {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -21518,6 +21538,10 @@ impl CutileGpuModel {
                     self.nan_report(&format!("PF L{layer} v-proj"), &v_dev);
                     self.nan_report(&format!("PF L{layer} pre-attn-norm"), &normed_dev);
                 }
+                self.pf_dump_op("pf-q", layer, &q_dev);
+                self.pf_dump_op("pf-k", layer, &k_dev);
+                self.pf_dump_op("pf-v", layer, &v_dev);
+                self.pf_dump_op("pf-normed1", layer, &normed_dev);
 
                 // -- 2c. RoPE (GPU) -- rotate Q and K entirely on device -----------
                 // Prefill uses the dedicated scratch pair: buffers grow to the
@@ -21840,6 +21864,8 @@ impl CutileGpuModel {
                     self.nan_report(&format!("L{layer} attn-out"), &attn_padded_dev);
                     self.nan_report(&format!("L{layer} o-proj"), &o_dev);
                 }
+                self.pf_dump_op("pf-attnpad", layer, &attn_padded_dev);
+                self.pf_dump_op("pf-o", layer, &o_dev);
 
                 // Gemma-2: norm the attention OUTPUT before the residual add
                 // (GGUF post_attention_norm) -- on the h_pad-strided padded
@@ -22041,6 +22067,12 @@ impl CutileGpuModel {
                         self.nan_report(&format!("L{layer} up-dev"), up_dev);
                     }
                 }
+                self.pf_dump_op("pf-postattnhidden", layer, &hidden_dev);
+                self.pf_dump_op("pf-normed2", layer, &normed2_dev);
+                self.pf_dump_op("pf-gate", layer, &gate_dev);
+                if let Some(up_dev) = &up_dev_dbg {
+                    self.pf_dump_op("pf-up", layer, up_dev);
+                }
 
                 // -- 2k. FFN down -- device-to-device ------------------------------
                 // Pad gate_silu from inter to inter_pad for the down_proj GEMM.
@@ -22107,6 +22139,8 @@ impl CutileGpuModel {
                             self.nan_report(&format!("L{layer} gate-silu"), &gate_silu_dev);
                             self.nan_report(&format!("L{layer} down-proj"), &down_dev);
                         }
+                        self.pf_dump_op("pf-silu", layer, &gate_silu_dev);
+                        self.pf_dump_op("pf-down", layer, &down_dev);
 
                         // Gemma-2: norm the FFN OUTPUT before the residual add
                         // (GGUF post_ffw_norm) -- on the h_pad-strided padded
