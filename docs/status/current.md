@@ -1,4 +1,36 @@
+**STATUS 2027-01-01a (branch `nemochonk-tp3` @ `32318175` — #50 R8 RUNG 2:
+THE NANO TP=3 REHEARSAL — CRITERION 1 GATED BIT-EXACT AT WORLD=3, ALL
+FOUR ANCHORS, 3/3 RANKS. Composed-GPU 512×4 == 1682.710222/
+409a4ad744524bd2 and 2560×1 == 2253.658471/40a19b5123117ff5;
+composed-CPU 512×4 == 1688.415428/409a61a966144dac and 2560×1 ==
+2245.192049/40a18a62544055a1 — the standing ladders reproduced
+EXACTLY across the triangle, COMPOSITE_ENGAGED ×3 on the GPU arms,
+0 NaN. The uneven windows live: GDP 8/8/8, MQA 6/6/real-4, experts
+171/171/170, vocab 87382/87382/87382+pad of V'=262146. Walls
+216.8/345.2/191.9/347.2 s/rank (the GPU-512 BEATS TP=2's 257 s);
+VmHWM 45.9/46.3/27.9/28.0 GB; a2a 4.75 GB/rank at 512×4 = 1.79× the
+TP=2 class (the world=3 gather). The export: 3 ranks × 3 verify
+stages PASS, 17.66/17.66/17.58 GiB/rank, replication +1.08/+1.08/
++0.99 GiB (the #53 amendment itemized). UVWIRE-FABRIC3 6/6: plain ×3
++ composite ×3, checksum d20a63f0dcb8bb23 everywhere (the round-27
+value), the NEW fail-closed composite witness (collectives 946c5af —
+the wire panics on env-without-engagement; the vacuous plain-bind
+class closed). The step budget (criterion 3 early read): GDP
+0.36 / LM 1.33 / MoE host 0.19 / MQAATTN 0.39 / DENSE 0.38 ms/step,
+rank-symmetric. HONEST: the mono-arm re-verify hit the GB10
+memory-edge class (107.5-GB VmHWM → 3-5× slow chunks + CUDA 719 +
+Xid 109 + the irq-206 storm; binary-independent, post-reboot
+persistent, footprint-correlated — the composed arms at 28-46 GB run
+clean+fast) — the mono re-verify DEFERRED to a quiet window, the
+standing anchors carry criterion 1; the 9b99 restart hygiene + the
+sysctl re-application recorded. Record: #50 issuecomment-8269641709.
+Rung 3 exporting (the Flash GGUF world=3 split); rung 4's input
+delivered (the converter: 213.65 GiB, five gates green,
+issuecomment-8268556175). — the R8 session (gb10×3 claimed, touch
+heartbeats)**
+
 **STATUS 2026-12-31i (branch `nemochonk-tp3` @ `1083bcd0` — #50 R8 RUNG 1:
+
 THE D33B BRING-UP + THE TRIANGLE PROVISIONED + THE PROBE MATRICES ×3.
 The stale 49.77-GiB /dev/shm GGUF drained (holder-scan clean), the 82G
 tmpfs remount + the swappiness sysctl pair applied (the R7d OOM law),
