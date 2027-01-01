@@ -1292,6 +1292,73 @@ fn main() {
                 ref_out[row] = acc;
             }
 
+            // The ENGINE call shape: m=257, capped 16-row chunks with
+            // row_offset stepping (the q6k batch path's exact production
+            // geometry -- the single m=16 probe chunk above does not
+            // cover the offset stepping or the tail chunk).
+            {
+                let m = 257usize;
+                let label = format!("requant [n={n}, k={k}, k_store={k_store}]");
+                let mut xm = vec![0f32; m * k_store];
+                for r in 0..m {
+                    for i in 0..k {
+                        xm[r * k_store + i] = x_host[i] + r as f32 * 1e-3;
+                    }
+                }
+                let xm_dev = upload(&xm, &stream);
+                let out: Arc<Tensor<f32>> = api::zeros::<f32>(&[m * n])
+                    .sync_on(&stream)
+                    .expect("engine-shape out alloc")
+                    .into();
+                let mut row = 0usize;
+                for &rows in &tempura_engine::pipeline::capped_batch_chunks(m, 2, 16) {
+                    oxide
+                        .forward_sm120_batch_rows(
+                            &xm_dev,
+                            row,
+                            &packed,
+                            &out,
+                            row,
+                            n,
+                            k_blocks,
+                            rows,
+                            stream.cu_stream(),
+                        )
+                        .expect("engine-shape db_batch rows");
+                    row += rows;
+                }
+                let got = out.to_host_vec().sync_on(&stream).expect("engine-shape dl");
+                // reference: row r uses x_r = x_host + r*1e-3
+                let mut bad = 0usize;
+                let mut max_rel = 0f64;
+                let mut w_dec2 = Vec::new();
+                dequant_packed_row(&packed_host, 0, k_blocks, &mut w_dec2);
+                for r in 0..m {
+                    let mut ref_acc = 0f64;
+                    for i in 0..k_store {
+                        ref_acc += w_dec2[i] as f64 * (x_host[i] + r as f64 * 1e-3) as f64;
+                    }
+                    let wsum: f64 = w_dec2.iter().map(|v| (*v as f64).abs()).sum();
+                    let e = (got[r * n] as f64 - ref_acc).abs();
+                    let rel = e / (wsum * 0.5 + 1e-30);
+                    if rel > 1e-4 {
+                        bad += 1;
+                    }
+                    max_rel = max_rel.max(rel);
+                }
+                // note: reference checks only column 0 per row (the full
+                // row set was gated at m=16 above; this arm pins the
+                // chunked/offset geometry).
+                let ok = bad == 0;
+                if !ok {
+                    any_fail = true;
+                }
+                println!(
+                    "  {label} m=257 chunked {}: max_rel(col0)={max_rel:.3e} bad={bad}/{m}",
+                    if ok { "OK" } else { "MISMATCH" },
+                );
+            }
+
             for &m in &[1usize, 16] {
                 let label = format!("requant [n={n}, k={k}, k_store={k_store}]");
                 let got: Vec<f32> = if m == 1 {
