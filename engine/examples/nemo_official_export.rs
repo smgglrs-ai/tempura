@@ -707,11 +707,23 @@ struct Plan {
     src: Source,
     /// mixer checkpoint layer (expert source lookups)
     mixer_layer: usize,
+    /// The R7b-EXPORTER-WINDOWED class: this tensor rides the TEMPLATE's
+    /// dtype + bytes VERBATIM (bit-copied) instead of the checkpoint
+    /// requant — the R8 world=3 finding: the exporter's step/group/head
+    /// window emission is validated against the template's dtype surface
+    /// (the Q6_K window shard's blk.0.ssm_beta [5632,39] was
+    /// missing-served at the loader path; the GGUF-class shard's Q8_0
+    /// [5632,39] serves, proven by the R7b gate). The name/shape
+    /// resolution + consumption bookkeeping STILL run (gate b), and the
+    /// emitted bytes are gated bit-exact vs the template.
+    mirror_tpl: bool,
 }
 
 /// Shared emit context.
 struct Ctx<'a> {
     ckpt: &'a Checkpoint,
+    /// the template shards (the window-mirror class bit-copies from them)
+    tpl: &'a [ParsedShard],
     threads: usize,
     n_experts: usize,
     gdp_heads: usize,
@@ -722,6 +734,13 @@ struct Ctx<'a> {
 /// Emit one planned tensor's full byte body (independent of the file —
 /// the gate re-runs this as the deterministic re-encode reference).
 fn emit_tensor(p: &Plan, ctx: &Ctx) -> Vec<u8> {
+    // The window-mirror class: the template's own bytes verbatim (the R8
+    // world=3 finding — the exporter's window emission + the shard's
+    // loader path are validated against the template's dtype surface).
+    if p.mirror_tpl {
+        assert_eq!(p.out_dtype, DTYPE_Q8_0, "{}: mirror must be Q8_0", p.name);
+        return ctx.tpl[p.tsi].bytes[p.toff..p.toff + p.tlogical].to_vec();
+    }
     match (&p.src, p.out_dtype) {
         (Source::One { name, xform }, DTYPE_Q6K) => {
             let src = ctx.ckpt.bytes(name);
@@ -990,6 +1009,7 @@ fn main() {
     }
     let n_template = tmap.len();
     let mut n_q6k = 0usize;
+    let mut n_mirror = 0usize;
     let mut n_mxfp4 = 0usize;
     let mut n_f32 = 0usize;
     let mut n_bf16 = 0usize;
@@ -1002,13 +1022,43 @@ fn main() {
                 .and_then(|s| s.parse::<usize>().ok());
             let src = resolve(&t.name, bid, &blocks);
             let mixer_layer = bid.map_or(0, |b| blocks[b].mixer_layer);
-            let out_dtype = if t.dtype == DTYPE_Q8_0 {
+            // The windowed-mirror classification (tp.rs slice()'s own
+            // rule, hardcoded per the frozen slice classes): GDP blocks
+            // slice attn_q/k/v/gate by group/step windows + ssm_alpha/
+            // beta by group/step rows; MQA blocks slice attn_q by the
+            // q-head window. Everything slice() REPLICATES (o_proj,
+            // dense/shexp FFN, latent, indexer, the vocab tables — Q6_K
+            // vocab served fine in the failing shard) keeps the requant.
+            let mirror_tpl = bid.is_some_and(|b| {
+                let suffix = t
+                    .name
+                    .strip_prefix("blk.")
+                    .and_then(|r| r.split_once('.'))
+                    .map(|(_, s)| s);
+                match (blocks[b].mixer, suffix) {
+                    ('M', Some(s)) => matches!(
+                        s,
+                        "attn_q.weight"
+                            | "attn_k.weight"
+                            | "attn_v.weight"
+                            | "attn_gate.weight"
+                            | "ssm_alpha.weight"
+                            | "ssm_beta.weight"
+                    ),
+                    ('*', Some("attn_q.weight")) => true,
+                    _ => false,
+                }
+            });
+            let out_dtype = if t.dtype == DTYPE_Q8_0 && !mirror_tpl {
                 DTYPE_Q6K
             } else {
                 t.dtype
             };
             match out_dtype {
-                DTYPE_Q6K => n_q6k += 1,
+                DTYPE_Q6K | DTYPE_Q8_0 => {
+                    n_q6k += usize::from(out_dtype == DTYPE_Q6K);
+                    n_mirror += usize::from(out_dtype == DTYPE_Q8_0);
+                }
                 DTYPE_MXFP4 => n_mxfp4 += 1,
                 DTYPE_F32 => n_f32 += 1,
                 DTYPE_BF16 => n_bf16 += 1,
@@ -1022,7 +1072,7 @@ fn main() {
                         assert_eq!(ct.shape, vec![3], "{name}: [3] expected");
                         assert_eq!(&t.dims[..2], &[3, 3], "{name}: [3,3] out");
                     } else if matches!(src, Source::One { .. }) && t.dims.len() >= 2
-                        && out_dtype == DTYPE_Q6K
+                        && (out_dtype == DTYPE_Q6K || out_dtype == DTYPE_Q8_0)
                     {
                         // torch [rows=ne1, cols=ne0]
                         assert_eq!(ct.shape.len(), 2, "{name}: 2-D expected");
@@ -1032,7 +1082,12 @@ fn main() {
                             matches!(ct.dtype, safetensors::Dtype::BF16),
                             "{name}: BF16 source expected"
                         );
-                        assert_eq!(t.dims[0] % 256, 0, "{name}: k not Q6K-divisible");
+                        // the requant class needs Q6_K's 256-block k; the
+                        // Q8_0 mirror inherits the template's own layout
+                        // (k % 32 by construction — llama-quantize wrote it)
+                        if out_dtype == DTYPE_Q6K {
+                            assert_eq!(t.dims[0] % 256, 0, "{name}: k not Q6K-divisible");
+                        }
                         if *xform == Xform::ReorderUpdates {
                             assert_eq!(
                                 ct.shape[0] % (gdp_heads * householder),
@@ -1111,6 +1166,7 @@ fn main() {
                 tlogical,
                 src,
                 mixer_layer,
+                mirror_tpl,
             });
         }
     }
@@ -1153,11 +1209,12 @@ fn main() {
         ckpt.tensors.len()
     );
     println!(
-        "GATE-B census: {n_q6k} Q6K (template Q8_0) | {n_mxfp4} MXFP4 | {n_f32} F32 | {n_bf16} BF16"
+        "GATE-B census: {n_q6k} Q6K requant | {n_mirror} Q8_0 window-mirror (template bytes) | {n_mxfp4} MXFP4 | {n_f32} F32 | {n_bf16} BF16"
     );
 
     let ctx = Ctx {
         ckpt: &ckpt,
+        tpl: &tshards,
         threads,
         n_experts,
         gdp_heads,
@@ -1166,7 +1223,7 @@ fn main() {
     };
 
     // -- write ----------------------------------------------------------
-    let mut class_bytes = [0u64; 4]; // q6k, mxfp4, f32, bf16
+    let mut class_bytes = [0u64; 5]; // q6k, mxfp4, f32, bf16, q8_0-mirror
     if !args.verify_only {
         // KV: template shard 1's metadata verbatim minus the stale
         // split.* keys (a single-file product is not a member of the
@@ -1226,7 +1283,9 @@ fn main() {
                 DTYPE_Q6K => 0,
                 DTYPE_MXFP4 => 1,
                 DTYPE_F32 => 2,
-                _ => 3,
+                DTYPE_BF16 => 3,
+                DTYPE_Q8_0 => 4,
+                other => panic!("{}: unexpected out dtype {other}", p.name),
             };
             class_bytes[ci] += body.len() as u64;
             if i % 64 == 0 || i + 1 == plan.len() {
@@ -1243,8 +1302,9 @@ fn main() {
         drop(f);
         let total_gib = pos as f64 / (1 << 30) as f64;
         println!(
-            "-- account: Q6K trunk {q6k:.2} GiB | MXFP4 experts {mx:.2} GiB | F32 {f32b:.2} GiB | BF16 sensitives {bf16:.2} GiB | file {total:.2} GiB (header {hdr_len} B, {n} tensors)",
+            "-- account: Q6K trunk {q6k:.2} GiB | Q8_0 window-mirror {q8:.2} GiB | MXFP4 experts {mx:.2} GiB | F32 {f32b:.2} GiB | BF16 sensitives {bf16:.2} GiB | file {total:.2} GiB (header {hdr_len} B, {n} tensors)",
             q6k = class_bytes[0] as f64 / (1 << 30) as f64,
+            q8 = class_bytes[4] as f64 / (1 << 30) as f64,
             mx = class_bytes[1] as f64 / (1 << 30) as f64,
             f32b = class_bytes[2] as f64 / (1 << 30) as f64,
             bf16 = class_bytes[3] as f64 / (1 << 30) as f64,
@@ -1437,18 +1497,28 @@ fn run_gates(
         a_bytes as f64 / (1 << 30) as f64
     );
 
-    // -- gate c: every non-quantized tensor bit-exact vs the template ----
-    // EXCEPT ssm_a (the MKL-exp class, issue: ATen routes torch.exp
-    // through MKL VML — proprietary, not portable; libm expf approximates
-    // it and the gate pins the class at ≤1 f32 ulp per element with the
-    // exact agreement count recorded).
+    // -- gate c: every non-requant tensor bit-exact vs the template ----
+    // F32/BF16 (checkpoint-derived through the transform chain) + the
+    // Q8_0 window-mirror class (template bytes verbatim — the compare
+    // pins the name/offset/extent integrity). EXCEPT ssm_a (the MKL-exp
+    // class, issue: ATen routes torch.exp through MKL VML — proprietary,
+    // not portable; libm expf approximates it and the gate pins the class
+    // at ≤1 f32 ulp per element with the exact agreement count recorded).
     let mut c_tensors = 0usize;
     let mut c_bytes = 0u64;
     let mut c_sens = 0usize;
+    let mut c_mirror = 0usize;
     let mut c_ulp_tensors = 0usize;
     let mut c_ulp_match = 0usize;
     let mut c_ulp_elems = 0usize;
-    for p in plan.iter().filter(|p| p.out_dtype == DTYPE_F32 || p.out_dtype == DTYPE_BF16) {
+    for p in plan
+        .iter()
+        .filter(|p| {
+            p.out_dtype == DTYPE_F32
+                || p.out_dtype == DTYPE_BF16
+                || p.out_dtype == DTYPE_Q8_0
+        })
+    {
         let t = prod_by_name[p.name.as_str()];
         let mine = &prod.bytes[t.off..t.off + t.bytes];
         let tpl = &tshards[p.tsi].bytes[p.toff..p.toff + p.tbytes];
@@ -1489,9 +1559,12 @@ fn run_gates(
         if p.out_dtype == DTYPE_BF16 {
             c_sens += 1;
         }
+        if p.out_dtype == DTYPE_Q8_0 {
+            c_mirror += 1;
+        }
     }
     println!(
-        "GATE-C PASS: {c_tensors} F32/BF16 tensors bit-exact vs the template ({c_bytes} B) — incl. the {c_sens} BF16 sensitives (hc_attn_mix, hc_ffn_mix, indexer.proj) + the full sigmoid transform chain",
+        "GATE-C PASS: {c_tensors} F32/BF16/Q8_0-mirror tensors bit-exact vs the template ({c_bytes} B) — incl. the {c_sens} BF16 sensitives (hc_attn_mix, hc_ffn_mix, indexer.proj), the full sigmoid transform chain, and the {c_mirror} window-mirror tensors (template bytes verbatim: the GDP attn_q/k/v/gate + ssm_alpha/beta + MQA attn_q classes the R7b exporter window-slices)",
     );
     println!(
         "GATE-C NOTE: the {c_ulp_tensors} -exp (ssm_a) tensors carry the MKL-VML class: {c_ulp_match}/{c_ulp_elems} elements bit-identical, the rest ≤1 f32 ulp (recorded, fail-closed at >1 ulp)",
@@ -1717,6 +1790,35 @@ fn run_gates(
             .get_f32("model.layers.0.ssm.conv1d.weight")
             .expect("GATE-E: ssm_conv1d not served (f32 map)");
         assert_eq!(w.len(), 4 * 28160, "conv1d serve size");
+    }
+    // THE FULL-SERVE SWEEP (the R8 world=3 finding's lesson): EVERY plan
+    // tensor must be served through the loader's accessor chain at its
+    // engine name — the exporter's --verify probes exactly this per kept
+    // shard tensor, so a class the loader drops surfaces HERE first, at
+    // the full product, instead of in a 75-GiB shard export.
+    {
+        let mut n_served = 0usize;
+        for p in plan.iter() {
+            let engine = tempura_engine::tp::nemo_engine_name(&p.name)
+                .unwrap_or_else(|| panic!("GATE-E: unmapped physical name {} (drift)", p.name));
+            let served = qw
+                .get_typed(&engine)
+                .map(|(_dt, b)| b.len())
+                .or_else(|| qw.get_bf16(&engine).map(|b| b.len()))
+                .or_else(|| qw.get_f16(&engine).map(|b| b.len()))
+                .or_else(|| qw.get_q4k(&engine).map(|b| b.len()))
+                .or_else(|| qw.get_q6k(&engine).map(|b| b.len()))
+                .or_else(|| qw.get_f32(&engine).map(|v| v.len() * 4))
+                .unwrap_or_else(|| {
+                    panic!("GATE-E FULL-SERVE FAIL: {engine} ({}) not served", p.name)
+                });
+            assert!(served > 0, "GATE-E: {engine} served empty");
+            n_served += 1;
+        }
+        println!(
+            "GATE-E FULL-SERVE SWEEP: {n_served}/{} plan tensors served through the loader's accessor chain at their engine names",
+            plan.len()
+        );
     }
     drop(qw);
     drop(tg);
