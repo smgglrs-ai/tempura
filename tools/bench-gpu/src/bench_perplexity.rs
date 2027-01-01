@@ -151,6 +151,30 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Stable fingerprint of a safetensors model DIRECTORY: sha256 over the
+/// sorted (relative name, sha256(content)) pairs of every config and
+/// shard file -- the W4A16 arm's model identity for the ppl-gate join.
+fn sha256_model_dir(dir: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut names: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            let ext = p.extension().and_then(|e| e.to_str());
+            ext == Some("safetensors") || p.file_name().and_then(|n| n.to_str()) == Some("config.json")
+        })
+        .collect();
+    names.sort();
+    let mut hasher = Sha256::new();
+    for p in &names {
+        hasher.update(p.file_name().unwrap().to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(sha256_file(p)?.as_bytes());
+        hasher.update(b"\n");
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn git_sha() -> String {
     std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -424,7 +448,12 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
 
     println!("  Hashing model (sha256)...");
     let t0 = Instant::now();
-    let model_sha256 = sha256_file(&model_path).unwrap_or_else(|e| {
+    let model_sha256 = if model_path.is_dir() {
+        sha256_model_dir(&model_path)
+    } else {
+        sha256_file(&model_path)
+    }
+    .unwrap_or_else(|e| {
         die(&format!(
             "failed to hash model {}: {e}",
             model_path.display()
@@ -484,42 +513,122 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
         }
     } else {
         // tempura arm: load, tokenize, score
-        println!("\nLoading GGUF...");
+        let is_dir_model = model_path.is_dir();
+        println!(
+            "\nLoading {}...",
+            if is_dir_model {
+                "safetensors dir"
+            } else {
+                "GGUF"
+            }
+        );
         let t1 = Instant::now();
-        let loader = GgufLoader::from_file_quantized(&model_path)
-            .unwrap_or_else(|e| die(&format!("failed to open GGUF: {e}")));
-        let mut config = loader.config.clone();
+        let (mut config, tokenizer, bos) = if is_dir_model {
+            // W4A16 / BF16 safetensors directory (#57): config.json +
+            // tokenizer.json + dequantized weights.
+            let cfg = tempura_engine::config::ModelConfig::from_hf_config(
+                &model_path.join("config.json"),
+            )
+            .unwrap_or_else(|e| die(&format!("failed to read config.json: {e}")));
+            let tok = Tokenizer::from_file(&model_path.join("tokenizer.json"))
+                .unwrap_or_else(|e| die(&format!("failed to load tokenizer.json: {e}")));
+            // add_bos semantics from the tokenizer config (the GGUF arm
+            // reads tokenizer.ggml.add_bos_token; llama.cpp's converter
+            // sources it from the same place).
+            let tc: serde_json::Value = std::fs::read_to_string(
+                model_path.join("tokenizer_config.json"),
+            )
+            .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
+            .unwrap_or(serde_json::Value::Null);
+            let add_bos = tc
+                .get("add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let bos = if add_bos {
+                let bos_id = tc
+                    .get("bos_token_id")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        std::fs::read_to_string(model_path.join("generation_config.json"))
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .and_then(|g| g.get("bos_token_id").and_then(|v| v.as_u64()))
+                    });
+                Some(bos_id.unwrap_or_else(|| {
+                    die("add_bos_token=true but no bos_token_id (fail closed)")
+                }) as u32)
+            } else {
+                None
+            };
+            (cfg, tok, bos)
+        } else {
+            let loader = GgufLoader::from_file_quantized(&model_path)
+                .unwrap_or_else(|e| die(&format!("failed to open GGUF: {e}")));
+            let config = loader.config.clone();
+            let metadata = loader.metadata.clone();
+            let tokenizer = Tokenizer::from_gguf_metadata(&metadata).unwrap_or_else(|_| {
+                die("tokenizer extraction failed (perplexity needs the real tokenizer)")
+            });
+            let add_bos = metadata
+                .get("tokenizer.ggml.add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let bos = if add_bos {
+                tokenizer.bos_token_id()
+            } else {
+                None
+            };
+            (config, tokenizer, bos)
+        };
         // eval sessions only ever hold n_ctx tokens (non-overlapping chunks);
         // a 1M native context (qwen4) would allocate ~23 GB of CPU KV per
         // session. Clamp -- llama.cpp's -c does the same.
         config.max_seq_len = config.max_seq_len.min(n_ctx);
-        let metadata = loader.metadata.clone();
         println!("  Parsed in {:.2}s", t1.elapsed().as_secs_f64());
 
-        let tokenizer = Tokenizer::from_gguf_metadata(&metadata).unwrap_or_else(|_| {
-            die("tokenizer extraction failed (perplexity needs the real tokenizer)")
-        });
-        let add_bos = metadata
-            .get("tokenizer.ggml.add_bos_token")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let bos = if add_bos {
-            tokenizer.bos_token_id()
-        } else {
-            None
-        };
         let corpus_text = std::fs::read_to_string(&corpus_path)
             .unwrap_or_else(|e| die(&format!("failed to read corpus: {e}")));
         let t2 = Instant::now();
-        let corpus_tokens = tokenizer
+        let mut corpus_tokens = tokenizer
             .encode(&corpus_text)
             .unwrap_or_else(|_| die("corpus tokenization failed"));
+        // The dir arm's Tokenizer::from_file never prepends BOS (the GGUF
+        // arm's from_gguf_metadata sets add_bos and encode() prepends);
+        // match the GGUF arm's token stream exactly.
+        if is_dir_model {
+            if let Some(b) = bos {
+                corpus_tokens.insert(0, b);
+            }
+        }
         println!(
             "  Corpus: {} chars -> {} tokens in {:.1}s",
             corpus_text.len(),
             corpus_tokens.len(),
             t2.elapsed().as_secs_f64(),
         );
+
+        // Weights: GGUF -> the typed loader; a W4A16 dir -> the dequantized
+        // loader (#57); a plain BF16 dir -> the bf16 loader.
+        let load_qw = |cfg: &tempura_engine::config::ModelConfig| {
+            if is_dir_model {
+                if let Some(w) = &cfg.w4a16 {
+                    tempura_engine::weights::QuantizedWeights::from_safetensors_w4a16_dir(
+                        &model_path,
+                        w,
+                    )
+                    .unwrap_or_else(|e| die(&format!("failed to load W4A16 dir: {e}")))
+                } else {
+                    tempura_engine::weights::QuantizedWeights::from_safetensors_bf16_dir(
+                        &model_path,
+                    )
+                    .unwrap_or_else(|e| die(&format!("failed to load safetensors dir: {e}")))
+                }
+            } else {
+                let loader = GgufLoader::from_file_quantized(&model_path)
+                    .unwrap_or_else(|e| die(&format!("failed to open GGUF: {e}")));
+                loader.to_quantized_weights()
+            }
+        };
 
         let opts = PplOptions {
             n_ctx,
@@ -533,7 +642,7 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
         match device {
             "cpu" => {
                 println!("\n--- tempura CPU ---");
-                let qw = loader.to_quantized_weights();
+                let qw = load_qw(&config);
                 let mut cpu_model =
                     TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
                 cpu_model.quantized_weights = Some(qw);
@@ -554,7 +663,7 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
             #[cfg(feature = "cutile")]
             "cuda" => {
                 println!("\n--- tempura CUDA ---");
-                let qw = loader.to_quantized_weights();
+                let qw = load_qw(&config);
                 let mut w = CutileInferenceWrapper::new(config.clone());
                 w.load_quantized(qw);
                 // TEMPURA_PPL_POOLED=1: score through the SERVING path

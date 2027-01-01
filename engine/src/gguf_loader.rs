@@ -2325,6 +2325,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         layer_norm_eps,
         tensor_parallel_size: 1,
         quantization,
+        w4a16: None,
         use_qk_norm: false,
         // llama.cpp stores KV cache in F16 for all models; enable for Q4K/Q6K (LLaMA/Qwen).
         // Use F32 for BitNet (SquaredRelu) since KvCache::new handles that separately.

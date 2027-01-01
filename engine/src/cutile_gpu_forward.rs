@@ -4569,9 +4569,35 @@ impl CutileGpuModel {
                 }
                 let uploaded_q2 =
                     Self::maybe_upload_q2(matmul.stream(), &mut dw_q2, qw, &name, n, k)?;
-                if !uploaded_q2 {
-                    Self::maybe_upload(&matmul, &mut dw, qw, &name, n, k)?;
+                if uploaded_q2 {
+                    return Ok(());
                 }
+                // W4A16-sourced f32 (#57 rung 2a): dequantized GPTQ/AWQ
+                // projections ride the Q6K-requant + kpar8/mmq serving
+                // path (the MLA expert-down pattern generalized) --
+                // ~6.56 bits/elem on the device instead of 32.
+                // TEMPURA_NO_W4A16_Q6K=1 bisects to the exact-f32 upload.
+                if qw.w4a16_sourced
+                    && std::env::var("TEMPURA_NO_W4A16_Q6K").is_err()
+                    && n * k > (1 << 18)
+                {
+                    if let Some(w) = qw.get_f32(&name) {
+                        if w.len() == n * k {
+                            let k_store = k.div_ceil(Q6K_QK) * Q6K_QK;
+                            Self::upload_q6k_requant_padded(
+                                matmul.stream(),
+                                &mut dw_q6k,
+                                &name,
+                                w,
+                                n,
+                                k,
+                                k_store,
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                }
+                Self::maybe_upload(&matmul, &mut dw, qw, &name, n, k)?;
                 Ok(())
             })()
         };

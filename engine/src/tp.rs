@@ -2605,6 +2605,7 @@ mod tests {
             hidden_act: HiddenAct::SiluGate,
             rope_type: crate::config::RopeType::Norm,
             quantization: None,
+            w4a16: None,
             tensor_parallel_size: 1,
             use_qk_norm: qk_norm,
             use_f16_kv: false,
