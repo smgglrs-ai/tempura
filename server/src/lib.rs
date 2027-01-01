@@ -300,7 +300,8 @@ fn build_npu_model(
 }
 
 fn build_gguf_model(
-    use_gpu: bool,
+    #[cfg(feature = "cutile")] use_gpu: bool,
+    #[cfg(not(feature = "cutile"))] _use_gpu: bool,
     config: ModelConfig,
     qweights: tempura_engine::weights::QuantizedWeights,
     pd_wanted: bool,
@@ -591,7 +592,7 @@ pub async fn run_server(args: ServeArgs) {
         std::process::exit(1);
     }
     #[cfg(not(feature = "nixl"))]
-    let tp_state: Option<()> = None;
+    let _tp_state: Option<()> = None;
 
     let build_model = |config: &ModelConfig,
                        loader: &dyn tempura_engine::loader::WeightLoader|

@@ -723,7 +723,7 @@ mod tests {
             }
         }
 
-        for round in 0..rounds {
+        for _round in 0..rounds {
             pool.run(n, &|start, end| {
                 for i in start..end {
                     c2[i].fetch_add(1, Ordering::Relaxed);

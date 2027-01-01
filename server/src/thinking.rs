@@ -39,7 +39,7 @@ impl ThinkingStreamFilter {
         self.buffer.push_str(chunk);
         if self.in_thinking {
             if let Some(pos) = self.buffer.find(THINK_END) {
-                let reasoning = self.buffer[..pos].to_string();
+                let _reasoning = self.buffer[..pos].to_string();
                 self.buffer.drain(..pos + THINK_END_LEN);
                 self.in_thinking = false;
                 let content = std::mem::take(&mut self.buffer);

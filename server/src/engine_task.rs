@@ -716,7 +716,11 @@ impl EngineTask {
     /// TEMPURA_SCHED_DEBUG=1: a 5 s-rate-limited scheduler-state dump
     /// (the livelock hunts' instrument -- pool pages accounted per
     /// session: where the pool's pages actually are).
-    fn sched_debug_dump(&mut self, sessions: &HashMap<String, ActiveSession>) {
+    fn sched_debug_dump(
+        &mut self,
+        #[cfg(feature = "cutile")] sessions: &HashMap<String, ActiveSession>,
+        #[cfg(not(feature = "cutile"))] _sessions: &HashMap<String, ActiveSession>,
+    ) {
         if std::env::var("TEMPURA_SCHED_DEBUG").as_deref() != Ok("1") {
             return;
         }
@@ -3520,7 +3524,7 @@ mod tests {
         let (tx, task) = make_task_with_cache(model, cache.clone());
         tokio::task::spawn_blocking(move || task.run());
         let _ = run_request_salt(&tx, "a1", prompt.clone(), Some("tenant-a")).await;
-        let (hits1, saved1, _, _) = task_stats(&cache).await;
+        let (hits1, _saved1, _, _) = task_stats(&cache).await;
 
         // Same salt, same prompt: the probe must HIT (this is what the
         // isolation check is contrasted against).
@@ -3637,7 +3641,7 @@ mod tests {
         let (tx, task) = make_task_with_block_cache(model, cache.clone());
         tokio::task::spawn_blocking(move || task.run());
         let _ = run_request_salt(&tx, "a1", prompt.clone(), Some("tenant-a")).await;
-        let (hits1, saved1, _, _) = task_stats_blocks(&cache).await;
+        let (hits1, _saved1, _, _) = task_stats_blocks(&cache).await;
 
         let _ = run_request_salt(&tx, "a2", prompt.clone(), Some("tenant-a")).await;
         let (hits2, saved2, _, _) = task_stats_blocks(&cache).await;
