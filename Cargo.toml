@@ -80,3 +80,7 @@ too_many_arguments = "allow"
 missing_safety_doc = "allow"
 # Index loops are idiomatic in SIMD/numerical kernels for clarity and performance
 needless_range_loop = "allow"
+# Harness/API signatures carry their contract inline: kernel-verify's &dyn Fn
+# comparison params and kernels' nested slice/array types (block layouts,
+# SIMD tables) read better unaliased; aliasing churns the translation surface
+type_complexity = "allow"
