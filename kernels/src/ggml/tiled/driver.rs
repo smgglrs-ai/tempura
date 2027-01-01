@@ -57,9 +57,12 @@
 //! arm), the sign-trick maddubs/madd chain (AVX2 arm), or the scalar
 //! vec_dot generic's per-group sums.
 
-use super::microtile::{run_microtile_scalar, run_microtile_scalar_iq4xs, run_microtile_scalar_kq};
+use super::microtile::{run_microtile_scalar, run_microtile_scalar_kq};
 use super::tile::{TileAcc, TileSrc0, TileSrc1, MICRO, TILE_K, TILE_ROWS};
-use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig, NB_IQ4_XS};
+use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig};
+// NB_IQ4_XS is consumed only by the non-x86 run_avx2 stub below.
+#[cfg(not(target_arch = "x86_64"))]
+use super::unpack::NB_IQ4_XS;
 use crate::ggml::blocks::{
     cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS, BlockQ4K,
     BlockQ5K, BlockQ6K, BlockQ8K,

@@ -1510,7 +1510,7 @@ mod tests {
     #[test]
     fn q5_k_dot_vs_dequant() {
         use super::super::dequantize::dequantize_row_q5_k;
-        use super::super::helpers::{f16_to_f32, f32_to_f16};
+        use super::super::helpers::f32_to_f16;
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
         let mut rng = StdRng::seed_from_u64(1234);

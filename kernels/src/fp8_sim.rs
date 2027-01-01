@@ -996,7 +996,7 @@ mod tests {
         // bugs -- the standing rule); the sim must agree with the real
         // CpuMatMulQ4KOpt within the e4m3 operand band, gated
         // cancellation-aware: |got - ref| <= 0.07 * sum|terms| + 1e-6.
-        use crate::quantized::{q4k_dot_block, CpuMatMulQ4KOpt, MatMulQ};
+        use crate::quantized::{CpuMatMulQ4KOpt, MatMulQ};
         let (m, n, k) = (4usize, 64usize, 256usize);
         let bpr = k / Q4K_BLOCK_SIZE;
         let mut b = vec![0u8; n * bpr * Q4K_BLOCK_BYTES];

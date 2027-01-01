@@ -822,7 +822,7 @@ pub unsafe fn q4k_preq_range_q8k(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ4K;
     let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -869,7 +869,7 @@ pub unsafe fn q6k_preq_range_q8k(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ6K;
     let bq_row_bytes = bpr * crate::Q6K_BLOCK_BYTES;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -1273,7 +1273,7 @@ pub unsafe fn q6k_prefill_gemm_range(
     j_start: usize,
     j_end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ6K;
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q6K_SIZE;
     #[cfg(target_arch = "x86_64")]
     let avx2_arm = q6k_avx2_arm_enabled();
@@ -1380,7 +1380,7 @@ pub unsafe fn q5k_preq_range_q8k_scalar(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ5K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ5K;
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q5K_SIZE;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -1399,7 +1399,7 @@ pub unsafe fn q5k_preq_range_q8k(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ5K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ5K;
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q5K_SIZE;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -5141,7 +5141,7 @@ impl CpuMatMulQ4KOpt {
         );
 
         if preq.is_quantized() {
-            use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
+            use crate::ggml::blocks::BlockQ4K;
             let bpr = blocks_per_row;
             let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
             let out_ptr = output.as_mut_ptr();
@@ -5496,7 +5496,7 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         // This is what llama.cpp actually uses for decode (profiling confirmed 62% of cycles
         // in ggml_vec_dot_q4_K_q8_K, NOT the repacked 8x8 path).
         if m == 1 {
-            use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
+            use crate::ggml::blocks::BlockQ4K;
             let w_q4k = unsafe {
                 std::slice::from_raw_parts(
                     b_quantized.as_ptr() as *const BlockQ4K,
@@ -10796,7 +10796,6 @@ mod preq_f32_family {
         q4k_dot_q8_avx2, q4k_dot_q8_scalar, q4k_dot_q8_vnni, q6k_dot_block, q6k_dot_block_avx2,
     };
     use super::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES};
-    use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
     fn host_avx2_fma() -> bool {
