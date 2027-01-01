@@ -444,7 +444,7 @@ impl PrefixBlockTable {
             run_partial_present = self
                 .nodes
                 .get(&h)
-                .map_or(false, |n| n.tokens.as_slice() == tail);
+                .is_some_and(|n| n.tokens.as_slice() == tail);
         }
 
         // The prompt-end partial's key: parent chain hash at depth
@@ -466,7 +466,7 @@ impl PrefixBlockTable {
         };
         let pp_present = pp_hash
             .and_then(|h| self.nodes.get(&h))
-            .map_or(false, |n| n.tokens.as_slice() == pp_tail);
+            .is_some_and(|n| n.tokens.as_slice() == pp_tail);
 
         // Case A: new full blocks (and/or the run partial) -- the span
         // is [16*depth .. L).  The pp rides along when the span covers

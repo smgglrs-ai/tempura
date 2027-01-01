@@ -3474,7 +3474,7 @@ where
             && alibi_attn.is_none()
             && softcap_attn.is_none()
             && !cfg.use_alibi
-            && cfg.rope_dim.map_or(true, |rd| rd == head_dim)
+            && cfg.rope_dim.is_none_or(|rd| rd == head_dim)
             && det_rmsnorm.is_none()
             && cfg.rope_scaling.is_none()
             && layernorm.is_none()
@@ -4326,7 +4326,7 @@ where
                 && alibi_attn.is_none()
                 && softcap_attn.is_none()
                 && !cfg.use_alibi
-                && cfg.rope_dim.map_or(true, |rd| rd == head_dim)
+                && cfg.rope_dim.is_none_or(|rd| rd == head_dim)
                 && det_rmsnorm.is_none()
                 && cfg.rope_scaling.is_none()
                 && layernorm.is_none()

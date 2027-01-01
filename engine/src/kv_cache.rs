@@ -316,12 +316,8 @@ impl KvCache {
         self.seq_len = 0;
         self.position_offset = 0;
         if self.compressed {
-            for c in &mut self.k_compressed {
-                *c = None;
-            }
-            for c in &mut self.v_compressed {
-                *c = None;
-            }
+            self.k_compressed.fill(None);
+            self.v_compressed.fill(None);
         }
     }
 
@@ -508,12 +504,8 @@ impl KvCache {
         assert!(new_seq_len <= self.seq_len);
         if self.compressed {
             if new_seq_len == 0 {
-                for c in &mut self.k_compressed {
-                    *c = None;
-                }
-                for c in &mut self.v_compressed {
-                    *c = None;
-                }
+                self.k_compressed.fill(None);
+                self.v_compressed.fill(None);
             } else if new_seq_len < self.seq_len {
                 let compressor = self.compressor.as_ref().unwrap();
                 let stride = self.num_kv_heads * self.head_dim;
