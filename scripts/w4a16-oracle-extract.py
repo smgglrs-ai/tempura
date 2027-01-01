@@ -163,7 +163,6 @@ def main():
             "qzeros": (qzeros.numpy(), "u32"),
             "scales": (scales.numpy(), "f16"),
             "oracle_f32": (out_awq.to(torch.float32).numpy(), "f32"),
-            "oracle_triton_f32": (out_triton.to(torch.float32).numpy(), "f32"),
         },
         args.out,
     )
