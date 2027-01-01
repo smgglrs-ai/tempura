@@ -1,10 +1,10 @@
 {
-  "model": "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+  "model": "/data/models/gptq-census/Qwen2.5-0.5B-Instruct-GPTQ-Int4",
   "sample": "/home/fdupont/.cache/tempura/eval/mmlu/mmlu_sample.jsonl",
   "questions": 250,
-  "cpu_accuracy": 0.6160,
-  "gpu_accuracy": 0.6240,
-  "llama_accuracy": 0.6240,
-  "gpu_cpu_agreement": 0.9680,
+  "cpu_accuracy": 0.4400,
+  "gpu_accuracy": 0.4360,
+  "llama_accuracy": null,
+  "gpu_cpu_agreement": 0.9480,
   "passed": true
 }
