@@ -9611,31 +9611,32 @@ impl CutileGpuModel {
                 pooled.is_some()
             );
         }
-        // #57: the q6k batch path returns RANK-1 [m*n] outputs while the
-        // f32 GEMM returns rank-2 [m, n] -- partition([b]) semantics
-        // differ by rank, and the rank-1 form SCRAMBLES the bias tiling
-        // (every 128-elem chunk treated as a row). Normalize to
-        // [rows, cols] first.
-        let x: Arc<Tensor<f32>> = if x.shape().len() == 1 && x.size() % cols == 0 {
-            let rows = x.size() / cols;
-            if rows > 1 {
-                Arc::clone(&x)
-                    .reshape(&[rows, cols])
-                    .expect("apply_qkv_bias: rank fix reshape")
-                    .into()
-            } else {
-                x
-            }
-        } else {
-            x
-        };
-        // #57: the q6k batch path PARKS a clone in the prefill pool, so
-        // try_unwrap fails and the old Err arm SILENTLY SKIPPED the bias
-        // (W4A16 requant prefills dropped Qwen2's q/k/v biases). Fall
-        // back to a fresh device copy -- the pool's unbiased original is
-        // overwritten by the next consumer.
+        // #57, two defects of the W4A16 requant prefill (the first model
+        // class with BOTH q6k-batch projections AND Qwen2 q/k/v biases):
+        //
+        // 1. OWNERSHIP: the q6k batch path PARKS a clone in the prefill
+        //    pool, so try_unwrap fails on its outputs and the old Err arm
+        //    SILENTLY SKIPPED the bias. Fall back to a fresh device copy
+        //    (the pool's unbiased original is overwritten by the next
+        //    consumer).
+        // 2. RANK: the q6k batch path returns RANK-1 [m*n] outputs; the
+        //    f32 GEMM returns rank-2 [m, n]. partition([b]) semantics
+        //    differ by rank, and the rank-1 form SCRAMBLES the bias
+        //    tiling (every b-chunk treated as a row). Normalize to
+        //    [rows, cols] ON THE OWNED TENSOR (a reshape of the shared
+        //    original keeps shared storage -- the partition panics).
         let owned: Tensor<f32> = match Arc::try_unwrap(x) {
-            Ok(tensor) => tensor,
+            Ok(tensor) => {
+                if tensor.shape().len() == 1 && tensor.size() % cols == 0 && tensor.size() > cols
+                {
+                    let rows = tensor.size() / cols;
+                    tensor
+                        .reshape(&[rows, cols])
+                        .expect("apply_qkv_bias: rank fix reshape")
+                } else {
+                    tensor
+                }
+            }
             Err(x_back) => {
                 let stream = self.matmul.stream();
                 let copy = api::zeros::<f32>(&[x_back.size()])
@@ -9655,7 +9656,13 @@ impl CutileGpuModel {
                 } else {
                     self.scratch.borrow_mut()[slot] = Some(x_back.clone());
                 }
-                copy
+                if copy.shape().len() == 1 && copy.size() % cols == 0 && copy.size() > cols {
+                    let rows = copy.size() / cols;
+                    copy.reshape(&[rows, cols])
+                        .expect("apply_qkv_bias: copy rank fix reshape")
+                } else {
+                    copy
+                }
             }
         };
         if std::env::var("TEMPURA_DEBUG_QKV_BIAS").is_ok() {
