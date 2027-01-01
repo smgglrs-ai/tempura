@@ -5307,7 +5307,7 @@ mod tq_gate_tests {
         (0..n)
             .map(|i| {
                 let phase = (i as f32 + seed as f32) * 0.1;
-                (phase.sin() * 0.5 + 0.1) as f32
+                (phase.sin() * 0.5 + 0.1)
             })
             .collect()
     }
@@ -5432,7 +5432,7 @@ mod tq_gate_tests {
         );
         assert_eq!(
             tensors.len(),
-            3 + (LAYERS as usize) * 9,
+            3 + (LAYERS) * 9,
             "unexpected tensor set for the fixed metadata count"
         );
         write_gguf(path, &tensors);
@@ -5458,17 +5458,15 @@ mod tq_gate_tests {
             let (dtype, w) = qw
                 .get_typed("model.layers.1.mlp.gate_proj.weight")
                 .expect("gate_proj must be typed");
-            let act: Vec<f32> = (0..H as usize)
-                .map(|i| ((i as f32) * 0.11).sin() * 0.5)
-                .collect();
+            let act: Vec<f32> = (0..H).map(|i| ((i as f32) * 0.11).sin() * 0.5).collect();
             let mut out_q = vec![0.0f32; INTER];
             let mut out_f = vec![0.0f32; INTER];
-            mul_mat_q(dtype, w, &act, &mut out_q, 1, INTER, H as usize);
-            let deq = dequantize_to_f32(dtype, w, INTER * H as usize);
+            mul_mat_q(dtype, w, &act, &mut out_q, 1, INTER, H);
+            let deq = dequantize_to_f32(dtype, w, INTER * H);
             for j in 0..INTER {
                 let mut acc = 0.0f32;
-                for i in 0..H as usize {
-                    acc += act[i] * deq[j * H as usize + i];
+                for i in 0..H {
+                    acc += act[i] * deq[j * H + i];
                 }
                 out_f[j] = acc;
             }

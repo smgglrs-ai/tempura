@@ -16214,7 +16214,7 @@ mod tests {
             let page_stride = paged_cache.page_stride();
             for l in 0..paged_cache.num_layers() {
                 for t in 0..7 {
-                    let phys = paged_cache.block_table(l).get_block(t / bs).unwrap() as usize;
+                    let phys = paged_cache.block_table(l).get_block(t / bs).unwrap();
                     let base = phys * page_stride + (t % bs) * stride;
                     paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
                     paged_cache.v_pages_mut(l)[base..base + stride].fill(-1e30);
@@ -16244,7 +16244,7 @@ mod tests {
             let bs = paged_cache.block_size();
             let page_stride = paged_cache.page_stride();
             for l in 0..paged_cache.num_layers() {
-                let phys = paged_cache.block_table(l).get_block(7 / bs).unwrap() as usize;
+                let phys = paged_cache.block_table(l).get_block(7 / bs).unwrap();
                 let base = phys * page_stride + (7 % bs) * stride;
                 paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
             }

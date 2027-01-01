@@ -421,9 +421,8 @@ mod w4a16_shape_tests {
             unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const BlockQ6K, n_blocks) };
         let mut y = vec![0.0f32; n * k_store];
         for (r, row) in y.chunks_mut(k_store).enumerate() {
-            let blk: &[BlockQ6K] = unsafe {
-                std::slice::from_raw_parts(blocks[r * 4..].as_ptr() as *const BlockQ6K, 4)
-            };
+            let blk: &[BlockQ6K] =
+                unsafe { std::slice::from_raw_parts(blocks[r * 4..].as_ptr(), 4) };
             dequantize_row_q6_k(blk, &mut row[..]);
         }
         let f32_to_f16 = |v: f32| {
