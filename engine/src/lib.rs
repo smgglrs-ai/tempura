@@ -34,6 +34,7 @@ pub mod nixl_backend;
 pub mod npu;
 pub mod pipeline;
 pub mod prefix_cache;
+pub mod q6k_encode;
 pub mod schema;
 pub mod session;
 pub mod speculative;
