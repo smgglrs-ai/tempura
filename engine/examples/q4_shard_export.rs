@@ -221,14 +221,11 @@ impl TpPlan {
         {
             let lo = r * self.kv_env;
             Some((lo, self.kv_env, real_of(lo, self.kv_env, self.kv_global)))
-        } else if name == "token_embd.weight" || name == "model.embed_tokens.weight" {
-            let lo = r * self.vocab_loc;
-            Some((
-                lo,
-                self.vocab_loc,
-                real_of(lo, self.vocab_loc, self.vocab_global),
-            ))
-        } else if name == "output.weight" || name == "lm_head.weight" {
+        } else if name == "token_embd.weight"
+            || name == "model.embed_tokens.weight"
+            || name == "output.weight"
+            || name == "lm_head.weight"
+        {
             let lo = r * self.vocab_loc;
             Some((
                 lo,

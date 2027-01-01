@@ -19380,7 +19380,7 @@ mod tests {
                             rw(h * e_inter),
                         );
                     }
-                    let s_inter = 1 * e_inter;
+                    let s_inter = e_inter;
                     ins(
                         &mut qw,
                         format!("{p}.mlp.shared_experts.gate_proj.weight"),

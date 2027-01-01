@@ -695,7 +695,7 @@ mod tests {
         let _one = f16_b32(1.0);
         let two = f16_b32(2.0);
         let scales = vec![two; n]; // [1][n], all 2.0
-        let qzeros = vec![0x11111111u32; 1 * (n / 8)];
+        let qzeros = vec![0x11111111u32; n / 8];
         let mut out = vec![0f32; n * k];
         awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(-1), &mut out).unwrap();
         // every nibble=1, zero=1 -> w = (1-1)*2 = 0
@@ -799,7 +799,7 @@ mod tests {
         awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(2), &mut out).unwrap();
         for j in 0..n {
             // logical slot value = (j+1), zero 1 -> w = j
-            assert_eq!(out[j * k + 0], j as f32);
+            assert_eq!(out[j * k], j as f32);
             assert_eq!(out[j * k + 1], j as f32);
         }
     }

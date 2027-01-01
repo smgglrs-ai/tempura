@@ -308,10 +308,8 @@ pub(crate) fn imrope_uses_p(sections: &[u32; 4], pairs: usize) -> Vec<bool> {
         .map(|j| {
             if j % 3 == 0 && j < 3 * s0 {
                 true // t -> p
-            } else if j % 3 == 1 && j < 3 * s1 {
-                false // h -> 0 (frozen)
-            } else if j % 3 == 2 && j < 3 * s2 {
-                false // w -> 0 (frozen)
+            } else if (j % 3 == 1 && j < 3 * s1) || (j % 3 == 2 && j < 3 * s2) {
+                false // h,w -> 0 (frozen)
             } else {
                 true // e -> p
             }

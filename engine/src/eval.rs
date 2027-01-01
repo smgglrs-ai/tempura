@@ -131,11 +131,7 @@ pub fn perplexity(
     let mut nll = 0.0f64;
     let mut count = 0usize;
     let mut nan_steps = 0usize;
-    let mut logprobs = if opts.collect_logprobs {
-        Vec::new()
-    } else {
-        Vec::new()
-    };
+    let mut logprobs = Vec::new();
     let debug_topn = std::env::var("TEMPURA_PPL_DEBUG_TOPN")
         .ok()
         .and_then(|s| s.parse::<usize>().ok());
