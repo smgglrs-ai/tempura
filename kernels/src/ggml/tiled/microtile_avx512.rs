@@ -924,7 +924,7 @@ mod tests {
         let q8rows = make_q8k(0x1010, 32);
         let mut flat: Vec<BlockQ8K> = Vec::new();
         for r in &q8rows {
-            flat.push(r.clone());
+            flat.push(*r);
         }
         let mut t1: TileSrc1<32, 1> = TileSrc1::zeroed();
         unpack_src1_q8_k_contig(&flat, 1, 0, 32, &mut t1);
