@@ -28,9 +28,11 @@ Hardware-agnostic core, Rust-native acceleration:
   - CPU SIMD for Intel, AMD and ARM processors (x86 AVX2/AVX-512/F16C/VNNI
     optimized today; ARM NEON/SVE pending),
   - NPU via zeolite (engine feature `npu-intel`, #26: the compiled-blob
-    ppl arm; kernels' `npu-intel` remains a stub — `npu-qualcomm`
-    was DELETED 2026-12-29 per the org#10 audit R8: zero consumers,
-    todo!()-only, no roadmap backing),
+    ppl arm; kernel-api's NPU graph traits + the kernels `npu-intel`
+    stub are DELETED (2027-01-01, owner ruling on org#10 R8/V4: zero
+    consumers, todo!()-only, the blob's argument table IS the graph
+    interface — restore with the first consumer, the prefill-chunk blob
+    form #52 names; `npu-qualcomm` went first, 2026-12-29),
   - NVIDIA via cuda-oxide (the org fork: git dep `smgglrs-ai/cuda-oxide`
     @ tag `v2026.12-capture`, upstream `NVLabs/cuda-oxide` + the
     capture-tolerance patches — org #10 R2).
@@ -41,7 +43,7 @@ gx10-d33b.local (192.168.1.93); aarch64 Grace-Blackwell (sm_121), 20 cores,
 122 GB UNIFIED memory (device memory IS host memory — no cuda_copy needed in
 UCX for device-adjacent transfers), driver 620.70.10, CUDA 13.5 (nvcc at
 /usr/local/cuda-13.5/bin, OFF PATH), RHEL 10.3, rustc 1.100.1 + the pinned
-nightly-2026-04-03 aarch64. **BIG.LITTLE TOPOLOGY (verified on all three,
+nightly-2027-01-01 aarch64. **BIG.LITTLE TOPOLOGY (verified on all three,
 2026-12-11): Cortex-X925 PERFORMANCE cores = CPUs 5-9 and 15-19 (3.9 GHz);
 Cortex-A725 efficiency = CPUs 0-4 and 10-14 (2.808 GHz)** — the O/S
 scheduler splits threads freely over BOTH, so any unpinned parallel run
@@ -585,10 +587,9 @@ tla/ (TLC model checking), tests-ggml/ (C-generated reference vectors),
 docs/ (Zola site, deployed by .github/workflows/pages.yml)
 ```
 
-- **kernel-api/** (`tempura-kernel-api`, ~800 lines) — Kernel traits:
+- **kernel-api/** (`tempura-kernel-api`, ~700 lines) — Kernel traits:
   `Attention`, `MatMul`, `MatMulQ`, `RMSNorm`, `LayerNorm`, `RoPE`, `Sampler`,
-  `AllReduce`, `KvCacheCompressor`, `GuidedDecoder`, `DeltaNet`, graph-level
-  `FusedTransformerLayer`/`CompiledPrefill` (NPU-shaped). Plus the shared
+  `AllReduce`, `KvCacheCompressor`, `GuidedDecoder`, `DeltaNet`. Plus the shared
   verification contracts: `VerifiedKvCache`, `VerifiedPageAllocator`,
   `VerifiedBlockTable`, `VerifiedSession`, `VerifiedPrefixCache`,
   `VerifiedDeltaNetState` (well-formedness specs implemented by both real
@@ -1408,7 +1409,7 @@ closed with its install one-liner.
 - Tests go in `#[cfg(test)] mod tests` at bottom of each file
 - Feature flags:
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
-    `oxide-gemv`, `npu-intel`, `openmp`
+    `oxide-gemv`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
     `nixl` (network KV transfer via the `nixl-sys` git dep from the
     tp-ring crate repo — the vendored seam's one home, pinned to
@@ -2611,7 +2612,7 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # 1.101.0 (org #9 option b, 2026-12-31): the
                          # x86_64/CI surface — with ONE formalized
                          # exception, tracked debt #58: aarch64 (the GB10
-                         # targets) resolves nightly-2026-04-03 via
+                         # targets) resolves nightly-2027-01-01 via
                          # RUSTUP_TOOLCHAIN env pins in the GB10 build
                          # scripts (kernels' four NEON feature gates are
                          # E0554 on stable); the cargo-oxide flows env-pin

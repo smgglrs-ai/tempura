@@ -15,7 +15,7 @@ set -euo pipefail
 
 # aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
 # aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
-if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2027-01-01; fi
 
 MODEL=${1:?model.gguf path}
 TOKENS=${2:-128}
@@ -40,9 +40,9 @@ mkdir -p "$WORK"
 
 ENVV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/ucx123ib/lib:$HOME/.local/nixl152/lib64 NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins"
 # BUILD_ENV rides BOTH the local build and the ssh-remote peer build;
-# RUSTUP_TOOLCHAIN=nightly-2026-04-03 is the aarch64 exception (#58) —
+# RUSTUP_TOOLCHAIN=nightly-2027-01-01 is the aarch64 exception (#58) —
 # the peer is a GB10; its rust-toolchain.toml pin is stable 1.101.0.
-BUILD_ENV="$ENVV RUSTUP_TOOLCHAIN=nightly-2026-04-03 LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
+BUILD_ENV="$ENVV RUSTUP_TOOLCHAIN=nightly-2027-01-01 LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 
 BIN="$ROOT/target/$PROFILE/examples/tp_gate"
 BUILD_FLAGS="-p tempura-engine --features nixl --example tp_gate"
