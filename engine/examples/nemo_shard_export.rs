@@ -458,6 +458,22 @@ fn main() {
             }
             // The window slices (tp.rs plan — physical namespace here).
             if let Some(sl) = plan.slice(&t.name, &kinds) {
+                // R8 guard: the slice's byte math (uniform unit per
+                // sliced row) and the loader's per-class accessors are
+                // validated against the GGUF-template dtype surface
+                // (F32/F16/Q8_0 for the windowed classes). A source
+                // carrying a windowed-class tensor at a different dtype
+                // (the official-class converter's first cut put ssm_beta
+                // at Q6_K) breaks BOTH silently-because-self-consistently
+                // (the RAW stage compares the plan's own ranges) — fail
+                // LOUDLY at plan time, before a single byte is written,
+                // naming the tensor (the R7c vacuous-PASS lesson).
+                assert!(
+                    matches!(t.dtype, 0 | 1 | 8),
+                    "windowed-class tensor {} carries dtype {} — the slice/loader surface is validated for F32/F16/Q8_0 only (the template's set); fix the SOURCE's dtype policy for this class",
+                    t.name,
+                    t.dtype
+                );
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 assert!(
                     t.dims.len() > dim_idx,
