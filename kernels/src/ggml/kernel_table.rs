@@ -313,7 +313,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }
@@ -466,7 +466,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }
@@ -611,7 +611,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }

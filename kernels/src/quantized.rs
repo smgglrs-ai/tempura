@@ -10254,11 +10254,8 @@ mod q6k_bisect {
 
     fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
         unsafe {
-            std::slice::from_raw_parts(
-                blocks.as_ptr() as *const u8,
-                blocks.len() * std::mem::size_of::<T>(),
-            )
-            .to_vec()
+            std::slice::from_raw_parts(blocks.as_ptr() as *const u8, std::mem::size_of_val(blocks))
+                .to_vec()
         }
     }
 
@@ -10478,11 +10475,8 @@ mod q4k_bisect {
 
     fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
         unsafe {
-            std::slice::from_raw_parts(
-                blocks.as_ptr() as *const u8,
-                blocks.len() * std::mem::size_of::<T>(),
-            )
-            .to_vec()
+            std::slice::from_raw_parts(blocks.as_ptr() as *const u8, std::mem::size_of_val(blocks))
+                .to_vec()
         }
     }
 
