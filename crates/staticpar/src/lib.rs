@@ -731,7 +731,7 @@ mod tests {
             });
             let nodes = [RawGraphNode {
                 n,
-                fn_ptr: par_fn as usize,
+                fn_ptr: par_fn as *const () as usize,
                 ctx: Arc::as_ptr(&c2) as usize,
             }];
             unsafe { pool.run_graph_raw(&nodes) };
@@ -876,12 +876,12 @@ mod tests {
         let nodes = [
             RawGraphNode {
                 n,
-                fn_ptr: par_fn as usize,
+                fn_ptr: par_fn as *const () as usize,
                 ctx: Arc::as_ptr(&c2) as usize,
             },
             RawGraphNode {
                 n,
-                fn_ptr: par_fn as usize,
+                fn_ptr: par_fn as *const () as usize,
                 ctx: Arc::as_ptr(&c2) as usize,
             },
         ];
@@ -912,17 +912,17 @@ mod tests {
         let nodes = [
             RawGraphNode {
                 n: 0,
-                fn_ptr: seq_fn as usize,
+                fn_ptr: seq_fn as *const () as usize,
                 ctx: &seq_ran as *const AtomicUsize as usize,
             },
             RawGraphNode {
                 n,
-                fn_ptr: par_fn as usize,
+                fn_ptr: par_fn as *const () as usize,
                 ctx: &par_sum as *const AtomicUsize as usize,
             },
             RawGraphNode {
                 n: 0,
-                fn_ptr: seq_fn as usize,
+                fn_ptr: seq_fn as *const () as usize,
                 ctx: &seq_ran as *const AtomicUsize as usize,
             },
         ];
