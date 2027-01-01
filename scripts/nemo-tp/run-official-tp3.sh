@@ -38,11 +38,17 @@ if [ -n "${WORK:-}" ]; then mkdir -p "$WORK"; else
 
 FEATS=uverbs
 GPU_ENV=""
-COMPOSITE_ENV=""
+# R8: the composite WIRE engagement is CLASS-INDEPENDENT — the bind
+# registers the wire buffers DEVICEMAP + prints COMPOSITE_ENGAGED on
+# both classes (criterion 5's witness at the wire level; the bridge
+# line assertion below stays CLASS=gpu-only). The GPU-class arm at the
+# official scale OOMs (the staging copy + the tmpfs shard = 152 GB on
+# a 123-GB node — the R7g bridge design's gap at the 240-GiB class,
+# routed as the honest delta); the CPU-composed arms carry the gates.
+COMPOSITE_ENV="TEMPURA_WIRE_COMPOSITE=1"
 if [ "$CLASS" = gpu ]; then
     FEATS=uverbs,cutile
     GPU_ENV="TEMPURA_NEMO_GPU=1"
-    COMPOSITE_ENV="TEMPURA_WIRE_COMPOSITE=1"
 fi
 
 for f in "$SHARD0" "$CORPUS"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
