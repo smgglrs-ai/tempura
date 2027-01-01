@@ -113,10 +113,11 @@
   branches: re-run the same -p fmt list before merging into main —
   main now fmt-gates every commit.
 
-**STATUS 2027-01-02a (branch `marlin-2b` -> PR: #57 rung 2b, the
-native Marlin-class W4A16 kernel path -- THE INT4 CLASSES CLOSED GREEN
-(the fp4 kernel+staging arms landed; the fp4 checkpoint loader is the
-recorded follow-up). Session: subagent of the org master; fishtank under
+**STATUS 2027-01-02a (branch `marlin-2b` -> PR #66: #57 rung 2b, the
+native Marlin-class W4A16 kernel path -- THE INT4 CLASSES + THE NVFP4
+SPOT-ARM CLOSED GREEN (the fp4 marlin fast-path gated off pending the
+8B model-level hunt; the class itself is real-tensor-pinned at
+0.0003). Session: subagent of the org master; fishtank under
 fishtank-gpu + fishtank-cpu; the repo behind the commit-gate/nightly-pin
 queue (the lease arbitrated). Baseline: main a3863b8f CI-green.**
 
@@ -163,9 +164,16 @@ queue (the lease arbitrated). Baseline: main a3863b8f CI-green.**
   TB/s DRAM-cold at 8B-class shapes** -- bites at the larger classes,
   exactly as the 2a record read). The memory wall: host RSS 3.36 GB
   (the f32 dequant dominates both arms; the packed map adds ~0.3 GB;
-  the dequant skip is the recorded follow-up). The NVFP4 oracle arm:
-  vLLM on parasail Llama-3.1-8B-NVFP4A16 **ppl 7.1701** (the spot-arm
-  reference; the fp4 gemm+staging arms are probe-byte-validated).
+  the dequant skip is the recorded follow-up). The NVFP4 SPOT-ARM
+  (897cbb5e): tempura on the parasail Llama-3.1-8B-NVFP4A16 **ppl
+  7.2039** (0 NaN, 32 chunks) vs the vLLM oracle **7.1701** ->
+  **1.00472** (gate 1.10) through the validated loader+dequant; the
+  fp4 MARLIN fast-path is env-gated (TEMPURA_W4A16_NVFP4=1) pending
+  the 8B model-level hunt -- the real-tensor probe arm pins the class
+  at max_abs 0.00028 on the same checkpoint's q_proj. The
+  llm-compressor global-scale DIVISOR convention found (gs ~ 3616 =
+  448/amax-class; the fixture's 0.5 is the modelopt-style multiplier
+  class).
 - **THE BUGS THE ROUND FOUND (the v1 zp direction: llama.cpp's
   `zeros += 1` means effective z = stored+1, the first cut inverted
   it; the "sym: true" config field lies -- the class derives from the
@@ -174,11 +182,11 @@ queue (the lease arbitrated). Baseline: main a3863b8f CI-green.**
   padded row stride into the silu-product; the pool-take try_unwrap
   trap -> the silent zero-tensor fallback -> the 719-at-RoPE cascade;
   the capture-legality ladder). Full list: issue comment 8289001619.
-- **NEXT-DECISION:** the NVFP4/MXFP4 loader arm (compressed-tensors
-  nvfp4-pack-quantized parse + the same marlin path with class Nvfp4
-  -- the kernel, staging, S0E5M3, and the vLLM oracle number are all
-  landed); the sm_121a cluster validation (behind the #53 Flash arc);
-  the f32-dequant skip; the f16-activation-residual MMLU gap.
+- **NEXT-DECISION:** the fp4 marlin fast-path hunt (the 8B model-level
+  seam -- rope-scaling or another config; the marlin class itself is
+  probe-pinned); the sm_121a cluster validation (behind the #53 Flash
+  arc); the f32-dequant skip; the f16-activation-residual MMLU gap; the
+  MXFP4 weight-only loader twin (one config away).
 
 **STATUS 2027-01-01d (branch `w4a16-loader` -> PR #61 -- #57 rungs 1+2a, the
 Marlin model-support ladder's loader round + the Q6K-requant ship-first arm,
