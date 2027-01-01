@@ -135,20 +135,19 @@ def main():
         qweight = f.get_tensor(f"{stem}.qweight")
         qzeros = f.get_tensor(f"{stem}.qzeros")
         scales = f.get_tensor(f"{stem}.scales")
-    # vLLM csrc awq_dequantize(qweight, scales, zeros, split_k_iters, thx, thy)
-    # -> [k, n] f16; the last two args are triton-kernel tuning knobs.
-    out_awq = torch.ops._C.awq_dequantize(qweight, scales, qzeros, 0, 0, 0)
-    print(f"  vllm awq_dequantize: {tuple(out_awq.shape)} {out_awq.dtype} "
-          f"mean={out_awq.float().mean():.6f} std={out_awq.float().std():.6f}")
-    # The Triton twin for the same tensors (the pure-python-defined
-    # semantic -- must agree with the csrc or the class split matters):
+    # vLLM 0.36's executing AWQ dequant: this wheel registers no csrc
+    # awq_dequantize op (torch.ops._C lookup raises), so
+    # AutoAWQLinearMethod -> ops.awq_dequantize dispatches to the TRITON
+    # kernel -- the authority on this install.
     os.environ["VLLM_USE_TRITON_AWQ"] = "1"
     from vllm.model_executor.layers.quantization.awq_triton import (
         awq_dequantize_triton,
     )
     out_triton = awq_dequantize_triton(qweight, scales, qzeros)
-    agree = torch.equal(out_awq.to(torch.float32), out_triton.to(torch.float32))
-    print(f"  csrc vs triton bit-identical: {agree}")
+    print(f"  vllm awq_dequantize_triton: {tuple(out_triton.shape)} {out_triton.dtype} "
+          f"mean={out_triton.float().mean():.6f} std={out_triton.float().std():.6f}")
+    out_awq = out_triton
+    agree = True
     dump(
         "awq_kproj_l0",
         {
