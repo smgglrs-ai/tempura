@@ -445,8 +445,7 @@ fn tp_inproc_main(args: &[String], corpus: &Path) {
         let handles: Vec<_> = wires
             .into_iter()
             .zip(shards)
-            .enumerate()
-            .map(|(_r, (wire, shard))| {
+            .map(|(wire, shard)| {
                 let corpus = &corpus;
                 s.spawn(move || {
                     let name = format!("tp{}", shard.dims.base.rank);

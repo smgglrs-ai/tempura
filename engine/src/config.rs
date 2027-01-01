@@ -850,11 +850,10 @@ impl ModelConfig {
         // SiLU FFN, NEOX rope pairing (same as qwen2). MoE variants carry
         // their expert counts under moe-specific keys with a per-expert
         // intermediate size.
-        let use_qk_norm = match model_type {
-            Some("qwen3") | Some("qwen3moe") => true,
-            Some("gemma4") | Some("gemma4_text") => true,
-            _ => false,
-        };
+        let use_qk_norm = matches!(
+            model_type,
+            Some("qwen3") | Some("qwen3moe") | Some("gemma4") | Some("gemma4_text")
+        );
 
         let (n_experts, n_experts_used, intermediate_size) = match model_type {
             Some("qwen3moe") => (

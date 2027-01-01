@@ -893,15 +893,11 @@ impl NemoTpDims {
         }
         // per-block tensors: parse blk.N / model.layers.N + normalize the
         // suffix to the physical form
-        let (blk, suffix) = if let Some(rest) = name.strip_prefix("blk.") {
-            let dot = rest.find('.')?;
-            (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..])
-        } else if let Some(rest) = name.strip_prefix("model.layers.") {
-            let dot = rest.find('.')?;
-            (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..])
-        } else {
-            return None;
-        };
+        let rest = name
+            .strip_prefix("blk.")
+            .or_else(|| name.strip_prefix("model.layers."))?;
+        let dot = rest.find('.')?;
+        let (blk, suffix) = (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..]);
         let suffix = match suffix {
             "self_attn.q_proj.weight" => "attn_q.weight",
             "self_attn.k_proj.weight" => "attn_k.weight",

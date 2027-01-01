@@ -460,10 +460,7 @@ impl PrefixBlockTable {
         } else {
             None // parent arrives in this batch (hash built below)
         };
-        let pp_hash = match pp_parent {
-            Some(p) => Some(Self::chain_hash(p, pp_tail)),
-            None => None,
-        };
+        let pp_hash = pp_parent.map(|p| Self::chain_hash(p, pp_tail));
         let pp_present = pp_hash
             .and_then(|h| self.nodes.get(&h))
             .is_some_and(|n| n.tokens.as_slice() == pp_tail);

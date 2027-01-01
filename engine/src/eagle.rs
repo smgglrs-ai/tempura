@@ -376,7 +376,7 @@ mod tests {
                 let (half, pos) = (j / 128, j % 128);
                 let l = pos % 32;
                 let q = match pos / 32 {
-                    0 => ((ql[half * 64 + l] & 0xF) | ((qh[half * 32 + l] & 3) << 4)),
+                    0 => (ql[half * 64 + l] & 0xF) | ((qh[half * 32 + l] & 3) << 4),
                     1 => (ql[half * 64 + l + 32] & 0xF) | (((qh[half * 32 + l] >> 2) & 3) << 4),
                     2 => (ql[half * 64 + l] >> 4) | (((qh[half * 32 + l] >> 4) & 3) << 4),
                     _ => (ql[half * 64 + l + 32] >> 4) | (((qh[half * 32 + l] >> 6) & 3) << 4),

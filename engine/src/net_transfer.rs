@@ -1192,7 +1192,7 @@ pub fn header_from_session(
         num_kv_heads: cache.num_kv_heads as u32,
         head_dim: cache.head_dim as u32,
         block_size: block_size as u32,
-        state_pages: transfer.extra.is_some().then_some(1).unwrap_or(0),
+        state_pages: if transfer.extra.is_some() { 1 } else { 0 },
         last_logits: transfer.last_logits.clone(),
     }
 }

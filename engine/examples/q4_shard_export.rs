@@ -145,10 +145,10 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
 /// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
-        0 | 1 | 7 => *o += 1,    // u8, i8, bool
-        2 | 3 => *o += 2,        // u16, i16
-        4 | 5 | 6 => *o += 4,    // u32, i32, f32
-        10 | 11 | 12 => *o += 8, // u64, i64, f64
+        0 | 1 | 7 => *o += 1, // u8, i8, bool
+        2 | 3 => *o += 2,     // u16, i16
+        4..=6 => *o += 4,     // u32, i32, f32
+        10..=12 => *o += 8,   // u64, i64, f64
         8 => {
             // string
             rd_str(b, o);

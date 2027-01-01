@@ -156,10 +156,10 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
 /// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
-        0 | 1 | 7 => *o += 1,    // u8, i8, bool
-        2 | 3 => *o += 2,        // u16, i16
-        4 | 5 | 6 => *o += 4,    // u32, i32, f32
-        10 | 11 | 12 => *o += 8, // u64, i64, f64
+        0 | 1 | 7 => *o += 1, // u8, i8, bool
+        2 | 3 => *o += 2,     // u16, i16
+        4..=6 => *o += 4,     // u32, i32, f32
+        10..=12 => *o += 8,   // u64, i64, f64
         8 => {
             rd_str(b, o);
         }
@@ -664,7 +664,7 @@ fn main() {
         // {arch}.vocab_size key need it (the nemochonk converts carry
         // it; stamp only when absent).
         let vocab_key = format!("{arch_str}.vocab_size");
-        if !kv_names.iter().any(|k| *k == vocab_key) {
+        if !kv_names.contains(&vocab_key) {
             stamp(&vocab_key, cfg.vocab_size as u32);
         }
     }

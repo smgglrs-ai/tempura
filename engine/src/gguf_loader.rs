@@ -1256,8 +1256,6 @@ pub(crate) fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "attn_qkv_gate.weight" => "ssm.qkvz_proj.weight",
             "indexer.q_proj.weight" => "self_attn.indexer_q_proj.weight",
             "indexer.k_proj.weight" => "self_attn.indexer_k_proj.weight",
-            "indexer.q_norm.weight" => "self_attn.indexer_q_norm.weight",
-            "indexer.k_norm.weight" => "self_attn.indexer_k_norm.weight",
             "ffn_gate_inp_shexp.weight" => "mlp.gate_inp_shexp.weight",
             "ple_key.weight" => "ple.key.weight",
             "ple_value.weight" => "ple.value.weight",
@@ -1558,9 +1556,7 @@ fn build_hadamard_runtime(
     metadata: &HashMap<String, GgufValue>,
     _config: &ModelConfig,
 ) -> Option<crate::hadamard::HadamardRuntime> {
-    if metadata.get("prism.hadamard.version").is_none() {
-        return None;
-    }
+    metadata.get("prism.hadamard.version")?;
     let arch = metadata
         .get("general.architecture")
         .and_then(|v| v.as_str())
@@ -2157,7 +2153,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             (0..num_layers)
                 .map(|l| {
                     let is_recr = match &recr_bool {
-                        Some(a) => a.get(l).map(|v| *v).unwrap_or(false),
+                        Some(a) => a.get(l).copied().unwrap_or(false),
                         None => (l + 1) % 4 != 0,
                     };
                     if is_recr {
@@ -2255,7 +2251,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             ffn_len,
             ffn_exp_len,
         })
-        .map(|nx| {
+        .inspect(|nx| {
             // llama.cpp validation invariants (load_arch_hparams), fail-closed
             let _ = &kv_heads;
             assert_eq!(
@@ -2278,7 +2274,6 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
                 nx.moe_latent > 0,
                 "nemochonk: moe_latent_size must be nonzero"
             );
-            nx
         })
     } else {
         None
@@ -3268,7 +3263,7 @@ impl GgufLoader {
             // stamps `tempura.tp.embedding_sliced`) must NOT clobber the
             // verbatim vocab_size metadata — the slice's row count is
             // vocab/world, not vocab.
-            let tp_embedding_sliced = metadata.get("tempura.tp.embedding_sliced").is_some();
+            let tp_embedding_sliced = metadata.contains_key("tempura.tp.embedding_sliced");
             if let Some(vs) = vocab_size_from_embed {
                 if vs > 0 && !tp_embedding_sliced {
                     config.vocab_size = vs;
@@ -3547,7 +3542,7 @@ impl GgufLoader {
         });
 
         let mut config = extract_config(&metadata)?;
-        let tp_embedding_sliced = metadata.get("tempura.tp.embedding_sliced").is_some();
+        let tp_embedding_sliced = metadata.contains_key("tempura.tp.embedding_sliced");
         if let Some(vs) = vocab_size_from_embed {
             if vs > 0 && !tp_embedding_sliced {
                 config.vocab_size = vs;

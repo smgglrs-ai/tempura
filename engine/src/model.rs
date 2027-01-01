@@ -3542,7 +3542,7 @@ where
                         (h / tempura_kernels::Q4K_BLOCK_SIZE) * tempura_kernels::Q4K_BLOCK_BYTES;
                     qb.len() == q_dim * row_bytes
                 };
-                if !ok_kind
+                !(!ok_kind
                     || !ok_q
                     || !ok_k
                     || !ok_v
@@ -3553,11 +3553,7 @@ where
                     || !ok_ln
                     || !ok_sub
                     || !ok_cl
-                    || !ok_qlen
-                {
-                    return false;
-                }
-                true
+                    || !ok_qlen)
             });
 
         'skip_layer_loop: {
@@ -15525,7 +15521,7 @@ mod tests {
         //            + 0x98d485921a8ffebf (Zen 5 fishtank, @ 10f7f4d)
         //   aarch64: 0x6cd6d19090504114 (gx10-9b99 @ 3f94c76)
         #[cfg(target_arch = "x86_64")]
-        const ROPE_CLASS_FP_FNV64: &[u64] = &[0x9f94_4227_bbad_4b5, 0x98d4_8592_1a8f_febf];
+        const ROPE_CLASS_FP_FNV64: &[u64] = &[0x09f9_4422_7bba_d4b5, 0x98d4_8592_1a8f_febf];
         #[cfg(target_arch = "aarch64")]
         const ROPE_CLASS_FP_FNV64: &[u64] = &[0x6cd6_d190_9050_4114];
         // The class band on the logits (the measured rope-class delta

@@ -66,7 +66,7 @@ fn main() {
         }
     }
     println!("layer-0 mlp tensor names:");
-    for (n, _) in expert_shapes.iter() {
+    for n in expert_shapes.keys() {
         println!("  {n}");
     }
     println!("max expert id seen in names: {max_e}");
