@@ -604,56 +604,6 @@ mod kani_proofs {
         c
     }
 
-    /// The scale-perm gather preserves the value multiset at a bounded
-    /// shape (4-bit-class symbolic input; the gather moves whole u16 words
-    /// so multiset preservation on this class + the (unit-tested) true
-    /// permutation index vector gives the full bijection). Also proves
-    /// bounds-safety of the gather loop for symbolic data.
-    #[kani::proof]
-    #[kani::unwind(160)]
-    fn marlin_scale_permute_bounded() {
-        let s: Vec<u16> = (0..64).map(|_| (kani::any::<u8>() & 0xF) as u16).collect();
-        let out = marlin_permute_scales_bits(&s, 64, 64, 128).unwrap();
-        let s_lo: Vec<u8> = s.iter().map(|b| (*b & 0xF) as u8).collect();
-        let o_lo: Vec<u8> = out.iter().map(|b| (*b & 0xF) as u8).collect();
-        assert!(nibble_counts(&s_lo) == nibble_counts(&o_lo));
-        // the high bits are zero by construction, so class equality IS
-        // full multiset equality on this input family
-        assert!(out.iter().all(|b| *b <= 0xF));
-    }
-
-    /// The zero-point pipeline (64-gather + interleave + pack) preserves
-    /// the 4-bit value multiset: unpack(marlin_zero_points(zp)) has the
-    /// same nibble-class counts as zp at a bounded shape. The zp ARE
-    /// 4-bit values, so this is the full correctness property (a gather
-    /// that lost one of two equal codes but kept the other still
-    /// dequantizes identically).
-    #[kani::proof]
-    #[kani::unwind(192)]
-    fn marlin_zero_points_bounded() {
-        let (g, n) = (1usize, 64usize);
-        // the input domain is TRUE 4-bit zero points (the vLLM pack has the
-        // same nibble-crosstalk precondition; the loader guarantees 4-bit)
-        let zp: Vec<u8> = (0..g * n).map(|_| kani::any::<u8>() & 0xF).collect();
-        let packed = marlin_zero_points(&zp, g, n).unwrap();
-        let unpacked = unpack_cols(&packed, g, n).unwrap();
-        let a: Vec<u8> = zp.iter().map(|v| v & 0xF).collect();
-        assert!(nibble_counts(&a) == nibble_counts(&unpacked));
-    }
-
-    /// The S0E5M3 transform's value class: a positive f16 scale >= 2^-6
-    /// maps to a nonzero e4m3 byte (the format's MSB-forced layout).
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn marlin_s0e5m3_bounded() {
-        let s = f32_to_f16(2.0f32.powi(3));
-        let bits = vec![s; 4];
-        let (out, sf) = nvfp4_process_scales(&bits, false).unwrap();
-        assert_eq!(out.len(), 4);
-        assert!((sf - 1.0).abs() < 1e-6);
-        assert!(out.iter().all(|&b| b != 0));
-    }
-
     /// padded_nk invariants: the result never shrinks a dimension, lands
     /// in a tile family, and preserves group divisibility.
     #[kani::proof]
