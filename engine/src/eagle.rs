@@ -149,7 +149,7 @@ impl Eagle3Weights {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
 
-        let mut mat = |name: &str, want: usize| -> Result<Vec<f32>, String> {
+        let mat = |name: &str, want: usize| -> Result<Vec<f32>, String> {
             let view = st
                 .tensor(name)
                 .map_err(|e| format!("eagle: tensor {name}: {e}"))?;
@@ -280,7 +280,7 @@ fn quantize_q6k_block(x: &[f32], dst: &mut [u8]) {
     // round(sub_scale_l / d), element value = d * s_l * q with 6-bit
     // signed q in [-32, 31].
     let at = |buf: &[u8], i: usize| buf[i];
-    let mut put = |buf: &mut [u8], i: usize, v: u8| buf[i] = v;
+    let put = |buf: &mut [u8], i: usize, v: u8| buf[i] = v;
     // Sub-block amax -> float sub-scales.
     let mut sub_amax = [0.0f32; 16];
     for si in 0..16 {

@@ -2824,7 +2824,7 @@ mod tests {
             }),
             deltanet: None,
         });
-        let mut header = header_from_session(&t, 4, 9);
+        let header = header_from_session(&t, 4, 9);
         let mut pages = session_to_pages(&t, 4);
         // corrupt the state page payload (truncate the wire words)
         let last = pages.last_mut().unwrap();
@@ -2859,7 +2859,7 @@ mod tests {
         assert_eq!(pages[2].valid_tokens, 2);
         assert_eq!(pages[2].k.len(), 2 * 12);
 
-        let mut pair = LoopbackPair::new();
+        let pair = LoopbackPair::new();
         let mut rx = SessionReceiver::new(Box::new(pair.b));
         let mut tx = pair.a;
 
@@ -3056,7 +3056,7 @@ mod tests {
         assert_eq!(pages[2].valid_tokens, 2);
         assert_eq!(pages[2].k.len(), 2 * 12);
 
-        let mut pair = LoopbackPair::new();
+        let pair = LoopbackPair::new();
         let mut rx = PagedSessionReceiver::new(Box::new(pair.b), 32, 64);
         let mut tx = pair.a;
         tx.send_header(&header).unwrap();
@@ -3308,7 +3308,7 @@ mod tests {
     #[test]
     fn multi_paged_routes_back_to_back_flushes() {
         let cache_a = demo_paged_cache();
-        let mut cache_b = demo_paged_cache();
+        let cache_b = demo_paged_cache();
         // make b's rows distinguishable: re-fill via append into a fresh cache
         let cache_b = {
             let seq = cache_b.seq_len;

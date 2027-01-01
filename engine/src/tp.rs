@@ -2670,7 +2670,7 @@ mod tests {
         let q = config.num_attention_heads * config.head_dim;
         let kv = config.num_kv_heads * config.head_dim;
         let inter = config.intermediate_size;
-        let mut rv = |rng: &mut StdRng, n: usize| -> Vec<f32> {
+        let rv = |rng: &mut StdRng, n: usize| -> Vec<f32> {
             (0..n).map(|_| rng.random_range(-0.2..0.2)).collect()
         };
         m.insert(
@@ -2972,7 +2972,7 @@ mod tests {
         let full = random_full_weights(&config, 17);
         let shard = ShardedWeights::from_full_map(&full, &config, TpShard::new(0, 1)).unwrap();
         let mut s1 = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 1);
-        let mut s2 = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 1);
+        let s2 = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 1);
         let tokens: Vec<u32> = vec![1, 5, 9];
         let ar = tempura_kernels::allreduce::CpuAllReduce;
         let a = forward_tp(&config, &shard, &mut s1, &ar, &tokens).unwrap();

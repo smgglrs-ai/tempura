@@ -426,7 +426,7 @@ mod tests {
         let prefill = LocalPrefillWorker::new(model.clone(), config.clone());
         let transfer = prefill.prefill(&[1, 2, 3], 42);
 
-        let mut pair = LoopbackPair::new();
+        let pair = LoopbackPair::new();
         let mut rx = SessionReceiver::new(Box::new(pair.b));
         let mut tx = pair.a;
         tx.send_header(&header_from_session(&transfer, 4, 0))
@@ -489,7 +489,7 @@ mod tests {
         }
         paged.advance(transfer.cache.seq_len);
 
-        let mut pair = LoopbackPair::new();
+        let pair = LoopbackPair::new();
         let mut rx = PagedSessionReceiver::new(Box::new(pair.b), 32, config.max_seq_len);
         let mut tx = pair.a;
         tx.send_header(&header_from_paged(

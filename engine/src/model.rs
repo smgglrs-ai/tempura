@@ -1896,7 +1896,7 @@ where
             cache.borrow_mut().insert(name.to_string(), arc.clone());
             arc
         };
-        let mut mm = |name: &str, a: &[f32], out: &mut [f32], m: usize, n: usize, k: usize| {
+        let mm = |name: &str, a: &[f32], out: &mut [f32], m: usize, n: usize, k: usize| {
             use tempura_kernels::ggml::GgmlType as GT;
             if f32mm {
                 let w = get_weight_f32(&f32_weight_cache, name, n, k);
@@ -1953,7 +1953,7 @@ where
         // (llama.cpp project_per_layer_inputs: the projection scale folds
         // into eps -- rms_norm(x, eps*h) -- and the input scale into the
         // norm weights.)
-        let mut inp_per_layer = if ple > 0 {
+        let inp_per_layer = if ple > 0 {
             let mut ple_tok = vec![0.0f32; seq_len * ple_total];
             let tok_scale = (ple as f32 / 2.0).sqrt();
             if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
@@ -5892,7 +5892,7 @@ where
                         if seq_len > 1 || _di == 0 {
                             use std::io::Write;
                             let pfx = format!("/tmp/dndmp_cpu_m{seq_len}_l{layer:03}");
-                            let mut wr = |name: &str, d: &[f32]| {
+                            let wr = |name: &str, d: &[f32]| {
                                 let mut f =
                                     std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
                                 for &v in d {
@@ -7119,7 +7119,7 @@ where
                     if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len == 1 {
                         use std::io::Write;
                         let pfx = format!("/tmp/attdmp_cpu_l{layer:03}");
-                        let mut wr = |name: &str, d: &[f32]| {
+                        let wr = |name: &str, d: &[f32]| {
                             let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
                             for &v in d {
                                 f.write_all(&v.to_le_bytes()).unwrap();
@@ -8223,7 +8223,7 @@ where
                             );
                             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                 use std::io::Write;
-                                let mut wr = |name: &str, d: &[f32]| {
+                                let wr = |name: &str, d: &[f32]| {
                                     let mut f = std::fs::File::create(format!(
                                         "/tmp/ffndmp_cpu_{name}.bin"
                                     ))
@@ -8380,7 +8380,7 @@ where
                                 }
                                 if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                     use std::io::Write;
-                                    let mut wr = |name: &str, d: &[f32]| {
+                                    let wr = |name: &str, d: &[f32]| {
                                         let mut f = std::fs::File::create(format!(
                                             "/tmp/ffndmp_cpu_{name}.bin"
                                         ))

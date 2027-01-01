@@ -3840,9 +3840,9 @@ impl GgufLoader {
     }
 
     pub fn q2_tensor_shapes(&self) -> HashMap<String, (usize, usize)> {
-        let mut shapes = HashMap::new();
+        let shapes = HashMap::new();
         let arch = self.arch_name();
-        let mut q2_count = 0usize;
+        let q2_count = 0usize;
         for (name, &(_, _, dtype)) in &self.mmap_ranges {
             if dtype == GgmlType::Q2_0 {
                 // Type 42 is the UPSTREAM ggml Q2_0 (QK=64, 18 B) since
@@ -4203,7 +4203,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(20261128);
         // Finite f16 only: NaN scales would make assert_eq fail on
         // NaN != NaN even when both sides match.
-        let mut fin = |rng: &mut StdRng| rng.random::<u16>() & 0x3FFF;
+        let fin = |rng: &mut StdRng| rng.random::<u16>() & 0x3FFF;
         const BLOCKS: usize = 7;
 
         let mut blocks4_0: Vec<BlockQ4_0> = Vec::new();
@@ -5243,12 +5243,12 @@ mod tq_gate_tests {
         push_u64(&mut bin, tensors.len() as u64);
         push_u64(&mut bin, 11); // metadata kv count
 
-        let mut meta_str = |bin: &mut Vec<u8>, key: &str, val: &str| {
+        let meta_str = |bin: &mut Vec<u8>, key: &str, val: &str| {
             push_str(bin, key);
             push_u32(bin, 8); // string
             push_str(bin, val);
         };
-        let mut meta_u32 = |bin: &mut Vec<u8>, key: &str, val: u32| {
+        let meta_u32 = |bin: &mut Vec<u8>, key: &str, val: u32| {
             push_str(bin, key);
             push_u32(bin, 4); // u32
             push_u32(bin, val);
@@ -5318,11 +5318,11 @@ mod tq_gate_tests {
         let mut row_seed = row_seed;
         let mut tensors: Vec<TestTensor> = Vec::new();
         // f32-source rows for a [n_rows, k] projection, quantized row-wise
-        let mut quant_matrix = |tensors: &mut Vec<TestTensor>,
-                                name: String,
-                                n_rows: usize,
-                                k: usize,
-                                f32_seed: &mut u32| {
+        let quant_matrix = |tensors: &mut Vec<TestTensor>,
+                            name: String,
+                            n_rows: usize,
+                            k: usize,
+                            f32_seed: &mut u32| {
             let mut blob = Vec::new();
             for r in 0..n_rows {
                 let row: Vec<f32> = (0..k)

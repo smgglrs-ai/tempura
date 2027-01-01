@@ -632,7 +632,7 @@ impl PrefixBlockTable {
             protect.insert(p);
         }
         let mut inserted = 0usize;
-        let mut parent_ok = match specs[0].parent {
+        let parent_ok = match specs[0].parent {
             Some(p) => self.nodes.contains_key(&p),
             None => true,
         };

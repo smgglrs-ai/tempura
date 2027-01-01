@@ -1766,6 +1766,8 @@ fn forward_qwen4_exec(
     let gdn_pf = exec.gpu.map(|g| g.q4_gdn_prefill_ok(m)).unwrap_or(false);
     #[cfg(not(feature = "cutile"))]
     let gdn_pf = false;
+    // mutated only under cfg(feature = "cutile")
+    #[allow(unused_mut)]
     let mut gdn_dev_ran = false;
 
     // the MTP block (layers >= trunk) is not run by the v1 forward
@@ -1849,6 +1851,8 @@ fn forward_qwen4_exec(
                 // (all-or-nothing: a mid-forward host fallback would read
                 // a CPU DeltaNet state earlier device layers left
                 // behind). TEMPURA_NO_Q4_GDN_PREFILL=1 bisects.
+                // mutated only under cfg(feature = "cutile")
+                #[allow(unused_mut)]
                 let mut ran_dev = false;
                 #[cfg(feature = "cutile")]
                 if gdn_pf {
@@ -2917,7 +2921,10 @@ pub(crate) fn moe_ffn(
     // + the token-major combine kernel. TEMPURA_NO_Q4_MOE_GROUPED=1
     // bisects both to the per-expert loop below. The sigmoid-gated
     // shared expert stays on the common path.
+    // both mutated only under cfg(feature = "cutile")
+    #[allow(unused_mut)]
     let mut grouped = false;
+    #[allow(unused_mut)]
     let mut shared_done = false;
     // the shared expert's width (needed by the full device arm)
     let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");

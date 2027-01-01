@@ -1959,7 +1959,7 @@ mod tests {
         assert_eq!(transfer.seq_len, 4);
         // the f16-stored values must up-convert to exactly what f16 holds
         let expected: Vec<f32> = {
-            let mut raw: Vec<f32> = (0..4)
+            let raw: Vec<f32> = (0..4)
                 .flat_map(|i| (0..stride).map(move |d| (i * 10 + d) as f32 * 0.25))
                 .collect();
             let mut enc = vec![0u16; raw.len()];
@@ -1973,7 +1973,7 @@ mod tests {
         };
         assert_eq!(transfer.k_data[0], expected);
 
-        let mut hydrated = KvCache::from_transfer(transfer, &config);
+        let hydrated = KvCache::from_transfer(transfer, &config);
         assert!(hydrated.use_f16);
         assert_eq!(hydrated.seq_len, 4);
         assert_eq!(hydrated.k_data(0, 4).to_vec(), cache.k_data(0, 4).to_vec());
