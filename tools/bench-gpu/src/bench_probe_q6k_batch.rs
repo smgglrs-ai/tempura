@@ -1306,9 +1306,10 @@ fn main() {
                         xm[r * k_store..(r + 1) * k_store].copy_from_slice(&x_host);
                     }
                     let xm_dev = upload(&xm, &stream);
-                    let out = api::zeros::<f32>(&[m * n])
+                    let out: Arc<Tensor<f32>> = api::zeros::<f32>(&[m * n])
                         .sync_on(&stream)
-                        .expect("batch out alloc");
+                        .expect("batch out alloc")
+                        .into();
                     oxide
                         .forward_sm120_batch_rows(
                             &xm_dev,
@@ -1317,8 +1318,8 @@ fn main() {
                             &out,
                             0,
                             n,
-                            k_blocks as u32,
-                            m as u32,
+                            k_blocks,
+                            m,
                             stream.cu_stream(),
                         )
                         .expect("db_batch rows");
