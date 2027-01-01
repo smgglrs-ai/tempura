@@ -1,3 +1,129 @@
+**STATUS 2026-12-31i (branch `nemochonk-tp-o` @ `4600713b` — #50 R8: THE
+OFFICIAL-CLASS STAGING CONVERTER — the Flash's Q6KTRUNK product BUILT +
+FIVE GATES GREEN. The artifact:
+`/data/nemo-official/NemoChonk-Flash-422B-A24B-Preview-OFFICIAL-Q6KTRUNK.gguf`
+— 213.65 GiB (229,409,034,016 B), md5 `926f47e4ad29efd341fd8913312f0b23`
+— the single-file nemochonk GGUF whose trunk is Q6_K requantized DIRECTLY
+from the OFFICIAL checkpoint's BF16 (one step, never BF16→Q8_0→Q6K), whose
+experts are the checkpoint's native MXFP4 bytes, and whose sensitives +
+small tensors carry the official converter's full transform chain at the
+ggml-org template's dtypes. This unblocks wave 4 — the official-class TP=3
+on the three GB10s: `nemo_shard_export --in <product> --world 3 --rank R`
+consumes it (the source contract fixed in the same branch: --verify now
+serves Q4K/Q6K through their registry accessors). Session: subagent of the
+org master; the rung plan §2.3's "MXFP8→Q6K trunk requant at staging"
+reads BF16→Q6K here — the checkpoint's trunk IS BF16, one step.)**
+
+- **(1) THE PRODUCT + THE GATES** (each fail-closed, the numbers from
+  `/data/nemo-official/verify.log`; the converter:
+  `engine/examples/nemo_official_export.rs`, run with `--verify`):
+  - (a) **experts**: ALL 72 fused expert tensors bit-exact vs the
+    template — 215,620,780,032 B compared (200.81 GiB) — plus 576
+    per-expert checkpoint repacks (every MoE layer, experts 0/1/511 + 5
+    seeded-random each). PASS.
+  - (b) **the name map COMPLETE**: 1,348 template tensors resolved; 75,084
+    checkpoint sources consumed exactly once; 2,348 excluded by rule
+    (mtp_* + the vision stack incl. its two BARE globals
+    patch_merger/pre_mm_projector_norm); 77,432 total, zero orphans both
+    directions. PASS.
+  - (c) **730 F32/BF16 tensors bit-exact vs the template** (438,520,532 B)
+    — incl. all 104 BF16 sensitives + the full sigmoid transform chain;
+    the 40 −exp (ssm_a) tensors carry the MKL-VML class: 1561/1600
+    elements bit-identical, the rest ≤1 f32 ulp (fail-closed at >1 ulp,
+    the count recorded). PASS.
+  - (d) **Q6K**: 32 trunk tensors re-encoded from the checkpoint
+    bit-equal to the product bytes (deterministic quantizer) + 7,216
+    blocks dequantized within the ANALYTIC per-element bound
+    d·sc·0.5 + 31·sc·|d−f16(d)| — the bound carries the f16-SUBNORMAL
+    floor (the naive amax·(0.5+32·2⁻¹¹)/31 missed it; real blocks in
+    blk.0.attn_q hit the miss). PASS.
+  - (e) **the loader path**: GgufLoader::from_file_quantized loads the
+    product mmap-streamed (MADV_POPULATE + the f32-map embed = ~114 GB
+    peak RSS on fishtank, no full copy); config == the template's own
+    loader load (52 blocks, 5632 hidden, 262144 vocab, 512 experts, gdp
+    40/2560/40, mqa 32×256, top-k 2048, router_bias_space logit, hc 3);
+    probes served at the loader's REAL accessors — get_q6k ×5 (lm_head,
+    both q_proj classes, down_proj, shexp), the f32-map embed
+    262144×5632 (the keep_raw embed_tokens exclusion — also why the
+    repack prints 505/506), MXFP4 experts typed, F32 router / hc mix /
+    conv1d via get_f32. PASS.
+  - **Accounting**: Q6K trunk 12.41 GiB | MXFP4 experts 200.81 GiB | F32
+    0.41 GiB | BF16 1,666 B | **file 213.65 GiB** (header 19,290,624 B,
+    1,348 tensors). Naive world=3: **71.22 GiB/rank** — UNDER the GGUF
+    class's 72.4 (Q6K < Q8_0 trunk) and the freeze's 80.2 official line;
+    the +replication price is nemo_shard_export's separate line (#53
+    issuecomment-8252205927).
+- **(2) THE TRANSFORM CHAIN — pinned to the template's own bytes (the
+  oracle; the round's biggest hunt)**: convert_hf_to_gguf upcasts the BF16
+  sources to F32 BEFORE modify_tensors (the template's hc/ssm values are
+  full-f32 precision, never bf16-rounded; the [3,3] mixes take ONE RNE
+  bf16 round at the END — llama-quantize's F32→BF16 conversion of the
+  sensitives). The implementations are the convert host's ATen kernels,
+  and they DIFFER PER OP: **sigmoid** (every hc read/write/moe logit +
+  inside the retention diag) = sigmoid_kernel's
+  `(1 + a.neg().exp()).reciprocal()` with Vectorized::exp = SLEEF's expf
+  u10 and reciprocal = exact division — ported to Rust
+  (`sleef_expf_u10` from sleefsimdsp.c: the FMA polynomial, rint, ldexp,
+  the C-double literal parsing) and validated bit-exact on EVERY real
+  element (156/156 + 156/156 + 120/120 + 108/108 + 3/3 reads/writes, both
+  mix classes 52/52 + 40/40); **torch.exp** (ssm_a) routes through MKL
+  VML (aten vml.h's IMPLEMENT_VML_MKL(exp, Exp) — the pip-wheel default
+  on x86 Linux) — proprietary, not portable; libm expf approximates it
+  (1561/1600, ≤1 ulp) and the gate pins the class. Unit pins from the
+  template's own bits live in the example's test module (the pinned
+  values are from the glibc-disagreement set, so they discriminate).
+  The Householder reorder (wk/wv/w_beta + the conv1d merge's k/v), the
+  q|k|v conv1d concat, and every raw widen: bit-exact (pre-validated
+  against the template in python before the run).
+- **(3) THE EXTRACTION — `engine::q6k_encode`**: the Q6_K requant encoder
+  moved VERBATIM out of cutile_gpu_forward (the byte stream unchanged,
+  every call site intact; CutileGpuModel::encode_q6k_padded delegates) +
+  `pack_q6k_gguf_bytes` moved with it (the standing GGUF-bytes→packed
+  bridge) + NEW `serialize_q6k_gguf_blocks` — the exact inverse of pack
+  (ggml on-disk 210-B blocks: ql | qh | raw-i8 scales | RNE-f16 d), so a
+  GGUF written from the encoder's output loads through the existing
+  upload path byte-identically (unit-pinned
+  pack∘serialize∘encode == encode modulo the d field's f16 narrowing;
+  the roundtrip bound unit-pinned; the first cut's scale +128-bias bug
+  caught by the unit test BEFORE any run). The staging converter shares
+  the encoder without the cutile feature — the laptop check and the
+  fishtank run build ungated.
+- **(4) THE MXFP4 PACKING** validated against the template's own bytes
+  pre-run (6/6 experts bit-exact in python; the full 72-tensor gate
+  confirmed it at scale): per 32-value group, [scale, qs[0..16]] with
+  qs[j] = vals[j] | vals[j+16]<<4, vals[k] = nibble k%2 of packed byte
+  16g+k/2 — llama.cpp-nemochonk's `repack_mxfp4_blocks` verbatim,
+  lossless.
+- **(5) HONEST DELTAS**: ssm_a's MKL class (above — numerically invisible,
+  decay constants at ~6e-8 relative vs the Q6_K step); the Q6_K f16-d
+  floor (blocks with amax < ~1.2e-4 narrow d to f16 zero → dequantize to
+  zero — ggml's own encoders share the property; the gate bounds those
+  blocks by amax, and gate D's max |e|/amax = 1.0 is exactly that class);
+  general.file_type stays the template's 32 (the MXFP4_MOE label — no
+  mixed-Q6K label exists; the header's dtype table is the truth); a
+  sibling session's branch sweep deleted the UNMERGED nemochonk-tp-o
+  remote branch mid-round once (re-pushed, noted for the master — merge
+  the branch before any further sweeps); fishtank's github fetch went
+  flaky mid-round (bundle protocol used — `git bundle` + `git fetch
+  <bundle> HEAD`).
+- **(6) COMMITS** (nemochonk-tp-o, off main @ cb6263aa — the file set is
+  disjoint from the option-b toolchain pin that moved main): `c75401bc`
+  the extraction, `ad97a71e` nemo_shard_export's q4k/q6k verify arms,
+  `399fd87f` the converter + gates, then the fail-closed catches:
+  `8988f6d3` (the f32-domain transform chain + the SLEEF port + the MKL
+  finding), `05089340`/`f0aaa08c`/`b97ee833`/`1f1f2469` (resolve's block
+  index, A_log's bare name, the dims padding, the vision bare globals),
+  `441f6212` (the mix off-diagonal + unit pins), `7e962ccd`/`a2b1353c`
+  (gate D's product-dtype compare + the subnormal bound),
+  `e784e147`/`4600713b` (gate E's real accessors). The plan-phase
+  fast-fails (B) and the gate catches (C/D/E) each surfaced a bug the
+  oracle then pinned — the fail-closed discipline worked as designed.
+- **(7) STANDING FOR WAVE 4**: the product feeds
+  `nemo_shard_export --world 3`; the naive line is 71.22 GiB/rank; the
+  converter binary + worktree stay on fishtank
+  (~/Code/github.com/smgglrs-ai/tempura-nemo-tpo, built @ 4600713b); the
+  verify log + the md5 recorded; claims released.
+
 **STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `e3264b37` — #50 R7g: THE
 GPU-COMPOSED TP ARM GATED BIT-EXACT ON THE NANO AT TP=2 — BOTH CONTEXTS.
 ctx=512×4: the composed ranks equal the mono-GPU oracle EXACTLY — nll
