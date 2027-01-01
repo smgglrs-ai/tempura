@@ -256,7 +256,6 @@ fn tp_plan_from_config(
     rank: u32,
     world: u32,
     ple_rows: Option<usize>,
-    ple_row_elems: usize,
 ) -> TpPlan {
     let dims = tempura_engine::tp::stamp_rank_composed(
         tempura_engine::tp::validate_qwen4_composed_tp_ep(cfg, world)
@@ -425,24 +424,24 @@ fn main() {
         // the standing round-29 pin: all EP/composed arms run f32 KV
         // (ep_gate clears the same flag at load).
         cfg.use_f16_kv = false;
-        let (ple_rows, ple_row_elems, q_ne1) = {
+        let (ple_rows, q_ne1) = {
             let file = std::fs::File::open(files.first().unwrap()).unwrap();
             let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
             let p = parse_shard(mm);
-            let ple = p
+            let ple_rows = p
                 .infos
                 .iter()
                 .find(|t| t.name == "per_layer_token_embd.weight")
-                .map(|t| (t.dims[1] as usize, t.dims[0] as usize))
-                .unwrap_or((0, 0));
+                .map(|t| t.dims[1] as usize)
+                .unwrap_or(0);
             let q_ne1 = p
                 .infos
                 .iter()
                 .find(|t| t.name.ends_with(".attn_q.weight"))
                 .map(|t| t.dims[1] as usize);
-            (ple.0, ple.1, q_ne1)
+            (ple_rows, q_ne1)
         };
-        let plan = tp_plan_from_config(&cfg, a.rank, a.world, Some(ple_rows), ple_row_elems);
+        let plan = tp_plan_from_config(&cfg, a.rank, a.world, Some(ple_rows));
         if let Some(q_ne1) = q_ne1 {
             assert_eq!(
                 q_ne1, plan.q_global,

@@ -3279,6 +3279,7 @@ mod tests {
     /// degenerate (the [PREFIX]-attractor collapse). The clamp bounds
     /// every activation by limit^2 = 256.
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn test_relu_clamp_trap() {
         let limit = 16.0f32;
         // the exact closed form relu(tanh(x/limit)*limit)^2
@@ -3291,7 +3292,6 @@ mod tests {
         assert_eq!(relu_clamp_sq(-1000.0, limit), 0.0);
         // WITHOUT the clamp the same magnitude overflows the square at
         // realistic expert scales — the collapse class this test pins:
-        #[allow(clippy::assertions_on_constants)]
         assert!(1e20f32 * 1e20f32 > f32::MAX || (1e20f32 * 1e20f32).is_infinite());
     }
 
