@@ -28,7 +28,7 @@ set -euo pipefail
 
 # aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
 # aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
-if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2027-01-01; fi
 
 NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152-ucx123}"
 UCX_LIB="${UCX_LIB:-$HOME/.local/ucx123/lib}"

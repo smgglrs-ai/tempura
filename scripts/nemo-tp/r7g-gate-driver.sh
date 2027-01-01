@@ -40,7 +40,7 @@ echo "staged."
 echo "== build on a772 (uverbs,cutile) — release"
 # RUSTUP_TOOLCHAIN: the aarch64 exception (#58) — the GB10 worktrees'
 # rust-toolchain.toml pins stable 1.101.0; the NEON gates need nightly.
-ssh $N1 "cd $W0 && RUSTUP_TOOLCHAIN=nightly-2026-04-03 taskset -c 0-4,10-14 cargo build -q --release -p tempura-engine --features uverbs,cutile --example nemo_gate" \
+ssh $N1 "cd $W0 && RUSTUP_TOOLCHAIN=nightly-2027-01-01 taskset -c 0-4,10-14 cargo build -q --release -p tempura-engine --features uverbs,cutile --example nemo_gate" \
     || { echo "BUILD FAILED on a772"; exit 1; }
 echo "== ship the binary to 9b99"
 ssh $N1 "cat $W0/$BIN_REL" | ssh $N0 "cat > $W0/$BIN_REL && chmod +x $W0/$BIN_REL"

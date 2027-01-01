@@ -21,7 +21,7 @@
 set -euo pipefail
 # aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
 # aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
-if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2027-01-01; fi
 PIN=${PIN:-taskset -c 5-9,15-19}
 N=${N:-3}
 TOK=${TOK:-16}
@@ -90,7 +90,7 @@ if [ -z "${SKIP_BUILD:-}" ]; then
     cargo build -q --release -p tempura-engine --features uverbs,cutile --example ep_gate \
         || cargo build --release -p tempura-engine --features uverbs,cutile --example ep_gate 2>&1 | tail -5
     for h in "$R1" "$R2"; do
-        ssh "$h" "cd \"$W\" && RUSTUP_TOOLCHAIN=nightly-2026-04-03 cargo build -q --release -p tempura-engine --features uverbs,cutile --example ep_gate" \
+        ssh "$h" "cd \"$W\" && RUSTUP_TOOLCHAIN=nightly-2027-01-01 cargo build -q --release -p tempura-engine --features uverbs,cutile --example ep_gate" \
             || { echo "BUILD FAILED on $h"; exit 1; }
     done
 fi
