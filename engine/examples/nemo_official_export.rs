@@ -1748,16 +1748,39 @@ fn run_gates(
     }
     // serve probes of every dtype class through the mmap path
     let qw = g.to_quantized_weights();
+    // The Q6K probes name REPLICATED classes (the exporter slices them
+    // never or at even block boundaries): lm_head + the o_proj pair +
+    // the dense/shexp FFN. The windowed classes are the Q8_0 mirrors.
     let probes_q6k = [
         "lm_head.weight",
-        "model.layers.0.self_attn.q_proj.weight",
-        "model.layers.3.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.3.self_attn.o_proj.weight",
         "model.layers.0.mlp.down_proj.weight",
         "model.layers.3.mlp.shared_experts.up_proj.weight",
     ];
     for name in probes_q6k {
         let w = qw.get_q6k(name).unwrap_or_else(|| panic!("GATE-E: {name} not served (q6k)"));
         assert!(!w.is_empty(), "{name}: empty q6k serve");
+    }
+    // The window-mirror probes: the exporter-sliced classes at the
+    // template's Q8_0, served typed (the GGUF-class shard's own serving
+    // class — the R7b-validated surface).
+    {
+        let (dt, w) = qw
+            .get_typed("model.layers.0.self_attn.q_proj.weight")
+            .expect("GATE-E: GDP q_proj (window-mirror) not served typed");
+        assert_eq!(dt, tempura_kernels::ggml::GgmlType::Q8_0, "GDP q_proj dtype");
+        assert_eq!(w.len(), 5632 * 5120 / 32 * 34, "GDP q_proj serve size");
+        let (dt, w) = qw
+            .get_typed("model.layers.0.ssm.beta.weight")
+            .expect("GATE-E: ssm_beta (window-mirror) not served typed");
+        assert_eq!(dt, tempura_kernels::ggml::GgmlType::Q8_0, "ssm_beta dtype");
+        assert_eq!(w.len(), 5632 * 120 / 32 * 34, "ssm_beta serve size");
+        let (dt, w) = qw
+            .get_typed("model.layers.3.self_attn.q_proj.weight")
+            .expect("GATE-E: MQA q_proj (window-mirror) not served typed");
+        assert_eq!(dt, tempura_kernels::ggml::GgmlType::Q8_0, "MQA q_proj dtype");
+        assert_eq!(w.len(), 5632 * 8192 / 32 * 34, "MQA q_proj serve size");
     }
     // token_embd: the loader's keep_raw gate EXCLUDES embed_tokens from the
     // raw path (the f32-map embedding — 505/506 repacked, the embed is the
@@ -1823,7 +1846,7 @@ fn run_gates(
     drop(qw);
     drop(tg);
     println!(
-        "GATE-E PASS: GgufLoader::from_file_quantized loads the product mmap-streamed; config matches the template's own loader load (52 blocks, 5632 hidden, 262144 vocab, 512 experts, gdp 40/2560/40, mqa 32x256, top-k 2048); probes served at the loader's own accessors: Q6K x{} (get_q6k) + the f32-map embed (262144x5632, the keep_raw exclusion), MXFP4 experts (get_typed), F32 router / hc mix / conv1d (get_f32)",
+        "GATE-E PASS: GgufLoader::from_file_quantized loads the product mmap-streamed; config matches the template's own loader load (52 blocks, 5632 hidden, 262144 vocab, 512 experts, gdp 40/2560/40, mqa 32x256, top-k 2048); probes served at the loader's own accessors: Q6K x{} (get_q6k, the replicated classes) + the Q8_0 window-mirrors (get_typed: GDP q_proj, ssm_beta, MQA q_proj — the R7b-validated shard surface) + the f32-map embed (262144x5632, the keep_raw exclusion), MXFP4 experts (get_typed), F32 router / hc mix / conv1d (get_f32)",
         probes_q6k.len()
     );
 
