@@ -1,0 +1,35 @@
+{
+ "name": "awq_kproj_l0",
+ "qweight": {
+  "dtype": "u32",
+  "shape": [
+   896,
+   16
+  ],
+  "file": "awq_kproj_l0.qweight.bin"
+ },
+ "qzeros": {
+  "dtype": "u32",
+  "shape": [
+   7,
+   16
+  ],
+  "file": "awq_kproj_l0.qzeros.bin"
+ },
+ "scales": {
+  "dtype": "f16",
+  "shape": [
+   7,
+   128
+  ],
+  "file": "awq_kproj_l0.scales.bin"
+ },
+ "oracle_f32": {
+  "dtype": "f32",
+  "shape": [
+   896,
+   128
+  ],
+  "file": "awq_kproj_l0.oracle_f32.bin"
+ }
+}

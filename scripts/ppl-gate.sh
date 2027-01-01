@@ -121,11 +121,39 @@ for d in target/release/build/tempura-kernels-*/out; do
 done
 BIN="target/release/bench-perplexity"
 JOIN="target/release/ppl-gate-join"
+# The vLLM oracle arm (#57): the external reference for W4A16 checkpoints.
+VLLM_PY="${VLLM_PY:-/data/w4a16/venv/bin/python}"
+VLLM_PPL="scripts/vllm-ppl.py"
 
 run_arm() {
     local engine="$1" device="$2"
     local rec="$RUNDIR/${engine}-${device}.json"
     local logf="$RUNDIR/${engine}-${device}.log"
+    if [ "$engine" = "vllm" ]; then
+        # The oracle arm: a python mirror of the eval.rs semantics, run
+        # under the vLLM venv. Same record schema / join key.
+        if [ ! -x "$VLLM_PY" ]; then
+            log "FAIL-CLOSED: vllm arm needs VLLM_PY (default $VLLM_PY) -- not found"
+            return 2
+        fi
+        local gitsha
+        gitsha="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+        if [ -n "$CORPUS" ]; then
+            "$VLLM_PY" "$VLLM_PPL" "$MODEL" "$CORPUS" \
+                --out "$rec" --git-sha "$gitsha" >"$logf" 2>&1
+        else
+            "$VLLM_PY" "$VLLM_PPL" "$MODEL" \
+                --out "$rec" --git-sha "$gitsha" >"$logf" 2>&1
+        fi
+        local rc=$?
+        if [ $rc -ne 0 ]; then
+            log "ARM FAILED: $engine/$device (exit $rc) -- tail of $logf:"
+            tail -5 "$logf" | sed 's/^/    /'
+        else
+            log "arm done: $engine/$device"
+        fi
+        return $rc
+    fi
     if [ -n "$CORPUS" ]; then
         "$BIN" --engine "$engine" --device "$device" --out "$rec" \
             "$MODEL" "$CORPUS" >"$logf" 2>&1

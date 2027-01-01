@@ -1248,6 +1248,263 @@ fn main() {
             }
         }
     }
+    // ---- #57 requant arm: encode_q6k_packed-produced blocks (the W4A16
+    // rung-2a class) at the census-model shapes, vs a CPU f64 mirror.
+    // The standing shapes above are all k_blocks >= 16 with random GGUF
+    // blocks; the requant class (k=896 -> k_store=1024, k_blocks=4, the
+    // d=0 pad block, subnormal-f16 d) was never probed -- and it is the
+    // class the Qwen2.5-0.5B GPTQ serving path exercises on EVERY
+    // projection except down_proj.
+    println!("\n--- requant arm (encode_q6k_packed; #57) ---");
+    {
+        /// Value-level dequant of the GPU packed form (the encoder's own
+        /// layout, pinned by the pack/serialize identity + the kernel
+        /// probe arms): element `within` -> half=within/128,
+        /// sub=(within%128)/32, l=within%32, g=within/16.
+        fn dequant_packed_row(packed: &[u32], row: usize, k_blocks: usize, out: &mut Vec<f32>) {
+            out.clear();
+            out.reserve(k_blocks * 256);
+            for blk in 0..k_blocks {
+                let base = (row * k_blocks + blk) * 53;
+                let d = f32::from_bits(packed[base]);
+                let mut sc = [0f32; 16];
+                for w in 0..4usize {
+                    for b in 0..4usize {
+                        sc[w * 4 + b] = ((packed[base + 1 + w] >> (b * 8)) & 255) as f32 - 128.0;
+                    }
+                }
+                let ql_byte =
+                    |i: usize| -> u8 { ((packed[base + 5 + i / 4] >> ((i % 4) * 8)) & 255) as u8 };
+                let qh_byte =
+                    |i: usize| -> u8 { ((packed[base + 37 + i / 4] >> ((i % 4) * 8)) & 255) as u8 };
+                for within in 0..256usize {
+                    let half = within / 128;
+                    let sub = (within % 128) / 32;
+                    let l = within % 32;
+                    let g = within / 16;
+                    let ql_idx = half * 64 + l + (sub % 2) * 32;
+                    let nib = (ql_byte(ql_idx) >> ((sub / 2) * 4)) & 0xF;
+                    let qh_idx = half * 32 + l;
+                    let hi = (qh_byte(qh_idx) >> (sub * 2)) & 0x3;
+                    let q6 = nib | (hi << 4);
+                    out.push((q6 as f32 - 32.0) * d * sc[g]);
+                }
+            }
+        }
+
+        for &(n, k, k_store) in &[
+            (896usize, 896usize, 1024usize),    // q/o_proj (k side padded)
+            (4864usize, 896usize, 1024usize),   // gate/up (n side)
+            (896usize, 4864usize, 4864usize),   // down_proj (unpadded control)
+            (151936usize, 896usize, 1024usize), // lm_head
+        ] {
+            let k_blocks = k_store / 256;
+            let mut rng = Rng(0x574A_1600 + n as u64 + k as u64);
+            // Census-scale weights: |w| <= 0.06 (d subnormal in f16).
+            let w: Vec<f32> = (0..n * k).map(|_| rng.f32_in(-0.06, 0.06)).collect();
+            let packed_host =
+                tempura_engine::q6k_encode::encode_q6k_packed(&w, n, k, k_store).expect("encode");
+            let packed = upload(&packed_host, &stream);
+            let mut x_host = vec![0f32; k_store];
+            for v in x_host.iter_mut().take(k) {
+                *v = rng.f32_in(-1.0, 1.0);
+            }
+            // CPU f64 reference per row
+            let mut w_dec = Vec::new();
+            let mut ref_out = vec![0f64; n];
+            for row in 0..n {
+                dequant_packed_row(&packed_host, row, k_blocks, &mut w_dec);
+                let mut acc = 0f64;
+                for i in 0..k_store {
+                    acc += w_dec[i] as f64 * x_host[i] as f64;
+                }
+                ref_out[row] = acc;
+            }
+
+            // The ENGINE call shape: m=257, capped 16-row chunks with
+            // row_offset stepping (the q6k batch path's exact production
+            // geometry -- the single m=16 probe chunk above does not
+            // cover the offset stepping or the tail chunk).
+            {
+                let m = 257usize;
+                let label = format!("requant [n={n}, k={k}, k_store={k_store}]");
+                let mut xm = vec![0f32; m * k_store];
+                for r in 0..m {
+                    for i in 0..k {
+                        xm[r * k_store + i] = x_host[i] + (r as f32) * 1e-3;
+                    }
+                }
+                let xm_dev = upload(&xm, &stream);
+                let out: Arc<Tensor<f32>> = api::zeros::<f32>(&[m * n])
+                    .sync_on(&stream)
+                    .expect("engine-shape out alloc")
+                    .into();
+                let mut row = 0usize;
+                for &rows in &tempura_engine::pipeline::capped_batch_chunks(m, 2, 16) {
+                    oxide
+                        .forward_sm120_batch_rows(
+                            &xm_dev,
+                            row,
+                            &packed,
+                            &out,
+                            row,
+                            n,
+                            k_blocks,
+                            rows,
+                            stream.cu_stream(),
+                        )
+                        .expect("engine-shape db_batch rows");
+                    row += rows;
+                }
+                let got = out.to_host_vec().sync_on(&stream).expect("engine-shape dl");
+                // reference: row r uses x_r = x_host + r*1e-3
+                let mut bad = 0usize;
+                let mut max_rel = 0f64;
+                let mut w_dec2 = Vec::new();
+                dequant_packed_row(&packed_host, 0, k_blocks, &mut w_dec2);
+                for r in 0..m {
+                    let mut ref_acc = 0f64;
+                    for i in 0..k_store {
+                        ref_acc += w_dec2[i] as f64 * (x_host[i] as f64 + r as f64 * 1e-3);
+                    }
+                    let wsum: f64 = w_dec2.iter().map(|v| (*v as f64).abs()).sum();
+                    let e = (got[r * n] as f64 - ref_acc).abs();
+                    let rel = e / (wsum * 0.5 + 1e-30);
+                    if rel > 1e-4 {
+                        bad += 1;
+                    }
+                    max_rel = max_rel.max(rel);
+                }
+                // note: reference checks only column 0 per row (the full
+                // row set was gated at m=16 above; this arm pins the
+                // chunked/offset geometry).
+                let ok = bad == 0;
+                if !ok {
+                    any_fail = true;
+                }
+                println!(
+                    "  {label} m=257 chunked {}: max_rel(col0)={max_rel:.3e} bad={bad}/{m}",
+                    if ok { "OK" } else { "MISMATCH" },
+                );
+            }
+
+            // The SLOT-SUBMIT route (#57 aliasing fix): the engine's m=1
+            // decode dispatch takes the scratch slot and submits
+            // kpar_d2d_into_on into it -- a wrapper the forward_kpar_d2d
+            // arms above do not cover.
+            {
+                let label = format!("requant-slot [n={n}, k={k}, k_store={k_store}]");
+                let out_tensor: Tensor<f32> = api::zeros::<f32>(&[n])
+                    .sync_on(&stream)
+                    .expect("slot out alloc");
+                let x1 = upload(&x_host, &stream);
+                let returned: Arc<Tensor<f32>> = unsafe {
+                    oxide
+                        .submit_kpar_d2d_into_on(
+                            &x1,
+                            &packed,
+                            out_tensor,
+                            n,
+                            k_blocks,
+                            stream.cu_stream(),
+                        )
+                        .expect("slot submit")
+                };
+                let got = returned.to_host_vec().sync_on(&stream).expect("slot dl");
+                let mut max_rel = 0f64;
+                let mut bad = 0usize;
+                let mut w_dec2 = Vec::new();
+                for row in 0..n {
+                    dequant_packed_row(&packed_host, row, k_blocks, &mut w_dec2);
+                    let wsum: f64 = w_dec2.iter().map(|v| (*v as f64).abs()).sum();
+                    let e = (got[row] as f64 - ref_out[row]).abs();
+                    let r = e / (wsum * 0.5 + 1e-30);
+                    if r > 1e-4 {
+                        bad += 1;
+                    }
+                    max_rel = max_rel.max(r);
+                }
+                let ok = bad == 0;
+                if !ok {
+                    any_fail = true;
+                }
+                println!(
+                    "  {label}: {} max_rel={max_rel:.3e} bad={bad}/{n} (gate 1e-4)",
+                    if ok { "OK" } else { "MISMATCH" },
+                );
+            }
+
+            for &m in &[1usize, 16] {
+                let label = format!("requant [n={n}, k={k}, k_store={k_store}]");
+                let got: Vec<f32> = if m == 1 {
+                    let x1 = upload(&x_host, &stream);
+                    let out = oxide
+                        .forward_kpar_d2d(&x1, &packed, n, k_blocks)
+                        .expect("kpar gemv");
+                    out.to_host_vec().sync_on(&stream).expect("kpar dl")
+                } else {
+                    let mut xm = vec![0f32; m * k_store];
+                    for r in 0..m {
+                        xm[r * k_store..(r + 1) * k_store].copy_from_slice(&x_host);
+                    }
+                    let xm_dev = upload(&xm, &stream);
+                    let out: Arc<Tensor<f32>> = api::zeros::<f32>(&[m * n])
+                        .sync_on(&stream)
+                        .expect("batch out alloc")
+                        .into();
+                    oxide
+                        .forward_sm120_batch_rows(
+                            &xm_dev,
+                            0,
+                            &packed,
+                            &out,
+                            0,
+                            n,
+                            k_blocks,
+                            m,
+                            stream.cu_stream(),
+                        )
+                        .expect("db_batch rows");
+                    let all = out.to_host_vec().sync_on(&stream).expect("batch dl");
+                    all.into_iter().take(n).collect()
+                };
+                let mut max_rel = 0f64;
+                let mut bad = 0usize;
+                for row in 0..n {
+                    let mut w_dec2 = Vec::new();
+                    dequant_packed_row(&packed_host, row, k_blocks, &mut w_dec2);
+                    let wsum: f64 = w_dec2.iter().map(|v| (*v as f64).abs()).sum();
+                    let e = (got[row] as f64 - ref_out[row]).abs();
+                    let r = e / (wsum * 0.5 + 1e-30);
+                    if r > 1e-4 {
+                        bad += 1;
+                    }
+                    max_rel = max_rel.max(r);
+                }
+                let ok = bad == 0;
+                if !ok {
+                    any_fail = true;
+                    for row in 0..n {
+                        let mut w_dec2 = Vec::new();
+                        dequant_packed_row(&packed_host, row, k_blocks, &mut w_dec2);
+                        let wsum: f64 = w_dec2.iter().map(|v| (*v as f64).abs()).sum();
+                        let e = (got[row] as f64 - ref_out[row]).abs();
+                        if e / (wsum * 0.5 + 1e-30) > 1e-4 {
+                            println!(
+                                "    row {row}: got={:.6} ref={:.6} |e|={:.3e} wsum={:.3e}",
+                                got[row], ref_out[row], e, wsum
+                            );
+                            break;
+                        }
+                    }
+                }
+                println!(
+                    "  {label} m={m} {}: max_rel={max_rel:.3e} bad={bad}/{n} (gate 1e-4 vs w-abs-sum)",
+                    if ok { "OK" } else { "MISMATCH" },
+                );
+            }
+        }
+    }
     println!(
         "\n=== probe-q6k-batch: {} ===",
         if any_fail { "FAIL" } else { "PASS" }

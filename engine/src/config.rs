@@ -8,6 +8,8 @@ pub enum ConfigError {
     Json(#[from] serde_json::Error),
     #[error("missing required field: {0}")]
     MissingField(&'static str),
+    #[error("W4A16 quantization_config: {0}")]
+    W4a16(#[from] crate::w4a16::W4a16Error),
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,10 @@ pub struct ModelConfig {
     pub layer_norm_eps: f32,
     pub tensor_parallel_size: usize,
     pub quantization: Option<QuantConfig>,
+    /// W4A16 packed-safetensors quantization (GPTQ/AWQ) parsed from the
+    /// HF config.json `quantization_config` (#57 rung 1). `None` = the
+    /// checkpoint is F32/F16/BF16 or GGUF-side quantized.
+    pub w4a16: Option<crate::w4a16::W4a16Config>,
     pub use_qk_norm: bool,
     pub use_f16_kv: bool,
     pub sliding_window: Option<usize>,
@@ -459,6 +465,7 @@ impl ModelConfig {
             layer_norm_eps: 1e-5,
             tensor_parallel_size: 1,
             quantization: None,
+            w4a16: None,
             use_qk_norm: false,
             use_f16_kv: false,
             sliding_window: None,
@@ -509,6 +516,7 @@ impl ModelConfig {
             layer_norm_eps: 1e-5,
             tensor_parallel_size: 1,
             quantization: None,
+            w4a16: None,
             use_qk_norm: false,
             use_f16_kv: false,
             sliding_window: None,
@@ -559,6 +567,7 @@ impl ModelConfig {
             layer_norm_eps: 1e-5,
             tensor_parallel_size: 1,
             quantization: None,
+            w4a16: None,
             use_qk_norm: false,
             use_f16_kv: false,
             sliding_window: None,
@@ -609,6 +618,7 @@ impl ModelConfig {
             layer_norm_eps: 1e-6,
             tensor_parallel_size: 1,
             quantization: None,
+            w4a16: None,
             use_qk_norm: false,
             use_f16_kv: false,
             sliding_window: None,
@@ -659,6 +669,7 @@ impl ModelConfig {
             layer_norm_eps: 1e-5,
             tensor_parallel_size: 1,
             quantization: None,
+            w4a16: None,
             use_qk_norm: false,
             use_f16_kv: false,
             sliding_window: None,
@@ -788,6 +799,17 @@ impl ModelConfig {
             }),
             _ => None,
         };
+
+        // W4A16 packed-safetensors checkpoints (GPTQ/AWQ): the
+        // `quantization_config` block IS the format contract; the parse
+        // enforces the constraint matrix fail-closed (#57 rung 1). The
+        // summary feeds the formerly-dead QuantConfig::{gptq,awq}
+        // producers; the full config rides ModelConfig for the loader.
+        let w4a16 = match v.get("quantization_config") {
+            Some(qc) => crate::w4a16::W4a16Config::from_quantization_config(qc)?,
+            None => None,
+        };
+        let quantization = quantization.or_else(|| w4a16.as_ref().map(|c| c.quant_config()));
 
         let rope_scaling = v.get("rope_scaling").and_then(|rs| {
             let scaling_type = match rs.get("type").and_then(|t| t.as_str())? {
@@ -1007,6 +1029,7 @@ impl ModelConfig {
             layer_norm_eps,
             tensor_parallel_size: 1,
             quantization,
+            w4a16,
             use_qk_norm,
             use_f16_kv: false,
             sliding_window: v

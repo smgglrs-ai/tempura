@@ -65,3 +65,38 @@ memory cap + timeout) burn this file down.
 ## Closed
 
 (migrate entries here with the closing round/date)
+
+## w4a16 AWQ roundtrip Kani shard (added 2027-01-01, #57 rung 1)
+
+- WHAT: the `w4a16_awq_roundtrip_bounded` harness (a fully-symbolic packed
+  word through `awq_dequant_f32`, asserting the exact per-slot roundtrip under
+  the AWQ interleave; the shard that CAUGHT the group_size=-1 per-channel
+  indexing bug, fixed + unit-pinned at 09614b0b).
+- WHY deferred: VERIFIED locally twice under the org's 33 GB cap (~5-10 min),
+  but the per-element `round_via_f16` conversion tree costs ~3 GB/slot and
+  OOMs CI's smaller runners at every reduction tried (8-slot loop, symbolic
+  slot index, 8 GB cap). CI is the merge boundary, so the shard moves here.
+- HOLDING GATE: the LOCAL verification record (docs/status 2027-01-01d), the
+  per-channel -1 unit pin, the layout pin, the bit-exact oracle fixture
+  (114,688 elements vs vLLM 0.36's executing dequant), and the ppl gate
+  (tempura/cpu == vllm at 1.0000).
+- TRIGGER: a CI runner class with >= 32 GB for the Kani matrix, or a Kani/CBMC
+  upgrade with a cheaper float-conversion encoding.
+
+## w4a16 AWQ dequant Kani shard (added 2027-01-01, #57 rung 1)
+
+- WHAT: a `w4a16_awq_dequant_bounded` harness for `awq_dequant_f32` (full
+  index-safety + value-class bounds over symbolic packed words).
+- WHY deferred: the per-element `round_via_f16` conversion's subnormal branch
+  tree makes the CBMC formula OOM at every cap tried (33 GB and 56 GB, k=8/n=8
+  two-group shape, even with only TWO symbolic words -- the 64 concrete
+  elements' conversion trees alone exceed the cap). The gptq twin (same shape,
+  plain f32 multiply, no conversion) verifies in ~20 s.
+- HOLDING GATE: `w4a16_awq_roundtrip_bounded` (VERIFIED: full-symbolic packed
+  word through dequant + the composition), the per-channel -1 unit pin, the
+  layout pin, the bit-exact oracle fixture (114,688 elements vs vLLM 0.36's
+  executing dequant), and the end-to-end ppl gate (tempura/cpu == vllm at
+  1.0000).
+- TRIGGER: a Kani/CBMC upgrade with a smaller float-conversion encoding, or a
+  harness decomposition that stubs `f32_to_f16` (the value class then carried
+  entirely by the unit + oracle gates).
