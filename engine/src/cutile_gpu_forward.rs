@@ -22241,6 +22241,21 @@ impl CutileGpuModel {
             );
         }
 
+        if let Ok(path) = std::env::var("TEMPURA_PF_DUMP_HIDDEN") {
+            use std::io::Write;
+            let host = hidden_dev
+                .to_host_vec()
+                .sync_on(self.matmul.stream())
+                .expect("PF hidden dump dl");
+            let mut f = std::fs::File::create(&path).unwrap();
+            for v in host.iter() {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+            eprintln!(
+                "[dbg] PF hidden [{} elems] dumped to {path}",
+                host.len()
+            );
+        }
         // -- 3. Final norm + lm_head --------------------------------------------
         // For decode (seq_len=1) hidden_dev IS the last token -- pass it directly
         // to the final RMSNorm, skipping the unnecessary D->H download + H->D re-upload
