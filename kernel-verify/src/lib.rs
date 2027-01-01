@@ -1061,7 +1061,7 @@ fn compare_q4k_single(
 ) -> KernelTestResult {
     let test_name = format!("q4k m={} n={} k={}", cfg.m, cfg.n, cfg.k);
 
-    if cfg.k % Q4K_BLOCK_SIZE != 0 {
+    if !cfg.k.is_multiple_of(Q4K_BLOCK_SIZE) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1469,7 +1469,7 @@ fn compare_vec_dot_single(
 ) -> KernelTestResult {
     let test_name = format!("vec_dot {:?} n={}", format, n);
     let bs = format.block_size();
-    if n % bs != 0 || n == 0 {
+    if !n.is_multiple_of(bs) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2081,7 +2081,7 @@ fn compare_quantize_single(
 ) -> KernelTestResult {
     let test_name = format!("quantize {:?} n={}", format, n);
     let bs = format.block_size();
-    if n % bs != 0 || n == 0 {
+    if !n.is_multiple_of(bs) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2310,7 +2310,7 @@ fn compare_dequant_single(
 ) -> KernelTestResult {
     let test_name = format!("dequant {:?} n={}", format, n);
     let bs = format.block_size();
-    if n % bs != 0 || n == 0 {
+    if !n.is_multiple_of(bs) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2811,7 +2811,7 @@ fn compare_q6k_single(
 ) -> KernelTestResult {
     let test_name = format!("q6k m={} n={} k={}", cfg.m, cfg.n, cfg.k);
 
-    if cfg.k % Q6K_BLOCK_SIZE != 0 {
+    if !cfg.k.is_multiple_of(Q6K_BLOCK_SIZE) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2898,7 +2898,7 @@ fn compare_i2s_single(
 ) -> KernelTestResult {
     let test_name = format!("i2s m={} n={} k={}", cfg.m, cfg.n, cfg.k);
 
-    if cfg.k % I2S_BLOCK_SIZE != 0 {
+    if !cfg.k.is_multiple_of(I2S_BLOCK_SIZE) {
         return KernelTestResult {
             test_name,
             pass: false,
