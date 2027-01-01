@@ -153,12 +153,12 @@ static TABLE: OnceLock<[TypeKernels; N_TYPES]> = OnceLock::new();
 ///    see): `q5k_preq_range_q8k` called `ggml_vec_dot_q5_k_q8_k`
 ///    unconditionally on x86_64, and a target-cpu=native binary carried
 ///    to a non-AVX2 host would fault in the Q6K dispatch arm too.
-/// The env read and the feature probe happen INSIDE get_or_init, so the
-/// bisect costs nothing per dot -- the hot path is the same fn-pointer
-/// call either way. Lazy-init ordering: an in-process env mutation after
-/// the first init() is silently ignored (the table is cached); the
-/// wiring tests below therefore drive children through `--exact` in
-/// fresh processes.
+///    The env read and the feature probe happen INSIDE get_or_init, so the
+///    bisect costs nothing per dot -- the hot path is the same fn-pointer
+///    call either way. Lazy-init ordering: an in-process env mutation after
+///    the first init() is silently ignored (the table is cached); the
+///    wiring tests below therefore drive children through `--exact` in
+///    fresh processes.
 pub fn init() -> &'static [TypeKernels; N_TYPES] {
     TABLE.get_or_init(|| {
         #[allow(unused_mut)]
@@ -482,7 +482,7 @@ mod tests {
     ///   - avxvnni/avx512vnni feature builds: the vnni arm -> 1.0;
     ///   - avx2+fma-only builds: the plain AVX2 twin -> 0.0;
     ///   - neither: the scalar registry arm itself -> 0.0.
-    /// A wrong-arm answer cannot pass both halves of the pair.
+    ///     A wrong-arm answer cannot pass both halves of the pair.
     fn q6k_bisect_child_check(tag: &str) {
         if !is_x86_avx2_fma() {
             eprintln!("SKIP {tag}: host lacks AVX2+FMA");

@@ -10702,10 +10702,10 @@ mod q4k_bisect {
     ///    y.d = -256 -> d_B = +1.0.
     ///  - block C (mirror of A with the signs flipped so y.d = -256,
     ///    d_C = -18944).
-    /// The scalar arm keeps block B's 1.0 (sums[2] = 1.0); the raw
-    /// AVX2 arm ABSORBS it (fmadd(-16841216 + 1) ties back down at the
-    /// spacing-2 region [2^24, 2^25)) and the lanes cancel: bisected
-    /// 1.0, default 0.0.
+    ///    The scalar arm keeps block B's 1.0 (sums[2] = 1.0); the raw
+    ///    AVX2 arm ABSORBS it (fmadd(-16841216 + 1) ties back down at the
+    ///    spacing-2 region [2^24, 2^25)) and the lanes cancel: bisected
+    ///    1.0, default 0.0.
     #[test]
     fn q4k_decode_bisect_child() {
         if !host_avx2_fma() {

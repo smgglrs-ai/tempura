@@ -1370,14 +1370,14 @@ mod tests {
     ///     the spacing-2 below 2^25), the AVX2 lane keeps 2^25 and summs
     ///     picks up -2.0;
     ///   - C: main term 2*1 = +2 (sc0=1, element 0: weight 1 x act 1).
-    /// Scalar: 33554430 + 2 = 33554432 = 2^25 exactly. AVX2: the fmadd's
-    /// single rounding of 2^25 + 2 = 33554434 ties at the spacing-4 above
-    /// 2^25 and RNE rounds it BACK DOWN to 2^25 (the +2 absorbed), then
+    ///     Scalar: 33554430 + 2 = 33554432 = 2^25 exactly. AVX2: the fmadd's
+    ///     single rounding of 2^25 + 2 = 33554434 ties at the spacing-4 above
+    ///     2^25 and RNE rounds it BACK DOWN to 2^25 (the +2 absorbed), then
     /// + summs(-2.0) = 33554430. Scalar 2^25, AVX2 2^25 - 2; bitwise
-    /// distinct. (The first cut aimed at 33554430-vs-33554428 around the
-    /// same boundary -- WRONG: 33554430 < 2^25 lives at spacing-2 and is
-    /// exactly representable, so both chains rounded identically. The pin
-    /// must CROSS 2^25 to hit the spacing-4 tie.)
+    ///   distinct. (The first cut aimed at 33554430-vs-33554428 around the
+    ///   same boundary -- WRONG: 33554430 < 2^25 lives at spacing-2 and is
+    ///   exactly representable, so both chains rounded identically. The pin
+    ///   must CROSS 2^25 to hit the spacing-4 tie.)
     #[test]
     fn avx2_q5_k_mins_chain_reassociation_counterexample() {
         if !is_x86_avx2() {

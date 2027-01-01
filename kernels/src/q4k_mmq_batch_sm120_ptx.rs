@@ -84,14 +84,14 @@ pub const ENTRY_REDUCE: &str = "q4k_mmq_split_reduce";
 ///     the 2026-10-29 MXFP4 epilogue-read fusion died on scattered
 ///     cross-CTA HBM reads; here the partner value comes from a sibling
 ///     warp's registers via coalesced smem).
-/// Numerics: the gate and up accumulators individually keep the exact
-/// unfused op sequence and (kb, g, jt) order; silu-mul is applied to the
-/// same f32 values with the cutile silu_mul op sequence (ex2.approx exp,
-/// div.rn reciprocal -- probe-gated BITWISE vs the unfused pair).
-/// k-split composes: splits > 1 writes gate/up partials to SEPARATE
-/// buffers and the fused `q4k_mmq_glu_split_reduce` applies silu-mul after
-/// the fixed-order ascending-z combine (bit-identical to the unfused
-/// split + silu_mul sequence).
+///     Numerics: the gate and up accumulators individually keep the exact
+///     unfused op sequence and (kb, g, jt) order; silu-mul is applied to the
+///     same f32 values with the cutile silu_mul op sequence (ex2.approx exp,
+///     div.rn reciprocal -- probe-gated BITWISE vs the unfused pair).
+///     k-split composes: splits > 1 writes gate/up partials to SEPARATE
+///     buffers and the fused `q4k_mmq_glu_split_reduce` applies silu-mul after
+///     the fixed-order ascending-z combine (bit-identical to the unfused
+///     split + silu_mul sequence).
 pub const ENTRY_GLU_J64: &str = "q4k_mmq_glu_batch_sm120_j64";
 pub const ENTRY_GLU_J128: &str = "q4k_mmq_glu_batch_sm120_j128";
 pub const ENTRY_GLU_REDUCE: &str = "q4k_mmq_glu_split_reduce";

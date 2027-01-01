@@ -190,12 +190,12 @@ pub unsafe fn run_microtile_avx2<const NB: usize, const AW: usize>(
 ///   - BIAS != 0 (Q6_K: 32): the sign trick (w = q0 - BIAS fits i8 for
 ///     Wmax+BIAS <= 127; maddubs(|w|, sign(q1, w))) -- the same body the
 ///     IQ4_XS arm runs at BIAS=128.
-/// The HAS_MIN chain (upstream :297-310): `s2` accumulates
-/// `mins[s] * bsums` per subblock in exact i32 (the per-16 bsums loaded
-/// as i32 vectors and summed for SUBBLK=32), and the epilogue folds
-/// `result = d0*cvt(s1) - dmin0*cvt(s2)` (fnmadd) before the d1 FMA --
-/// ONE cvt per chain per slab, the same fold shape as the VNNI arm
-/// (BIT-IDENTICAL, the round-2 claim extended to the mins chain).
+///     The HAS_MIN chain (upstream :297-310): `s2` accumulates
+///     `mins[s] * bsums` per subblock in exact i32 (the per-16 bsums loaded
+///     as i32 vectors and summed for SUBBLK=32), and the epilogue folds
+///     `result = d0*cvt(s1) - dmin0*cvt(s2)` (fnmadd) before the d1 FMA --
+///     ONE cvt per chain per slab, the same fold shape as the VNNI arm
+///     (BIT-IDENTICAL, the round-2 claim extended to the mins chain).
 ///
 /// # Safety
 /// AVX2+FMA must be available at runtime (the caller gates on

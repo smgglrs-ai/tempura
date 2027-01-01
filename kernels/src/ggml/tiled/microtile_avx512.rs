@@ -370,8 +370,8 @@ pub unsafe fn run_microtile_vnni<const NB: usize, const AW: usize>(
 ///     :170-183 -- computed AFTER the band pass, no dpbusd dependency,
 ///     no register pressure) and the epilogue's
 ///     `result = d0*cvt(s1) - dmin0*cvt(s2)` (fnmadd, :191-199).
-/// The src1 interleave repack is UNCHANGED (format-agnostic) -- the KQ
-/// caller repacks at the j0 head exactly like the grid arm.
+///     The src1 interleave repack is UNCHANGED (format-agnostic) -- the KQ
+///     caller repacks at the j0 head exactly like the grid arm.
 ///
 /// # Safety
 /// AVX512F+VL+DQ+VNNI (+FMA) must be available at runtime; `t1` must
