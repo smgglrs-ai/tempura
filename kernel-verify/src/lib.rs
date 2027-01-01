@@ -1227,7 +1227,7 @@ fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
 // inference produces.
 
 fn blocks_to_bytes<T: Copy>(blocks: &[T]) -> Vec<u8> {
-    let bytes = blocks.len() * std::mem::size_of::<T>();
+    let bytes = std::mem::size_of_val(blocks);
     unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, bytes).to_vec() }
 }
 
@@ -1736,7 +1736,7 @@ fn make_gemm_iq4xs_acts(m: usize, k: usize, seed: u64) -> Vec<u8> {
     let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; m * kblocks];
     for r in 0..m {
         let mut row = &mut blocks[r * kblocks..(r + 1) * kblocks];
-        tempura_kernels::ggml::quantize::quantize_row_q8_k(&src[r * k..(r + 1) * k], &mut row);
+        tempura_kernels::ggml::quantize::quantize_row_q8_k(&src[r * k..(r + 1) * k], row);
     }
     let bytes = blocks.len() * std::mem::size_of::<BlockQ8K>();
     unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, bytes).to_vec() }
@@ -3292,7 +3292,7 @@ mod tests {
             }
         }
         let mut rng = Rng(0x1234_5678_9abc_def1);
-        let f16 = |r: &mut Rng| (0x1000 + (r.next() % 0x6700) as u16);
+        let f16 = |r: &mut Rng| 0x1000 + (r.next() % 0x6700) as u16;
 
         for nb in [1usize, 3, 8] {
             let xs: Vec<BlockQ4K> = (0..nb)
@@ -7205,8 +7205,8 @@ mod tests {
         ]);
 
         println!(
-            "\n{:<22} {:<16} {:>12} {}",
-            "Kernel", "Reference", "Error bound", "Proof"
+            "\n{:<22} {:<16} {:>12} Proof",
+            "Kernel", "Reference", "Error bound"
         );
         println!("{}", "-".repeat(90));
         for r in &rows {
