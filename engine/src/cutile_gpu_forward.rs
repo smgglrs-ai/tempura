@@ -22244,6 +22244,7 @@ impl CutileGpuModel {
         if let Ok(path) = std::env::var("TEMPURA_PF_DUMP_HIDDEN") {
             use std::io::Write;
             let host = hidden_dev
+                .clone()
                 .to_host_vec()
                 .sync_on(self.matmul.stream())
                 .expect("PF hidden dump dl");
