@@ -9260,7 +9260,12 @@ impl CutileGpuModel {
         // safe). Slot-hit = the capture-legal submit (no alloc/sync);
         // slot-miss (drained or caller-held) falls back to the shared
         // scratch -- single-live-output callers only, the pre-#57 class.
-        let kpar_slot_tensor = {
+        let kpar_available = self
+            .oxide_q6k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar())
+            .unwrap_or(false);
+        let kpar_slot_tensor = if kpar_available {
             let mut pool = self.scratch.borrow_mut();
             match pool[slot].take() {
                 Some(arc) => match Arc::try_unwrap(arc) {
@@ -9272,35 +9277,34 @@ impl CutileGpuModel {
                 },
                 None => None,
             }
+        } else {
+            None
         };
         if let Some(tensor) = kpar_slot_tensor {
             if let Some(oxide) = &self.oxide_q6k_gemv {
-                if oxide.has_kpar() {
-                    if let Ok(result) = unsafe {
-                        oxide.submit_kpar_d2d_into_on(
-                            &a_flat,
-                            &dw.tensor,
-                            tensor,
-                            dw.n,
-                            dw.k_blocks,
-                            self.matmul.stream().cu_stream(),
-                        )
-                    } {
-                        self.scratch.borrow_mut()[slot] = Some(result.clone());
-                        return result;
-                    }
+                if let Ok(result) = unsafe {
+                    oxide.submit_kpar_d2d_into_on(
+                        &a_flat,
+                        &dw.tensor,
+                        tensor,
+                        dw.n,
+                        dw.k_blocks,
+                        self.matmul.stream().cu_stream(),
+                    )
+                } {
+                    self.scratch.borrow_mut()[slot] = Some(result.clone());
+                    return result;
                 }
             }
-            // No kpar / submit failed: restore the slot and fall through
-            // to the slot arms below (the pre-existing non-kpar path).
-            self.scratch.borrow_mut()[slot] = Some(Arc::new(tensor));
+            // Submit failed (the submit consumes the tensor -- the slot
+            // stays empty; the shared-scratch fallback below serves the
+            // pre-#57 single-live-output class).
         }
-        if let Some(oxide) = &self.oxide_q6k_gemv {
-            if oxide.has_kpar() {
-                return oxide
-                    .forward_kpar_d2d(&a_flat, &dw.tensor, dw.n, dw.k_blocks)
-                    .expect("OxideQ6kGemv::forward_kpar_d2d failed in gemm_q6k_d2d_slot");
-            }
+        if kpar_available {
+            let oxide = self.oxide_q6k_gemv.as_ref().unwrap();
+            return oxide
+                .forward_kpar_d2d(&a_flat, &dw.tensor, dw.n, dw.k_blocks)
+                .expect("OxideQ6kGemv::forward_kpar_d2d failed in gemm_q6k_d2d_slot");
         }
 
         let maybe_tensor = {
