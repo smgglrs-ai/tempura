@@ -263,12 +263,19 @@ fn main() {
     let t0 = Instant::now();
     let model_p = Path::new(&model_path);
     let (mut config, qw) = if model_p.is_dir() {
-        // BF16 safetensors directory: load config.json + raw BF16 weights.
+        // Safetensors directory: W4A16 (GPTQ/AWQ, #57) loads through the
+        // dequantizing loader (the Q6K-requant serving class); plain
+        // BF16/F16/F32 dirs keep the bf16 loader.
         let config_path = model_p.join("config.json");
         let cfg = ModelConfig::from_hf_config(&config_path)
             .expect("failed to read config.json");
-        let qw = QuantizedWeights::from_safetensors_bf16_dir(model_p)
-            .expect("failed to load safetensors");
+        let qw = if let Some(w) = &cfg.w4a16 {
+            QuantizedWeights::from_safetensors_w4a16_dir(model_p, w)
+                .expect("failed to load W4A16 safetensors")
+        } else {
+            QuantizedWeights::from_safetensors_bf16_dir(model_p)
+                .expect("failed to load safetensors")
+        };
         (cfg, qw)
     } else {
         let loader = GgufLoader::from_file_quantized(model_p)
