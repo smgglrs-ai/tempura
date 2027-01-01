@@ -9611,32 +9611,16 @@ impl CutileGpuModel {
                 pooled.is_some()
             );
         }
-        // #57, two defects of the W4A16 requant prefill (the first model
-        // class with BOTH q6k-batch projections AND Qwen2 q/k/v biases):
-        //
-        // 1. OWNERSHIP: the q6k batch path PARKS a clone in the prefill
-        //    pool, so try_unwrap fails on its outputs and the old Err arm
-        //    SILENTLY SKIPPED the bias. Fall back to a fresh device copy
-        //    (the pool's unbiased original is overwritten by the next
-        //    consumer).
-        // 2. RANK: the q6k batch path returns RANK-1 [m*n] outputs; the
-        //    f32 GEMM returns rank-2 [m, n]. partition([b]) semantics
-        //    differ by rank, and the rank-1 form SCRAMBLES the bias
-        //    tiling (every b-chunk treated as a row). Normalize to
-        //    [rows, cols] ON THE OWNED TENSOR (a reshape of the shared
-        //    original keeps shared storage -- the partition panics).
+        // #57: the q6k batch path PARKS a clone in the prefill pool, so
+        // try_unwrap ALWAYS fails on its outputs and the old Err arm
+        // SILENTLY SKIPPED the bias -- every W4A16 requant prefill
+        // dropped Qwen2's q/k/v biases (large: mean |q bias| ~2.7 on the
+        // census model -- the skip alone produced ppl 46). Fall back to a
+        // fresh device copy; the pool's unbiased original is overwritten
+        // by the next consumer. (The bias kernel takes the RANK-1
+        // partitioned form -- do NOT reshape to [rows, cols].)
         let owned: Tensor<f32> = match Arc::try_unwrap(x) {
-            Ok(tensor) => {
-                if tensor.shape().len() == 1 && tensor.size() % cols == 0 && tensor.size() > cols
-                {
-                    let rows = tensor.size() / cols;
-                    tensor
-                        .reshape(&[rows, cols])
-                        .expect("apply_qkv_bias: rank fix reshape")
-                } else {
-                    tensor
-                }
-            }
+            Ok(tensor) => tensor,
             Err(x_back) => {
                 let stream = self.matmul.stream();
                 let copy = api::zeros::<f32>(&[x_back.size()])
@@ -9656,13 +9640,7 @@ impl CutileGpuModel {
                 } else {
                     self.scratch.borrow_mut()[slot] = Some(x_back.clone());
                 }
-                if copy.shape().len() == 1 && copy.size() % cols == 0 && copy.size() > cols {
-                    let rows = copy.size() / cols;
-                    copy.reshape(&[rows, cols])
-                        .expect("apply_qkv_bias: copy rank fix reshape")
-                } else {
-                    copy
-                }
+                copy
             }
         };
         if std::env::var("TEMPURA_DEBUG_QKV_BIAS").is_ok() {
