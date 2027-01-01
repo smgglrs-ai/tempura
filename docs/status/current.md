@@ -27619,3 +27619,80 @@ next step (laptop-safe; the trace exists); the pool-half re-landing
 stays gated on it. — the master close-out (the orchestrator's
 stall-watch takeover; all A worktrees clean+pushed at 8c4bafb9 /
 62c44563).**
+
+---
+
+**STATUS 2027-01-01a (main `728c3c72`, #58 / org #9 — THE OPTION-B TOOLCHAIN ROUND: the org floor stable 1.101.0 + the formalized aarch64 nightly exception + the cargo-deny turnkey flip):**
+
+The owner's option (b) for tempura's pin — the org's one repo the 2026-12-30
+alignment round left unflipped (its stable flip was a recorded aarch64 red,
+org #9 issuecomment-8213832769) — LANDED at `728c3c72`, 26 files:
+
+- **The pin**: `rust-toolchain.toml` → stable 1.101.0 (the org floor; the
+  x86_64 + CI surface, matching the other eight repos). The
+  `rust-src`/`rustc-dev` components retired with the nightly: the
+  cargo-oxide flows env-pin their own toolchain (1.99.1 + `RUSTC_BOOTSTRAP=1`,
+  gpu-remote.sh `oxide` + kernels/AGENTS.md) and never resolved the repo pin.
+- **The aarch64 exception (#58, tracked debt)**: the GB10 targets keep
+  nightly-2026-04-03 — the aligned nightly the GB10 builds already resolved —
+  because kernels' four NEON feature gates (stdarch_neon_f16, neon_dotprod,
+  arm_hints, f16; `kernels/src/lib.rs:5-8`) are E0554 on stable. Mechanism =
+  the gpu-remote.sh pattern, formalized: a uname-conditional
+  `export RUSTUP_TOOLCHAIN=nightly-2026-04-03` guard in every script that
+  runs cargo on a GB10 (17 scripts: the tp-wire/tp-serve/tp-ep/tp-compose/
+  tp-gpu2/tp-fabric-smoke fabric gates, the r29/r30 GB10 batteries,
+  gb10-window-bisect, the nemo-tp trio, the dual-host pd-quality/
+  tp-server-equivalence/tp-gen/ppl-gate), inline pins on every ssh-remote
+  build line, and BUILD_ENV folds where the env string rides both local and
+  peer builds. The aarch64 toolchain is UNCHANGED by the flip (same nightly
+  before and after via the env pin), so aarch64 fingerprints are
+  structurally preserved. The migration exit (gate-conditioning when the
+  four features stabilize) is #58; the exit check is a green
+  `RUSTUP_TOOLCHAIN=1.101.0 cargo check --workspace` on a GB10.
+- **The deny flip** (org #10 R2's rider, landed with this round per its
+  note): the in-tree cargo-deny job → the org reusable
+  `smgglrs-ai/.github/.github/workflows/cargo-deny.yml@v6` with
+  `config: deny.toml` (the three tracked advisory ignores + the
+  LLVM-exception license extension stay in-tree) and `rust-version:
+  1.101.0`. GREEN on the first run: `53043736437` — `using caller config:
+  deny.toml (policy ref: v6)`, the container floor installed (`default
+  toolchain set to '1.101.0-x86_64-unknown-linux-musl'`), `advisories ok,
+  bans ok, licenses ok, sources ok` over the `--all-features` graph.
+
+**Gates:** laptop `cargo check -p tempura-kernels` green under the resolved
+1.101.0 pin (NOTE: the laptop's PATH `cargo` is Fedora 1.100.0 and ignores
+toolchain files — the pin proof must go through `~/.cargo/bin/cargo`).
+**Kani CI at the tip GREEN**: run `53043735428` — 65 jobs, 64 success + 1
+skip (kani-server, the designed all-SKIP path), 0 failures, kani-kernels
+success; the full workspace compiled + verified under the repo pin on
+x86_64 runners. **Fishtank x86 battery GREEN** (r28-battery form, exit 0,
+`UVWIRE-BATTERY PASS`): workspace build + tests **1406/0** (excl bench-gpu)
++ the nixl edges + both pd-quality anchors at the CURRENT standing classes
+— gemma nll 14540.645888 / bits 40cc6652ac764aeb BIT-EXACT the 2026-12-24
+r30-anchor-x86 class (also the direct 1.101.0-numerics-bit-neutrality proof
+at this tip; the r28-battery step-7 LABEL still cites the superseded
+R4-era class 14536.398604/40cc64330577bdf9 — label staleness, the gate is
+exit-code + the script's four-arm verdict), qwen3 nll 13160.893604 / bits
+40c9b47261a060f3, four-arm verdict PASS, 0 NaN.
+
+**The 9b99 aarch64 check is QUEUED-BLOCKED, not failed** — the R8 arc
+(#50/#53: the official-class converter + the owner-go-ahead TP=3
+demonstration) holds all three GB10s cluster-wide; the rung-2 rehearsal
+completed and the next rung is fishtank-first, so the nodes sit reserved.
+The check is fully staged and runs the moment the leases free: bundle at
+`9b99:/tmp/opencode/optb-728c3c72.bundle` → in the `tempura` worktree,
+`git fetch <bundle> refs/heads/main && git checkout -B toolchain-optb
+FETCH_HEAD` → (1) the NEGATIVE arm `cargo check -p tempura-kernels` with
+NO pin (expect the loud failure — E0554 if 1.101.0 is present,
+missing-toolchain otherwise; 9b99 has no 1.101.0 installed, so the pin's
+load-bearing nature is proven either way), (2) the POSITIVE arm
+`RUSTUP_TOOLCHAIN=nightly-2026-04-03 cargo check --workspace` (the
+alignment round's d33b methodology, green expected), (3) the fingerprint
+arm `RUSTUP_TOOLCHAIN=nightly-2026-04-03 cargo test -p tempura-kernels`
+(the standing 536/0 aarch64 kernels battery). R8's own in-flight trees are
+pre-flip (nemochonk-tp3 @ 1083bcd08 carries the old file pin) — the flip
+cannot break its sequence.
+
+Cross-refs: org #9 (the round record), #58 (the debt), org #10
+issuecomment-8220135990 (the flip's unblock chain), org #9
+issuecomment-8225110078 §3 (the option-b framing).
