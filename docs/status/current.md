@@ -68,8 +68,17 @@ the hunts. Baseline: main 6cd437da CI-green.)**
   whitelist; scripts/vllm-ppl.py mirrors eval.rs semantics exactly).
   probe-q4k-batch PASS, probe-q6k-batch PASS (incl. the new arms),
   bench-decode-ops PASS -- the fork re-gate holds at v2026.12-capture.
-  The 6 w4a16 Kani shards run in CI's matrix (enumerated) + locally
-  under the cap. Sanitizer gate: [PENDING]. The bench-batch m>=2
+  **Kani: 5 w4a16 shards VERIFIED locally under the 33 GB cap** (the
+  awq roundtrip shard CAUGHT A REAL BUG: group_size=-1 indexed
+  scales[i/1] past the single group row -- fixed + unit-pinned; the
+  census checkpoints are g128 so the bug was latent, exactly what
+  Tier-0 is for). The awq DEQUANT shard OOMs CBMC at every cap tried
+  (33/56 GB -- the per-element round_via_f16 subnormal tree; the gptq
+  twin verifies in 20s) -> verification-debt.md with the holding gates.
+  **Sanitizer: memcheck over probe-q4k + probe-q6k (incl. the requant
+  arms) + decode-ops: 0 errors on all three**; racecheck/initcheck on
+  the probes [tail pending]. CI on PR #61: deny green, the Kani matrix
+  re-enumerated per push [final verdict pending]. The bench-batch m>=2
   ragged-batch path at 0.5B-class dims (14 heads / 896 / q_pad 1024) is
   broken for GGUF and W4A16 ALIKE (the Q4_K_M sibling panics at m=2; a
   routed finding for the batch-machinery owner, not this round -- the
