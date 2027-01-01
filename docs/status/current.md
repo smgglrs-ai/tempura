@@ -28383,10 +28383,13 @@ band < 5e-7 mean |Δlogit| / stage-2 (the fp16-scale seam) 1.5e-5, argmax
   contract, forward determinism, the chunked-carry == one-shot
   equivalence — logits AND state, the flavor band, greedy smoke, the
   config refusals); PR #67 CI (cargo-deny PASS, Kani running at close);
-  the fishtank serving battery + the server smoke on the anchor GGUF
-  [RUNNING at entry time — verdict in the #62 comment, the round
-  record].
+  the fishtank serving battery GREEN — 1397/0/27 across 30 suites (the
+  workspace test set incl. the 7 MLGRU gates, excl bench-gpu) — and
+  the server smoke GREEN (tempura serve on the anchor tq2_0 GGUF:
+  greedy "23+45=" -> "19=", deterministic across repeats, in-vocab, no
+  panic; the plumbing gate — the math gate is the oracle's).
 
-Cross-refs: tempura #62 (the groomed body + the round record), dashi #4
-(the M2 contract + the M3 receipts under results/m3-bridge/), org #10
-(the clippy debt — unwired, unchanged by this round).
+Cross-refs: tempura #62 (the groomed body + the round record,
+issuecomment-8291417450), dashi #4 (the M2 contract + the M3 receipts
+under results/m3-bridge/, issuecomment-8291420005), org #10 (the clippy
+debt — unwired, unchanged by this round).
