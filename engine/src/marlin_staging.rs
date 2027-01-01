@@ -226,9 +226,9 @@ pub fn awq_to_marlin_zero_points(qz: &[u32], num_groups: usize, n: usize) -> Res
     marlin_zero_points(&fixed, num_groups, n)
 }
 
-/// The e4m3 byte -> f32 decode (finite values; e4m3fn's single NaN code
+/// The e4m3 byte -> f32 decode (pub: the nvfp4 loader's dequant reuses it) (finite values; e4m3fn's single NaN code
 /// excluded by the scale class -- weight scales are positive).
-fn e4m3_to_f32(b: u8) -> f32 {
+pub fn e4m3_to_f32(b: u8) -> f32 {
     let sign = if b & 0x80 != 0 { -1.0f32 } else { 1.0 };
     let exp = ((b >> 3) & 0xF) as i32;
     let man = (b & 0x7) as i32;

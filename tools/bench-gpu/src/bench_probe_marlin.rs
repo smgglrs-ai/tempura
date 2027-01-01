@@ -801,6 +801,124 @@ fn main() {
         }
     }
 
+    // -------- the REAL parasail nvfp4 q_proj end-to-end -------------
+    // The engine path on real data: the loader's dequant as the reference
+    // vs the marlin staging + gemm (the fp4 twin of the real-qproj arm).
+    {
+        let (n, k, g) = (4096usize, 4096usize, 16usize);
+        let dir = std::path::Path::new("/data/models/nvfp4-census/Llama-3.1-8B-Instruct-NVFP4A16");
+        let cfg = W4a16Config {
+            format: W4a16Format::Nvfp4,
+            bits: 4,
+            group_size: g as i64,
+            symmetric: true,
+            desc_act: false,
+            gptq_v2: true,
+        };
+        let packed = tempura_engine::w4a16::read_packed_dir(dir, &cfg).expect("read packed");
+        let p = packed
+            .get("model.layers.0.self_attn.q_proj.weight")
+            .expect("q_proj packed")
+            .clone();
+        assert_eq!(p.n, n);
+        assert_eq!(p.k, k);
+        assert_eq!(p.qweight.len(), n * (k / 2));
+        assert_eq!(p.scales.len(), n * (k / 16));
+        // the reference: the loader's dequant
+        let mut w_ref = vec![0f32; n * k];
+        {
+            // build a PackedTensor for the dequant fn (gs in g_idx)
+            let mut pt = tempura_engine::w4a16::PackedTensor::default();
+            pt.qweight = p.qweight.clone();
+            pt.qweight_shape = vec![n, k / 2];
+            pt.scales = p.scales.clone();
+            pt.scales_shape = vec![n, k / 16];
+            pt.g_idx = p.global_scale.map(|gs| gs.to_le_bytes().to_vec());
+            tempura_engine::w4a16::nvfp4_dequant_f32(
+                &p.qweight, &p.scales, &pt, n, k, &cfg, &mut w_ref,
+            )
+            .expect("dequant");
+        }
+        // the marlin staging (the engine branch, verbatim)
+        let mut qw4 = vec![0u32; (k / 8) * n];
+        for r in 0..n {
+            for c in 0..(k / 8) {
+                let base = r * (k / 2) + c * 4;
+                qw4[c * n + r] = u32::from_le_bytes([
+                    p.qweight[base],
+                    p.qweight[base + 1],
+                    p.qweight[base + 2],
+                    p.qweight[base + 3],
+                ]);
+            }
+        }
+        let mut t = vec![0u16; (k / g) * n];
+        for r in 0..n {
+            for c in 0..(k / g) {
+                t[c * n + r] = stage::e4m3_to_f16_bits(p.scales[r * (k / g) + c]);
+            }
+        }
+        let permuted = stage::marlin_permute_scales_bits(&t, k, n, g as i64).unwrap();
+        let (s_bytes, sf) = stage::nvfp4_process_scales(&permuted, false).unwrap();
+        let gs_raw = p.global_scale.unwrap_or(1.0);
+        let gs_in = if gs_raw > 1.0 { 1.0 / gs_raw } else { gs_raw };
+        let gs_folded = stage::nvfp4_process_global_scale(gs_in, false) / sf;
+        let qw_t = upload(&qw4, &stream);
+        let b_q = kernels.gptq_repack(&qw_t, k, n).expect("repack");
+        let s_t = upload(&s_bytes, &stream);
+        // A: small m for speed (the 8B reference is O(m*n*k) on CPU)
+        let m = 8usize;
+        let mut rng = Lcg::new(0x515EED01u64);
+        let a_f32: Vec<f32> = (0..(m * k)).map(|_| rng.next_f32() * 0.2 - 0.1).collect();
+        let a_bits: Vec<u16> = a_f32.iter().map(|v| f32_to_f16(*v)).collect();
+        let a_t = upload(&a_bits, &stream);
+        let c_t: Arc<Tensor<u16>> = api::zeros(&[m * n])
+            .sync_on(&stream)
+            .expect("c alloc")
+            .into();
+        kernels
+            .gemm(
+                MarlinClass::Nvfp4,
+                &a_t,
+                &b_q,
+                &s_t,
+                None,
+                Some(gs_folded),
+                &c_t,
+                m,
+                n,
+                k,
+                g as i32,
+            )
+            .expect("gemm");
+        let c_bits = download_u16(&c_t, m * n, &stream);
+        let mut max_abs = 0f64;
+        let mut max_rel = 0f64;
+        for r in 0..m {
+            for j in 0..n {
+                let mut acc = 0f64;
+                for i in 0..k {
+                    acc += a_f32[r * k + i] as f64 * w_ref[j * k + i] as f64;
+                }
+                let got = f16_to_f32(c_bits[r * n + j]) as f64;
+                let abs = (got - acc).abs();
+                let rel = abs / acc.abs().max(1e-6);
+                max_abs = max_abs.max(abs);
+                max_rel = max_rel.max(rel);
+            }
+        }
+        println!(
+            "INFO real-nvfp4-qproj m={m}: max_abs={max_abs:.6} max_rel={max_rel:.6} gs={:.3e}",
+            p.global_scale.unwrap_or(0.0)
+        );
+        if max_abs < 0.04 {
+            println!("PASS real-nvfp4-qproj (the fp4 engine path is sound end-to-end)");
+        } else {
+            println!("FAIL real-nvfp4-qproj: max_abs {max_abs:.6} >= 0.04");
+            arm.fails += 1;
+        }
+    }
+
     println!();
     if arm.fails == 0 {
         println!("probe-marlin: ALL ARMS PASS");

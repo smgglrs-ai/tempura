@@ -50,6 +50,11 @@ pub enum W4a16Format {
     Gptq,
     Awq,
     CompressedTensors,
+    /// compressed-tensors `nvfp4-pack-quantized` (W4A16 weight-only):
+    /// e2m1 pairs + e4m3 group-16 scales + a per-tensor f32 global scale.
+    /// The marlin Nvfp4 class (the MXFP4 weight-only twin -- e8m0 scales,
+    /// group 32, bf16 activations -- shares the kernel, one config away).
+    Nvfp4,
 }
 
 /// The full quantization_config parse of a W4A16 checkpoint.
@@ -108,7 +113,24 @@ impl W4a16Config {
             .get("group_size")
             .and_then(|g| g.as_i64())
             .unwrap_or(128);
-        if !matches!(group_size, -1 | 32 | 64 | 128) {
+        let nvfp4 = obj
+            .get("format")
+            .and_then(|f| f.as_str())
+            .is_some_and(|f| f == "nvfp4-pack-quantized");
+        // compressed-tensors nests the group size (config_groups.group_0
+        // .weights.group_size); the top level carries none -- the default
+        // 128 must not leak into the nvfp4 class (group 16 by definition)
+        let group_size = if nvfp4 {
+            obj.get("config_groups")
+                .and_then(|cg| cg.get("group_0"))
+                .and_then(|g0| g0.get("weights"))
+                .and_then(|w| w.get("group_size"))
+                .and_then(|g| g.as_i64())
+                .unwrap_or(16)
+        } else {
+            group_size
+        };
+        if !nvfp4 && !matches!(group_size, -1 | 32 | 64 | 128) {
             return Err(W4a16Error::Unsupported(format!(
                 "group_size {group_size} not in the Marlin set {{-1, 32, 64, 128}}"
             )));
@@ -163,12 +185,30 @@ impl W4a16Config {
                     gptq_v2: false,
                 }))
             }
-            "compressed-tensors" => Err(W4a16Error::Unsupported(
-                "compressed-tensors W4A16 is recognized but not yet wired: no census \
-                 checkpoint validated (llama.cpp dequant_packed is the wiring target); \
-                 tracked on tempura#57"
-                    .into(),
-            )),
+            "compressed-tensors" => {
+                if nvfp4 {
+                    if group_size != 16 {
+                        return Err(W4a16Error::Unsupported(format!(
+                            "nvfp4-pack-quantized group_size {group_size} (only 16: \
+                             the marlin QUANT_CONFIG class)"
+                        )));
+                    }
+                    return Ok(Some(Self {
+                        format: W4a16Format::Nvfp4,
+                        bits: 4,
+                        group_size: 16,
+                        symmetric: true,
+                        desc_act: false,
+                        gptq_v2: true,
+                    }));
+                }
+                Err(W4a16Error::Unsupported(
+                    "compressed-tensors W4A16 (non-nvfp4) is recognized but not wired: \
+                     no census checkpoint validated (llama.cpp dequant_packed is the \
+                     wiring target); tracked on tempura#57"
+                        .into(),
+                ))
+            }
             other => Err(W4a16Error::Unsupported(format!(
                 "quant_method {other:?} is not a W4A16 format"
             ))),
@@ -181,7 +221,7 @@ impl W4a16Config {
         crate::config::QuantConfig {
             format: match self.format {
                 W4a16Format::Gptq => crate::config::QuantFormat::Gptq,
-                W4a16Format::Awq | W4a16Format::CompressedTensors => {
+                W4a16Format::Awq | W4a16Format::CompressedTensors | W4a16Format::Nvfp4 => {
                     crate::config::QuantFormat::Awq
                 }
             },
@@ -521,7 +561,86 @@ fn dequant_packed(
         W4a16Format::CompressedTensors => Err(terr(
             "compressed-tensors dequant is not wired (fail closed)".into(),
         )),
+        W4a16Format::Nvfp4 => {
+            // weight_packed [n, k/2] -> derive k, n from the TENSOR
+            let n = pt.qweight_shape[0];
+            let k = pt.qweight_shape[1] * 2;
+            if pt.scales_shape != [n, k / 16] {
+                return Err(terr(format!(
+                    "weight_scale shape {:?} != [{n}, {}] derived from weight_packed",
+                    pt.scales_shape,
+                    k / 16
+                )));
+            }
+            let mut out = vec![0f32; n * k];
+            nvfp4_dequant_f32(&pt.qweight, &pt.scales, pt, n, k, cfg, &mut out)?;
+            Ok(out)
+        }
     }
+}
+
+/// Dequantize one NVFP4 tensor to HF [n, k] row-major f32:
+/// w[j][i] = e2m1(nibble) * e4m3(scale[j][i/16]) * global_scale.
+/// The e2m1 nibble layout: byte j*(k/2) + i/2, low nibble = even i
+/// (the pair order the marlin repack consumes via the int32 T-view).
+pub fn nvfp4_dequant_f32(
+    packed: &[u8],
+    scales: &[u8],
+    pt: &PackedTensor,
+    n: usize,
+    k: usize,
+    cfg: &W4a16Config,
+    out: &mut [f32],
+) -> Result<(), W4a16Error> {
+    let reason = |r: String| W4a16Error::Tensor {
+        name: "nvfp4_dequant".into(),
+        reason: r,
+    };
+    let g = cfg.group_size as usize;
+    if g != 16 {
+        return Err(reason(format!("nvfp4 group_size {g} != 16")));
+    }
+    if packed.len() != n * (k / 2) || scales.len() != n * (k / g) {
+        return Err(reason(format!(
+            "shapes: packed {} != {}x{}/2, scales {} != {}x{}/16",
+            packed.len(),
+            n,
+            k,
+            scales.len(),
+            n,
+            k
+        )));
+    }
+    // llm-compressor's compressed-tensors convention: weight_global_scale
+    // is the DIVISOR (w = e2m1 * e4m3 / gs, gs ~ 448/amax-class); the
+    // modelopt-style checkpoints carry the multiplier (the vLLM test
+    // convention). The magnitude names the class: gs >> 1 => divisor.
+    let gs_raw = pt
+        .g_idx
+        .as_ref()
+        .and_then(|b| b.chunks_exact(4).next())
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .unwrap_or(1.0);
+    let gs = if gs_raw > 1.0 { 1.0 / gs_raw } else { gs_raw };
+    let e2m1 = |nib: u8| -> f32 {
+        let sign = if nib & 8 != 0 { -1.0f32 } else { 1.0 };
+        let e = (nib >> 1) & 3;
+        let m = nib & 1;
+        if e == 0 {
+            sign * if m != 0 { 0.5 } else { 0.0 }
+        } else {
+            sign * (1.0 + m as f32 * 0.5) * (2f32.powi(e as i32 - 1))
+        }
+    };
+    for j in 0..n {
+        for i in 0..k {
+            let byte = packed[j * (k / 2) + i / 2];
+            let nib = if i % 2 == 0 { byte & 0xF } else { byte >> 4 };
+            let s = crate::marlin_staging::e4m3_to_f32(scales[j * (k / g) + i / g]);
+            out[j * k + i] = e2m1(nib) * s * gs;
+        }
+    }
+    Ok(())
 }
 
 /// Load every shard of a W4A16 safetensors directory: dequantize packed
@@ -534,12 +653,16 @@ fn dequant_packed(
 #[derive(Debug, Clone)]
 pub struct W4a16PackedOut {
     /// [k/8, n] LE u32 words (both GPTQ and the AWQ int32 view).
+    /// NVFP4: [n, k/2] raw e2m1-pair bytes (the staging T-views them).
     pub qweight: Vec<u8>,
     /// GPTQ: [k/g, n/8] LE u32 words (N-packed, low nibble first).
-    /// AWQ: the gemm-interleaved packed form. None for symmetric GPTQ.
+    /// AWQ: the gemm-interleaved packed form. None for symmetric GPTQ
+    /// and NVFP4 (no zero points).
     pub qzeros: Option<Vec<u8>>,
-    /// [k/g, n] LE f16 bits.
+    /// GPTQ/AWQ: [k/g, n] LE f16 bits. NVFP4: [n, k/16] e4m3 bytes.
     pub scales: Vec<u8>,
+    /// NVFP4 only: the per-tensor f32 global scale.
+    pub global_scale: Option<f32>,
     pub n: usize,
     pub k: usize,
 }
@@ -559,8 +682,49 @@ pub fn read_packed_dir(
             .map_err(|e| W4a16Error::Malformed(format!("{}: {e}", shard_path.display())))?;
         let mut packed: std::collections::BTreeMap<String, PackedTensor> =
             std::collections::BTreeMap::new();
+        let nvfp4 = matches!(cfg.format, W4a16Format::Nvfp4);
+        let mut gs_map: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
         for (name, view) in st.tensors() {
             let suffix = name.rsplit('.').next().unwrap_or("");
+            if nvfp4 {
+                // nvfp4 members: weight_packed (U8 [n, k/2]),
+                // weight_scale (F8_E4M3 [n, k/16]), weight_global_scale
+                // (F32 [1]); the group stem drops the weight_ prefix.
+                let stem = match suffix {
+                    "weight_packed" | "weight_scale" | "weight_global_scale" => {
+                        name[..name.len() - suffix.len() - 1].to_string()
+                    }
+                    _ => continue,
+                };
+                let entry = packed.entry(stem.clone()).or_default();
+                let data = view.data().to_vec();
+                let shape = view.shape().to_vec();
+                match (suffix, view.dtype()) {
+                    ("weight_packed", safetensors::Dtype::U8) => {
+                        entry.qweight = data;
+                        entry.qweight_shape = shape;
+                    }
+                    ("weight_scale", safetensors::Dtype::F8_E4M3) => {
+                        entry.scales = data;
+                        entry.scales_shape = shape;
+                    }
+                    ("weight_global_scale", safetensors::Dtype::F32) => {
+                        let gs = f32::from_le_bytes(
+                            data.chunks_exact(4).next().unwrap().try_into().unwrap(),
+                        );
+                        gs_map.insert(stem, gs);
+                    }
+                    (s, dt) => {
+                        return Err(W4a16Error::Tensor {
+                            name: name.clone(),
+                            reason: format!(
+                                "nvfp4 {s} with dtype {dt:?} (expected U8/F8_E4M3/F32)"
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
             if !matches!(suffix, "qweight" | "qzeros" | "scales") {
                 continue;
             }
@@ -587,6 +751,44 @@ pub fn read_packed_dir(
             }
         }
         for (stem, pt) in &packed {
+            if nvfp4 {
+                if pt.qweight.is_empty() || pt.scales.is_empty() {
+                    return Err(W4a16Error::Tensor {
+                        name: format!("{stem}.weight"),
+                        reason: "nvfp4 group missing weight_packed/weight_scale".into(),
+                    });
+                }
+                if pt.qweight_shape.len() != 2 || pt.scales_shape.len() != 2 {
+                    return Err(W4a16Error::Tensor {
+                        name: format!("{stem}.weight"),
+                        reason: "nvfp4 weight_packed/weight_scale rank != 2".into(),
+                    });
+                }
+                // [n, k/2] and [n, k/16] -- n-major, unlike GPTQ
+                let n = pt.qweight_shape[0];
+                let k = pt.qweight_shape[1] * 2;
+                if pt.scales_shape[0] != n || pt.scales_shape[1] * 16 != k {
+                    return Err(W4a16Error::Tensor {
+                        name: format!("{stem}.weight"),
+                        reason: format!(
+                            "nvfp4 shapes [{n}, {}] vs [{}, {}] disagree",
+                            pt.qweight_shape[1], pt.scales_shape[0], pt.scales_shape[1]
+                        ),
+                    });
+                }
+                out.insert(
+                    format!("{stem}.weight"),
+                    W4a16PackedOut {
+                        qweight: pt.qweight.clone(),
+                        qzeros: None,
+                        scales: pt.scales.clone(),
+                        global_scale: gs_map.get(stem).copied(),
+                        n,
+                        k,
+                    },
+                );
+                continue;
+            }
             if pt.qweight.is_empty() || pt.scales.is_empty() {
                 return Err(W4a16Error::Tensor {
                     name: format!("{stem}.weight"),
@@ -618,6 +820,7 @@ pub fn read_packed_dir(
                         None
                     },
                     scales: pt.scales.clone(),
+                    global_scale: None,
                     n,
                     k,
                 },
@@ -666,9 +869,42 @@ pub fn dequant_dir(dir: &Path, cfg: &W4a16Config) -> Result<Vec<(String, Vec<f32
         let mut packed: std::collections::BTreeMap<String, PackedTensor> =
             std::collections::BTreeMap::new();
         let mut passthrough: Vec<(String, safetensors::tensor::TensorView)> = Vec::new();
+        let nvfp4 = matches!(cfg.format, W4a16Format::Nvfp4);
         for (name, view) in st.tensors() {
             let dtype = view.dtype();
             let suffix = name.rsplit('.').next().unwrap_or("");
+            if nvfp4 {
+                let stem = match suffix {
+                    "weight_packed" | "weight_scale" | "weight_global_scale" => {
+                        name[..name.len() - suffix.len() - 1].to_string()
+                    }
+                    _ => {
+                        passthrough.push((name, view));
+                        continue;
+                    }
+                };
+                let entry = packed.entry(stem).or_default();
+                let data = view.data().to_vec();
+                let shape = view.shape().to_vec();
+                match suffix {
+                    "weight_packed" => {
+                        entry.qweight = data;
+                        entry.qweight_shape = shape;
+                    }
+                    "weight_scale" => {
+                        entry.scales = data;
+                        entry.scales_shape = shape;
+                    }
+                    "weight_global_scale" => {
+                        // stashed for nvfp4_dequant_f32 (the PackedTensor's
+                        // g_idx field carries the f32 bits; no GPTQ g_idx
+                        // exists in this format)
+                        entry.g_idx = Some(data);
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
             let is_packed = matches!(suffix, "qweight" | "qzeros" | "scales" | "g_idx");
             if !is_packed {
                 passthrough.push((name, view));
@@ -698,10 +934,17 @@ pub fn dequant_dir(dir: &Path, cfg: &W4a16Config) -> Result<Vec<(String, Vec<f32
             }
         }
         for (stem, pt) in &packed {
-            if pt.qweight.is_empty() || pt.scales.is_empty() || pt.qzeros.is_empty() {
+            let nvfp4 = matches!(cfg.format, W4a16Format::Nvfp4);
+            if pt.qweight.is_empty() || pt.scales.is_empty() {
                 return Err(W4a16Error::Tensor {
                     name: format!("{stem}.weight"),
-                    reason: "packed group missing qweight/scales/qzeros".into(),
+                    reason: "packed group missing qweight/scales".into(),
+                });
+            }
+            if !nvfp4 && pt.qzeros.is_empty() {
+                return Err(W4a16Error::Tensor {
+                    name: format!("{stem}.weight"),
+                    reason: "packed group missing qzeros".into(),
                 });
             }
             out.push((format!("{stem}.weight"), dequant_packed(stem, pt, cfg)?));

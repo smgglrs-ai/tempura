@@ -9175,6 +9175,7 @@ impl CutileGpuModel {
         if std::env::var("TEMPURA_NO_W4A16_MARLIN").is_ok() {
             return Ok(false);
         }
+        let stream = Self::marlin_stream(mk).clone();
         let Some(packed_map) = qw.w4a16_packed.as_ref() else {
             return Ok(false);
         };
@@ -9191,7 +9192,10 @@ impl CutileGpuModel {
         // skip only for the FIRST-CUT scope guards -- unpadded shapes,
         // 16-byte-alignable activation rows)
         let g = cfg.group_size;
-        if !matches!(g, -1 | 32 | 64 | 128) {
+        if !matches!(cfg.format, W4a16Format::Nvfp4) && !matches!(g, -1 | 32 | 64 | 128) {
+            return Ok(false);
+        }
+        if matches!(cfg.format, W4a16Format::Nvfp4) && g != 16 {
             return Ok(false);
         }
         let (pn, pk) = marlin_staging::marlin_padded_nk(n, k, g);
@@ -9222,11 +9226,110 @@ impl CutileGpuModel {
                     return Ok(false);
                 }
             }
+            // The fp4 spot-arm diverges at the MODEL level on the 8B
+            // (the real-tensor probe pins the CLASS at 0.0003 on the same
+            // checkpoint's q_proj; the model-level wiring is the open
+            // hunt) -- fail closed: opt-in until the spot-arm closes.
+            W4a16Format::Nvfp4 => {
+                if std::env::var("TEMPURA_W4A16_NVFP4").is_err() {
+                    return Ok(false);
+                }
+                MarlinClass::Nvfp4
+            }
             _ => return Ok(false),
         };
         let rows = if g > 0 { k / g as usize } else { 1 };
         if n % 8 != 0 || rows * n % 64 != 0 || n % 64 != 0 {
             return Ok(false); // the staging 64-block gather constraint
+        }
+        // the NVFP4 staging (the compressed-tensors n-major layout ->
+        // the marlin forms; vLLM's prepare_fp4_layer_for_marlin port):
+        // weights [n, k/2] u8 -> the int32 T-view -> the gptq repack;
+        // scales [n, k/16] e4m3 -> T -> f16 bits -> the scale permute ->
+        // S0E5M3 + the global-scale fold.
+        if matches!(cfg.format, W4a16Format::Nvfp4) {
+            if g != 16 {
+                return Err(err(format!("marlin {name}: nvfp4 group {g} != 16")));
+            }
+            if p.qweight.len() != n * (k / 2) || p.scales.len() != n * (k / 16) {
+                return Err(err(format!(
+                    "marlin {name}: nvfp4 shapes packed {} scales {} for n={n} k={k}",
+                    p.qweight.len(),
+                    p.scales.len()
+                )));
+            }
+            if k % 8 != 0 || n % 8 != 0 {
+                return Ok(false); // the int32 T-view alignment class
+            }
+            let mut qw4 = vec![0u32; (k / 8) * n];
+            for r in 0..n {
+                for c in 0..(k / 8) {
+                    let base = r * (k / 2) + c * 4;
+                    qw4[c * n + r] = u32::from_le_bytes([
+                        p.qweight[base],
+                        p.qweight[base + 1],
+                        p.qweight[base + 2],
+                        p.qweight[base + 3],
+                    ]);
+                }
+            }
+            let mut t = vec![0u16; (k / 16) * n];
+            for r in 0..n {
+                for c in 0..(k / 16) {
+                    t[c * n + r] = marlin_staging::e4m3_to_f16_bits(p.scales[r * (k / 16) + c]);
+                }
+            }
+            let permuted = marlin_staging::marlin_permute_scales_bits(&t, k, n, 16)
+                .map_err(|e| err(e.to_string()))?;
+            let (s_bytes, sf) = marlin_staging::nvfp4_process_scales(&permuted, false)
+                .map_err(|e| err(e.to_string()))?;
+            // llm-compressor's divisor convention (gs >> 1 => invert;
+            // the magnitude names the class -- the real-qproj arm caught it)
+            let gs_raw = p.global_scale.unwrap_or(1.0);
+            let gs_in = if gs_raw > 1.0 { 1.0 / gs_raw } else { gs_raw };
+            let gs_folded = marlin_staging::nvfp4_process_global_scale(gs_in, false) / sf;
+            let qw_t = Self::upload_u32(&qw4, &stream);
+            let b_q = mk
+                .gptq_repack(&qw_t, k, n)
+                .map_err(|e| err(e.to_string()))?;
+            let s_t: Arc<Tensor<u8>> = api::copy_host_vec_to_device(&Arc::new(s_bytes))
+                .sync_on(&stream)
+                .map_err(|e| err(e.to_string()))?
+                .into();
+            if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                eprintln!(
+                    "[upload] marlin {name}: class=Nvfp4 n={n} k={k} g=16 gs={gs_folded:.6} sf={sf:.3}"
+                );
+            }
+            let a16: Arc<Tensor<half::f16>> = api::zeros(&[k.div_ceil(CAST_B) * CAST_B])
+                .sync_on(&stream)
+                .map_err(|e| err(e.to_string()))?
+                .into();
+            let c16: Arc<Tensor<half::f16>> = api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+                .sync_on(&stream)
+                .map_err(|e| err(e.to_string()))?
+                .into();
+            let c32: Arc<Tensor<f32>> = api::zeros(&[n.div_ceil(CAST_B) * CAST_B])
+                .sync_on(&stream)
+                .map_err(|e| err(e.to_string()))?
+                .into();
+            dwm.insert(
+                name.to_string(),
+                DeviceWeightMarlin {
+                    b_q,
+                    s: s_t,
+                    zp: None,
+                    gs: Some(gs_folded),
+                    n,
+                    k,
+                    group: 16,
+                    class: MarlinClass::Nvfp4,
+                    a16: std::cell::RefCell::new(Some(a16)),
+                    c16: std::cell::RefCell::new(Some(c16)),
+                    c32: std::cell::RefCell::new(Some(c32)),
+                },
+            );
+            return Ok(true);
         }
         let qw_words: Vec<u32> = p
             .qweight
@@ -9292,7 +9395,6 @@ impl CutileGpuModel {
             }
             _ => return Ok(false),
         };
-        let stream = Self::marlin_stream(mk).clone();
         let qw_t = Self::upload_u32(&qw_words, &stream);
         let b_q = match class {
             MarlinClass::Awq => mk.awq_repack(&qw_t, k, n),
