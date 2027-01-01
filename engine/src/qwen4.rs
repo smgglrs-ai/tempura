@@ -53,6 +53,8 @@ pub(crate) mod q4prof {
     pub const GDN_REC: usize = 8; // the sequential recurrence
     pub const MOE_HOST: usize = 9; // routing + shared expert + host tails
     pub const HEAD: usize = 10;
+    // read only under cfg(feature = "cutile")
+    #[allow(dead_code)]
     pub const BRIDGE: usize = 11; // exec.qmm bridge total
     pub const N: usize = 12;
 
@@ -897,6 +899,8 @@ pub(crate) fn qsa_pool_rows(
 
 /// Stage-B timing attribution (TEMPURA_Q4_QSA_TIMING=1): per-phase
 /// nanosecond totals across every QSA layer, printed every 100 layers.
+// called only from cfg(feature = "cutile") code (cutile_gpu_forward)
+#[allow(dead_code)]
 pub(crate) fn qsa_timing_add(tag: &str, ns: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     const TAGS: [&str; 8] = [

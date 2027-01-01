@@ -36,6 +36,8 @@ use tempura_kernels::{
     Attention, DeltaNet, LayerNorm, MatMul, RMSNorm, RoPE, Sampler, SamplingParams,
 };
 
+// called only from cfg(feature = "cutile") code (the GPU weight-prune RSS telemetry)
+#[allow(dead_code)]
 pub(crate) fn current_rss_mb() -> usize {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -16894,6 +16896,8 @@ mod tests {
     /// f32 and exceed the upload's f32 threshold, so they take the
     /// requant->Q6K path -- exactly the real model's blob mix (raw-Q4K
     /// gate/up + Q6K down with zero-padded K).
+    // used only by cfg(feature = "cutile") GPU MoE tests
+    #[allow(dead_code)]
     fn qwen4_moe_quantized_weights(
         cfg: &ModelConfig,
         seed: u64,
@@ -17922,6 +17926,8 @@ mod tests {
     /// stages the silu rows; the f32 downs exceed the upload threshold
     /// so they take the requant->Q6K path, the 35B UD mix with the
     /// Q4K gate/up).
+    // used only by cfg(feature = "cutile") GPU MoE tests
+    #[allow(dead_code)]
     fn qwen4_moe_tiny_config() -> ModelConfig {
         let mut cfg = qwen4_tiny_config();
         cfg.hidden_size = 256;
