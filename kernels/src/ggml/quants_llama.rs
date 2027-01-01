@@ -46,7 +46,9 @@ unsafe fn bytes_from_bits_32(x: *const u8) -> __m256i {
 }
 
 // -- Helper: mul_add_epi8 -----------------------------------------------------
+// Translated madd_epi8 emulation; no current caller in the AVX2 paths.
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[inline(always)]
 unsafe fn mul_add_epi8(x: __m256i, y: __m256i) -> __m256i {
     let ax = _mm256_sign_epi8(x, x);

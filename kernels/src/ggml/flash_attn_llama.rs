@@ -28,6 +28,8 @@ fn vec_scale_f32(v: &mut [f32], s: f32) {
     }
 }
 
+// Translated ops.cpp helper; its caller path is not wired here.
+#[allow(dead_code)]
 #[inline(always)]
 fn vec_mad_f32(acc: &mut [f32], src: &[f32], vs: f32) {
     for (a, &b) in acc.iter_mut().zip(src) {

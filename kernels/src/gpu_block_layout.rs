@@ -41,6 +41,9 @@ pub const Q4K_PACKED_U32S: usize = 42; // u32 slots per block in GPU format
 
 // -- Dequantize a single Q4_K block to 256 f32 values ------------------------
 // TODO: GPU dequant -- currently runs on CPU before GEMM
+// Alive under feature = "cutile" (cutile_quantized_gemm.rs); featureless
+// builds have no consumer.
+#[allow(dead_code)]
 pub(crate) fn dequant_q4k_block(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), Q4K_BLOCK_BYTES);
     debug_assert_eq!(out.len(), Q4K_BLOCK_SIZE);
@@ -69,6 +72,9 @@ pub(crate) fn dequant_q4k_block(block: &[u8], out: &mut [f32]) {
 
 // -- Dequantize a single Q6_K block to 256 f32 values ------------------------
 // TODO: GPU dequant -- currently runs on CPU before GEMM
+// Alive under feature = "cutile" (cutile_quantized_gemm.rs); featureless
+// builds have no consumer.
+#[allow(dead_code)]
 pub(crate) fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), Q6K_BLOCK_BYTES);
     debug_assert_eq!(out.len(), Q6K_BLOCK_SIZE);

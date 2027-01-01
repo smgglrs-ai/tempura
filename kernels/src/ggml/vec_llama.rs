@@ -20,13 +20,17 @@ fn erf_f32(x: f32) -> f32 {
 }
 
 // -- Constants from vec.h ----------------------------------------------------
+// The tanh-form gelu constants have no consumer here — the wired gelu is the
+// f16 LUT (helpers::gelu_f32_lut); kept for the vec.h translation tie.
+#[allow(dead_code)]
 const GELU_COEF_A: f32 = 0.044715;
+#[allow(dead_code)]
 const GELU_QUICK_COEF: f32 = -1.702;
 // Verbatim llama.cpp constants (ggml-cpu/vec.h: SQRT_2_OVER_PI is
 // 0.79788456080286535587989211986876f, SQRT_2_INV is
 // 0.70710678118654752440084436210484f) — f32-truncated renderings, digits kept
 // for the translation tie.
-#[allow(clippy::excessive_precision)]
+#[allow(clippy::excessive_precision, dead_code)]
 const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
 #[allow(clippy::excessive_precision)]
 const SQRT_2_INV: f32 = 0.7071067811865475;

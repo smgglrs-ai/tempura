@@ -7,13 +7,16 @@
 //! callers manage parallelism externally.
 
 // -- Constants (vec.h) --------------------------------------------------------
-
+// No consumer in this file — the gelu ops delegate to the f16 LUT
+// (helpers::gelu_f32_lut); kept for the vec.h translation tie.
+#[allow(dead_code)]
 const GELU_COEF_A: f32 = 0.044715;
+#[allow(dead_code)]
 const GELU_QUICK_COEF: f32 = -1.702;
 // Verbatim llama.cpp constant (ggml-cpu/vec.h:
 // 0.79788456080286535587989211986876f), f32-truncated rendering — digits kept
 // for the translation tie.
-#[allow(clippy::excessive_precision)]
+#[allow(clippy::excessive_precision, dead_code)]
 const SQRT_2_OVER_PI: f32 = 0.797_884_56;
 // Verbatim llama.cpp constant (ggml-cpu/vec.h:965: 0.70710678118654752440084436210484f),
 // truncated at f32 precision — bit-identical to std's FRAC_1_SQRT_2 (0x3f3504f3).
