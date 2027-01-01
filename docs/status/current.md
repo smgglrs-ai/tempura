@@ -1,4 +1,28 @@
+**STATUS 2027-01-01b-rung4 (branch `nemochonk-tp3` @ `09ed6049` — #50 R8 RUNG 4:
+THE OFFICIAL-CLASS TP=3 DEMONSTRATION — the 422B FLASH ON THREE
+GB10s. Criterion 5: 3 runs × 3 ranks BIT-IDENTICAL (nll 789.878303 /
+4088af06c3e45c3a), COMPOSITE_ENGAGED per rank, cross-run checksums
+exact. ppl 2.1693 = 1.0426× llama (the 1.10 band HOLDS). The
+same-quant mono-x86 anchor 785.163037 — the composed delta +0.6005%
+(0.1% outside the GGUF-calibrated ±0.5% — the arch×Q6K interaction,
+the honest miss). The 2560 arm bit-identical ×3 (462.305702 /
+407ce4e427b43acf, ppl 1.4354). Criterion 2: 75.08/75.08/74.86 GiB
+per rank (naive 71.78 + repl +3.29/+3.29/+3.07 — 6% UNDER the 80.2
+line), VmHWM 97.7-99.2 GB RAM-resident. HONEST DELTAS: (1) the +0.60%
+anchor delta with the decomposition; (2) the GPU-composed arm OOMs at
+this scale — the R7g bridge's staging-copy gap (67-GiB staging +
+80.6-GB tmpfs = 152 GB on 123) — criterion 3's decomposition carried
+by the NANO TP=3 GPU classes + the redesign ROUTED; (3) the official
+class's 2560-indexer shape +1.66% vs the GGUF class (the Q6K indexer
+projections); (4) the 5-catch export seam trail ending in THE LOADER
+CLAMP (09ed6049): the adjacent-offset tensor length carried the
+inter-tensor alignment padding into the served slice — invisible at
+Q8_0's 32-divisible rows for the whole R7 era, exposed by Q6K's
+4620-B rows. Record: #50 issuecomment-8275898190. The frozen sequence
+COMPLETE. — the R8 session**
+
 **STATUS 2027-01-01b (branch `nemochonk-tp3` @ `a69c91fb` — #50 R8 RUNG 3:
+
 THE FLASH GGUF-CLASS TP=3 — WORLD-INVARIANCE PROVEN AT THE REAL
 WIDTHS. Both arms BIT-IDENTICAL across the triangle AND equal to the
 R7d TP=2 composed bits exactly: 512×4 nll 784.542026 /
