@@ -234,7 +234,7 @@ pub fn ggml_vec_dot_q5_0_q8_0_generic(n: usize, x: &[BlockQ5_0], y: &[BlockQ8_0]
     let mut sumf = 0.0f32;
 
     for ib in 0..nb {
-        let mut qh = 0u32;
+        let qh;
         let qh_bytes = x[ib].qh;
         qh = u32::from_le_bytes(qh_bytes);
 

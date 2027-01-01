@@ -295,7 +295,7 @@ pub unsafe fn ggml_vec_dot_q1_0_q8_0_avx(n: usize, x: &[BlockQ1_0], y: &[BlockQ8
 pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let mut accum = _mm256_setzero_ps();
 
     while ib + 1 < nb {
@@ -351,7 +351,7 @@ pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(n: usize, x: &[BlockQ4_0], y: &[BlockQ8
 pub unsafe fn ggml_vec_dot_mxfp4_q8_0_avx(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32; // QK_MXFP4 = 32
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let values128 = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
     let m4b = _mm_set1_epi8(0x0f);
     let mut accum = _mm256_setzero_ps();
@@ -397,7 +397,7 @@ pub unsafe fn ggml_vec_dot_nvfp4_q8_0_avx(n: usize, x: &[BlockNvfp4], y: &[Block
     // QK_NVFP4 = 64, each nvfp4 block pairs with 2 q8_0 blocks
     let nb = n / 64;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let values128 = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
     let m4b = _mm_set1_epi8(0x0f);
     let mut accum = _mm256_setzero_ps();
@@ -511,7 +511,7 @@ pub unsafe fn ggml_vec_dot_q5_1_q8_1_avx(n: usize, x: &[BlockQ5_1], y: &[BlockQ8
 pub unsafe fn ggml_vec_dot_q8_0_q8_0_avx(n: usize, x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let mut accum = _mm256_setzero_ps();
 
     while ib + 1 < nb {
@@ -1725,7 +1725,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ
 pub unsafe fn ggml_vec_dot_iq4_nl_q8_0_avx(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
     let nb = n / QK4_NL;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let values128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
     let m4b = _mm_set1_epi8(0x0f);
     let mut accum = _mm256_setzero_ps();

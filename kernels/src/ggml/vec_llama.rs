@@ -636,7 +636,7 @@ pub unsafe fn vec_dot_f32_avx512_raw(x: &[f32], y: &[f32]) -> f32 {
     let n = x.len();
     debug_assert_eq!(n, y.len());
     let np = n & !63;
-    let mut sumf = 0.0_f32;
+    let mut sumf;
     let mut s0 = _mm512_setzero_ps();
     let mut s1 = _mm512_setzero_ps();
     let mut s2 = _mm512_setzero_ps();

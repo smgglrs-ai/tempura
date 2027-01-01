@@ -801,7 +801,7 @@ mod tests {
         crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
         let wx: &[BlockQ6K] =
             unsafe { std::slice::from_raw_parts(wbytes.as_ptr() as *const BlockQ6K, nb) };
-        let mut r_avx: f32 = 0.0;
+        let r_avx: f32;
         unsafe {
             r_avx = crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(n, wx, &act);
         }

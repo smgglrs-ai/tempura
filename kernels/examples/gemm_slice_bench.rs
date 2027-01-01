@@ -60,7 +60,7 @@ macro_rules! fmt_bench {
         // warmup (pool spin-up + allocator steady state)
         mul_mat_q($ggml, &w, &acts, &mut dst, $m, $n, $k);
         let mut best = f64::INFINITY;
-        let mut med = f64::INFINITY;
+        let med;
         let mut times = Vec::with_capacity($reps);
         for _ in 0..$reps {
             let t = Instant::now();

@@ -1606,10 +1606,10 @@ pub unsafe fn ggml_gemv_q2_k_8x8_q8_k(
                 let scales_3 = &b.scales[(k / 4) * 64 + 48..];
 
                 for j in 0..NCOLS {
-                    let mut sumi1 = 0i32;
-                    let mut sumi2 = 0i32;
-                    let mut sumi3 = 0i32;
-                    let mut sumi4 = 0i32;
+                    let mut sumi1;
+                    let mut sumi2;
+                    let mut sumi3;
+                    let mut sumi4;
                     let mut sumi = 0i32;
                     let offset = ((k / 2) % 2) + j * 2;
 
@@ -1724,8 +1724,8 @@ pub unsafe fn ggml_gemv_q5_k_8x8_q8_k(
                 let qh_shift = sb_idx * 2;
 
                 for j in 0..NCOLS {
-                    let mut sumi1 = 0i32;
-                    let mut sumi2 = 0i32;
+                    let mut sumi1;
+                    let mut sumi2;
                     let mut sumi = 0i32;
 
                     for i in 0..BLOCKLEN {
@@ -1843,8 +1843,8 @@ pub unsafe fn ggml_gemm_q5_k_8x4_q8_k(
 
                     for m in 0..4usize {
                         for j in 0..NCOLS {
-                            let mut sumi1 = 0i32;
-                            let mut sumi2 = 0i32;
+                            let mut sumi1;
+                            let mut sumi2;
                             let mut sumi = 0i32;
 
                             for i in 0..BLOCKLEN {
