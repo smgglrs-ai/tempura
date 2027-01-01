@@ -100,3 +100,18 @@ memory cap + timeout) burn this file down.
 - TRIGGER: a Kani/CBMC upgrade with a smaller float-conversion encoding, or a
   harness decomposition that stubs `f32_to_f16` (the value class then carried
   entirely by the unit + oracle gates).
+
+- `marlin_scale_permute_bounded` / `marlin_zero_points_bounded` /
+  `marlin_s0e5m3_bounded` (engine/src/marlin_staging.rs, #57 rung 2b):
+  the three heavy staging harnesses. The multiset pair NEVER completed
+  CBMC locally (2x 5400s timeouts at the 33 GB cap; the s0e5m3 twin
+  VERIFIED locally in seconds but its f16-conversion tree OOMs CI's
+  smaller runners -- the marlin_s0e5m3 CI casualty confirmed on PR
+  #66, the awq-roundtrip class). Holding gates, all byte-exact: the
+  golden fixture unit tests (vLLM's own staging outputs), the
+  exhaustive index-map permutation unit test, the real-tensor probe
+  arms (the census GPTQ q_proj incl. the split-half permutation; the
+  parasail NVFP4 q_proj at max_abs 0.00028), and both ppl gates
+  (15.5565 vs vLLM 15.5358; 7.2039 vs 7.1701). A future round can
+  re-add slimmed harnesses; the shapes (64-element multiset proofs)
+  need a smaller encoding.

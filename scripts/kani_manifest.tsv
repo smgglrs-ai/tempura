@@ -592,3 +592,7 @@ w4a16_gptq_unpack_bounded	engine/src/w4a16.rs	gptq_unpack
 w4a16_awq_unpack_bounded	engine/src/w4a16.rs	awq_unpack
 w4a16_gptq_dequant_bounded	engine/src/w4a16.rs	gptq_dequant_f32
 w4a16_gptq_roundtrip_bounded	engine/src/w4a16.rs	gptq_dequant_f32,gptq_unpack
+# ---- engine/src/marlin_staging.rs (#57 rung 2b: the marlin host
+# staging -- the packing-roundtrip class; the golden fixtures pin the
+# ports byte-exactly, these harnesses prove the index bijections)
+marlin_padded_nk_bounded	engine/src/marlin_staging.rs	marlin_padded_nk

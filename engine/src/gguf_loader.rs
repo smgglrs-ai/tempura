@@ -1129,6 +1129,13 @@ fn split_fused_ffn_up(
 // kept PHYSICAL tensor names to the ENGINE names the loader serves
 // (single-sourced here — a drifted table fails closed in the verify).
 pub(crate) fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
+    // MatMul-free (tempura#62): the GGUF names ARE the contract — the
+    // M2 tensor inventory (blk.{l}.mlgru_{f,c,g,o}*, blk.{l}.ffn_*,
+    // mixer_norm, token_embd, output_norm, output) is queried verbatim
+    // by the MLGRU loader; no llama/HF remapping.
+    if arch == "matmulfree" {
+        return Some(gguf_name.into());
+    }
     match gguf_name {
         "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
         "output_norm.weight" => return Some("model.norm.weight".into()),
@@ -1701,6 +1708,19 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         }
         None
     };
+
+    // MatMul-free LM (tempura#62 T1): a dedicated parse arm, taken BEFORE
+    // the transformer keys — the file carries NO attention.* KVs, so the
+    // common path would fail on `attention.head_count`. The dashi M2
+    // contract (dashi #4 issuecomment-8290275000) pins: the dims, one EPS
+    // governing ALL RMSNorms (block norms + the per-projection BitLinear
+    // gains), and `mixer.initial_state = "zeros"` (h_{-1} = 0). The two
+    // silent-corruption points the exporter pins ABSENT, the loader
+    // refuses PRESENT: zero `llama.*` KVs, zero `rope.*` KVs (the state
+    // carries position implicitly — nothing to inherit a rotation from).
+    if arch == "matmulfree" {
+        return extract_matmulfree_config(metadata);
+    }
 
     let hidden_size = get_usize("embedding_length")
         .ok_or_else(|| LoadError::GgufParse("missing embedding_length in metadata".into()))?;
@@ -2479,6 +2499,126 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
     })
 }
 
+/// The MatMul-free (MLGRU) config arm (tempura#62 T1) — the GGUF contract
+/// with dashi's M2 exporter. Fails CLOSED: every dimension key is required
+/// (no transformer-era defaults like vocab 32000), the one-EPS rule comes
+/// from `matmulfree.layer_norm_rms_epsilon`, and `mixer.initial_state`
+/// must be exactly `"zeros"` — any other state convention is an explicit
+/// refusal, never a silent reinterpretation. The corruption points the
+/// exporter pins absent (`llama.*` KVs, `rope.*` KVs) are refused present:
+/// a matmulfree file carrying either is not a file this loader knows how
+/// to serve.
+fn extract_matmulfree_config(
+    metadata: &HashMap<String, GgufValue>,
+) -> Result<ModelConfig, LoadError> {
+    let require_usize = |key: &str| -> Result<usize, LoadError> {
+        metadata
+            .get(key)
+            .and_then(|v| v.as_u64().map(|n| n as usize))
+            .or_else(|| {
+                metadata
+                    .get(key)
+                    .and_then(|v| v.as_u32().map(|n| n as usize))
+            })
+            .ok_or_else(|| LoadError::GgufParse(format!("matmulfree: missing {key}")))
+    };
+
+    // Corruption point 1 (dashi #4 M2): zero `llama.*` KVs — the arch
+    // namespace is `matmulfree.*`, nothing may leak in from the llama
+    // mapping.
+    if let Some(key) = metadata.keys().find(|k| k.starts_with("llama.")) {
+        return Err(LoadError::GgufParse(format!(
+            "matmulfree: found llama-namespace key {key:?} — the contract pins zero llama.* KVs"
+        )));
+    }
+    // Corruption point 2 (dashi #4 M2): zero rope/positional KVs — the
+    // recurrence's state carries position implicitly.
+    if let Some(key) = metadata
+        .keys()
+        .find(|k| k.starts_with("matmulfree.rope.") || k.starts_with("rope."))
+    {
+        return Err(LoadError::GgufParse(format!(
+            "matmulfree: found positional key {key:?} — the MLGRU has no rope (corruption point 2)"
+        )));
+    }
+
+    let hidden_size = require_usize("matmulfree.embedding_length")?;
+    let intermediate_size = require_usize("matmulfree.feed_forward_length")?;
+    let num_layers = require_usize("matmulfree.block_count")?;
+    let vocab_size = require_usize("matmulfree.vocab_size")?;
+    let max_seq_len = require_usize("matmulfree.context_length")?;
+    let layer_norm_eps = metadata
+        .get("matmulfree.layer_norm_rms_epsilon")
+        .and_then(|v| v.as_f32())
+        .ok_or_else(|| LoadError::GgufParse("matmulfree: missing layer_norm_rms_epsilon".into()))?;
+
+    // Corruption point 3 (dashi #4 M2): the state convention is explicit —
+    // `mixer.initial_state = "zeros"` (h_{-1} = 0). Anything else (or a
+    // missing key) is a file this family does not know how to seed.
+    let initial_state = metadata
+        .get("matmulfree.mixer.initial_state")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| LoadError::GgufParse("matmulfree: missing mixer.initial_state".into()))?;
+    if initial_state != "zeros" {
+        return Err(LoadError::GgufParse(format!(
+            "matmulfree: mixer.initial_state = {initial_state:?} is unsupported \
+             (the v1 contract serves \"zeros\" only)"
+        )));
+    }
+
+    // No attention: the head counts are inert (the session's KV cache is
+    // never touched by the MLGRU forward — the state carrier owns the
+    // context); 1/1 keeps the inert allocation trivial.
+    Ok(ModelConfig {
+        hidden_size,
+        intermediate_size,
+        num_attention_heads: 1,
+        num_kv_heads: 1,
+        num_layers,
+        vocab_size,
+        max_seq_len,
+        head_dim: hidden_size,
+        rope_theta: 10000.0,
+        layer_norm_eps,
+        tensor_parallel_size: 1,
+        quantization: None,
+        w4a16: None,
+        use_qk_norm: false,
+        use_f16_kv: false,
+        sliding_window: None,
+        hidden_act: crate::config::HiddenAct::SiluGate,
+        rope_type: crate::config::RopeType::Neox,
+        architecture: crate::config::Architecture::MatmulFree,
+        n_experts: 0,
+        n_experts_used: 0,
+        use_layernorm: false,
+        use_alibi: false,
+        alibi_max_bias: 0.0,
+        parallel_attn_ffn: false,
+        rmsnorm_offset: false,
+        attn_logit_softcapping: None,
+        final_logit_softcapping: None,
+        embedding_scale: false,
+        layer_kinds: None,
+        deltanet_num_heads: None,
+        deltanet_head_dim: None,
+        ssm_a: None,
+        dt_bias: None,
+        rope_dim: None,
+        sliding_window_pattern: None,
+        rope_theta_swa: None,
+        attn_scale_denominator: None,
+        no_rope_layer_step: None,
+        rope_attn_factor: 1.0,
+        rope_scaling: None,
+        mla: None,
+        deepseek_moe: None,
+        gemma4: None,
+        qwen4: None,
+        nemochonk: None,
+    })
+}
+
 fn convert_ggml_type(dtype: GgmlType) -> tempura_kernels::ggml::GgmlType {
     use tempura_kernels::ggml::GgmlType as GT;
     match dtype {
@@ -3223,6 +3363,15 @@ impl GgufLoader {
             if keep_raw || use_mmap {
                 raw_tensor_dims.insert(mapped_name.clone(), tv.dims.clone());
             }
+            // MatMul-free (tempura#62): the ne-dims transposition gate
+            // needs dims for EVERY tensor (the f32 flavor records none
+            // through keep_raw/use_mmap — F32 tensors dequant straight
+            // to the f32 map). Arch-scoped: no other family reads them.
+            if arch == "matmulfree" {
+                raw_tensor_dims
+                    .entry(mapped_name.clone())
+                    .or_insert_with(|| tv.dims.clone());
+            }
             tensor_dtypes.insert(mapped_name.clone(), tv.dtype);
         }
 
@@ -3853,6 +4002,14 @@ impl GgufLoader {
 
     pub fn tensor_dtype(&self, name: &str) -> Option<GgmlType> {
         self.tensor_dtypes.get(name).copied()
+    }
+
+    /// A parsed tensor's GGUF `ne` dims (fastest-varying first: ne[0] is
+    /// the row length). The MLGRU loader's transposition gate — element
+    /// counts cannot catch a transposed square projection, dims can
+    /// (tempura#62: the M2 contract pins ne = [in, out]).
+    pub fn tensor_dims(&self, name: &str) -> Option<&[u64]> {
+        self.raw_tensor_dims.get(name).map(|v| v.as_slice())
     }
 }
 

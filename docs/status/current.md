@@ -124,6 +124,81 @@
   branches: re-run the same -p fmt list before merging into main —
   main now fmt-gates every commit.
 
+**STATUS 2027-01-02a (branch `marlin-2b` -> PR #66: #57 rung 2b, the
+native Marlin-class W4A16 kernel path -- THE INT4 CLASSES + THE NVFP4
+SPOT-ARM CLOSED GREEN (the fp4 marlin fast-path gated off pending the
+8B model-level hunt; the class itself is real-tensor-pinned at
+0.0003). Session: subagent of the org master; fishtank under
+fishtank-gpu + fishtank-cpu; the repo behind the commit-gate/nightly-pin
+queue (the lease arbitrated). Baseline: main a3863b8f CI-green.**
+
+- **THE DETERMINATION (issue comment 8286384522, recorded before
+  code):** vendor vLLM v0.36.0's marlin as nvcc-built cubins + a Rust
+  host launch (the mxf4-gemv house pattern); the org-language variant
+  rejected on the fragment-mapping failure record (mxf4 acc_coords +
+  q4k_mma, 2-for-2) and the owner-mandated NVFP4/MXFP4 classes being
+  template parameters of a field-tested kernel.
+- **THE VENDOR LIFT (839ad04e):** the byte-faithful device tree + a
+  12-line torch-free shim + the deterministic repack extraction +
+  build.sh (the SASS-identical + output-golden-identical rebuild
+  contract); 16 committed cubins (sm_120a + sm_121a, native
+  HMMA+LDGSTS SASS on both); 70 golden fixtures from vLLM 0.36.0's own
+  executing code. **My nvcc-built kernels are BYTE-IDENTICAL to
+  vLLM's own wheel outputs**: the 12-arm gemm matrix (gptqsym/
+  gptqasym/awq/nvfp4/mxfp4 x m{1,8,64}) + both repack kernels
+  (issue comments 8286719096 + 8286826981).
+- **THE RUST PORTS (349a23b5):** marlin_staging.rs (the scale
+  permutes, the zp staging, the S0E5M3 processing + global-scale fold
+  -- pinned byte-exactly by the fixtures; 4 Kani harnesses born with
+  manifest rows, 2 VERIFIED + 2 re-running at the longer budget with
+  the golden fixtures holding either way) + marlin_dispatch.rs (the
+  marlin_mm port: config selection, the {128,64,128} override, the
+  m-blocks retry, the m-split; the extra-E mangling quirk pinned) +
+  bench-probe-marlin (23 arms ALL PASS; +3 later arms: the oproj
+  two-launch m-split, the strided cast, the REAL q_proj end-to-end).
+- **THE ENGINE WIRING (6a248273):** the packed checkpoint forms
+  retained (read_packed_dir) + permute_w4a16_packed_qk (the split-half
+  q/k permutation on the packed n-axis); try_upload_marlin (the
+  constraint matrix, fail-closed; TEMPURA_NO_W4A16_MARLIN=1 bisects
+  to the 2a requant arm); the m=1 slot arm (capture-legal per-site
+  scratch) + the prefill batch arm (exact m*n sizing); the
+  stride-aware PTX activation casts (the cutile f16->f32 twin has a
+  latent DSL bug on its first-ever execution -- recorded).
+- **THE GATES:** ppl tempura/cuda-MARLIN **15.5565** (0 NaN, 32
+  chunks) vs cpu 15.5351 -> **1.00138**, vs vLLM 15.5358 ->
+  **1.00133**; the 2a requant arm today 15.6194 -> the marlin arm is
+  **0.40% better ppl** (the requant noise vanishes). MMLU (250q, the
+  m=1 decode path): agreement **94.8%** (the requant arm 92.8%, the
+  f32 bisect 99.2% -- the residual is the f16-activation rounding).
+  A/B wall: marlin 24.78s vs q6k 23.28s at the census 32-chunk eval
+  (launch-bound at the 0.5B class; the byte-ratio lever -- **0.70-1.06
+  TB/s DRAM-cold at 8B-class shapes** -- bites at the larger classes,
+  exactly as the 2a record read). The memory wall: host RSS 3.36 GB
+  (the f32 dequant dominates both arms; the packed map adds ~0.3 GB;
+  the dequant skip is the recorded follow-up). The NVFP4 SPOT-ARM
+  (897cbb5e): tempura on the parasail Llama-3.1-8B-NVFP4A16 **ppl
+  7.2039** (0 NaN, 32 chunks) vs the vLLM oracle **7.1701** ->
+  **1.00472** (gate 1.10) through the validated loader+dequant; the
+  fp4 MARLIN fast-path is env-gated (TEMPURA_W4A16_NVFP4=1) pending
+  the 8B model-level hunt -- the real-tensor probe arm pins the class
+  at max_abs 0.00028 on the same checkpoint's q_proj. The
+  llm-compressor global-scale DIVISOR convention found (gs ~ 3616 =
+  448/amax-class; the fixture's 0.5 is the modelopt-style multiplier
+  class).
+- **THE BUGS THE ROUND FOUND (the v1 zp direction: llama.cpp's
+  `zeros += 1` means effective z = stored+1, the first cut inverted
+  it; the "sym: true" config field lies -- the class derives from the
+  TENSORS; the split-half permutation must reach the packed forms --
+  bits_sum is order-invisible; the CAST_B-padded output sizing leaks a
+  padded row stride into the silu-product; the pool-take try_unwrap
+  trap -> the silent zero-tensor fallback -> the 719-at-RoPE cascade;
+  the capture-legality ladder). Full list: issue comment 8289001619.
+- **NEXT-DECISION:** the fp4 marlin fast-path hunt (the 8B model-level
+  seam -- rope-scaling or another config; the marlin class itself is
+  probe-pinned); the sm_121a cluster validation (behind the #53 Flash
+  arc); the f32-dequant skip; the f16-activation-residual MMLU gap; the
+  MXFP4 weight-only loader twin (one config away).
+
 **STATUS 2027-01-01d (branch `w4a16-loader` -> PR #61 -- #57 rungs 1+2a, the
 Marlin model-support ladder's loader round + the Q6K-requant ship-first arm,
 BOTH CLOSED GREEN. Session: subagent of the org master; fishtank under
@@ -28329,3 +28404,67 @@ cannot break its sequence.
 Cross-refs: org #9 (the round record), #58 (the debt), org #10
 issuecomment-8220135990 (the flip's unblock chain), org #9
 issuecomment-8225110078 §3 (the option-b framing).
+
+## Latest session status
+
+**STATUS 2027-01-01c (M3 — the TinyMLM bridge's serving half, #62 rung
+T1, branch tinymlm-m3 @ 8e9a5afc, PR #67; the MLGRU inference family
+LANDED end to end and the bridge oracle MEASURED at the rung — stage-1
+band < 5e-7 mean |Δlogit| / stage-2 (the fp16-scale seam) 1.5e-5, argmax
+5663/5663 both stages, CE ratio 1.000000, ALL GATES GREEN):**
+
+- (1) THE FAMILY (three per-rung commits): the explicit
+  `Architecture::MatmulFree` arm + `from_gguf_name("matmulfree")` — the
+  Llama fallthrough now test-pinned unreachable for the key (fa34e5d2;
+  `extract_matmulfree_config` refuses every M2 corruption point: llama.*
+  KVs, rope.* KVs, non-"zeros" mixer.initial_state; the matmulfree name
+  namespace stays raw; ne-dims recorded + `GgufLoader::tensor_dims` for
+  the transposition gate). The CPU reference forward + the state carrier
+  + the loader (98c59880): `engine/src/mlgru.rs` — the MLGRU recurrence
+  in dashi's exact f32 op order (the Tier-1 REFERENCE T2 gates against),
+  `MlgruState` ([d]/layer kilobytes, the DeltaNetState pattern,
+  generation-keyed, reset-at-position-0, chunk-carried) wired into all
+  five InferenceSession constructors (wire-transfer arms fail closed
+  until the T3 state-page rung), `prefix_cache_eligible() == false`
+  (state ≠ KV), both GGUF flavors through one fail-closed surface
+  (F32 passthrough + the typed registry's C-vector-gated TQ2_0 decode —
+  the recorded d=128 grain route). The M2 artifacts of record committed
+  as sha-pinned fixtures (`engine/tests/mlgru-fixtures/`). The server
+  wiring (8e9a5afc): build_gguf_model branches to the MLGRU model;
+  --device cuda refuses fail-closed at T1 (the GPU mixer kernel is the
+  T2 rung — the GDN row-parallel template); the HF route refuses
+  (GGUF-only).
+- (2) THE BRIDGE ORACLE (a772, the recorded cutile identity; the
+  two-engine serve-oracle pattern from dashi #2, now
+  `tinymlm-oracle` on dashi m3-bridge-oracle @ 2b24830): the anchor
+  replayed 3/3 shas (chronology f8e6208b…, step-200 c5d4c42f…,
+  resume-200 94bd185c…), both flavors re-exported byte-identical (2/2
+  shas + round-trip green), then 5663 val probes teacher-forced at the
+  response position — stage-1 (f32): mean |Δlogit| < 5e-7, max 3.0e-6,
+  argmax 5663/5663, ΔCE +0.000000; stage-2 (tq2_0): mean 1.5e-5, max
+  6.3e-5, argmax 5663/5663, CE ratio 1.000000. The stage-2 − stage-1
+  delta IS the fp16 absmean-scale seam (~1.5e-5), matching tempura's
+  internal flavor-band gate exactly (measured twice, from independent
+  sides). Anti-vacuity: --recorded-ce reproduces the recorded eval line
+  exactly (val_loss 4.596737 / val_acc 0.0087) — the oracle's ground
+  truth is the recorded trajectory. ~10x tighter than the ternary loop's
+  bands (1.3e-4/3.4e-4): the same-op-sequence reference forward + the
+  anchor's small scale. MEASURED, never assumed from the sibling loop.
+- (3) THE STATE QUESTION, scoped per the groom and recorded: v1
+  single-session eager decode (the hybrid serving path's scope line);
+  the ragged m>1 batch path over mixed MLGRU sessions is the
+  state-batching follow-up; prefix-cache reuse structurally excluded.
+- (4) GATES: the engine gates 6+1 green (fixture integrity, the loader
+  contract, forward determinism, the chunked-carry == one-shot
+  equivalence — logits AND state, the flavor band, greedy smoke, the
+  config refusals); PR #67 CI (cargo-deny PASS, Kani running at close);
+  the fishtank serving battery GREEN — 1397/0/27 across 30 suites (the
+  workspace test set incl. the 7 MLGRU gates, excl bench-gpu) — and
+  the server smoke GREEN (tempura serve on the anchor tq2_0 GGUF:
+  greedy "23+45=" -> "19=", deterministic across repeats, in-vocab, no
+  panic; the plumbing gate — the math gate is the oracle's).
+
+Cross-refs: tempura #62 (the groomed body + the round record,
+issuecomment-8291417450), dashi #4 (the M2 contract + the M3 receipts
+under results/m3-bridge/, issuecomment-8291420005), org #10 (the clippy
+debt — unwired, unchanged by this round).

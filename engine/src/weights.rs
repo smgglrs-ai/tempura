@@ -384,6 +384,13 @@ pub struct QuantizedWeights {
     /// f32-only, and the GPU upload routes them through the Q6K requant
     /// (rung 2a) instead of the f32 device upload.
     pub w4a16_sourced: bool,
+    /// #57 rung 2b: the checkpoint-form packed groups (no host f32
+    /// materialization for the marlin native upload). None for
+    /// non-W4A16 models.
+    pub w4a16_packed: Option<std::collections::HashMap<String, crate::w4a16::W4a16PackedOut>>,
+    /// #57 rung 2b: the parsed quantization_config of a W4A16 dir (the
+    /// marlin staging needs the format/group/symmetry facts).
+    pub w4a16_cfg: Option<crate::w4a16::W4a16Config>,
 }
 
 impl QuantizedWeights {
@@ -417,6 +424,8 @@ impl QuantizedWeights {
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
             w4a16_sourced: false,
+            w4a16_packed: None,
+            w4a16_cfg: None,
         }
     }
 
@@ -451,6 +460,8 @@ impl QuantizedWeights {
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
             w4a16_sourced: false,
+            w4a16_packed: None,
+            w4a16_cfg: None,
         }
     }
 
@@ -516,6 +527,8 @@ impl QuantizedWeights {
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
             w4a16_sourced: false,
+            w4a16_packed: None,
+            w4a16_cfg: None,
         }
     }
 
@@ -545,6 +558,8 @@ impl QuantizedWeights {
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
             w4a16_sourced: false,
+            w4a16_packed: None,
+            w4a16_cfg: None,
         }
     }
 
@@ -574,6 +589,91 @@ impl QuantizedWeights {
     /// row), so this is a pure block permutation -- no value repacking.
     /// Covers Q4_K/Q6_K/f32 storage; other formats are left untouched
     /// (llama-family GGUFs store Q/K as Q4_K/Q6_K).
+    /// #57 rung 2b: the SAME split-half permutation on the packed
+    /// (checkpoint-form) tensors -- the marlin staging consumes these
+    /// directly, so the f32 permutation alone left the native path with
+    /// UNPERMUTED rows (the NaN-pipeline root cause: bits_sum is
+    /// order-invisible, the attention was not).
+    pub fn permute_w4a16_packed_qk(&mut self, name: &str, n_rows: usize, head_dim: usize) {
+        let Some(mut packed_map) = self.w4a16_packed.take() else {
+            return;
+        };
+        if let Some(p) = packed_map.get_mut(name) {
+            if p.n != n_rows {
+                eprintln!(
+                    "[w4a16-perm] {name}: packed n={} != {n_rows} -- skipping (shape mismatch)",
+                    p.n
+                );
+                self.w4a16_packed = Some(packed_map);
+                return;
+            }
+            let half = head_dim / 2;
+            let old_row = |j: usize| -> usize {
+                let (h, d) = (j / head_dim, j % head_dim);
+                if d < half {
+                    h * head_dim + 2 * d
+                } else {
+                    h * head_dim + 2 * (d - half) + 1
+                }
+            };
+            // qweight [k/8, n] u32: column gather
+            let k8 = p.qweight.len() / 4 / n_rows;
+            let mut src = p
+                .qweight
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<u32>>();
+            let mut dst = vec![0u32; k8 * n_rows];
+            for r in 0..k8 {
+                for j in 0..n_rows {
+                    dst[r * n_rows + j] = src[r * n_rows + old_row(j)];
+                }
+            }
+            p.qweight = dst.iter().flat_map(|w| w.to_le_bytes()).collect();
+            // scales [k/g, n] f16-bits: column gather
+            let rows = p.scales.len() / 2 / n_rows;
+            let mut s16 = p
+                .scales
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<u16>>();
+            let mut d16 = vec![0u16; rows * n_rows];
+            for r in 0..rows {
+                for j in 0..n_rows {
+                    d16[r * n_rows + j] = s16[r * n_rows + old_row(j)];
+                }
+            }
+            p.scales = d16.iter().flat_map(|w| w.to_le_bytes()).collect();
+            // qzeros [k/g, n/8] u32: the N-packed nibbles -- unpack, gather,
+            // repack (load-time, once per tensor)
+            if let Some(qz) = p.qzeros.take() {
+                let words: Vec<u32> = qz
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let n8 = n_rows / 8;
+                if words.len() == rows * n8 {
+                    let mut nz = vec![0u32; rows * n8];
+                    for r in 0..rows {
+                        for j in 0..n_rows {
+                            let old = old_row(j);
+                            let nib = (words[r * n8 + old / 8] >> (4 * (old % 8))) & 0xF;
+                            nz[r * n8 + j / 8] |= nib << (4 * (j % 8));
+                        }
+                    }
+                    p.qzeros = Some(nz.iter().flat_map(|w| w.to_le_bytes()).collect());
+                } else {
+                    eprintln!(
+                        "[w4a16-perm] {name}: qzeros len {} != {rows}x{n8} -- kept unpermuted",
+                        words.len()
+                    );
+                    p.qzeros = Some(qz);
+                }
+            }
+        }
+        self.w4a16_packed = Some(packed_map);
+    }
+
     pub fn permute_qk_rows_split_half(
         &mut self,
         name: &str,
@@ -1338,6 +1438,8 @@ impl QuantizedWeights {
             qw.insert_f32(name, data);
         }
         qw.w4a16_sourced = true;
+        qw.w4a16_packed = Some(crate::w4a16::read_packed_dir(dir, cfg)?);
+        qw.w4a16_cfg = Some(cfg.clone());
         eprintln!(
             "[safetensors] W4A16 {:?}: loaded {} dequantized tensors",
             cfg.format,

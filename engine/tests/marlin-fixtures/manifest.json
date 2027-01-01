@@ -1,0 +1,451 @@
+{
+ "vllm_version": "0.36.0",
+ "torch_version": "2.14.0+cu130",
+ "cuda": "13.0",
+ "device": "NVIDIA GeForce RTX 5090",
+ "entries": {
+  "gptqsym_qweight": {
+   "shape": [
+    112,
+    128
+   ],
+   "dtype": "torch.int32"
+  },
+  "gptqsym_scales": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqsym_w_ref": {
+   "shape": [
+    896,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqsym_b_q_weight": {
+   "shape": [
+    56,
+    256
+   ],
+   "dtype": "torch.int32"
+  },
+  "gptqsym_b_scales": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqsym_a_m1": {
+   "shape": [
+    1,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqsym_c_m1": {
+   "shape": [
+    1,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "gptqsym_a_m8": {
+   "shape": [
+    8,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqsym_c_m8": {
+   "shape": [
+    8,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "gptqsym_a_m64": {
+   "shape": [
+    64,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqsym_c_m64": {
+   "shape": [
+    64,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "gptqasym_qweight": {
+   "shape": [
+    112,
+    128
+   ],
+   "dtype": "torch.int32"
+  },
+  "gptqasym_qzeros": {
+   "shape": [
+    7,
+    16
+   ],
+   "dtype": "torch.int32"
+  },
+  "gptqasym_scales": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqasym_w_ref": {
+   "shape": [
+    896,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqasym_zp_unpacked": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.int32"
+  },
+  "gptqasym_b_q_weight": {
+   "shape": [
+    56,
+    256
+   ],
+   "dtype": "torch.int32"
+  },
+  "gptqasym_b_scales": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqasym_b_zeros": {
+   "shape": [
+    7,
+    16
+   ],
+   "dtype": "torch.int32"
+  },
+  "gptqasym_a_m1": {
+   "shape": [
+    1,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqasym_c_m1": {
+   "shape": [
+    1,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "gptqasym_a_m8": {
+   "shape": [
+    8,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqasym_c_m8": {
+   "shape": [
+    8,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "gptqasym_a_m64": {
+   "shape": [
+    64,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "gptqasym_c_m64": {
+   "shape": [
+    64,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "awq_qweight": {
+   "shape": [
+    896,
+    16
+   ],
+   "dtype": "torch.int32"
+  },
+  "awq_qzeros": {
+   "shape": [
+    7,
+    16
+   ],
+   "dtype": "torch.int32"
+  },
+  "awq_scales": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "awq_w_ref": {
+   "shape": [
+    896,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "awq_zp_unpacked": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.int32"
+  },
+  "awq_b_q_weight": {
+   "shape": [
+    56,
+    256
+   ],
+   "dtype": "torch.int32"
+  },
+  "awq_b_scales": {
+   "shape": [
+    7,
+    128
+   ],
+   "dtype": "torch.float16"
+  },
+  "awq_b_zeros": {
+   "shape": [
+    7,
+    16
+   ],
+   "dtype": "torch.int32"
+  },
+  "awq_a_m1": {
+   "shape": [
+    1,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "awq_c_m1": {
+   "shape": [
+    1,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "awq_a_m8": {
+   "shape": [
+    8,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "awq_c_m8": {
+   "shape": [
+    8,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "awq_a_m64": {
+   "shape": [
+    64,
+    896
+   ],
+   "dtype": "torch.float16"
+  },
+  "awq_c_m64": {
+   "shape": [
+    64,
+    128
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "nvfp4_weight_packed": {
+   "shape": [
+    256,
+    128
+   ],
+   "dtype": "torch.uint8"
+  },
+  "nvfp4_weight_scale": {
+   "shape": [
+    256,
+    16
+   ],
+   "dtype": "torch.float8_e4m3fn"
+  },
+  "nvfp4_global_scale": {
+   "shape": [
+    1
+   ],
+   "dtype": "torch.float32"
+  },
+  "nvfp4_b_q_weight": {
+   "shape": [
+    16,
+    512
+   ],
+   "dtype": "torch.int32"
+  },
+  "nvfp4_b_scales": {
+   "shape": [
+    16,
+    256
+   ],
+   "dtype": "torch.float8_e4m3fn"
+  },
+  "nvfp4_b_global_scale": {
+   "shape": [
+    1
+   ],
+   "dtype": "torch.float32"
+  },
+  "nvfp4_scale_factor": {
+   "value": 1.0
+  },
+  "nvfp4_a_m1": {
+   "shape": [
+    1,
+    256
+   ],
+   "dtype": "torch.float16"
+  },
+  "nvfp4_c_m1": {
+   "shape": [
+    1,
+    256
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "nvfp4_a_m8": {
+   "shape": [
+    8,
+    256
+   ],
+   "dtype": "torch.float16"
+  },
+  "nvfp4_c_m8": {
+   "shape": [
+    8,
+    256
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "nvfp4_a_m64": {
+   "shape": [
+    64,
+    256
+   ],
+   "dtype": "torch.float16"
+  },
+  "nvfp4_c_m64": {
+   "shape": [
+    64,
+    256
+   ],
+   "dtype": "torch.float16",
+   "use_atomic_add": false
+  },
+  "mxfp4_weight_packed": {
+   "shape": [
+    256,
+    128
+   ],
+   "dtype": "torch.uint8"
+  },
+  "mxfp4_weight_scale": {
+   "shape": [
+    256,
+    8
+   ],
+   "dtype": "torch.float8_e8m0fnu"
+  },
+  "mxfp4_b_q_weight": {
+   "shape": [
+    16,
+    512
+   ],
+   "dtype": "torch.int32"
+  },
+  "mxfp4_b_scales": {
+   "shape": [
+    8,
+    256
+   ],
+   "dtype": "torch.float8_e8m0fnu"
+  },
+  "mxfp4_a_m1": {
+   "shape": [
+    1,
+    256
+   ],
+   "dtype": "torch.bfloat16"
+  },
+  "mxfp4_c_m1": {
+   "shape": [
+    1,
+    256
+   ],
+   "dtype": "torch.bfloat16",
+   "use_atomic_add": false
+  },
+  "mxfp4_a_m8": {
+   "shape": [
+    8,
+    256
+   ],
+   "dtype": "torch.bfloat16"
+  },
+  "mxfp4_c_m8": {
+   "shape": [
+    8,
+    256
+   ],
+   "dtype": "torch.bfloat16",
+   "use_atomic_add": false
+  },
+  "mxfp4_a_m64": {
+   "shape": [
+    64,
+    256
+   ],
+   "dtype": "torch.bfloat16"
+  },
+  "mxfp4_c_m64": {
+   "shape": [
+    64,
+    256
+   ],
+   "dtype": "torch.bfloat16",
+   "use_atomic_add": false
+  }
+ }
+}
