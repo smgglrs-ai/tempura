@@ -1468,6 +1468,18 @@ closed with its install one-liner.
       engine gate: gguf_loader::tq_gate_tests (crafted-GGUF both
       routes + encoder pin bit-exact vs the tests-ggml C vectors)
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
+- [x] Marlin-class native W4A16 kernels (#57 rung 2b, `kernels/marlin/`):
+      the vendored vLLM v0.36.0 device tree compiled to committed
+      sm_120a/sm_121a cubins (byte-identical outputs to vLLM's own wheel,
+      pinned by engine/tests/marlin-fixtures); the Rust staging
+      (engine/src/marlin_staging.rs -- golden-pinned, 4 Kani harnesses)
+      + dispatch (kernels/src/marlin_dispatch.rs -- the marlin_mm port)
+      serve GPTQ/AWQ int4 end-to-end (ppl 15.5565 vs vLLM 15.5358 ->
+      1.00133; MMLU 94.8%; TEMPURA_NO_W4A16_MARLIN=1 bisects to the
+      Q6K-requant arm); the fp4 gemm+staging arms landed (probe-validated)
+      with the compressed-tensors loader arm the recorded follow-up; the
+      rebuild contract: SASS-identical + output-golden-identical
+      (kernels/marlin/build.sh, nvcc required, never run by cargo/CI).
 - [x] W4A16 packed safetensors (GPTQ/AWQ, #57 rungs 1+2a):
       `engine/src/w4a16.rs` parses + dequantizes (bit-exact vs llama.cpp
       `dequant_gptq` and vLLM 0.36's `awq_dequantize_triton` -- frozen

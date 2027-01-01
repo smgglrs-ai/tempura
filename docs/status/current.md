@@ -113,6 +113,73 @@
   branches: re-run the same -p fmt list before merging into main —
   main now fmt-gates every commit.
 
+**STATUS 2027-01-02a (branch `marlin-2b` -> PR: #57 rung 2b, the
+native Marlin-class W4A16 kernel path -- THE INT4 CLASSES CLOSED GREEN
+(the fp4 kernel+staging arms landed; the fp4 checkpoint loader is the
+recorded follow-up). Session: subagent of the org master; fishtank under
+fishtank-gpu + fishtank-cpu; the repo behind the commit-gate/nightly-pin
+queue (the lease arbitrated). Baseline: main a3863b8f CI-green.**
+
+- **THE DETERMINATION (issue comment 8286384522, recorded before
+  code):** vendor vLLM v0.36.0's marlin as nvcc-built cubins + a Rust
+  host launch (the mxf4-gemv house pattern); the org-language variant
+  rejected on the fragment-mapping failure record (mxf4 acc_coords +
+  q4k_mma, 2-for-2) and the owner-mandated NVFP4/MXFP4 classes being
+  template parameters of a field-tested kernel.
+- **THE VENDOR LIFT (839ad04e):** the byte-faithful device tree + a
+  12-line torch-free shim + the deterministic repack extraction +
+  build.sh (the SASS-identical + output-golden-identical rebuild
+  contract); 16 committed cubins (sm_120a + sm_121a, native
+  HMMA+LDGSTS SASS on both); 70 golden fixtures from vLLM 0.36.0's own
+  executing code. **My nvcc-built kernels are BYTE-IDENTICAL to
+  vLLM's own wheel outputs**: the 12-arm gemm matrix (gptqsym/
+  gptqasym/awq/nvfp4/mxfp4 x m{1,8,64}) + both repack kernels
+  (issue comments 8286719096 + 8286826981).
+- **THE RUST PORTS (349a23b5):** marlin_staging.rs (the scale
+  permutes, the zp staging, the S0E5M3 processing + global-scale fold
+  -- pinned byte-exactly by the fixtures; 4 Kani harnesses born with
+  manifest rows, 2 VERIFIED + 2 re-running at the longer budget with
+  the golden fixtures holding either way) + marlin_dispatch.rs (the
+  marlin_mm port: config selection, the {128,64,128} override, the
+  m-blocks retry, the m-split; the extra-E mangling quirk pinned) +
+  bench-probe-marlin (23 arms ALL PASS; +3 later arms: the oproj
+  two-launch m-split, the strided cast, the REAL q_proj end-to-end).
+- **THE ENGINE WIRING (6a248273):** the packed checkpoint forms
+  retained (read_packed_dir) + permute_w4a16_packed_qk (the split-half
+  q/k permutation on the packed n-axis); try_upload_marlin (the
+  constraint matrix, fail-closed; TEMPURA_NO_W4A16_MARLIN=1 bisects
+  to the 2a requant arm); the m=1 slot arm (capture-legal per-site
+  scratch) + the prefill batch arm (exact m*n sizing); the
+  stride-aware PTX activation casts (the cutile f16->f32 twin has a
+  latent DSL bug on its first-ever execution -- recorded).
+- **THE GATES:** ppl tempura/cuda-MARLIN **15.5565** (0 NaN, 32
+  chunks) vs cpu 15.5351 -> **1.00138**, vs vLLM 15.5358 ->
+  **1.00133**; the 2a requant arm today 15.6194 -> the marlin arm is
+  **0.40% better ppl** (the requant noise vanishes). MMLU (250q, the
+  m=1 decode path): agreement **94.8%** (the requant arm 92.8%, the
+  f32 bisect 99.2% -- the residual is the f16-activation rounding).
+  A/B wall: marlin 24.78s vs q6k 23.28s at the census 32-chunk eval
+  (launch-bound at the 0.5B class; the byte-ratio lever -- **0.70-1.06
+  TB/s DRAM-cold at 8B-class shapes** -- bites at the larger classes,
+  exactly as the 2a record read). The memory wall: host RSS 3.36 GB
+  (the f32 dequant dominates both arms; the packed map adds ~0.3 GB;
+  the dequant skip is the recorded follow-up). The NVFP4 oracle arm:
+  vLLM on parasail Llama-3.1-8B-NVFP4A16 **ppl 7.1701** (the spot-arm
+  reference; the fp4 gemm+staging arms are probe-byte-validated).
+- **THE BUGS THE ROUND FOUND (the v1 zp direction: llama.cpp's
+  `zeros += 1` means effective z = stored+1, the first cut inverted
+  it; the "sym: true" config field lies -- the class derives from the
+  TENSORS; the split-half permutation must reach the packed forms --
+  bits_sum is order-invisible; the CAST_B-padded output sizing leaks a
+  padded row stride into the silu-product; the pool-take try_unwrap
+  trap -> the silent zero-tensor fallback -> the 719-at-RoPE cascade;
+  the capture-legality ladder). Full list: issue comment 8289001619.
+- **NEXT-DECISION:** the NVFP4/MXFP4 loader arm (compressed-tensors
+  nvfp4-pack-quantized parse + the same marlin path with class Nvfp4
+  -- the kernel, staging, S0E5M3, and the vLLM oracle number are all
+  landed); the sm_121a cluster validation (behind the #53 Flash arc);
+  the f32-dequant skip; the f16-activation-residual MMLU gap.
+
 **STATUS 2027-01-01d (branch `w4a16-loader` -> PR #61 -- #57 rungs 1+2a, the
 Marlin model-support ladder's loader round + the Q6K-requant ship-first arm,
 BOTH CLOSED GREEN. Session: subagent of the org master; fishtank under
