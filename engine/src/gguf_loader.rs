@@ -5117,7 +5117,7 @@ mod tq_gate_tests {
 
     /// C: q = ((uint16_t)q * 256 + 243 - 1) / 243 (ceiling division).
     fn ceil_div_243(q: u16) -> u8 {
-        ((q as u32 * 256 + 242) / 243) as u8
+        (q as u32 * 256).div_ceil(243) as u8
     }
 
     fn fp32_to_fp16(v: f32) -> u16 {

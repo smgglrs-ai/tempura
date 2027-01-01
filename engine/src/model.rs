@@ -4005,7 +4005,7 @@ where
                             if cache_ref.use_f16 {
                                 let k_f16 = cache_ref.k_data_f16(lw.cl_q, kv_len_l);
                                 let v_f16 = cache_ref.v_data_f16(lw.cl_q, kv_len_l);
-                                let h_per = (n_heads_cap + nth - 1) / nth;
+                                let h_per = n_heads_cap.div_ceil(nth);
                                 let h_start = (ith * h_per).min(n_heads_cap);
                                 let h_end = ((ith + 1) * h_per).min(n_heads_cap);
                                 if h_start < h_end {
@@ -4593,7 +4593,7 @@ where
                 pool.run_indexed(&|ith, nth| {
                     for layer in 0..n_layers_cap {
                         let lw = &gp_layers[layer];
-                        let t_per = (m_cap + nth - 1) / nth;
+                        let t_per = m_cap.div_ceil(nth);
                         let t_start = (ith * t_per).min(m_cap);
                         let t_end = ((ith + 1) * t_per).min(m_cap);
 
@@ -4657,7 +4657,7 @@ where
                         // -- N1: QKV GEMM (parallel over output rows) ---------------
                         {
                             let total_qkv = q_dim_cap + kv_dim_cap + kv_dim_cap;
-                            let j_per = (total_qkv + nth - 1) / nth;
+                            let j_per = total_qkv.div_ceil(nth);
                             let j_start = (ith * j_per).min(total_qkv);
                             let j_end = ((ith + 1) * j_per).min(total_qkv);
                             let q8k_act = q8k_normed_ptr as *const BlockQ8K;
@@ -4979,7 +4979,7 @@ where
                             };
                             // Partition 4096 items (128 tokens x 32 heads) across threads
                             let total_items = m_cap * n_heads_cap;
-                            let items_per = (total_items + nth - 1) / nth;
+                            let items_per = total_items.div_ceil(nth);
                             let i_start = (ith * items_per).min(total_items);
                             let i_end = ((ith + 1) * items_per).min(total_items);
                             let mut scores = vec![0.0f32; kv_len_l.max(1)];
@@ -5005,7 +5005,7 @@ where
 
                         // -- N2b: quantize attn_out -> q8k_attn (+ q8kx4) -----------
                         {
-                            let tq_per = (m_cap + nth - 1) / nth;
+                            let tq_per = m_cap.div_ceil(nth);
                             let tq_s = (ith * tq_per).min(m_cap);
                             let tq_e = ((ith + 1) * tq_per).min(m_cap);
                             if tq_s < tq_e {
@@ -5044,7 +5044,7 @@ where
 
                         // -- N3: O_proj GEMM -----------------------------------------
                         {
-                            let j_per = (h_cap + nth - 1) / nth;
+                            let j_per = h_cap.div_ceil(nth);
                             let j_s = (ith * j_per).min(h_cap);
                             let j_e = ((ith + 1) * j_per).min(h_cap);
                             if j_s < j_e {
@@ -5174,7 +5174,7 @@ where
                         // -- N5: gate+up GEMM ----------------------------------------
                         {
                             let total_gu = 2 * inter_cap;
-                            let j_per = (total_gu + nth - 1) / nth;
+                            let j_per = total_gu.div_ceil(nth);
                             let j_s = (ith * j_per).min(total_gu);
                             let j_e = ((ith + 1) * j_per).min(total_gu);
                             let q8k_act = q8k_ffn_ptr as *const BlockQ8K;
@@ -5331,7 +5331,7 @@ where
 
                         // -- N7: down GEMM --------------------------------------------
                         {
-                            let j_per = (h_cap + nth - 1) / nth;
+                            let j_per = h_cap.div_ceil(nth);
                             let j_s = (ith * j_per).min(h_cap);
                             let j_e = ((ith + 1) * j_per).min(h_cap);
                             if j_s < j_e {
