@@ -9611,65 +9611,99 @@ impl CutileGpuModel {
                 pooled.is_some()
             );
         }
-        match Arc::try_unwrap(x) {
-            Ok(tensor) => {
-                if std::env::var("TEMPURA_DEBUG_QKV_BIAS").is_ok() {
-                    eprintln!("[qkv-bias] {bias_name}: UNWRAP OK, applying");
-                }
-                if tensor.size() % cols != 0 || tensor.size() == 0 {
-                    // Unexpected shape -- restore and skip rather than guess.
-                    let arc = Arc::new(tensor);
-                    self.scratch.borrow_mut()[slot] = pooled.or(Some(arc.clone()));
-                    return arc;
-                }
-                // cutile tile dims must be powers of two: Qwen2's q bias is
-                // 3584 = 2^9 * 7 wide, so partitioning by [cols] (the
-                // original one-program-per-row kernel) panics. Tile with
-                // B = largest pow2 divisor of cols (clamped to 512) and
-                // TPR = cols / B tiles per row; b always divides cols
-                // exactly, so no masking is needed.
-                let b = (cols & cols.wrapping_neg()).min(512);
-                let tpr = cols / b;
-                let out_part = tensor.partition([b]);
-                let (out_part, _) = unsafe {
-                    tempura_kernels::cutile_elementwise::kernels::cutile_bias_add_rows_tiled(
-                        out_part,
-                        bias,
-                    )
-                    .generics(vec![b.to_string(), tpr.to_string()])
-                    .async_on(self.matmul.stream())
-                    .expect("apply_qkv_bias: kernel launch failed")
-                };
-                let arc = Arc::new(out_part.unpartition());
-                let mut pool = self.scratch.borrow_mut();
-                if pool[slot].is_none() {
-                    // Restore the buffer taken at the top when it did not
-                    // alias x (the preallocated slot cell); only when that
-                    // buffer was consumed (it aliased x) does the biased
-                    // tensor re-populate the slot. Parking the biased tensor
-                    // in BOTH the slot pool and the name pool would leave a
-                    // dangling second reference -- the next named-GEMV take
-                    // could not unwrap (the 2026-12-02 capture round).
-                    pool[slot] = pooled.or(Some(arc.clone()));
-                }
-                drop(pool);
-                if let Some(w) = wname_park {
-                    self.hybrid_gemv_bufs.borrow_mut().insert(w, arc.clone());
-                }
-                arc
-            }
-            Err(x) => {
-                // Pool held a non-aliasing reference we could not take;
-                // restore it (or keep the slot populated so a later captured
-                // step does not allocate) and skip the bias.
-                if let Some(p) = pooled {
-                    self.scratch.borrow_mut()[slot] = Some(p);
-                } else {
-                    self.scratch.borrow_mut()[slot] = Some(x.clone());
-                }
+        // #57: the q6k batch path returns RANK-1 [m*n] outputs while the
+        // f32 GEMM returns rank-2 [m, n] -- partition([b]) semantics
+        // differ by rank, and the rank-1 form SCRAMBLES the bias tiling
+        // (every 128-elem chunk treated as a row). Normalize to
+        // [rows, cols] first.
+        let x: Arc<Tensor<f32>> = if x.shape().len() == 1 && x.size() % cols == 0 {
+            let rows = x.size() / cols;
+            if rows > 1 {
+                Arc::clone(&x)
+                    .reshape(&[rows, cols])
+                    .expect("apply_qkv_bias: rank fix reshape")
+                    .into()
+            } else {
                 x
             }
+        } else {
+            x
+        };
+        // #57: the q6k batch path PARKS a clone in the prefill pool, so
+        // try_unwrap fails and the old Err arm SILENTLY SKIPPED the bias
+        // (W4A16 requant prefills dropped Qwen2's q/k/v biases). Fall
+        // back to a fresh device copy -- the pool's unbiased original is
+        // overwritten by the next consumer.
+        let owned: Tensor<f32> = match Arc::try_unwrap(x) {
+            Ok(tensor) => tensor,
+            Err(x_back) => {
+                let stream = self.matmul.stream();
+                let copy = api::zeros::<f32>(&[x_back.size()])
+                    .sync_on(stream)
+                    .expect("apply_qkv_bias: copy alloc");
+                unsafe {
+                    cuda_core::memcpy_dtod_async::<f32>(
+                        copy.device_pointer().cu_deviceptr(),
+                        x_back.device_pointer().cu_deviceptr(),
+                        x_back.size(),
+                        stream,
+                    )
+                    .expect("apply_qkv_bias: copy D->D");
+                }
+                if let Some(p) = pooled.as_ref() {
+                    self.scratch.borrow_mut()[slot] = Some(p.clone());
+                } else {
+                    self.scratch.borrow_mut()[slot] = Some(x_back.clone());
+                }
+                copy
+            }
+        };
+        if std::env::var("TEMPURA_DEBUG_QKV_BIAS").is_ok() {
+            eprintln!("[qkv-bias] {bias_name}: applying (owned)");
         }
+        if owned.size() % cols != 0 || owned.size() == 0 {
+            // Unexpected shape -- restore rather than guess.
+            let arc = Arc::new(owned);
+            if self.scratch.borrow()[slot].is_none() {
+                self.scratch.borrow_mut()[slot] = Some(arc.clone());
+            }
+            return arc;
+        }
+        // cutile tile dims must be powers of two: Qwen2's q bias is
+        // 3584 = 2^9 * 7 wide, so partitioning by [cols] (the
+        // original one-program-per-row kernel) panics. Tile with
+        // B = largest pow2 divisor of cols (clamped to 512) and
+        // TPR = cols / B tiles per row; b always divides cols
+        // exactly, so no masking is needed.
+        let b = (cols & cols.wrapping_neg()).min(512);
+        let tpr = cols / b;
+        let out_part = owned.partition([b]);
+        let (out_part, _) = unsafe {
+            tempura_kernels::cutile_elementwise::kernels::cutile_bias_add_rows_tiled(
+                out_part,
+                bias,
+            )
+            .generics(vec![b.to_string(), tpr.to_string()])
+            .async_on(self.matmul.stream())
+            .expect("apply_qkv_bias: kernel launch failed")
+        };
+        let arc = Arc::new(out_part.unpartition());
+        let mut pool = self.scratch.borrow_mut();
+        if pool[slot].is_none() {
+            // Restore the buffer taken at the top when it did not
+            // alias x (the preallocated slot cell); only when that
+            // buffer was consumed (it aliased x) does the biased
+            // tensor re-populate the slot. Parking the biased tensor
+            // in BOTH the slot pool and the name pool would leave a
+            // dangling second reference -- the next named-GEMV take
+            // could not unwrap (the 2026-12-02 capture round).
+            pool[slot] = pooled.or(Some(arc.clone()));
+        }
+        drop(pool);
+        if let Some(w) = wname_park {
+            self.hybrid_gemv_bufs.borrow_mut().insert(w, arc.clone());
+        }
+        arc
     }
 
     /// Dispatch Q, K, V projections with multi-stream concurrency for decode (seq_len=1).
