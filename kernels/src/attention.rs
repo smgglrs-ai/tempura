@@ -3574,6 +3574,79 @@ mod kani_proofs {
     }
 }
 
+#[cfg(feature = "cuda")]
+pub type CudaAttention = crate::cutile_flash_attention::CutileFlashAttention;
+
+#[cfg(feature = "cuda")]
+impl crate::VerifiedEquivalent<CpuAttention> for CudaAttention {
+    fn max_relative_error() -> f64 {
+        0.01
+    }
+    fn proof_name() -> &'static str {
+        "verus:gpu_kernels::lemma_cutile_attention_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuAttention> for CpuFlashAttention {
+    fn max_relative_error() -> f64 {
+        0.0001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_attention_variants::lemma_flash_attention_output_identity"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuAttention> for CpuAttentionF16 {
+    fn max_relative_error() -> f64 {
+        0.001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_attention_variants::lemma_f16_attention_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuAttention> for CpuAttentionGgml {
+    fn max_relative_error() -> f64 {
+        0.0001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_attention_variants::lemma_ggml_attention_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuAttention> for CpuPagedAttention {
+    /// Bitwise-identical to the contiguous flash reference when the pool
+    /// holds the same values (identity AND shuffled page mappings) --
+    /// test_paged_attention_identity_and_shuffled_match_flash.  The bound
+    /// cites the Kani/Verus coverage of the offset arithmetic, not a
+    /// numerical tolerance.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "verus:paged_attention::lemma_paged_offset_in_bounds"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5456,78 +5529,5 @@ mod tests {
         let result_small = (small_val / cap).tanh() * cap;
         assert!((result_small - small_val).abs() < 0.01,
             "tanh(x/cap)*cap should approximate x for small x: got {result_small}, expected ~{small_val}");
-    }
-}
-
-#[cfg(feature = "cuda")]
-pub type CudaAttention = crate::cutile_flash_attention::CutileFlashAttention;
-
-#[cfg(feature = "cuda")]
-impl crate::VerifiedEquivalent<CpuAttention> for CudaAttention {
-    fn max_relative_error() -> f64 {
-        0.01
-    }
-    fn proof_name() -> &'static str {
-        "verus:gpu_kernels::lemma_cutile_attention_bounded_error"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
-    }
-}
-
-#[cfg(feature = "cpu")]
-impl crate::VerifiedEquivalent<CpuAttention> for CpuFlashAttention {
-    fn max_relative_error() -> f64 {
-        0.0001
-    }
-    fn proof_name() -> &'static str {
-        "verus:cpu_attention_variants::lemma_flash_attention_output_identity"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
-    }
-}
-
-#[cfg(feature = "cpu")]
-impl crate::VerifiedEquivalent<CpuAttention> for CpuAttentionF16 {
-    fn max_relative_error() -> f64 {
-        0.001
-    }
-    fn proof_name() -> &'static str {
-        "verus:cpu_attention_variants::lemma_f16_attention_bounded_error"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
-    }
-}
-
-#[cfg(feature = "cpu")]
-impl crate::VerifiedEquivalent<CpuAttention> for CpuAttentionGgml {
-    fn max_relative_error() -> f64 {
-        0.0001
-    }
-    fn proof_name() -> &'static str {
-        "verus:cpu_attention_variants::lemma_ggml_attention_bounded_error"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
-    }
-}
-
-#[cfg(feature = "cpu")]
-impl crate::VerifiedEquivalent<CpuAttention> for CpuPagedAttention {
-    /// Bitwise-identical to the contiguous flash reference when the pool
-    /// holds the same values (identity AND shuffled page mappings) --
-    /// test_paged_attention_identity_and_shuffled_match_flash.  The bound
-    /// cites the Kani/Verus coverage of the offset arithmetic, not a
-    /// numerical tolerance.
-    fn max_relative_error() -> f64 {
-        0.0
-    }
-    fn proof_name() -> &'static str {
-        "verus:paged_attention::lemma_paged_offset_in_bounds"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
     }
 }

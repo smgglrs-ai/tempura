@@ -1,51 +1,51 @@
-/// Stream-K persistent-block PTX kernel for Q4K x Q8_1 batch GEMM using INT8 tensor cores (sm_120).
-///
-/// # Design: grid=(SM_COUNT,1,1) persistent blocks with cp.async double-buffer
-///
-/// Grid:  (SM_COUNT, 1, 1)  -- one block per SM; all SMs active simultaneously
-/// Block: (256, 1, 1)       -- 8 warps, K-parallel within each tile
-///
-/// Each block is assigned ceil(N_col_tiles / SM_COUNT) output column tiles
-/// (n8-column tiles) and processes them sequentially, computing the FULL
-/// K-dimension reduction for each tile before writing to output.
-///
-/// # Fragment layout (m16n8k32.row.col.s8.s8.s32 -- PTX ISA)
-///
-/// FIXED 2026-11-16f together with q4k_mma_batch_sm120: the original
-/// lane%16/lane/16-based fragment mapping was wrong (A rows, B column, D
-/// (row, col) all misplaced -- the mxf4-gemv fragment-mapping lesson), and
-/// the Q4K nibble layout/dequant convention misread (byte group mw%4 /
-/// hi-select mw>=4 / -8 offset / /32 scale). The TRUE layout, with
-///   tid = lane & 3 (threadID_in_group), gid = lane >> 2 (groupID):
-///   A: a0 (gid, k=tid*4), a1 (gid+8, tid*4), a2 (gid, 16+tid*4), a3 (gid+8, 16+tid*4)
-///   B: b0 (col=gid, tid*4), b1 (col=gid, 16+tid*4)
-///   D: d_j: row = gid + 8*(j>>1), col = 2*tid + (j&1)
-///   Q4K: byte group j = mw>>1 holds sub-blocks 2j (lo nibbles) / 2j+1 (hi);
-///        nibble = raw unsigned 0..15, sc/mv = raw 6-bit ints.
-///
-/// # cp.async double-buffer
-///
-/// While MW_LOOP computes k_block K, threads 0-7 async-load k_block K+1's
-/// raw 16-byte header (d+dmin+ps0+ps1+ps2) into a staging area via
-/// cp.async.cg.shared::cta.global (16 bytes, bypasses L1, DMA engine).
-/// After MW_LOOP, the raw data is extracted (sc/mv bit fields) into the
-/// next header buffer. This hides the ~400-cycle DRAM latency inside
-/// MW_LOOP compute.
-///
-/// # Shared memory layout (5120 bytes, 8-warp variant)
-///
-/// [0..383]:     header buffer A (d8[8] f32, dmin8[8] f32, sc8[64] u8, mv8[64] u8)
-/// [384..4479]:  smem_partial[8 warps][16 rows][8 cols] f32 = 4096 bytes
-///               slot(row, col) = 384 + warp_id*512 + (row*8 + col)*4
-/// [4480..4607]: smem_raw_A[8 neurons][16 bytes] -- cp.async staging
-/// [4608..4735]: smem_raw_B[8 neurons][16 bytes] -- cp.async staging
-/// [4736..5119]: header buffer B
-///
-/// # Synchronisation
-///
-/// kb=0: sync header load + bar.sync 0
-/// kb>0: header arrives via cp.async + extraction after MW_LOOP
-///       cp.async.wait_group 0 + bar.sync 0 + extraction + bar.sync 0
+//! Stream-K persistent-block PTX kernel for Q4K x Q8_1 batch GEMM using INT8 tensor cores (sm_120).
+//!
+//! # Design: grid=(SM_COUNT,1,1) persistent blocks with cp.async double-buffer
+//!
+//! Grid:  (SM_COUNT, 1, 1)  -- one block per SM; all SMs active simultaneously
+//! Block: (256, 1, 1)       -- 8 warps, K-parallel within each tile
+//!
+//! Each block is assigned ceil(N_col_tiles / SM_COUNT) output column tiles
+//! (n8-column tiles) and processes them sequentially, computing the FULL
+//! K-dimension reduction for each tile before writing to output.
+//!
+//! # Fragment layout (m16n8k32.row.col.s8.s8.s32 -- PTX ISA)
+//!
+//! FIXED 2026-11-16f together with q4k_mma_batch_sm120: the original
+//! lane%16/lane/16-based fragment mapping was wrong (A rows, B column, D
+//! (row, col) all misplaced -- the mxf4-gemv fragment-mapping lesson), and
+//! the Q4K nibble layout/dequant convention misread (byte group mw%4 /
+//! hi-select mw>=4 / -8 offset / /32 scale). The TRUE layout, with
+//!   tid = lane & 3 (threadID_in_group), gid = lane >> 2 (groupID):
+//!   A: a0 (gid, k=tid*4), a1 (gid+8, tid*4), a2 (gid, 16+tid*4), a3 (gid+8, 16+tid*4)
+//!   B: b0 (col=gid, tid*4), b1 (col=gid, 16+tid*4)
+//!   D: d_j: row = gid + 8*(j>>1), col = 2*tid + (j&1)
+//!   Q4K: byte group j = mw>>1 holds sub-blocks 2j (lo nibbles) / 2j+1 (hi);
+//!        nibble = raw unsigned 0..15, sc/mv = raw 6-bit ints.
+//!
+//! # cp.async double-buffer
+//!
+//! While MW_LOOP computes k_block K, threads 0-7 async-load k_block K+1's
+//! raw 16-byte header (d+dmin+ps0+ps1+ps2) into a staging area via
+//! cp.async.cg.shared::cta.global (16 bytes, bypasses L1, DMA engine).
+//! After MW_LOOP, the raw data is extracted (sc/mv bit fields) into the
+//! next header buffer. This hides the ~400-cycle DRAM latency inside
+//! MW_LOOP compute.
+//!
+//! # Shared memory layout (5120 bytes, 8-warp variant)
+//!
+//! [0..383]:     header buffer A (d8[8] f32, dmin8[8] f32, sc8[64] u8, mv8[64] u8)
+//! [384..4479]:  smem_partial[8 warps][16 rows][8 cols] f32 = 4096 bytes
+//!               slot(row, col) = 384 + warp_id*512 + (row*8 + col)*4
+//! [4480..4607]: smem_raw_A[8 neurons][16 bytes] -- cp.async staging
+//! [4608..4735]: smem_raw_B[8 neurons][16 bytes] -- cp.async staging
+//! [4736..5119]: header buffer B
+//!
+//! # Synchronisation
+//!
+//! kb=0: sync header load + bar.sync 0
+//! kb>0: header arrives via cp.async + extraction after MW_LOOP
+//!       cp.async.wait_group 0 + bar.sync 0 + extraction + bar.sync 0
 
 pub const MIN_CC: u32 = 1200;
 pub const ENTRY: &str = "q4k_streamk_batch_sm120";

@@ -112,8 +112,8 @@ pub const BLOCK_Q4K_SIZE: usize = 144;
 /// - dmin[8]:    f16 super-block mins, one per weight row
 /// - scales[96]: 8x12 scale bytes interleaved by sub-block pair (24 bytes per sb pair)
 /// - qs[1024]:   8x128 nibble bytes interleaved in 8-byte chunks
-///               [B0[0:8], B1[0:8], ..., B7[0:8], B0[8:16], ..., B7[24:32],
-///                B0[32:40], ..., B7[56:64], ...] (one complete 256-byte sb, then next)
+///   [B0[0:8], B1[0:8], ..., B7[0:8], B0[8:16], ..., B7[24:32],
+///   B0[32:40], ..., B7[56:64], ...] (one complete 256-byte sb, then next)
 #[repr(C)]
 pub struct BlockQ4Kx8 {
     pub d: [u16; 8],
@@ -158,7 +158,7 @@ pub const BLOCK_Q8K_SIZE: usize = 292;
 /// Layout (1168 bytes total, matches llama.cpp block_q8_Kx4):
 /// - d[4]:       f32 scales, one per activation row
 /// - qs[1024]:   4x256 int8 quants interleaved with blck_size_interleave=8:
-///               groups of 32 bytes: 8 from row 0, 8 from row 1, 8 from row 2, 8 from row 3
+///   groups of 32 bytes: 8 from row 0, 8 from row 1, 8 from row 2, 8 from row 3
 /// - bsums[64]:  per-16-element sums, index = row*4 + 16*(elem/64) + (elem/16)%4
 #[repr(C)]
 #[derive(Clone, Copy)]
