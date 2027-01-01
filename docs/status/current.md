@@ -1,3 +1,96 @@
+**STATUS 2027-01-01e (main — the org practice-22 commit-gate WAVE-IN: tempura's first lint enforcement wired + the fmt debt cleared + the clippy debt recorded as its own round. Session: subagent of the org master; laptop-only round (fmt/clippy/hook — no GPU batteries); baseline main `6cd437da` CI-green; the #57 arc's `w4a16-loader` untouched, left on its branch for its owner.)**
+
+- **THE GATE (commit `585cf2fd`).** Tracked `.githooks/pre-commit` under
+  the owner's 2027-01-01 tool-gating ruling (org practice 22,
+  `org@e8b7581`): fmt ALWAYS + actionlint + zola, mirroring the repo's
+  shape — CI has NO lint arms (deny = supply-chain; kani = CI/fishtank-
+  class under the laptop ban; tlc = TLA+; pages = the zola build), so
+  the hook IS the repo's first fmt-class enforcement; no fmt/clippy
+  cadence was ever recorded (a 2026-12-29 session had already noted
+  "tempura's CI has NO fmt gate" and an accidental `cargo fmt --all`
+  had measured main un-clean). Arms: `cargo fmt -p <the 14 members>
+  -- --check` (SCOPED -p, never --all — the dashi lesson held as the
+  invariant; --all enumerates the identical set today since the org
+  #10 R2 git-dep conversion) + direct `rustfmt --check` per staged
+  `.rs` (edition per owning manifest; covers the standalone oxide tool
+  crates, `scripts/`, `verus-verified/` — invisible to cargo fmt) +
+  actionlint on staged workflow yml + `zola build` in `docs/` when
+  `docs/**` is staged (pages.yml's Build site step). Under the
+  `rust-toolchain.toml` pin via `rustup which` (plain-PATH cargo is
+  the ambient Fedora 1.100 build and ignores the pin — the org #9
+  class). Fail-closed install one-liners. Chains the machine-local
+  `.git/hooks` pre-commit (the RH leaktk scanner on corp hosts) FIRST —
+  core.hooksPath replaces the hooks dir, never weaken a local check
+  (note: the same override displaces the global tokensave chain hooks'
+  post-commit indexing for this repo — same state as dashi since its
+  wiring). Setup per clone: `git config core.hooksPath .githooks` (set
+  on this checkout). The wiring commit landed THROUGH the live hook it
+  installs.
+- **FMT DEBT CLEARED (commit `7e3d54d3`): 2,474 sites / 121 files,
+  +14,674/-8,409** — 2,052 sites / 109 files in the 14 members
+  (engine 1,166/38, kernels 438/39, bench-gpu 311/25, kernel-verify
+  116/3, fp8-sim 12, staticpar 7, kernel-api 1, cli 1) + 422 sites /
+  12 files outside the members via direct rustfmt (the 7 standalone
+  oxide tool crates: gemv-q4k 192, decode-attn 113, gemv-q6k 41,
+  mxf4-gemv 39 — edition 2024, gemv 15, argmax 3, moe-route 2;
+  scripts/tp-fabric-smoke 9, scripts/free-capture-race-repro 1,
+  examples_x.rs 1, verus-verified lib.rs + paged_attention.rs 6
+  sites — rustfmt 1.9.0 (the verus crate's own 1.96.0 pin) and 1.12.0
+  (the main pin) report identical diffs: drift, not version
+  disagreement). Semantics-free by construction; battery green through
+  the change: `cargo test --workspace --exclude tempura-bench-gpu` =
+  27 suites, **1,381 passed / 0 failed / 27 ignored** (bench-gpu's
+  cutile default needs nvcc — GPU-host surface; the AGENTS.md "1,282
+  tests / 15 ignored" anchor predates the #51 merge). MERGE-FRICTION
+  NOTE: `w4a16-loader` (47 unmerged commits) carries pre-fmt text —
+  its owner re-runs the same -p list before the eventual merge
+  (rustfmt conflicts are mechanically resolvable); flagged on org #10.
+- **CLIPPY DEBT RECORDED, not cleared: 1,051 findings** (default
+  features, `cargo clippy --workspace --all-targets --exclude
+  tempura-bench-gpu --message-format=json` — a `-D` run truncates at
+  the first failing crate; the x86 measurement cannot see the
+  NEON/cuda/npu arms, which lint on their own hosts). 480
+  numerics-adjacent (manual_is_multiple_of 160, identity_op 116,
+  excessive_precision 44, unnecessary_cast 43,
+  chunks_exact_to_as_chunks 35, manual_div_ceil 17,
+  manual_slice_size_calculation 12, ...), 225 structural
+  (type_complexity 104, unused_assignments 37, dead_code 36 —
+  feature/arch-gated risk), 346 mechanically-safe
+  (doc_lazy_continuation 95, unused_mut 63, unused_variables 47,
+  unused_imports 30, ...). Per-crate: kernels 444, engine 423,
+  kernel-verify 137, server 35, staticpar 7, tools 2. **3
+  deny-by-default CORRECTNESS errors ABORT the workspace clippy build
+  (rc=101)**: `erasing_op` (kernels/src/ggml/iqp_llama.rs:672,
+  `dst.add(0 * 32)` — a structured-offset idiom, but deny-by-default),
+  `approx_constant` (ops_llama.rs:14, `SQRT_2_INV` — a VERBATIM
+  llama.cpp translation constant, untouchable in a style round),
+  `not_unsafe_ptr_arg_deref` (repack_llama2.rs:2765, public-fn raw-ptr
+  API gap). Plus one genuine wiring finding: unexpected
+  `cfg(profile_gen)` (server/src/lib.rs:1016) — missing from the
+  workspace check-cfg allowlist or dead. Recorded on smgglrs-ai/org#10
+  as the practice-21 debt round; the clippy arm lands NOT WIRED
+  (dashi's deferral pattern — a guaranteed-red gate is never landed);
+  its wiring plan: touched-crate-scoped `-p <crate>` per staged file's
+  crate, DEFAULT features, bench-gpu + the opt-in arms on their hosts.
+- **NEGATIVE CONTROLS (real commit attempts, torn down via
+  `git rm --cached` + rm):** unformatted throwaway in `engine/tests/`
+  BLOCKED at the workspace fmt arm (diff shown, rc=1); unformatted
+  non-mod-declared `engine/src/` throwaway BLOCKED at the staged-file
+  arm (fix one-liner shown, rc=1); broken workflow yml BLOCKED at
+  actionlint (YAML parse error, rc=1); fmt-clean clippy-dirty
+  throwaway PASSES the wired hook (rc=0 — the deferral live, not
+  silent; the debt-round invocation stands recorded rc=101).
+- **BATTERY/CI STATE.** Laptop battery green (above; includes the
+  CPU-class reference-order + proptest gates). The push fires deny +
+  pages (docs/** staged) + kani — the fmt churn touches
+  kernels/engine/server sources, so ALL THREE Kani suites shard out
+  in CI: the fishtank-class evidence for the round lands at CI, per
+  the diff-scoping law; tlc does not fire (no tla/ change). Verus
+  (fishtank-class, no CI arm) not owed under the Tier-2 rule for
+  semantics-free style rounds — formal proofs stay with the
+  merge/debt cadence; the drift detector checks name-sync, which fmt
+  cannot alter. CI verdicts recorded on org #10 after the push.
+
 **STATUS 2027-01-01c (branch `tp51-server-equivalence` → PR #60 — #51 CLOSED:
 the tp-server-equivalence RED at main, BOTH findings dispositioned — the
 near-tie class RESOLVED GREEN under the org-law bar (the gate redesigned,
