@@ -774,6 +774,28 @@ pub trait TpEngineKind: Send {
     fn describe(&self) -> String;
 }
 
+/// The serving-shape flush grace (#51, the RING_AG_STALL class): a REAL
+/// grace, not 0. `flush_grace(0)` performs ONE pass and returns the
+/// instant it finds a write still in flight (the ms=0 deadline has
+/// already passed) — the worker then acks, blocks on the control
+/// socket, and NOTHING ever progresses its UCX worker again. The write
+/// lands in the peer's stage slot, but its NOTIFICATION AM is generated
+/// by the SENDER's worker (the round-26 comment's own words: "only
+/// THIS side's UCX worker flushes" them) — the AM is orphaned in the
+/// send queue and the peer spins forever in the collective
+/// (4-of-6-runs intermittency: the window is the just-posted argmax
+/// segment still uncompleted at the single pass). The clean pass exits
+/// in microseconds when nothing lingers, so the grace costs nothing in
+/// the common case; it is the bound for the rare in-flight window.
+/// `TEMPURA_TP_FLUSH_GRACE_MS=0` restores the round-26 behavior (the
+/// stall-hunt A/B bisect).
+fn serving_flush_grace_ms() -> u64 {
+    std::env::var("TEMPURA_TP_FLUSH_GRACE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
+}
+
 /// The llama-class engine (rounds 23-26): sharded weights + the NIXL
 /// ring.
 pub struct LlamaTpEngine {
@@ -812,7 +834,7 @@ impl TpEngineKind for LlamaTpEngine {
         }
     }
     fn flush(&mut self) {
-        self.cluster.ring.flush_grace(0);
+        self.cluster.ring.flush_grace(serving_flush_grace_ms());
     }
     fn session_config(&self) -> &ModelConfig {
         &self.cluster.local_config

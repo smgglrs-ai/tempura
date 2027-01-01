@@ -1,3 +1,133 @@
+**STATUS 2027-01-01c (branch `tp51-server-equivalence` → PR #60 — #51 CLOSED:
+the tp-server-equivalence RED at main, BOTH findings dispositioned — the
+near-tie class RESOLVED GREEN under the org-law bar (the gate redesigned,
+TP-vs-TP like-for-like + a teacher-forced cross-engine anchor), the
+intermittent RING_AG_STALL ROOT-CAUSED (the flush_grace(0) orphaned-AM
+window) + FIXED (TEMPURA_TP_FLUSH_GRACE_MS) with the A/B causality
+measured. Session: subagent of the org master, executing the R8
+disposition's separate server-side round; fishtank under fishtank-gpu —
+fishtank-cpu was held by the synthos Kani battery the whole round, never
+stacked. Baseline verified before any work: main `b27d2234` with CI fully
+green at the tip (Kani + deny + pages).)**
+
+- **THE RED REPRODUCED AT MAIN, both findings, first two runs.** Run 1:
+  the FIRST TP request hung to the 300 s request timeout → curl 22 (the
+  stall class). Run 2: arm-1 passed (luck of the bits) and the concurrent
+  arm failed with the EXACT recorded near-tie — mono `Rome, and the
+  capital of France is Paris...` vs TP `Rome. The capital of France is
+  Paris...` on prompt 2 ("The capital of Italy is") — deterministic,
+  prompt-dependent, byte-identical to the issue's record.
+
+- **(1) THE NEAR-TIE CLASS — the org-law treatment applied to the server
+  shape (a gate-design change, recorded with its reasoning).** TP-vs-mono
+  free-running greedy TEXT identity was the wrong bar for engines that
+  differ in f32 association by design (round 23: the sharded forward is
+  bit-exact vs its own order-faithful reference, never vs the monolithic
+  fold; org AGENTS practice 4, the "edge of chaos" ruling 2026-10-29: one
+  argmax flip at a near-tie free-runs into a different continuation —
+  teacher-forced ppl + agreement metrics are the right bar). The redesign
+  per the issue's recorded option + the R8 disposition (issue #51,
+  comment 8267833012):
+  - **Like-for-like text arms**: every text-identity assertion compares
+    the TP server against ITSELF — the solo-TP per-request reference (8
+    standing prompts) vs the concurrent arm (per-request identity, the
+    isolation contract), streaming-vs-nonstream, stop-truncation (the
+    stop drawn from the TP server's own text, position-safe past char 12
+    — a head-window stop fires at position 0 on Qwen3's `<think` chat
+    content and the arm goes vacuous), chat stream-vs-stream — plus a
+    **determinism arm** (same prompt twice → byte-identical; the near-tie
+    class is deterministic per tree, so TP-vs-TP identity is a real bar).
+  - **The cross-engine claim → THE TEACHER-FORCED ANCHOR** (`tp_gate
+    --tf`, `scripts/tp-tf-compare.py`): a fixed REAL-TEXT passage
+    tokenized by the model's own GGUF tokenizer (pseudo-tokens REJECTED
+    after measurement: random tokens are OOD, the logits flatten, every
+    position degenerates to a "near-tie" — the decomposition the anchor
+    exists for proves nothing; real prose gives sharp top-2 gaps),
+    teacher-forced under both engines. MEASURED (Qwen3-0.6B-Q8_0,
+    128-token prefill + 160 steps): **nll ratio 0.9989** (mono
+    352.886301 vs TP 352.506419 — the association class, ~0.1%), **argmax
+    agreement 0.975** — 4/160 flips, ALL near-ties (steps 9/70/136/153,
+    min top-2 gap ≤ 0.075; two flips touch the teacher token itself) —
+    per-step |Δnll| mean 0.034 / p99 0.22 / max 0.60 (the tail is REAL
+    and expected: a low-probability teacher token amplifies a small
+    logit shift, and each arm's own KV history compounds the divergence
+    — teacher-forcing does not freeze the cache). Rank-vs-rank TFSTEP
+    lines bit-identical. Bands pinned to measured × ≥3 margin (nll 1.01,
+    agreement floor 0.90, near-tie gap 0.25, mean-step delta 0.25, max
+    2.0); a real break (wrong shard, bad gather) moves the nll ratio
+    5-50 %, collapses agreement, flips wide-gap positions, and shifts
+    the per-step mean by orders of magnitude — it fails every band.
+  - TP-vs-mono free-running divergences are recorded INFORMATIONALLY
+    (arm 10): **1 of 8 standing prompts** at main `b27d2234` — the
+    record for the issue trail, never asserted.
+
+- **(2) THE RING STALL — root cause, fix, and the A/B that proves
+  causality.** Signature (both the pre-fix main run and the A/B below):
+  `RING_AG_STALL rank=0 next_send=1/1 next_recv=0/1 outstanding=0
+  pending={}` — rank 0 spinning in the ARGMAX ALLGATHER (the 2×world
+  collective that ends every greedy step) — while rank 1 sits SILENT at
+  its control socket (zero stall lines on rank 1: it is not in a
+  collective). **Root cause**: `flush_grace(0)` — the round-26 serving
+  flush — performs ONE progress pass and returns the instant it finds a
+  write still in flight (the ms=0 deadline has ALREADY PASSED when the
+  busy branch checks it). The worker then acks, blocks on the control
+  socket, and nothing ever progresses its UCX worker again. The write
+  itself lands in the peer's stage slot (RDMA completes transport-side),
+  but its NOTIFICATION AM is generated by the SENDER's worker (the
+  round-26 comment's own words: "only THIS side's UCX worker flushes"
+  them) — the AM is orphaned in the send queue, and the peer spins
+  forever waiting for a tag whose data sits in its own stage slot. The
+  window is the just-posted argmax segment (the FINAL collective of
+  every greedy step) uncompleted at the single pass — a µs-scale race
+  recurring at every token boundary, hence the intermittency; whoever
+  exits the collective FIRST orphans its last in-flight write. **The
+  fix**: `TEMPURA_TP_FLUSH_GRACE_MS` (default 200; `server/src/tp.rs`,
+  `serving_flush_grace_ms`) — the clean pass exits in microseconds when
+  nothing lingers, and the grace bounds the wait exactly when a write
+  does, with the clean-pass double-iteration then covering the
+  completion + the AM's extra progress pass. `=0` restores the round-26
+  behavior (the bisect). **THE A/B** (`scripts/tp-stall-hunt.sh`, same
+  gate shape, same box, back-to-back, the synthos Kani job co-resident
+  throughout): **grace=200 — 6 runs, 0 stalls, 134-142 s each;
+  grace=0 — 4 runs, 2 STALLED (50 %, the 4-of-6 class), the stalled
+  runs 349-366 s** (the ~300 s request-timeout hang), stall signature
+  byte-identical to the original routed-findings evidence (the preserved
+  dirs stand on fishtank under /tmp/opencode/tp-srv.*). **Perf: zero
+  measurable grace cost** — clean runs take 141 s in BOTH arms (the
+  change-acceptance ruling: the fix costs nothing in the common case).
+  **Boundary**: the composed/uverbs serving path is NOT exposed —
+  WRITE_WITH_IMM delivers payload+tag in one hardware op (the receiver's
+  CQ IS the arrival queue; CQEs are NIC-generated — no sender-side AM to
+  orphan). **Residual**: a >200 ms UCX write completion on loopback
+  would still stall (dead-fabric class); a worker read-timeout re-flush
+  is the recorded belt-and-braces follow-up, NOT needed for this class.
+
+- **(3) THE GATES.** `TP-SERVER-EQUIVALENCE PASS` (the redesigned gate,
+  7 consecutive full-PASS runs incl. the hunt: run7 + 6 hunt-A runs).
+  The engine-drift sentinel: `TP-GEN-quant PASS`, fp `31eb799cbba7ab23`
+  — the CURRENT standing value (the routed-findings round's pre/post A/B
+  re-baselined it from round-25's `3c82927a23eb6af3`; rank == the
+  order-faithful reference BIT-EXACT, the 0.500x weight-store split
+  preserved — the example's standing modes unchanged; `--tf` defaults
+  off). server-nixl **124/0** (lib 115 + 3 + 6 across the suites, cargo
+  rc=0). CI on PR #60
+  green. Diff-scoped Kani bill: verify-delta reports NO manifest-covered
+  harnesses in scope (the changed surface is the serving seam + gate
+  scripts + the example; the flush change is Tier-2 plumbing with
+  `TEMPURA_TP_FLUSH_GRACE_MS=0` as its bisect probe) — CI's Kani battery
+  confirms on the PR. The world-3/world-2 standing gates are NOT
+  re-run: the round touched no engine-lib or wire code (the tp-gen
+  sentinel re-proves the one example they share).
+
+- **(4) THE RECORD.** Issue #51 closed with both dispositions (the
+  near-tie gate-design change cites the org law; the stall cites the
+  mechanism + the A/B). AGENTS.md updated: the round-26 gate's new bar
+  (a future session must not reinstate the mono comparison or "fix" the
+  near-tie divergence) + the flush-grace knob. The R8 disposition's
+  cross-ref duty: no R8 gate ever hung in the ring — no serving-shape
+  reproduction candidate ever arose from that arc; this round closes the
+  question from the serving side.
+
 **STATUS 2026-12-31i (branch `nemochonk-tp-o` @ `4600713b` — #50 R8: THE
 OFFICIAL-CLASS STAGING CONVERTER — the Flash's Q6KTRUNK product BUILT +
 FIVE GATES GREEN. The artifact:

@@ -17,7 +17,14 @@
 //!
 //! Common: `--tokens K` (prompt length, deterministic pseudo-tokens),
 //! `--decode K` (decode steps after prefill), `--bench K` (repeat the
-//! prefill K times, fresh session each, report median).
+//! prefill K times, fresh session each, report median), `--tf K`
+//! (teacher-forced anchor leg: prefill `--tokens` ids of the fixed
+//! REAL-TEXT passage (TF_TEXT, tokenized by the model's own GGUF
+//! tokenizer) then K teacher-forced m=1 steps, printing per-step
+//! -log p(next)/argmax/top-2 — the #51 cross-engine bar; free-running
+//! greedy text identity is NOT comparable across f32 association
+//! classes, ppl + agreement are — the "edge of chaos" ruling,
+//! 2026-10-29).
 //!
 //! Gate: the script (scripts/tp-wire/) runs `ref` + N `rank` processes and
 //! asserts the fingerprints are EQUAL (bit-exact vs the order-faithful
@@ -38,6 +45,7 @@ use tempura_engine::tp::{
 };
 use tempura_engine::trace::TraceLevel;
 use tempura_kernels::allreduce::RingAllReduce;
+use tempura_kernels::AllReduce;
 
 fn fnv1a_f32_bits(v: &[f32]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -78,6 +86,8 @@ struct Args {
     /// Round 25: run the QUANTIZED sharded path (ggml-typed blobs stay
     /// quantized per rank) instead of the f32-dequant path.
     quant: bool,
+    /// #51: teacher-forced anchor steps (0 = off).
+    tf: usize,
 }
 
 fn parse_args() -> Args {
@@ -99,6 +109,7 @@ fn parse_args() -> Args {
         seg_elems: 65536,
         slots: 16,
         quant: false,
+        tf: 0,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -119,6 +130,7 @@ fn parse_args() -> Args {
             "--seg-elems" => a.seg_elems = take(&mut i).parse().unwrap(),
             "--slots" => a.slots = take(&mut i).parse().unwrap(),
             "--quant" => a.quant = true,
+            "--tf" => a.tf = take(&mut i).parse().unwrap(),
             other => panic!("unknown arg {other}"),
         }
         i += 1;
@@ -167,6 +179,89 @@ fn report_mem(tag: &str) {
         vm_hwm_kib(),
         vm_hwm_kib() as f64 / (1 << 20) as f64
     );
+}
+
+/// The teacher-forced anchor's fixed REAL-TEXT passage (wikitext-style
+/// prose). WHY real text and not pseudo-tokens (#51): the anchor's
+/// near-tie decomposition needs CONFIDENT positions — random tokens are
+/// OOD for a trained model, the logits flatten, every position becomes
+/// a "near-tie" and the decomposition proves nothing. Real prose gives
+/// sharp top-2 gaps almost everywhere; the association class then
+/// flips only the rare genuine near-ties, which is exactly the
+/// org-law's ppl/agreement bar (the "edge of chaos" ruling applied to
+/// the server shape).
+const TF_TEXT: &str = r#"The city of Paris is the capital and largest city of France, with an estimated population of two million residents. Located in the north of the country on the river Seine, Paris has been a major settlement for more than two thousand years, and by the twelfth century it had become one of the largest cities in Europe. The city is home to some of the finest museums in the world, including the Louvre, which houses the Mona Lisa, and the Musée d'Orsay, known for its collection of impressionist paintings. Visitors from every country travel to see the Eiffel Tower, the Gothic cathedral of Notre Dame, and the Arc de Triomphe at the western end of the Champs Élysées.
+
+France itself is a unitary semi-presidential republic, and its government has been based in Paris since the Middle Ages. The French National Assembly and the Senate both meet in the city, and the President resides at the Élysée Palace. The country is divided into eighteen administrative regions, thirteen of which are in metropolitan France and five of which are overseas. Each region is further divided into departments, of which there are one hundred and one in total. The economy of France is among the largest in the world, driven by tourism, manufacturing, and financial services. Millions of visitors arrive every year, making tourism one of the most important industries in the country.
+
+The history of the region is long and complex. Celtic tribes settled the area in the Iron Age, and the Romans later founded the city of Lutetia on the left bank of the Seine. After the fall of the Roman Empire, the Frankish kingdoms rose to power, and Clovis I made Paris his capital in the sixth century. The city grew in importance during the medieval period, becoming a center of learning and religion. The University of Paris, founded in the twelfth century, was one of the first universities in Europe and attracted scholars from across the continent. Today the city remains a global center for art, fashion, science, and culture, and it continues to be one of the most visited cities in the world."#;
+
+/// The teacher-forced anchor leg (#51): score the FIXED real-text token
+/// sequence under this arm's forward — per-step -log p(next), argmax,
+/// top-2 logits (first-max ordering, matching `greedy_argmax`). The
+/// mono and sharded arms print IDENTICALLY-shaped lines, so the driver
+/// script compares them at the ppl/agreement level: cross-engine
+/// free-running greedy TEXT identity is not a valid bar for engines
+/// that differ in f32 association by design (one argmax flip
+/// free-runs into a different continuation — the "edge of chaos"
+/// ruling, org AGENTS practice 4); teacher-forced nll + per-position
+/// agreement are. The f64 logsumexp post-processing is identical on
+/// every arm, so the comparison isolates the forward's own bits.
+fn tf_leg(
+    tag: &str,
+    config: &ModelConfig,
+    tokens: &[u32],
+    prefill: usize,
+    steps: usize,
+    mut fwd: impl FnMut(&mut InferenceSession, &[u32]) -> Vec<f32>,
+) {
+    assert!(steps > 0, "tf leg needs >= 1 step");
+    assert!(
+        prefill + steps <= tokens.len(),
+        "tf leg needs prefill {prefill} + steps {steps} <= {} tokens",
+        tokens.len()
+    );
+    let mut session = InferenceSession::new(config, TraceLevel::Off, 4);
+    let mut nll = 0f64;
+    let mut logits = fwd(&mut session, &tokens[..prefill]);
+    for i in 0..steps {
+        let next = tokens[prefill + i];
+        assert!((next as usize) < logits.len(), "tf token {next} outside logits");
+        let mut m = f64::NEG_INFINITY;
+        for &l in &logits {
+            m = m.max(l as f64);
+        }
+        let mut z = 0f64;
+        for &l in &logits {
+            z += (l as f64 - m).exp();
+        }
+        let neg_lp = m + z.ln() - logits[next as usize] as f64;
+        nll += neg_lp;
+        let mut l0 = f32::NEG_INFINITY;
+        let mut a0 = 0u32;
+        for (j, &v) in logits.iter().enumerate() {
+            if v > l0 {
+                l0 = v;
+                a0 = j as u32;
+            }
+        }
+        let mut l1 = f32::NEG_INFINITY;
+        for (j, &v) in logits.iter().enumerate() {
+            if j != a0 as usize && v > l1 {
+                l1 = v;
+            }
+        }
+        println!(
+            "TP-GATE TFSTEP {tag} {i} {next} {a0} {:08x} {:08x} {neg_lp:.9}",
+            l0.to_bits(),
+            l1.to_bits()
+        );
+        if i + 1 < steps {
+            logits = fwd(&mut session, &[next]);
+        }
+    }
+    let mean = nll / steps as f64;
+    println!("TP-GATE TF {tag} steps={steps} nll={nll:.9} mean_nll={mean:.9} ppl={:.6}", mean.exp());
 }
 
 fn main() {
@@ -225,6 +320,26 @@ fn main() {
         dims.inter_pad
     );
     let tokens = pseudo_tokens(a.tokens, config.vocab_size as u32);
+    // The anchor's REAL-TEXT tokens: tokenize the fixed passage with the
+    // model's OWN GGUF tokenizer so mono and rank arms score byte-identical
+    // ids (a metadata-only mmap — cheap even for the quant arm).
+    let tf_tokens = if a.tf > 0 {
+        let g =
+            GgufLoader::from_file_quantized(Path::new(&a.model)).expect("load gguf (tf tokenizer)");
+        let tok = tempura_engine::tokenizer::Tokenizer::from_gguf_metadata(&g.metadata)
+            .expect("tokenizer from gguf metadata");
+        let ids = tok.encode(TF_TEXT).expect("encode the anchor passage");
+        assert!(
+            ids.len() >= a.tokens + a.tf,
+            "the anchor passage tokenizes to {} ids, needs prefill {} + steps {}",
+            ids.len(),
+            a.tokens,
+            a.tf
+        );
+        ids
+    } else {
+        Vec::new()
+    };
 
     match a.mode.as_str() {
         "ref" => {
@@ -377,6 +492,19 @@ fn main() {
                     times
                 );
             }
+            // #51: the teacher-forced anchor leg (mono-vs-rank comparison
+            // driven by the server gate; rank-vs-rank bit-identity gated
+            // by the driver). The session is built from the LOCAL config
+            // (every rank-mode leg's discipline — the cache carries the
+            // sharded kv geometry); the forward keeps the GLOBAL config.
+            if a.tf > 0 {
+                let cfg = &config;
+                let w: &dyn TpWeights = shard.as_ref();
+                let ar: &dyn AllReduce = &ar;
+                tf_leg("rank", &lcfg, &tf_tokens, a.tokens, a.tf, |s, toks| {
+                    forward_tp(cfg, w, s, ar, toks).unwrap()
+                });
+            }
             // Flush the sender worker so the peer's final notifications
             // are delivered (the round-22 lesson).
             ar.flush_grace(2000);
@@ -448,6 +576,15 @@ fn main() {
                         times
                     );
                 }
+                // #51: the teacher-forced anchor leg (the mono side of the
+                // server gate's cross-engine comparison).
+                if a.tf > 0 {
+                    let cfg = &config;
+                    let qw = &qw;
+                    tf_leg("mono", cfg, &tf_tokens, a.tokens, a.tf, |s, toks| {
+                        model.forward_quantized(s, toks, qw)
+                    });
+                }
                 return;
             }
             model.load_weights(gguf.as_ref().unwrap()).expect("load full weights");
@@ -491,6 +628,13 @@ fn main() {
                     times.len(),
                     times
                 );
+            }
+            // #51: the teacher-forced anchor leg (the mono side of the
+            // server gate's cross-engine comparison).
+            if a.tf > 0 {
+                tf_leg("mono", &config, &tf_tokens, a.tokens, a.tf, |s, toks| {
+                    model.forward(s, toks)
+                });
             }
         }
         _ => unreachable!(),
