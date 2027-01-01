@@ -1150,10 +1150,6 @@ pub fn dequantize_to_f32(dtype: super::GgmlType, bytes: &[u8], n_elements: usize
             let blocks = cast_blocks_aligned::<BlockIQ4XS>(bytes, n_elements, 256);
             dequantize_row_iq4_xs(blocks, &mut out);
         }
-        GgmlType::IQ2S => {
-            let blocks = cast_blocks_aligned::<BlockIQ2S>(bytes, n_elements, 256);
-            dequantize_row_iq2_s(blocks, &mut out);
-        }
         other => panic!("dequantize_to_f32: unsupported dtype {:?}", other),
     }
     out

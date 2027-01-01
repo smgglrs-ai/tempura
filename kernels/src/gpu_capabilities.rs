@@ -72,7 +72,7 @@ bitflags! {
 }
 
 /// Cached GPU hardware capabilities, queried once per device at init time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct GpuCapabilities {
     /// Compute capability major version (e.g. 12 for sm_120).
     pub cc_major: u32,
@@ -230,18 +230,6 @@ impl GpuCapabilities {
     #[inline]
     pub fn is_ampere(&self) -> bool {
         self.cc_major == 8
-    }
-}
-
-impl Default for GpuCapabilities {
-    fn default() -> Self {
-        Self {
-            cc_major: 0,
-            cc_minor: 0,
-            sm_count: 0,
-            max_shared_mem_per_block: 0,
-            max_registers_per_block: 0,
-        }
     }
 }
 

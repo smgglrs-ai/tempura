@@ -113,7 +113,7 @@ pub fn repack_q4_k_to_q4_k_8_bl(
     assert!(interleave_block == 8 || interleave_block == 4);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -272,7 +272,7 @@ pub unsafe fn ggml_gemv_q4_k_8x8_q8_k(
 
                     // First sub-block scales
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(24 * sb) as *const u8,
+                        scales_base.offset(24 * sb),
                         utmp_0.as_mut_ptr() as *mut u8,
                         12,
                     );
@@ -284,7 +284,7 @@ pub unsafe fn ggml_gemv_q4_k_8x8_q8_k(
 
                     // Second sub-block scales
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(12 + sb * 24) as *const u8,
+                        scales_base.offset(12 + sb * 24),
                         utmp_1.as_mut_ptr() as *mut u8,
                         12,
                     );
@@ -710,7 +710,7 @@ pub unsafe fn ggml_gemm_q4_k_8x8_q8_k_avx2_tail(
                     let scales_base = bp.scales.as_ptr();
 
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(24 * sb) as *const u8,
+                        scales_base.offset(24 * sb),
                         utmp_0.as_mut_ptr() as *mut u8,
                         12,
                     );
@@ -721,7 +721,7 @@ pub unsafe fn ggml_gemm_q4_k_8x8_q8_k_avx2_tail(
                     utmp_0[0] &= KMASK1;
 
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(12 + sb * 24) as *const u8,
+                        scales_base.offset(12 + sb * 24),
                         utmp_1.as_mut_ptr() as *mut u8,
                         12,
                     );
@@ -1330,7 +1330,7 @@ pub fn repack_q2_k_to_q2_k_8_bl(
     const NROWS_INTERLEAVED: usize = 8;
     const INTERLEAVE_BLOCK: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -1450,7 +1450,7 @@ pub fn repack_q5_k_to_q5_k_8_bl(
     assert!(interleave_block == 4 || interleave_block == 8);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -1537,7 +1537,7 @@ pub fn repack_q6_k_to_q6_k_8_bl(
     assert!(interleave_block == 4 || interleave_block == 8);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -1606,10 +1606,10 @@ pub unsafe fn ggml_gemv_q2_k_8x8_q8_k(
                 let scales_3 = &b.scales[(k / 4) * 64 + 48..];
 
                 for j in 0..NCOLS {
-                    let mut sumi1 = 0i32;
-                    let mut sumi2 = 0i32;
-                    let mut sumi3 = 0i32;
-                    let mut sumi4 = 0i32;
+                    let mut sumi1;
+                    let mut sumi2;
+                    let mut sumi3;
+                    let mut sumi4;
                     let mut sumi = 0i32;
                     let offset = ((k / 2) % 2) + j * 2;
 
@@ -1701,14 +1701,14 @@ pub unsafe fn ggml_gemv_q5_k_8x8_q8_k(
                 let u0 = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
                 let u1 = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
                 let u2 = u32::from_le_bytes([src[8], src[9], src[10], src[11]]);
-                utmp[sb * 4 + 0] = u0;
+                utmp[sb * 4] = u0;
                 utmp[sb * 4 + 1] = u1;
                 utmp[sb * 4 + 2] = u2;
                 let u3 = ((u2 >> 4) & KMASK2) | (((u1 >> 6) & KMASK3) << 4);
                 let uaux = u1 & KMASK1;
                 utmp[sb * 4 + 1] = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
                 utmp[sb * 4 + 2] = uaux;
-                utmp[sb * 4 + 0] &= KMASK1;
+                utmp[sb * 4] &= KMASK1;
                 utmp[sb * 4 + 3] = u3;
             }
 
@@ -1724,8 +1724,8 @@ pub unsafe fn ggml_gemv_q5_k_8x8_q8_k(
                 let qh_shift = sb_idx * 2;
 
                 for j in 0..NCOLS {
-                    let mut sumi1 = 0i32;
-                    let mut sumi2 = 0i32;
+                    let mut sumi1;
+                    let mut sumi2;
                     let mut sumi = 0i32;
 
                     for i in 0..BLOCKLEN {
@@ -1820,14 +1820,14 @@ pub unsafe fn ggml_gemm_q5_k_8x4_q8_k(
                     let u0 = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
                     let u1 = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
                     let u2 = u32::from_le_bytes([src[8], src[9], src[10], src[11]]);
-                    utmp[sb * 4 + 0] = u0;
+                    utmp[sb * 4] = u0;
                     utmp[sb * 4 + 1] = u1;
                     utmp[sb * 4 + 2] = u2;
                     let u3 = ((u2 >> 4) & KMASK2) | (((u1 >> 6) & KMASK3) << 4);
                     let uaux = u1 & KMASK1;
                     utmp[sb * 4 + 1] = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
                     utmp[sb * 4 + 2] = uaux;
-                    utmp[sb * 4 + 0] &= KMASK1;
+                    utmp[sb * 4] &= KMASK1;
                     utmp[sb * 4 + 3] = u3;
                 }
 
@@ -1843,8 +1843,8 @@ pub unsafe fn ggml_gemm_q5_k_8x4_q8_k(
 
                     for m in 0..4usize {
                         for j in 0..NCOLS {
-                            let mut sumi1 = 0i32;
-                            let mut sumi2 = 0i32;
+                            let mut sumi1;
+                            let mut sumi2;
                             let mut sumi = 0i32;
 
                             for i in 0..BLOCKLEN {

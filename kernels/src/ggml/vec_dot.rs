@@ -453,7 +453,7 @@ pub fn vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -> f32 {
         let mut aux32 = [0i32; 8];
         let mut q8base = 0usize;
         for j in 0..QK / 16 {
-            let s = (scales[j] as i32 - 32) as i32;
+            let s = scales[j] as i32 - 32;
             for l in 0..8 {
                 aux32[l] += s * (y[i].qs[q8base + l] as i32 * aux8[j * 16 + l] as i32);
             }
@@ -1510,7 +1510,7 @@ mod tests {
     #[test]
     fn q5_k_dot_vs_dequant() {
         use super::super::dequantize::dequantize_row_q5_k;
-        use super::super::helpers::{f16_to_f32, f32_to_f16};
+        use super::super::helpers::f32_to_f16;
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
         let mut rng = StdRng::seed_from_u64(1234);
@@ -2343,7 +2343,7 @@ mod q2_0_tests {
         let nb = k / 64;
         let mut w = vec![0u8; nb * 18];
         for b in 0..nb {
-            let d = (0.5 + rand_f32(&mut rng).abs() * 3.0) as f32;
+            let d = 0.5 + rand_f32(&mut rng).abs() * 3.0;
             let bits = super::super::helpers::f32_to_f16(d);
             w[b * 18] = (bits & 0xFF) as u8;
             w[b * 18 + 1] = (bits >> 8) as u8;

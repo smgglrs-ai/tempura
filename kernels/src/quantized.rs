@@ -822,7 +822,7 @@ pub unsafe fn q4k_preq_range_q8k(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ4K;
     let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -869,7 +869,7 @@ pub unsafe fn q6k_preq_range_q8k(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ6K;
     let bq_row_bytes = bpr * crate::Q6K_BLOCK_BYTES;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -1087,7 +1087,7 @@ pub unsafe fn q4k_prefill_gemm_x8_range(
         return;
     }
     let nc = j_end - j_start;
-    if nc == 0 || nc % 8 != 0 || m % 4 != 0 {
+    if nc == 0 || !nc.is_multiple_of(8) || !m.is_multiple_of(4) {
         return;
     }
     let bx8_row_bytes = bpr * std::mem::size_of::<BlockQ4Kx8>();
@@ -1157,7 +1157,7 @@ pub unsafe fn q6k_prefill_gemm_x8_range(
         return;
     }
     let nc = j_end - j_start;
-    if nc == 0 || nc % 8 != 0 || m % 4 != 0 {
+    if nc == 0 || !nc.is_multiple_of(8) || !m.is_multiple_of(4) {
         return;
     }
     let bx8_row_bytes = bpr * std::mem::size_of::<BlockQ6Kx8>();
@@ -1273,7 +1273,7 @@ pub unsafe fn q6k_prefill_gemm_range(
     j_start: usize,
     j_end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ6K;
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q6K_SIZE;
     #[cfg(target_arch = "x86_64")]
     let avx2_arm = q6k_avx2_arm_enabled();
@@ -1380,7 +1380,7 @@ pub unsafe fn q5k_preq_range_q8k_scalar(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ5K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ5K;
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q5K_SIZE;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -1399,7 +1399,7 @@ pub unsafe fn q5k_preq_range_q8k(
     start: usize,
     end: usize,
 ) {
-    use crate::ggml::blocks::{BlockQ5K, BlockQ8K};
+    use crate::ggml::blocks::BlockQ5K;
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q5K_SIZE;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
@@ -5141,13 +5141,12 @@ impl CpuMatMulQ4KOpt {
         );
 
         if preq.is_quantized() {
-            use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
+            use crate::ggml::blocks::BlockQ4K;
             let bpr = blocks_per_row;
             let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
             let out_ptr = output.as_mut_ptr();
             let bq_ptr = b_quantized.as_ptr();
-            let act_q8k =
-                unsafe { std::slice::from_raw_parts(preq.q8k.as_ptr() as *const BlockQ8K, bpr) };
+            let act_q8k = unsafe { std::slice::from_raw_parts(preq.q8k.as_ptr(), bpr) };
             // Wave-1 step 8: the dot choice is hoisted ONCE (the
             // OnceLock read is not per row) -- default on an AVX2+FMA
             // host = the raw translation (the unchanged hot path;
@@ -5315,8 +5314,8 @@ impl CpuMatMulQ4KOpt {
     ) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            if m % 4 == 0
-                && n % 8 == 0
+            if m.is_multiple_of(4)
+                && n.is_multiple_of(8)
                 && is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("f16c")
                 && is_x86_feature_detected!("fma")
@@ -5497,7 +5496,7 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         // This is what llama.cpp actually uses for decode (profiling confirmed 62% of cycles
         // in ggml_vec_dot_q4_K_q8_K, NOT the repacked 8x8 path).
         if m == 1 {
-            use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
+            use crate::ggml::blocks::BlockQ4K;
             let w_q4k = unsafe {
                 std::slice::from_raw_parts(
                     b_quantized.as_ptr() as *const BlockQ4K,
@@ -5720,7 +5719,7 @@ impl MatMulQ for CpuMatMulQ4KOpt {
 
         // m=1 decode fast path: repack weights into BlockQ6Kx8 (interleave_block=8)
         // and run 8-wide scalar GEMV (ggml_gemv_q6_k_8x8_q8_k). Requires n%8==0.
-        if m == 1 && n % 8 == 0 {
+        if m == 1 && n.is_multiple_of(8) {
             use crate::ggml::blocks::{BlockQ6K, BlockQ6Kx8};
             use crate::ggml::repack_llama::repack_q6_k_to_q6_k_8_bl;
 
@@ -5767,7 +5766,7 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         // m>1 prefill fast path: repack weights into BlockQ6Kx8 (interleave_block=4)
         // and activations into BlockQ8Kx4, then run ggml_gemm_q6_k_8x4_q8_k.
         // Requires m%4==0 and n%8==0.
-        if m % 4 == 0 && n % 8 == 0 {
+        if m.is_multiple_of(4) && n.is_multiple_of(8) {
             use crate::ggml::blocks::{BlockQ6K, BlockQ6Kx8};
             use crate::ggml::repack::quantize_mat_q8k_4x4;
             use crate::ggml::repack_llama::{ggml_gemm_q6_k_8x4_q8_k, repack_q6_k_to_q6_k_8_bl};
@@ -6286,7 +6285,7 @@ impl Dequantize for CpuDequantize {
                 }
             }
             QuantDtype::Fp16 => {
-                for (i, chunk) in quantized.chunks_exact(2).enumerate() {
+                for (i, chunk) in quantized.as_chunks::<2>().0.iter().enumerate() {
                     if i >= output.len() {
                         break;
                     }
@@ -10255,11 +10254,8 @@ mod q6k_bisect {
 
     fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
         unsafe {
-            std::slice::from_raw_parts(
-                blocks.as_ptr() as *const u8,
-                blocks.len() * std::mem::size_of::<T>(),
-            )
-            .to_vec()
+            std::slice::from_raw_parts(blocks.as_ptr() as *const u8, std::mem::size_of_val(blocks))
+                .to_vec()
         }
     }
 
@@ -10479,11 +10475,8 @@ mod q4k_bisect {
 
     fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
         unsafe {
-            std::slice::from_raw_parts(
-                blocks.as_ptr() as *const u8,
-                blocks.len() * std::mem::size_of::<T>(),
-            )
-            .to_vec()
+            std::slice::from_raw_parts(blocks.as_ptr() as *const u8, std::mem::size_of_val(blocks))
+                .to_vec()
         }
     }
 
@@ -10702,10 +10695,10 @@ mod q4k_bisect {
     ///    y.d = -256 -> d_B = +1.0.
     ///  - block C (mirror of A with the signs flipped so y.d = -256,
     ///    d_C = -18944).
-    /// The scalar arm keeps block B's 1.0 (sums[2] = 1.0); the raw
-    /// AVX2 arm ABSORBS it (fmadd(-16841216 + 1) ties back down at the
-    /// spacing-2 region [2^24, 2^25)) and the lanes cancel: bisected
-    /// 1.0, default 0.0.
+    ///    The scalar arm keeps block B's 1.0 (sums[2] = 1.0); the raw
+    ///    AVX2 arm ABSORBS it (fmadd(-16841216 + 1) ties back down at the
+    ///    spacing-2 region [2^24, 2^25)) and the lanes cancel: bisected
+    ///    1.0, default 0.0.
     #[test]
     fn q4k_decode_bisect_child() {
         if !host_avx2_fma() {
@@ -10722,10 +10715,10 @@ mod q4k_bisect {
 
         // Weight row: nibble 7@els 0/8 (A), nibble 0@el0 + nibble 1@el2
         // (B), nibble 7@els 0/8 (C); d = f16(74), f16(-2^-8), f16(74).
-        let mut mk = |d: f32, n0: u8, n2: u8, n8: u8| {
+        let mk = |d: f32, n0: u8, n2: u8, n8: u8| {
             let mut qs = [0u8; 128];
             qs[0] = n0;
-            qs[2] = n2 << 0; // element 2 = low nibble of byte 2
+            qs[2] = n2; // element 2 = low nibble of byte 2
             qs[8] = n8; // element 8 = low nibble of byte 8
             BlockQ4K {
                 d: f16b(d),
@@ -10797,7 +10790,6 @@ mod preq_f32_family {
         q4k_dot_q8_avx2, q4k_dot_q8_scalar, q4k_dot_q8_vnni, q6k_dot_block, q6k_dot_block_avx2,
     };
     use super::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES};
-    use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
     fn host_avx2_fma() -> bool {
@@ -11062,7 +11054,7 @@ mod preq_f32_family {
                     let v = unsafe { q6k_dot_block_avx2(&block, &a) };
                     if s.to_bits() != v.to_bits() {
                         n_diff += 1;
-                        let rel = ((s - v).abs() / s.abs().max(1e-30)) as f32;
+                        let rel = (s - v).abs() / s.abs().max(1e-30);
                         worst = worst.max(rel);
                     }
                 }

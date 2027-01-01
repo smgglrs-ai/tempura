@@ -121,7 +121,7 @@ pub fn repack_q4_0_to_q4_0_8_bl(
     assert_eq!(interleave_block, 8);
     const NROWS_INTERLEAVED: usize = 8;
 
-    if nrow % NROWS_INTERLEAVED != 0 {
+    if !nrow.is_multiple_of(NROWS_INTERLEAVED) {
         return Err("nrow must be a multiple of 8");
     }
 
@@ -2699,9 +2699,9 @@ pub unsafe fn ggml_gemm_q4_k_8x4_q8_k_generic(
                         ((utmp[base + 2] >> 4) & KMASK2) | (((utmp[base + 1] >> 6) & KMASK3) << 4);
                     let uaux = utmp[base + 1] & KMASK1;
                     utmp[base + 1] =
-                        (utmp[base + 2] & KMASK2) | (((utmp[base + 0] >> 6) & KMASK3) << 4);
+                        (utmp[base + 2] & KMASK2) | (((utmp[base] >> 6) & KMASK3) << 4);
                     utmp[base + 2] = uaux;
-                    utmp[base + 0] &= KMASK1;
+                    utmp[base] &= KMASK1;
                 }
 
                 // For each (k, m, j) compute dot products
@@ -3107,7 +3107,7 @@ mod tests {
     #[test]
     fn test_make_block_q4_0x8_interleaving() {
         let mut blocks = [zero_block_q4_0(); 8];
-        for (i, b) in blocks.iter_mut().enumerate() {
+        for b in blocks.iter_mut() {
             // Fill qs with value (i+1) repeated (without XOR for checking, raw)
             // XOR mask 0x88 per byte; to get predictable output, use 0
             b.qs.fill(0u8);
@@ -3136,7 +3136,7 @@ mod tests {
     fn test_make_block_q8_0x4_interleaving() {
         let mut blocks = [zero_block_q8_0(); 4];
         for (i, b) in blocks.iter_mut().enumerate() {
-            b.qs.fill((i as i8 + 1));
+            b.qs.fill(i as i8 + 1);
         }
         let packed = make_block_q8_0x4(&blocks, 8);
         // Expected: B0[0:8], B1[0:8], B2[0:8], B3[0:8], B0[8:16], ...

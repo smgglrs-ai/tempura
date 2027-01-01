@@ -46,7 +46,9 @@ unsafe fn bytes_from_bits_32(x: *const u8) -> __m256i {
 }
 
 // -- Helper: mul_add_epi8 -----------------------------------------------------
+// Translated madd_epi8 emulation; no current caller in the AVX2 paths.
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[inline(always)]
 unsafe fn mul_add_epi8(x: __m256i, y: __m256i) -> __m256i {
     let ax = _mm256_sign_epi8(x, x);
@@ -399,7 +401,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
             (((aux[1] >> 4) & KMASK2) | (((aux[2] >> 6) & KMASK1) << 4)) as i32,
             (((aux[0] >> 4) & KMASK2) | (((aux[2] >> 4) & KMASK1) << 4)) as i32,
             ((aux[1] & KMASK2) | (((aux[2] >> 2) & KMASK1) << 4)) as i32,
-            ((aux[0] & KMASK2) | (((aux[2] >> 0) & KMASK1) << 4)) as i32,
+            ((aux[0] & KMASK2) | ((aux[2] & KMASK1) << 4)) as i32,
         );
         scales128 = _mm_sub_epi8(scales128, m32);
         let all_scales = _mm256_cvtepi8_epi16(scales128);
@@ -488,7 +490,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
             p16_3 = _mm256_sub_epi16(p16_3, q8s_3);
 
             p16_0 = _mm256_madd_epi16(
-                _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(is + 0)),
+                _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(is)),
                 p16_0,
             );
             p16_1 = _mm256_madd_epi16(
@@ -750,7 +752,7 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) -
         let mut bit: i32 = 0;
 
         for j in 0..(256 / 64) {
-            let scale_0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));
+            let scale_0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j));
             let scale_1 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
 
             let q5bits = _mm256_loadu_si256(q5 as *const __m256i);
@@ -859,7 +861,7 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -
     // Hoist 6-bit extraction masks (GCC: ymm9-ymm11)
     let m_12 = _mm256_set1_epi8(12);
     let m_48 = _mm256_set1_epi8(48);
-    let m_n64 = _mm256_set1_epi8(-64i8 as i8);
+    let m_n64 = _mm256_set1_epi8(-64_i8);
     // Hoist XMM scale shuffle constants before block loop. LLVM keeps sh0-sh3
     // in xmm5-xmm8 and reuses them for both halves (via vpunpcklbw/vpunpckhbw
     // that interleaves each scale byte with itself, letting sh0 select s0 from
@@ -1370,14 +1372,14 @@ mod tests {
     ///     the spacing-2 below 2^25), the AVX2 lane keeps 2^25 and summs
     ///     picks up -2.0;
     ///   - C: main term 2*1 = +2 (sc0=1, element 0: weight 1 x act 1).
-    /// Scalar: 33554430 + 2 = 33554432 = 2^25 exactly. AVX2: the fmadd's
-    /// single rounding of 2^25 + 2 = 33554434 ties at the spacing-4 above
-    /// 2^25 and RNE rounds it BACK DOWN to 2^25 (the +2 absorbed), then
+    ///     Scalar: 33554430 + 2 = 33554432 = 2^25 exactly. AVX2: the fmadd's
+    ///     single rounding of 2^25 + 2 = 33554434 ties at the spacing-4 above
+    ///     2^25 and RNE rounds it BACK DOWN to 2^25 (the +2 absorbed), then
     /// + summs(-2.0) = 33554430. Scalar 2^25, AVX2 2^25 - 2; bitwise
-    /// distinct. (The first cut aimed at 33554430-vs-33554428 around the
-    /// same boundary -- WRONG: 33554430 < 2^25 lives at spacing-2 and is
-    /// exactly representable, so both chains rounded identically. The pin
-    /// must CROSS 2^25 to hit the spacing-4 tie.)
+    ///   distinct. (The first cut aimed at 33554430-vs-33554428 around the
+    ///   same boundary -- WRONG: 33554430 < 2^25 lives at spacing-2 and is
+    ///   exactly representable, so both chains rounded identically. The pin
+    ///   must CROSS 2^25 to hit the spacing-4 tie.)
     #[test]
     fn avx2_q5_k_mins_chain_reassociation_counterexample() {
         if !is_x86_avx2() {

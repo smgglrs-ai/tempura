@@ -7,9 +7,16 @@
 //! callers manage parallelism externally.
 
 // -- Constants (vec.h) --------------------------------------------------------
-
+// No consumer in this file — the gelu ops delegate to the f16 LUT
+// (helpers::gelu_f32_lut); kept for the vec.h translation tie.
+#[allow(dead_code)]
 const GELU_COEF_A: f32 = 0.044715;
+#[allow(dead_code)]
 const GELU_QUICK_COEF: f32 = -1.702;
+// Verbatim llama.cpp constant (ggml-cpu/vec.h:
+// 0.79788456080286535587989211986876f), f32-truncated rendering — digits kept
+// for the translation tie.
+#[allow(clippy::excessive_precision, dead_code)]
 const SQRT_2_OVER_PI: f32 = 0.797_884_56;
 // Verbatim llama.cpp constant (ggml-cpu/vec.h:965: 0.70710678118654752440084436210484f),
 // truncated at f32 precision — bit-identical to std's FRAC_1_SQRT_2 (0x3f3504f3).
@@ -397,7 +404,7 @@ pub fn mrope_cache_init(
                 theta_h
             } else if sector % 3 == 2 && sector < 3 * sections[2] as usize {
                 theta_w
-            } else if sector % 3 == 0 && sector < 3 * sections[0] as usize {
+            } else if sector.is_multiple_of(3) && sector < 3 * sections[0] as usize {
                 theta_t
             } else {
                 theta_e
@@ -525,9 +532,7 @@ pub fn rope_neox_f32(
             rotate_pairs_f32(n_dims, n_dims / 2, &cache, &src, dst, 2);
             // copy non-rotated part unchanged (already in place since src == dst for those)
             // positions n_dims..head_dim are already correct (they came from src copy)
-            for i in n_dims..head_dim {
-                dst[i] = src[i];
-            }
+            dst[n_dims..head_dim].copy_from_slice(&src[n_dims..head_dim]);
         }
     }
 }
@@ -582,9 +587,7 @@ pub fn rope_normal_f32(
             let dst = &mut x[base..base + head_dim];
             // scale=1 ??? ic = i0 (interleaved pairs)
             rotate_pairs_f32(n_dims, 1, &cache, &src, dst, 1);
-            for i in n_dims..head_dim {
-                dst[i] = src[i];
-            }
+            dst[n_dims..head_dim].copy_from_slice(&src[n_dims..head_dim]);
         }
     }
 }
@@ -659,17 +662,14 @@ pub fn flash_attn_f32(
 
             // online max update
             let m_old = m_max;
-            let ms; // rescale factor for existing accumulator
-            let vs; // softmax weight for this key
-
-            if s > m_max {
+            // ms: rescale factor for existing accumulator; vs: softmax
+            // weight for this key
+            let (ms, vs) = if s > m_max {
                 m_max = s;
-                ms = (m_old - m_max).exp();
-                vs = 1.0; // exp(s - s) == 1
+                ((m_old - m_max).exp(), 1.0) // exp(s - s) == 1
             } else {
-                ms = 1.0;
-                vs = (s - m_max).exp();
-            }
+                (1.0, (s - m_max).exp())
+            };
 
             // rescale accumulator
             for vi in vkq.iter_mut() {
@@ -766,7 +766,7 @@ mod tests {
         layer_norm_rows_f32(&x, &mut out, 4, 1e-8);
         // mean = 0, var = (1+0+1+0)/4 = 0.5, scale = sqrt(2)
         let scale = 2.0f32.sqrt();
-        assert!(approx_eq(out[0], -1.0 * scale, 1e-5));
+        assert!(approx_eq(out[0], -scale, 1e-5));
         assert!(approx_eq(out[1], 0.0, 1e-6));
         assert!(approx_eq(out[2], 1.0 * scale, 1e-5));
         assert!(approx_eq(out[3], 0.0, 1e-6));

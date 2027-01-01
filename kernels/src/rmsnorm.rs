@@ -803,6 +803,48 @@ mod kani_proofs {
     }
 }
 
+#[cfg(feature = "cuda")]
+pub type CudaRMSNorm = crate::cutile_rmsnorm::CutileRmsNorm;
+
+#[cfg(feature = "cuda")]
+impl crate::VerifiedEquivalent<CpuRMSNorm> for CudaRMSNorm {
+    fn max_relative_error() -> f64 {
+        0.001
+    }
+    fn proof_name() -> &'static str {
+        "verus:gpu_kernels::lemma_cutile_rmsnorm_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuRMSNorm> for CpuRMSNormGgml {
+    fn max_relative_error() -> f64 {
+        0.0001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_rmsnorm_variants::lemma_ggml_rmsnorm_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuRMSNorm> for CpuRMSNormDet {
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_rmsnorm_variants::lemma_det_rmsnorm_exact"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,47 +1279,5 @@ mod tests {
             results[0].1, results[1].1,
             "non-SIMD host: the armed child must degenerate to the bisected (scalar) body"
         );
-    }
-}
-
-#[cfg(feature = "cuda")]
-pub type CudaRMSNorm = crate::cutile_rmsnorm::CutileRmsNorm;
-
-#[cfg(feature = "cuda")]
-impl crate::VerifiedEquivalent<CpuRMSNorm> for CudaRMSNorm {
-    fn max_relative_error() -> f64 {
-        0.001
-    }
-    fn proof_name() -> &'static str {
-        "verus:gpu_kernels::lemma_cutile_rmsnorm_bounded_error"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
-    }
-}
-
-#[cfg(feature = "cpu")]
-impl crate::VerifiedEquivalent<CpuRMSNorm> for CpuRMSNormGgml {
-    fn max_relative_error() -> f64 {
-        0.0001
-    }
-    fn proof_name() -> &'static str {
-        "verus:cpu_rmsnorm_variants::lemma_ggml_rmsnorm_bounded_error"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
-    }
-}
-
-#[cfg(feature = "cpu")]
-impl crate::VerifiedEquivalent<CpuRMSNorm> for CpuRMSNormDet {
-    fn max_relative_error() -> f64 {
-        0.0
-    }
-    fn proof_name() -> &'static str {
-        "verus:cpu_rmsnorm_variants::lemma_det_rmsnorm_exact"
-    }
-    fn verification_tier() -> crate::VerificationTier {
-        crate::VerificationTier::Proven
     }
 }

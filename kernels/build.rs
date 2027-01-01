@@ -922,7 +922,7 @@ fn ue4m3_to_f32_build(x: u8) -> f32 {
 }
 
 fn gelu_f32_build(x: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_56;
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
     const GELU_COEF_A: f32 = 0.044715;
     if x.is_nan() {
         return x;

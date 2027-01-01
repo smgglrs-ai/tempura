@@ -801,7 +801,7 @@ mod tests {
         crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
         let wx: &[BlockQ6K] =
             unsafe { std::slice::from_raw_parts(wbytes.as_ptr() as *const BlockQ6K, nb) };
-        let mut r_avx: f32 = 0.0;
+        let r_avx: f32;
         unsafe {
             r_avx = crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(n, wx, &act);
         }
@@ -885,7 +885,7 @@ mod tests {
         // production seam (the round-1 q5k wiring-pin pattern, compacted)
         use crate::ggml::blocks::*;
         use rand::{Rng, SeedableRng};
-        let f16 = |v: f32| half::f16::from_f32(v).to_bits();
+        let _f16 = |v: f32| half::f16::from_f32(v).to_bits();
         let cases: &[(&str, crate::ggml::GgmlType, usize, usize, bool)] = &[
             ("q2k", crate::ggml::GgmlType::Q2K, 84, 80, true),
             ("q3k", crate::ggml::GgmlType::Q3K, 110, 108, false),
@@ -919,31 +919,30 @@ mod tests {
             let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() - 0.5).collect();
             // quantize the activation row to the weight format's vec_dot
             // pairing (Q8_K for the K-quants, Q8_0 for the legacy pair)
-            let mut act_bytes: Vec<u8>;
-            match gt {
+            let act_bytes: Vec<u8> = match gt {
                 crate::ggml::GgmlType::Q5_0 => {
                     let mut act = vec![unsafe { std::mem::zeroed::<BlockQ8_0>() }; nb];
                     crate::ggml::quantize::quantize_row_q8_0(&src, &mut act);
-                    act_bytes = unsafe {
+                    unsafe {
                         std::slice::from_raw_parts(
                             act.as_ptr() as *const u8,
                             nb * std::mem::size_of::<BlockQ8_0>(),
                         )
                         .to_vec()
-                    };
+                    }
                 }
                 _ => {
                     let mut act = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; nb];
                     crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
-                    act_bytes = unsafe {
+                    unsafe {
                         std::slice::from_raw_parts(
                             act.as_ptr() as *const u8,
                             nb * std::mem::size_of::<BlockQ8K>(),
                         )
                         .to_vec()
-                    };
+                    }
                 }
-            }
+            };
             let mut r_best: f32 = 0.0;
             super::vec_dot_best(n, &mut r_best, &wbytes, &act_bytes, gt);
             let r_direct: f32 = match gt {
@@ -1578,7 +1577,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }
@@ -1706,7 +1705,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }
@@ -1838,7 +1837,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }
@@ -1901,7 +1900,7 @@ mod tests {
             bsums[0] = (127 * (s0 as i32 + s8 as i32)) as i16;
             BlockQ8K { d, qs: act, bsums }
         };
-        let mut mk_a1 = || {
+        let mk_a1 = || {
             let mut act = [0i8; 256];
             act[0] = 1;
             let mut bsums = [0i16; 16];
@@ -1918,7 +1917,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }
@@ -2053,7 +2052,7 @@ mod tests {
             unsafe {
                 std::slice::from_raw_parts(
                     blocks.as_ptr() as *const u8,
-                    blocks.len() * std::mem::size_of::<T>(),
+                    std::mem::size_of_val(blocks),
                 )
                 .to_vec()
             }
