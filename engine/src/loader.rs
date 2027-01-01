@@ -181,6 +181,7 @@ impl SafetensorsLoader {
         }
     }
 
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn load_tensors_from_bytes(
         data: &[u8],
         tensors: &mut HashMap<String, Vec<f32>>,
@@ -207,6 +208,12 @@ impl SafetensorsLoader {
                     .iter()
                     .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                     .collect(),
+                // The `_` fallback guesses f32 for unknown dtypes; a
+                // non-4-divisible tail is silently DROPPED here (the
+                // suspected truncation class recorded on org#10 — the
+                // owner's call whether unknown dtypes should error
+                // instead). chunks_exact kept: as_chunks would change
+                // nothing about the tail; the fix is semantic, not lint.
                 _ => bytes
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

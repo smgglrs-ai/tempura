@@ -30,9 +30,6 @@ pub struct MlaRope {
     /// cos/sin magnitude (ggml attn_factor AFTER the context-level
     /// adjustment chain).
     mscale: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    n_ctx_orig: usize,
     /// corr_dims[0] (floor of start), corr_dims[1] (ceil of end).
     corr: [f32; 2],
 }
@@ -129,9 +126,6 @@ impl MlaRope {
             freq_scale,
             ext_factor,
             mscale: attn_factor,
-            beta_fast,
-            beta_slow,
-            n_ctx_orig,
             corr: [start, end],
         }
     }

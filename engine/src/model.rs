@@ -4448,8 +4448,6 @@ where
                     gw: usize,
                     uw: usize,
                     dw: usize,
-                    q_is_q4k: bool,
-                    k_is_q4k: bool,
                     v_is_q4k: bool,
                     v_is_q6k: bool,
                     o_is_q4k: bool,
@@ -4486,8 +4484,8 @@ where
                             }
                             (0, false)
                         };
-                        let (qw, q_is_q4k) = resolve(il.q_proj.as_ref().unwrap());
-                        let (kw, k_is_q4k) = resolve(il.k_proj.as_ref().unwrap());
+                        let (qw, _) = resolve(il.q_proj.as_ref().unwrap());
+                        let (kw, _) = resolve(il.k_proj.as_ref().unwrap());
                         let (vw, _) = resolve(il.v_proj.as_ref().unwrap());
                         let (ow, o_is_q4k) = resolve(il.o_proj.as_ref().unwrap());
                         let (gw, gate_is_q4k) = resolve(il.gate_proj.as_ref().unwrap());
@@ -4519,8 +4517,6 @@ where
                             gw,
                             uw,
                             dw,
-                            q_is_q4k,
-                            k_is_q4k,
                             v_is_q4k,
                             v_is_q6k,
                             o_is_q4k,

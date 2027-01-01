@@ -1144,17 +1144,11 @@ fn shard_rows_padded(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32
     v
 }
 
-/// Row-parallel shard: `w` is `[out, in]` row-major; rank `r` owns INPUT
-/// columns `[r*in_loc, (r+1)*in_loc)`. Strided gather into a contiguous
-/// `[out, in_loc]` tensor.
-fn shard_cols(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32> {
-    let loc = in_dim / world as usize;
-    shard_cols_range(w, in_dim, rank as usize * loc, loc)
-}
-
-/// [`shard_cols`] over an explicit column window (round 28: the real
-/// column ranges can be narrower than the padded window — o_proj
-/// consumes only the rank's REAL head columns).
+/// Row-parallel shard over an explicit column window: `w` is `[out, in]`
+/// row-major; rank `r`'s window is `[col_lo, col_lo+loc)`. Strided gather
+/// into a contiguous `[out, loc]` tensor (round 28: the real column
+/// ranges can be narrower than the padded window — o_proj consumes only
+/// the rank's REAL head columns).
 fn shard_cols_range(w: &[f32], in_dim: usize, col_lo: usize, loc: usize) -> Vec<f32> {
     let out = w.len() / in_dim;
     let mut v = Vec::with_capacity(out * loc);

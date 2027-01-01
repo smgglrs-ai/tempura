@@ -3291,6 +3291,7 @@ mod tests {
         assert_eq!(relu_clamp_sq(-1000.0, limit), 0.0);
         // WITHOUT the clamp the same magnitude overflows the square at
         // realistic expert scales — the collapse class this test pins:
+        #[allow(clippy::assertions_on_constants)]
         assert!(1e20f32 * 1e20f32 > f32::MAX || (1e20f32 * 1e20f32).is_infinite());
     }
 

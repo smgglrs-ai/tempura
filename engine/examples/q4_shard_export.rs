@@ -195,7 +195,6 @@ struct TpPlan {
     /// PLE hash rows per rank (uniform; must divide exactly)
     ple_loc: usize,
     ple_global: usize,
-    ple_row_elems: usize,
 }
 
 impl TpPlan {
@@ -284,7 +283,6 @@ fn tp_plan_from_config(
         vocab_global: cfg.vocab_size,
         ple_loc,
         ple_global,
-        ple_row_elems,
     }
 }
 
