@@ -1113,13 +1113,22 @@ fn verify(
                 // sbytes (the +24 class at Q6K's 4620-B rows), and that
                 // gap is not this tensor's business. The RAW stage
                 // already proved the file-level pads zero.
+                // FORM TOLERANCE: the served form may be the loader's
+                // F32 DEQUANT (the embed's keep_raw class) — a zero
+                // Q6_K block dequants to -0.0 (0x80000000: the (q-32)
+                // offset times d=0), which is a legitimate zero-value
+                // pad. Accept +0.0 and -0.0 words; raw-quant zero pads
+                // are all-zero bytes (a subset).
                 let pad_len = sl.pad_rows * unit;
                 let pad_region = &sbytes[off..(off + pad_len).min(sbytes.len())];
-                if let Some(pos) = pad_region.iter().position(|&b| b != 0) {
-                    panic!(
-                        "{engine}: pads zero (loader) — first non-zero at pad+{pos} (region {pad_len} B, served overhang {} B)",
-                        sbytes.len().saturating_sub(off + pad_len)
-                    );
+                assert_eq!(pad_region.len() % 4, 0, "{engine}: pad region not word-aligned");
+                for (wi, w) in pad_region.chunks_exact(4).enumerate() {
+                    let bits = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                    if bits != 0 && bits != 0x8000_0000 {
+                        panic!(
+                            "{engine}: pads zero (loader) — word {wi} bits {bits:#x} (region {pad_len} B, unit {unit})"
+                        );
+                    }
                 }
             } else {
                 // replicated: full equality of the served forms
