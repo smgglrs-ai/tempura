@@ -1,4 +1,26 @@
+**STATUS 2027-01-01b (branch `nemochonk-tp3` @ `a69c91fb` — #50 R8 RUNG 3:
+THE FLASH GGUF-CLASS TP=3 — WORLD-INVARIANCE PROVEN AT THE REAL
+WIDTHS. Both arms BIT-IDENTICAL across the triangle AND equal to the
+R7d TP=2 composed bits exactly: 512×4 nll 784.542026 /
+4088845611ad2f68 (−0.4049% vs the R7a x86 anchor, in-band) and
+2560×1 454.783050 / 407c6c875f628c34. THE RAM-RESIDENT PATH: VmHWM
+94.5-95.3 GB/rank (no swap assistance — the TP=2's swap finding's
+empirical case) AND FASTER per rank: 578.5 s (−27%) / 999.4 s (−30%)
+vs TP=2. a2a 10.99/13.76 GB/rank (the world=3 gather scaling).
+Export: 76.61/76.61/76.39 GiB/rank, stages 1+2 PASS, replication
++4.16/+4.16/+3.94 GiB over naive 72.43 (the #53 amendment itemized);
+the uneven windows GDP 13/13/14, MQA 11/11/10, experts 171/171/170.
+THE RUNG-4 SEAM found fail-closed: the converter's Q6_K ssm_beta vs
+the template's Q8_0 — the windowed-class dtype surface; the converter
+owner re-engaged with the dtype-mirror fix + the exporter gained the
+plan-time dtype guard (a69c91fb, the 74.5-GiB-before-the-catch class
+closed). Record: #50 issuecomment-8271041014. Next: the official-class
+re-export on the fixed product + the fabric3 composite-engaged gate ×3
++ the criteria (rung 4). — the R8 session (gb10×3 claimed, touch
+heartbeats)**
+
 **STATUS 2027-01-01a (branch `nemochonk-tp3` @ `32318175` — #50 R8 RUNG 2:
+
 THE NANO TP=3 REHEARSAL — CRITERION 1 GATED BIT-EXACT AT WORLD=3, ALL
 FOUR ANCHORS, 3/3 RANKS. Composed-GPU 512×4 == 1682.710222/
 409a4ad744524bd2 and 2560×1 == 2253.658471/40a19b5123117ff5;
