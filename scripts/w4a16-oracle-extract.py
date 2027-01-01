@@ -140,10 +140,18 @@ def main():
     # AutoAWQLinearMethod -> ops.awq_dequantize dispatches to the TRITON
     # kernel -- the authority on this install.
     os.environ["VLLM_USE_TRITON_AWQ"] = "1"
+    import os as _os
+    _os.environ["VLLM_USE_TRITON_AWQ"] = "1"
     from vllm.model_executor.layers.quantization.awq_triton import (
         awq_dequantize_triton,
     )
-    out_triton = awq_dequantize_triton(qweight, scales, qzeros)
+    # Triton needs device tensors; the fishtank GPU runs the kernel.
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    out_triton = awq_dequantize_triton(
+        qweight.to(dev), scales.to(dev), qzeros.to(dev)
+    ).to("cpu")
+    if dev == "cpu":
+        raise RuntimeError("triton AWQ oracle needs a GPU (run on fishtank)")
     print(f"  vllm awq_dequantize_triton: {tuple(out_triton.shape)} {out_triton.dtype} "
           f"mean={out_triton.float().mean():.6f} std={out_triton.float().std():.6f}")
     out_awq = out_triton
