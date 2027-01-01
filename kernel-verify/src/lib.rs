@@ -1204,10 +1204,10 @@ fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     for row in 0..n {
         for i in 0..row_packed_bytes {
             let s = seed.wrapping_add(row as u8);
-            let b0 = (s.wrapping_add((i as u8).wrapping_mul(4)) % 4) as u8;
-            let b1 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(1)) % 4) as u8;
-            let b2 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(2)) % 4) as u8;
-            let b3 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(3)) % 4) as u8;
+            let b0 = s.wrapping_add((i as u8).wrapping_mul(4)) % 4;
+            let b1 = s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(1)) % 4;
+            let b2 = s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(2)) % 4;
+            let b3 = s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(3)) % 4;
             out[row * row_packed_bytes + i] = (b0 << 6) | (b1 << 4) | (b2 << 2) | b3;
         }
     }
