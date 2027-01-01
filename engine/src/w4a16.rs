@@ -959,12 +959,14 @@ mod kani_proofs {
     }
 
     /// AWQ dequant, fully symbolic packed words over a concrete shape
-    /// (k=16, n=8, g=8, scale=1.0): no panic/OOB; the f16 round-trip of
-    /// integers in [-15, 15] is exact, so the value class is [-15, 15].
+    /// (k=8, n=8, g=4 -- the smallest TWO-group shape; the round_via_f16
+    /// subnormal branches double the formula and CBMC OOMs the 33 GB cap
+    /// at k=16): no panic/OOB; the f16 round-trip of integers in
+    /// [-15, 15] is exact, so the value class is [-15, 15].
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(12)]
     fn w4a16_awq_dequant_bounded() {
-        let (n, k) = (8usize, 16usize);
+        let (n, k) = (8usize, 8usize);
         let mut qweight = Vec::with_capacity(k * (n / 8));
         for _ in 0..k * (n / 8) {
             qweight.push(kani::any());
@@ -975,7 +977,7 @@ mod kani_proofs {
         }
         let scales: Vec<u16> = vec![one_f16(); 16];
         let mut out = vec![0f32; n * k];
-        awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(8), &mut out).unwrap();
+        awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(4), &mut out).unwrap();
         let idx: usize = kani::any();
         kani::assume(idx < n * k);
         assert!(out[idx] >= -15.0 && out[idx] <= 15.0);
