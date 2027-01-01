@@ -4441,6 +4441,7 @@ mod tests {
     ///  - the vec_dot_avx2 mixed twin (vec_dot_best's arm),
     ///  - the vnni dp-busd body (the compile-time dispatch target on
     ///    avx_vnni builds -- the kernel_table TY_Q6K slot's arm).
+    ///
     /// Gate = the documented 1e-4 class band (two-plus orders above the
     /// measured worst). Each body's reassociation class is pinned
     /// BITWISE by a constructed counterexample in kernels (scalar 1.0 vs
@@ -4535,6 +4536,7 @@ mod tests {
     ///    vec_dot_best's arm),
     ///  - the vnni dp-busd body (the compile-time dispatch target on
     ///    avx_vnni builds -- the kernel_table TY_Q4K slot's arm).
+    ///
     /// Gate = the documented 1e-4 class band (two-plus orders above the
     /// measured worst). The TWO grouping classes (lane assignment +
     /// separate acc_m mins) and the vnni mins sub-class are pinned
