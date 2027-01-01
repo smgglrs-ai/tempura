@@ -309,6 +309,14 @@ pub enum Architecture {
     /// reconstructed at attention time via the absorbed up-projection
     /// matrices (llama.cpp deepseek2.cpp MLA path).
     DeepSeek,
+    /// MatMul-free LM (Zhu et al., arXiv:2406.02528): the MLGRU gated
+    /// recurrence replaces attention (fixed [d]-per-layer state, NO KV
+    /// cache) and every projection is a BitLinear (ternary weights +
+    /// learned input-side RMSNorm gain). tempura#62: served by
+    /// [`crate::mlgru::MlgruModel`], never the transformer forward —
+    /// an unmapped arch key must not silently build a transformer over
+    /// recurrent weights (the Llama-fallthrough hazard, test-pinned).
+    MatmulFree,
 }
 
 /// Multi-head Latent Attention dimensions (DeepSeek-V2/V3, Kimi K2).
@@ -384,6 +392,11 @@ impl Architecture {
             }
             "falcon" => Architecture::Falcon,
             "mpt" => Architecture::Mpt,
+            // MatMul-free LM (tempura#62 T1): the MLGRU family — an
+            // EXPLICIT arm, never the Llama fallthrough. The dashi M2
+            // exporter and this loader agree on the key (dashi #4
+            // issuecomment-8290275000, the pinned contract).
+            "matmulfree" => Architecture::MatmulFree,
             _ => Architecture::Llama,
         }
     }
@@ -1468,6 +1481,17 @@ mod tests {
         assert_eq!(Architecture::from_gguf_name("qwen3"), Architecture::Llama);
         assert_eq!(Architecture::from_gguf_name("mistral"), Architecture::Llama);
         assert_eq!(Architecture::from_gguf_name("bitnet"), Architecture::Llama);
+        // The tempura#62 fallthrough hazard, pinned: `matmulfree` is its
+        // OWN arm — it must never resolve to Llama (which would silently
+        // build a transformer forward over recurrent weights).
+        assert_eq!(
+            Architecture::from_gguf_name("matmulfree"),
+            Architecture::MatmulFree
+        );
+        assert_ne!(
+            Architecture::from_gguf_name("matmulfree"),
+            Architecture::Llama
+        );
         assert_eq!(Architecture::from_gguf_name("gpt2"), Architecture::Gpt2);
         assert_eq!(Architecture::from_gguf_name("gptj"), Architecture::Gpt2);
         assert_eq!(Architecture::from_gguf_name("gptneox"), Architecture::Gpt2);

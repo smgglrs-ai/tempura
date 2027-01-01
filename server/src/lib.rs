@@ -307,6 +307,23 @@ fn build_gguf_model(
     #[cfg(feature = "nixl")] pd_typed: &mut Option<Arc<CpuModel>>,
     #[cfg(not(feature = "nixl"))] _pd_typed: &mut Option<Arc<CpuModel>>,
 ) -> Arc<dyn tempura_engine::InferenceModel> {
+    // MatMul-free (tempura#62 T1): the MLGRU family serves through its
+    // own reference forward — NEVER the transformer (the fallthrough
+    // hazard, pinned on the engine side by the config arm). v1 is
+    // CPU-only: the GPU mixer kernel is rung T2; refuse --device cuda
+    // fail-closed rather than silently building the wrong forward.
+    if config.architecture == tempura_engine::config::Architecture::MatmulFree {
+        if use_gpu {
+            panic!(
+                "--device cuda: the matmulfree family is CPU-only at T1 \
+                 (the GPU MLGRU kernel is tempura#62 rung T2)"
+            );
+        }
+        let model = tempura_engine::mlgru::MlgruModel::from_quantized_weights(config, &qweights)
+            .unwrap_or_else(|e| panic!("matmulfree weight contract violated: {e}"));
+        tracing::info!("MatMul-free (MLGRU) CPU reference forward ready");
+        return Arc::new(model);
+    }
     #[cfg(feature = "cutile")]
     if use_gpu {
         let mut wrapper = tempura_engine::CutileInferenceWrapper::new(config);
@@ -596,6 +613,15 @@ pub async fn run_server(args: ServeArgs) {
     let build_model = |config: &ModelConfig,
                        loader: &dyn tempura_engine::loader::WeightLoader|
      -> Arc<dyn tempura_engine::InferenceModel> {
+        // MatMul-free (tempura#62 T1): GGUF-only — the family has no
+        // HF/safetensors weight mapping yet; refuse rather than build a
+        // transformer forward over recurrent weights.
+        if config.architecture == tempura_engine::config::Architecture::MatmulFree {
+            panic!(
+                "the matmulfree family loads its GGUF contract only at T1 \
+                 (no HF/safetensors mapping yet)"
+            );
+        }
         #[cfg(feature = "cutile")]
         if use_gpu {
             use tempura_engine::InferenceModel;

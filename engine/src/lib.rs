@@ -20,6 +20,7 @@ pub mod kv_cache;
 pub mod loader;
 pub mod lora;
 pub mod mla;
+pub mod mlgru;
 pub mod model;
 pub mod moe;
 pub mod multi_token;

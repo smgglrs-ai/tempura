@@ -25,6 +25,12 @@ pub struct InferenceSession {
     pub cache: KvCache,
     pub paged_cache: Option<PagedKvCache>,
     pub deltanet_state: Option<DeltaNetState>,
+    /// MatMul-free (tempura#62): the per-session MLGRU recurrence state
+    /// — one [d] f32 row per layer (kilobytes), reset to zeros at
+    /// position 0 (h_{-1} = 0), carried across forward chunks. The
+    /// structural KV-cache replacement: the family allocates an inert
+    /// KV (no attention layers) and serves its context from here.
+    pub mlgru_state: Option<crate::mlgru::MlgruState>,
     /// Qwen4 (qwen4exp): QSA indexer caches + PLE n-gram history.
     pub qwen4_state: Option<crate::qwen4::Qwen4State>,
     /// NemoChonk: the DSA indexer key caches (per sparse-MQA block).
@@ -91,6 +97,11 @@ impl InferenceSession {
             cache: KvCache::new(config),
             paged_cache: None,
             deltanet_state,
+            mlgru_state: if config.architecture == crate::config::Architecture::MatmulFree {
+                Some(crate::mlgru::MlgruState::new(config))
+            } else {
+                None
+            },
             qwen4_state: if config.qwen4.is_some() {
                 Some(crate::qwen4::Qwen4State::new(config))
             } else {
@@ -140,6 +151,11 @@ impl InferenceSession {
             cache: KvCache::new(config),
             paged_cache: Some(PagedKvCache::new(config, total_pages, block_size)),
             deltanet_state,
+            mlgru_state: if config.architecture == crate::config::Architecture::MatmulFree {
+                Some(crate::mlgru::MlgruState::new(config))
+            } else {
+                None
+            },
             qwen4_state: if config.qwen4.is_some() {
                 Some(crate::qwen4::Qwen4State::new(config))
             } else {
@@ -178,6 +194,7 @@ impl InferenceSession {
             cache,
             paged_cache: None,
             deltanet_state: None,
+            mlgru_state: None,
             qwen4_state: None,
             nemochonk_state: None,
             #[cfg(feature = "cutile")]
@@ -326,6 +343,17 @@ impl InferenceSession {
             cache,
             paged_cache: None,
             deltanet_state,
+            mlgru_state: if config.architecture == crate::config::Architecture::MatmulFree {
+                assert!(
+                    transfer.position == 0,
+                    "MLGRU state missing on the wire at position {} — the state-page PD \
+                     transfer arm is a tempura#62 T3 rung; re-prefill from a fresh session",
+                    transfer.position
+                );
+                Some(crate::mlgru::MlgruState::new(config))
+            } else {
+                None
+            },
             qwen4_state,
             nemochonk_state: if config.nemochonk.is_some() {
                 assert!(
@@ -408,6 +436,17 @@ impl InferenceSession {
                 cache,
                 paged_cache: None,
                 deltanet_state,
+                mlgru_state: if config.architecture == crate::config::Architecture::MatmulFree {
+                    assert!(
+                        paged.position == 0,
+                        "MLGRU state missing on the wire at position {} — the state-page PD \
+                         transfer arm is a tempura#62 T3 rung; re-prefill from a fresh session",
+                        paged.position
+                    );
+                    Some(crate::mlgru::MlgruState::new(config))
+                } else {
+                    None
+                },
                 qwen4_state,
                 nemochonk_state: if config.nemochonk.is_some() {
                     assert!(
@@ -447,6 +486,17 @@ impl InferenceSession {
             cache: KvCache::new(config),
             paged_cache: Some(paged.cache),
             deltanet_state,
+            mlgru_state: if config.architecture == crate::config::Architecture::MatmulFree {
+                assert!(
+                    paged.position == 0,
+                    "MLGRU state missing on the wire at position {} — the state-page PD \
+                     transfer arm is a tempura#62 T3 rung; re-prefill from a fresh session",
+                    paged.position
+                );
+                Some(crate::mlgru::MlgruState::new(config))
+            } else {
+                None
+            },
             qwen4_state,
             nemochonk_state: if config.nemochonk.is_some() {
                 assert!(
