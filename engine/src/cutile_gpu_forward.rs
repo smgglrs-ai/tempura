@@ -9249,12 +9249,52 @@ impl CutileGpuModel {
             )])
             .expect("gemm_q6k_d2d_slot: reshape failed");
 
-        // Prefer kpar (sm120_mbar or dp4a_kpar8) for best throughput.
-        // kpar allocates its own output, so it must be called outside graph capture.
-        // For CUDA-graph-captured paths, the slot-hit below uses submit_kpar_d2d_into_on.
-        // NOTE: this check MUST run before the pool take below -- taking the slot
-        // and returning here leaked it (Q6K down_projs drained pool[SLOT_DOWN],
-        // which the Q4K kpar path of a mixed-quant model then found empty).
+        // kpar route (#57 aliasing fix): submit into the CALLER'S SLOT
+        // buffer, NOT forward_kpar_d2d's shared kpar_out_scratch. That
+        // scratch is ONE buffer sized max(n) returned for EVERY call --
+        // two kpar outputs live at once (W4A16 gate/up, #57) alias, and
+        // gate's buffer already holds up's GEMV result when the SiLU
+        // reads it (the qwen4-gpu5 lesson: kpar outputs retained past
+        // the next GEMV must be path-owned; GGUF models never co-live
+        // two Q6K kpar outputs, which is why the 8B's down_proj was
+        // safe). Slot-hit = the capture-legal submit (no alloc/sync);
+        // slot-miss (drained or caller-held) falls back to the shared
+        // scratch -- single-live-output callers only, the pre-#57 class.
+        let kpar_slot_tensor = {
+            let mut pool = self.scratch.borrow_mut();
+            match pool[slot].take() {
+                Some(arc) => match Arc::try_unwrap(arc) {
+                    Ok(tensor) => Some(tensor),
+                    Err(arc_back) => {
+                        pool[slot] = Some(arc_back);
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+        if let Some(tensor) = kpar_slot_tensor {
+            if let Some(oxide) = &self.oxide_q6k_gemv {
+                if oxide.has_kpar() {
+                    if let Ok(result) = unsafe {
+                        oxide.submit_kpar_d2d_into_on(
+                            &a_flat,
+                            &dw.tensor,
+                            tensor,
+                            dw.n,
+                            dw.k_blocks,
+                            self.matmul.stream().cu_stream(),
+                        )
+                    } {
+                        self.scratch.borrow_mut()[slot] = Some(result.clone());
+                        return result;
+                    }
+                }
+            }
+            // No kpar / submit failed: restore the slot and fall through
+            // to the slot arms below (the pre-existing non-kpar path).
+            self.scratch.borrow_mut()[slot] = Some(Arc::new(tensor));
+        }
         if let Some(oxide) = &self.oxide_q6k_gemv {
             if oxide.has_kpar() {
                 return oxide
