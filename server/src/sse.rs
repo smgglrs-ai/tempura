@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(asm.push("hello").as_deref(), Some("hello"));
         // a decoder that fuses across a token boundary can produce text
         // that is not an extension: skipped, state untouched
-        assert_eq!(asm.push("he").is_none(), true);
+        assert!(asm.push("he").is_none());
         assert_eq!(asm.text(), "hello");
         // the next extension resumes from the preserved state
         assert_eq!(asm.push("hello world").as_deref(), Some(" world"));
@@ -293,11 +293,11 @@ mod tests {
         assert_eq!(asm.push("x").as_deref(), Some(""));
     }
 
-    /// The prefix-delta contract as a property: for ANY sequence of
-    /// prefix-monotone decodes (what the plain-BPE decoder produces --
-    /// each token appends its literal string), the concatenated deltas
-    /// equal the final accumulated text, and every step reports its own
-    /// tail extension.
+    // The prefix-delta contract as a property: for ANY sequence of
+    // prefix-monotone decodes (what the plain-BPE decoder produces --
+    // each token appends its literal string), the concatenated deltas
+    // equal the final accumulated text, and every step reports its own
+    // tail extension.
     proptest! {
         #[test]
         fn prop_prefix_delta_reassembly(toks in prop::collection::vec(0u8..=255, 0..24)) {
@@ -394,12 +394,12 @@ mod tests {
         assert!(stopped);
     }
 
-    /// The streaming stop contract as a property (issue #43): for ANY
-    /// sequence of per-token deltas and ANY single stop sequence, the
-    /// filter's emissions (finish() included) are EXACTLY the
-    /// non-streaming check_stop_sequences truncation of the full text,
-    /// at every chunk-boundary split of that text -- and the fire
-    /// decision equals the non-streaming finish_reason.
+    // The streaming stop contract as a property (issue #43): for ANY
+    // sequence of per-token deltas and ANY single stop sequence, the
+    // filter's emissions (finish() included) are EXACTLY the
+    // non-streaming check_stop_sequences truncation of the full text,
+    // at every chunk-boundary split of that text -- and the fire
+    // decision equals the non-streaming finish_reason.
     proptest! {
         #[test]
         fn prop_stop_filter_matches_non_streaming_check(
