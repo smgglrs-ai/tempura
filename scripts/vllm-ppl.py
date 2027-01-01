@@ -118,7 +118,7 @@ def main() -> int:
         model=args.model_dir,
         dtype=args.dtype,
         gpu_memory_utilization=args.gpu_mem,
-        max_model_len=n_ctx,
+        max_model_len=n_ctx + 16,
         disable_log_stats=True,
     )
     sp = SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=0)
