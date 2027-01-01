@@ -1170,9 +1170,7 @@ mod tests {
             let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
             let mut types: Vec<u32> = vec![6; 256];
             types.push(1);
-            for _ in 'a'..='z' {
-                types.push(1);
-            }
+            types.extend(std::iter::repeat_n(1, 26));
             types.push(3);
             types.push(3);
             let scores: Vec<f32> = vec![0.0; owned.len()];
@@ -1240,7 +1238,7 @@ mod tests {
                     ids.iter().map(|i| tok.decode(&[*i]).unwrap()).collect();
                 prop_assert_eq!(&joined, &expected.join(" "));
                 // encode never fails on arbitrary text either
-                tok.encode(&"\u{1F600}\u{00E9}<wired>").unwrap();
+                tok.encode("\u{1F600}\u{00E9}<wired>").unwrap();
             }
 
             /// (c) Chat-template determinism: rendering is a pure

@@ -127,6 +127,7 @@ pub struct ModelConfig {
 ///   norm at 768, latent_up back to 3072, shared expert computed OUTSIDE
 ///   the latent from the ffn_norm read; sigmoid gating, score-space
 ///   router bias, weight normalization, routed_scale.
+///
 /// Per-layer arrays come from the GGUF (head_count_kv: 0 = GDP block).
 #[derive(Debug, Clone)]
 pub struct NemoChonkExtras {
@@ -849,11 +850,10 @@ impl ModelConfig {
         // SiLU FFN, NEOX rope pairing (same as qwen2). MoE variants carry
         // their expert counts under moe-specific keys with a per-expert
         // intermediate size.
-        let use_qk_norm = match model_type {
-            Some("qwen3") | Some("qwen3moe") => true,
-            Some("gemma4") | Some("gemma4_text") => true,
-            _ => false,
-        };
+        let use_qk_norm = matches!(
+            model_type,
+            Some("qwen3") | Some("qwen3moe") | Some("gemma4") | Some("gemma4_text")
+        );
 
         let (n_experts, n_experts_used, intermediate_size) = match model_type {
             Some("qwen3moe") => (
@@ -1243,13 +1243,11 @@ impl ModelConfig {
         }) {
             return None;
         }
-        let force = FORCE
-            .get_or_init(|| {
-                std::env::var("TEMPURA_SWA_FORCE")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-            })
-            .clone();
+        let force = *FORCE.get_or_init(|| {
+            std::env::var("TEMPURA_SWA_FORCE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        });
         if let Some(w) = force {
             return Some(w);
         }
@@ -1275,7 +1273,7 @@ impl ModelConfig {
     /// Layer `il` applies RoPE (Llama-4 skips every `step`-th layer).
     pub fn layer_uses_rope(&self, layer: usize) -> bool {
         match self.no_rope_layer_step {
-            Some(step) if step > 0 => (layer + 1) % step != 0,
+            Some(step) if step > 0 => !(layer + 1).is_multiple_of(step),
             _ => true,
         }
     }

@@ -25,7 +25,7 @@ fn main() {
                     let c = CString::new($n).unwrap();
                     let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
                     if !p.is_null() {
-                        found = Some(unsafe { std::mem::transmute(p) });
+                        found = Some(unsafe { std::mem::transmute::<*mut libc::c_void, $t>(p) });
                     }
                 }
             )+
@@ -84,7 +84,7 @@ fn main() {
     }
 
     // -- the GGUF mmap ladder ------------------------------------------------
-    let file = std::fs::File::open(&gguf).expect("open gguf");
+    let file = std::fs::File::open(gguf).expect("open gguf");
     let len = file.metadata().unwrap().len() as usize;
     let map = unsafe { memmap2::MmapOptions::new().map(&file).expect("mmap gguf") };
     println!("gguf {len} bytes mmapped ({} GiB)", len >> 30);

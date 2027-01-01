@@ -295,7 +295,10 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
     // head slots (72/9 vs 64/8), ~11% of the tail rank's attention
     // compute. The FFN pads are window arithmetic only — gate/up/down
     // slice their real ranges (exact conservation).
-    if config.num_attention_heads % config.num_kv_heads != 0 {
+    if !config
+        .num_attention_heads
+        .is_multiple_of(config.num_kv_heads)
+    {
         return err(format!(
             "n_heads {} not a multiple of n_kv_heads {} (the GQA group must be integral)",
             config.num_attention_heads, config.num_kv_heads
@@ -468,7 +471,10 @@ pub fn validate_qwen4_composed_tp_ep(config: &ModelConfig, world: u32) -> TpResu
     if config.use_f16_kv {
         return err("composed TP+EP v1 is f32 KV (use_f16_kv set)");
     }
-    if config.num_attention_heads % config.num_kv_heads != 0 {
+    if !config
+        .num_attention_heads
+        .is_multiple_of(config.num_kv_heads)
+    {
         return err(format!(
             "n_heads {} not a multiple of n_kv_heads {} (the GQA group must be integral)",
             config.num_attention_heads, config.num_kv_heads
@@ -887,15 +893,11 @@ impl NemoTpDims {
         }
         // per-block tensors: parse blk.N / model.layers.N + normalize the
         // suffix to the physical form
-        let (blk, suffix) = if let Some(rest) = name.strip_prefix("blk.") {
-            let dot = rest.find('.')?;
-            (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..])
-        } else if let Some(rest) = name.strip_prefix("model.layers.") {
-            let dot = rest.find('.')?;
-            (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..])
-        } else {
-            return None;
-        };
+        let rest = name
+            .strip_prefix("blk.")
+            .or_else(|| name.strip_prefix("model.layers."))?;
+        let dot = rest.find('.')?;
+        let (blk, suffix) = (rest[..dot].parse::<usize>().ok()?, &rest[dot + 1..]);
         let suffix = match suffix {
             "self_attn.q_proj.weight" => "attn_q.weight",
             "self_attn.k_proj.weight" => "attn_k.weight",
@@ -1319,11 +1321,10 @@ impl ShardedQuantWeights {
             None
         };
         let block_check = |name: &str, dtype: GgmlType, span: usize| -> TpResult<()> {
-            if span % dtype.block_size() != 0 {
+            if !span.is_multiple_of(dtype.block_size()) {
                 return err(format!(
-                    "{name}: {span} elems not divisible by the {} block size {} \
+                    "{name}: {span} elems not divisible by the {dtype:?} block size {} \
                      (quantized TP requires block-aligned splits)",
-                    format!("{dtype:?}"),
                     dtype.block_size()
                 ));
             }
@@ -1362,19 +1363,20 @@ impl ShardedQuantWeights {
             dims.inter_pad = dims.inter_loc * shard.world as usize - config.intermediate_size;
         }
         let dims = stamp_rank(dims, config, shard)?;
-        for name in ["model.norm.weight"] {
-            if let Some(w) = qw.get_f32(name) {
-                map.insert(name.to_string(), ProjWeight::F32(offset_norm(w.to_vec())));
-            } else if let Some((dtype, bytes)) = typed(name) {
-                map.insert(
-                    name.to_string(),
-                    ProjWeight::F32(offset_norm(
-                        tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
-                    )),
-                );
-            } else {
-                return err(format!("missing norm tensor {name}"));
-            }
+        if let Some(w) = qw.get_f32("model.norm.weight") {
+            map.insert(
+                "model.norm.weight".to_string(),
+                ProjWeight::F32(offset_norm(w.to_vec())),
+            );
+        } else if let Some((dtype, bytes)) = typed("model.norm.weight") {
+            map.insert(
+                "model.norm.weight".to_string(),
+                ProjWeight::F32(offset_norm(
+                    tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
+                )),
+            );
+        } else {
+            return err("missing norm tensor model.norm.weight".to_string());
         }
 
         // vocab tables: row ranges (quantized or f32)
@@ -1557,7 +1559,7 @@ impl ShardedQuantWeights {
                             ProjWeight::F32(if replicated_kv {
                                 w.to_vec()
                             } else if is_head {
-                                shard_rows_pad_zeros(&w, h, row_lo, real, loc)
+                                shard_rows_pad_zeros(w, h, row_lo, real, loc)
                             } else {
                                 w[row_lo * h..(row_lo + real) * h].to_vec()
                             }),
@@ -1620,7 +1622,7 @@ impl ShardedQuantWeights {
                         }
                         map.insert(
                             name,
-                            ProjWeight::F32(shard_cols_range(&w, in_dim, col_lo, real)),
+                            ProjWeight::F32(shard_cols_range(w, in_dim, col_lo, real)),
                         );
                     }
                 }
@@ -2670,7 +2672,7 @@ mod tests {
         let q = config.num_attention_heads * config.head_dim;
         let kv = config.num_kv_heads * config.head_dim;
         let inter = config.intermediate_size;
-        let mut rv = |rng: &mut StdRng, n: usize| -> Vec<f32> {
+        let rv = |rng: &mut StdRng, n: usize| -> Vec<f32> {
             (0..n).map(|_| rng.random_range(-0.2..0.2)).collect()
         };
         m.insert(
@@ -2972,7 +2974,7 @@ mod tests {
         let full = random_full_weights(&config, 17);
         let shard = ShardedWeights::from_full_map(&full, &config, TpShard::new(0, 1)).unwrap();
         let mut s1 = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 1);
-        let mut s2 = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 1);
+        let s2 = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 1);
         let tokens: Vec<u32> = vec![1, 5, 9];
         let ar = tempura_kernels::allreduce::CpuAllReduce;
         let a = forward_tp(&config, &shard, &mut s1, &ar, &tokens).unwrap();
@@ -3058,7 +3060,7 @@ mod tests {
         let shards: Vec<ShardedWeights> = (0..world)
             .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
             .collect();
-        let dims = *shards[1].dims(); // rank 1's stamped vocab range
+        let _dims = *shards[1].dims(); // rank 1's stamped vocab range
         let max_elems = world as usize * 8 * config.hidden_size;
         let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
 
@@ -3073,7 +3075,7 @@ mod tests {
         }
         // BOTH ranks must run the collective (a one-rank allgather
         // deadlocks by definition).
-        let mut got = vec![Vec::new(), Vec::new()];
+        let mut got = [Vec::new(), Vec::new()];
         std::thread::scope(|s| {
             for (((w, ar), out), r) in shards
                 .iter()
@@ -3118,7 +3120,7 @@ mod tests {
                 h,
             )
             .unwrap();
-        let mut got = vec![Vec::new(), Vec::new()];
+        let mut got = [Vec::new(), Vec::new()];
         std::thread::scope(|s| {
             for (((w, ar), out), r) in shards
                 .iter()

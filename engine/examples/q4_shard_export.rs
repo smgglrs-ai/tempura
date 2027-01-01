@@ -145,10 +145,10 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
 /// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
-        0 | 1 | 7 => *o += 1,    // u8, i8, bool
-        2 | 3 => *o += 2,        // u16, i16
-        4 | 5 | 6 => *o += 4,    // u32, i32, f32
-        10 | 11 | 12 => *o += 8, // u64, i64, f64
+        0 | 1 | 7 => *o += 1, // u8, i8, bool
+        2 | 3 => *o += 2,     // u16, i16
+        4..=6 => *o += 4,     // u32, i32, f32
+        10..=12 => *o += 8,   // u64, i64, f64
         8 => {
             // string
             rd_str(b, o);
@@ -221,14 +221,11 @@ impl TpPlan {
         {
             let lo = r * self.kv_env;
             Some((lo, self.kv_env, real_of(lo, self.kv_env, self.kv_global)))
-        } else if name == "token_embd.weight" || name == "model.embed_tokens.weight" {
-            let lo = r * self.vocab_loc;
-            Some((
-                lo,
-                self.vocab_loc,
-                real_of(lo, self.vocab_loc, self.vocab_global),
-            ))
-        } else if name == "output.weight" || name == "lm_head.weight" {
+        } else if name == "token_embd.weight"
+            || name == "model.embed_tokens.weight"
+            || name == "output.weight"
+            || name == "lm_head.weight"
+        {
             let lo = r * self.vocab_loc;
             Some((
                 lo,
@@ -242,7 +239,7 @@ impl TpPlan {
             if self.ple_global == 0 {
                 return None; // no PLE table in this model
             }
-            if self.ple_global % self.world as usize != 0 {
+            if !self.ple_global.is_multiple_of(self.world as usize) {
                 panic!(
                     "--tp: the PLE hash table ({} rows) must divide by world",
                     self.ple_global
@@ -616,9 +613,9 @@ fn main() {
         // NO `{arch}.vocab_size` key (the loader always derived vocab
         // from the embedding tensor); a sliced embedding needs the
         // number in metadata.
-        const TP_EMBMark_KEY: &str = "tempura.tp.embedding_sliced";
-        kv_bytes.extend_from_slice(&(TP_EMBMark_KEY.len() as u64).to_le_bytes());
-        kv_bytes.extend_from_slice(TP_EMBMark_KEY.as_bytes());
+        const TP_EMBMARK_KEY: &str = "tempura.tp.embedding_sliced";
+        kv_bytes.extend_from_slice(&(TP_EMBMARK_KEY.len() as u64).to_le_bytes());
+        kv_bytes.extend_from_slice(TP_EMBMARK_KEY.as_bytes());
         kv_bytes.extend_from_slice(&4u32.to_le_bytes());
         kv_bytes.extend_from_slice(&1u32.to_le_bytes());
         let vocab_key = format!("{arch_str}.vocab_size");
@@ -657,7 +654,7 @@ fn main() {
         hdr.extend_from_slice(&t.dtype.to_le_bytes());
         hdr.extend_from_slice(&(rels[k] as u64).to_le_bytes());
     }
-    while hdr.len() % ALIGNMENT != 0 {
+    while !hdr.len().is_multiple_of(ALIGNMENT) {
         hdr.push(0);
     }
     let hdr_len = hdr.len();
@@ -833,10 +830,10 @@ fn verify(
             // rB (bytes per ne1 row) recovered from the SHARD's padded
             // envelope: shard bytes == env * rB exactly.
             assert_eq!(sb.len() % env, 0, "{name}: shard bytes not env-divisible");
-            let rB = sb.len() / env;
-            assert_eq!(fb.len() % rB, 0, "{name}: full bytes not row-divisible");
-            let real_bytes = real * rB;
-            let src_off = lo * rB;
+            let r_b = sb.len() / env;
+            assert_eq!(fb.len() % r_b, 0, "{name}: full bytes not row-divisible");
+            let real_bytes = real * r_b;
+            let src_off = lo * r_b;
             assert!(
                 src_off + real_bytes <= fb.len(),
                 "{name}: slice range exceeds the full tensor"

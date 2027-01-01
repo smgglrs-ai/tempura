@@ -274,7 +274,7 @@ impl SpmModel {
                     continue;
                 }
                 // byte fallback
-                for &b in sentence[cur.start..cur.start + cur.len].as_bytes() {
+                for &b in &sentence.as_bytes()[cur.start..cur.start + cur.len] {
                     let id = self.byte_tokens[b as usize];
                     if id != 0 {
                         output.push(id);
@@ -411,7 +411,7 @@ impl SpmModel {
             if first {
                 first = false;
                 if self.add_dummy_prefix && piece.starts_with(' ') {
-                    out.extend_from_slice(piece[1..].as_bytes());
+                    out.extend_from_slice(&piece.as_bytes()[1..]);
                     continue;
                 }
             }

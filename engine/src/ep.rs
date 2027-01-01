@@ -114,7 +114,7 @@ impl<W: A2aWire> EpRun<W> {
     ) -> Self {
         assert!(world >= 1 && rank < world, "bad rank/world");
         let (lo, hi) = a2a::expert_block(n_experts, rank, world);
-        let mut r = EpRun {
+        let r = EpRun {
             wire,
             ctx: A2aCtx::new(world),
             rank,

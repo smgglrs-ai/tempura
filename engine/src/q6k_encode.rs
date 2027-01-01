@@ -86,7 +86,7 @@ pub fn encode_q6k_packed(
     k: usize,
     k_store: usize,
 ) -> Result<Vec<u32>, tempura_kernels::KernelError> {
-    if k_store % Q6K_QK != 0 || k_store < k || weights.len() != n * k {
+    if !k_store.is_multiple_of(Q6K_QK) || k_store < k || weights.len() != n * k {
         return Err(tempura_kernels::KernelError::InvalidConfig(format!(
             "encode_q6k_packed: n={n} k={k} k_store={k_store} len={}",
             weights.len()
@@ -193,7 +193,7 @@ pub fn encode_q6k_packed(
 /// extracted so the qwen4 MoE down blob can concat the IDENTICAL
 /// per-expert encoding).
 pub fn pack_q6k_gguf_bytes(bytes: &[u8], n: usize, k: usize) -> Vec<u32> {
-    debug_assert!(k % Q6K_QK == 0);
+    debug_assert!(k.is_multiple_of(Q6K_QK));
     let k_blocks = k / Q6K_QK;
     let mut packed: Vec<u32> = Vec::with_capacity(n * k_blocks * Q6K_PACKED_U32S);
     const Q6K_BYTES: usize = 210;
@@ -421,9 +421,8 @@ mod w4a16_shape_tests {
             unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const BlockQ6K, n_blocks) };
         let mut y = vec![0.0f32; n * k_store];
         for (r, row) in y.chunks_mut(k_store).enumerate() {
-            let blk: &[BlockQ6K] = unsafe {
-                std::slice::from_raw_parts(blocks[r * 4..].as_ptr() as *const BlockQ6K, 4)
-            };
+            let blk: &[BlockQ6K] =
+                unsafe { std::slice::from_raw_parts(blocks[r * 4..].as_ptr(), 4) };
             dequantize_row_q6_k(blk, &mut row[..]);
         }
         let f32_to_f16 = |v: f32| {

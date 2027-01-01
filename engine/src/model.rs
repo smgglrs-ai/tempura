@@ -36,6 +36,8 @@ use tempura_kernels::{
     Attention, DeltaNet, LayerNorm, MatMul, RMSNorm, RoPE, Sampler, SamplingParams,
 };
 
+// called only from cfg(feature = "cutile") code (the GPU weight-prune RSS telemetry)
+#[allow(dead_code)]
 pub(crate) fn current_rss_mb() -> usize {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -872,20 +874,14 @@ where
 
     pub fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
         if let Some(qw) = &self.quantized_weights {
-            if self.config.qwen4.is_some() {
-                return crate::qwen4::forward_qwen4(
-                    qw,
-                    &self.config,
-                    self.config.qwen4.as_ref().unwrap(),
-                    session,
-                    token_ids,
-                );
+            if let Some(q4) = &self.config.qwen4 {
+                return crate::qwen4::forward_qwen4(qw, &self.config, q4, session, token_ids);
             }
-            if self.config.nemochonk.is_some() {
+            if let Some(n4) = &self.config.nemochonk {
                 return crate::nemochonk::forward_nemochonk(
                     qw,
                     &self.config,
-                    self.config.nemochonk.as_ref().unwrap(),
+                    n4,
                     session,
                     token_ids,
                 );
@@ -947,7 +943,7 @@ where
         let mut deltanet_layer_idx = 0usize;
 
         for layer in 0..cfg.num_layers {
-            let layer_theta = cfg.layer_rope_theta(layer);
+            let _layer_theta = cfg.layer_rope_theta(layer);
             let layer_start = Instant::now();
             let prefix = format!("model.layers.{layer}");
 
@@ -1524,9 +1520,8 @@ where
             } // end Attention block
 
             // --- FFN block ---
-            let ffn_normed;
-            if cfg.parallel_attn_ffn {
-                ffn_normed = normed.clone();
+            let ffn_normed = if cfg.parallel_attn_ffn {
+                normed.clone()
             } else {
                 let post_ln_w = weights
                     .get(&format!("{prefix}.post_attention_layernorm.weight"))
@@ -1567,8 +1562,8 @@ where
                         )
                         .unwrap();
                 }
-                ffn_normed = normed2;
-            }
+                normed2
+            };
 
             let up_w = weights
                 .get(&format!("{prefix}.mlp.up_proj.weight"))
@@ -1769,7 +1764,6 @@ where
     }
 
     #[allow(unused_imports)]
-    #[allow(unused_imports)]
     /// Gemma-4 text forward (quantized-weight path; GGUF loads always land
     /// here, including all-f32 GGUFs). A dedicated function rather than
     /// threaded-through generic paths because EVERY mechanism is
@@ -1896,7 +1890,7 @@ where
             cache.borrow_mut().insert(name.to_string(), arc.clone());
             arc
         };
-        let mut mm = |name: &str, a: &[f32], out: &mut [f32], m: usize, n: usize, k: usize| {
+        let mm = |name: &str, a: &[f32], out: &mut [f32], m: usize, n: usize, k: usize| {
             use tempura_kernels::ggml::GgmlType as GT;
             if f32mm {
                 let w = get_weight_f32(&f32_weight_cache, name, n, k);
@@ -1953,7 +1947,7 @@ where
         // (llama.cpp project_per_layer_inputs: the projection scale folds
         // into eps -- rms_norm(x, eps*h) -- and the input scale into the
         // norm weights.)
-        let mut inp_per_layer = if ple > 0 {
+        let inp_per_layer = if ple > 0 {
             let mut ple_tok = vec![0.0f32; seq_len * ple_total];
             let tok_scale = (ple as f32 / 2.0).sqrt();
             if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
@@ -2622,7 +2616,7 @@ where
         token_ids: &[u32],
         qweights: &crate::weights::QuantizedWeights,
     ) -> Vec<f32> {
-        use tempura_kernels::{RMSNorm, RoPE};
+        use tempura_kernels::RMSNorm;
         let cfg = &self.config;
         let h = cfg.hidden_size;
         let n_heads = cfg.num_attention_heads;
@@ -3049,7 +3043,6 @@ where
             }
             // mmap Q4K/Q6K tensors (stored separately from typed_tensors)
             if let Some(w) = qweights.get_q4k(name) {
-                use tempura_kernels::ggml::GgmlType;
                 if m == 1 {
                     if let Some(pq) = preq {
                         q4k.forward_q4k_preq(pq, a_f32, w, out, n).unwrap();
@@ -3122,7 +3115,7 @@ where
                 };
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && m > 1 {
                 use std::io::Write;
-                if let (Some(rt), PreIndexedWeight::Typed(_, bytes)) = (&hd_rt, w) {
+                if let (Some(_rt), PreIndexedWeight::Typed(_, bytes)) = (&hd_rt, w) {
                     if let Some(hd_name) = hd_ptr_names.get(&(bytes.as_ptr() as usize)) {
                         if hd_name.ends_with("model.layers.0.mlp.gate_proj.weight") {
                             let d: &[f32] = match &hd_t {
@@ -3473,7 +3466,7 @@ where
             && alibi_attn.is_none()
             && softcap_attn.is_none()
             && !cfg.use_alibi
-            && cfg.rope_dim.map_or(true, |rd| rd == head_dim)
+            && cfg.rope_dim.is_none_or(|rd| rd == head_dim)
             && det_rmsnorm.is_none()
             && cfg.rope_scaling.is_none()
             && layernorm.is_none()
@@ -3548,7 +3541,7 @@ where
                         (h / tempura_kernels::Q4K_BLOCK_SIZE) * tempura_kernels::Q4K_BLOCK_BYTES;
                     qb.len() == q_dim * row_bytes
                 };
-                if !ok_kind
+                !(!ok_kind
                     || !ok_q
                     || !ok_k
                     || !ok_v
@@ -3559,11 +3552,7 @@ where
                     || !ok_ln
                     || !ok_sub
                     || !ok_cl
-                    || !ok_qlen
-                {
-                    return false;
-                }
-                true
+                    || !ok_qlen)
             });
 
         'skip_layer_loop: {
@@ -3709,7 +3698,7 @@ where
                 let kv_cache_ptr = &mut session.cache as *mut crate::kv_cache::KvCache as usize;
                 // kv_len after each layer's append -- written by ith==0, read by all after barrier
                 let mut layer_kv_lens = vec![0usize; cfg.num_layers];
-                let kv_len_ptr = layer_kv_lens.as_mut_ptr() as usize;
+                let _kv_len_ptr = layer_kv_lens.as_mut_ptr() as usize;
 
                 let n_layers_cap = cfg.num_layers;
                 let h_cap = h;
@@ -3794,7 +3783,7 @@ where
                             let total = q_dim_cap + kv_dim_cap + kv_dim_cap;
                             let s = ith * total / nth;
                             let e = (ith + 1) * total / nth;
-                            let normed_f32p = unsafe {
+                            let _normed_f32p = unsafe {
                                 (*((np_ptr as *const Option<PreQuantizedActivations>).add(layer)))
                                     .as_ref()
                                     .unwrap()
@@ -4005,7 +3994,7 @@ where
                             if cache_ref.use_f16 {
                                 let k_f16 = cache_ref.k_data_f16(lw.cl_q, kv_len_l);
                                 let v_f16 = cache_ref.v_data_f16(lw.cl_q, kv_len_l);
-                                let h_per = (n_heads_cap + nth - 1) / nth;
+                                let h_per = n_heads_cap.div_ceil(nth);
                                 let h_start = (ith * h_per).min(n_heads_cap);
                                 let h_end = ((ith + 1) * h_per).min(n_heads_cap);
                                 if h_start < h_end {
@@ -4325,7 +4314,7 @@ where
                 && alibi_attn.is_none()
                 && softcap_attn.is_none()
                 && !cfg.use_alibi
-                && cfg.rope_dim.map_or(true, |rd| rd == head_dim)
+                && cfg.rope_dim.is_none_or(|rd| rd == head_dim)
                 && det_rmsnorm.is_none()
                 && cfg.rope_scaling.is_none()
                 && layernorm.is_none()
@@ -4593,7 +4582,7 @@ where
                 pool.run_indexed(&|ith, nth| {
                     for layer in 0..n_layers_cap {
                         let lw = &gp_layers[layer];
-                        let t_per = (m_cap + nth - 1) / nth;
+                        let t_per = m_cap.div_ceil(nth);
                         let t_start = (ith * t_per).min(m_cap);
                         let t_end = ((ith + 1) * t_per).min(m_cap);
 
@@ -4657,7 +4646,7 @@ where
                         // -- N1: QKV GEMM (parallel over output rows) ---------------
                         {
                             let total_qkv = q_dim_cap + kv_dim_cap + kv_dim_cap;
-                            let j_per = (total_qkv + nth - 1) / nth;
+                            let j_per = total_qkv.div_ceil(nth);
                             let j_start = (ith * j_per).min(total_qkv);
                             let j_end = ((ith + 1) * j_per).min(total_qkv);
                             let q8k_act = q8k_normed_ptr as *const BlockQ8K;
@@ -4979,7 +4968,7 @@ where
                             };
                             // Partition 4096 items (128 tokens x 32 heads) across threads
                             let total_items = m_cap * n_heads_cap;
-                            let items_per = (total_items + nth - 1) / nth;
+                            let items_per = total_items.div_ceil(nth);
                             let i_start = (ith * items_per).min(total_items);
                             let i_end = ((ith + 1) * items_per).min(total_items);
                             let mut scores = vec![0.0f32; kv_len_l.max(1)];
@@ -5005,7 +4994,7 @@ where
 
                         // -- N2b: quantize attn_out -> q8k_attn (+ q8kx4) -----------
                         {
-                            let tq_per = (m_cap + nth - 1) / nth;
+                            let tq_per = m_cap.div_ceil(nth);
                             let tq_s = (ith * tq_per).min(m_cap);
                             let tq_e = ((ith + 1) * tq_per).min(m_cap);
                             if tq_s < tq_e {
@@ -5044,7 +5033,7 @@ where
 
                         // -- N3: O_proj GEMM -----------------------------------------
                         {
-                            let j_per = (h_cap + nth - 1) / nth;
+                            let j_per = h_cap.div_ceil(nth);
                             let j_s = (ith * j_per).min(h_cap);
                             let j_e = ((ith + 1) * j_per).min(h_cap);
                             if j_s < j_e {
@@ -5174,7 +5163,7 @@ where
                         // -- N5: gate+up GEMM ----------------------------------------
                         {
                             let total_gu = 2 * inter_cap;
-                            let j_per = (total_gu + nth - 1) / nth;
+                            let j_per = total_gu.div_ceil(nth);
                             let j_s = (ith * j_per).min(total_gu);
                             let j_e = ((ith + 1) * j_per).min(total_gu);
                             let q8k_act = q8k_ffn_ptr as *const BlockQ8K;
@@ -5331,7 +5320,7 @@ where
 
                         // -- N7: down GEMM --------------------------------------------
                         {
-                            let j_per = (h_cap + nth - 1) / nth;
+                            let j_per = h_cap.div_ceil(nth);
                             let j_s = (ith * j_per).min(h_cap);
                             let j_e = ((ith + 1) * j_per).min(h_cap);
                             if j_s < j_e {
@@ -5892,7 +5881,7 @@ where
                         if seq_len > 1 || _di == 0 {
                             use std::io::Write;
                             let pfx = format!("/tmp/dndmp_cpu_m{seq_len}_l{layer:03}");
-                            let mut wr = |name: &str, d: &[f32]| {
+                            let wr = |name: &str, d: &[f32]| {
                                 let mut f =
                                     std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
                                 for &v in d {
@@ -7119,7 +7108,7 @@ where
                     if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len == 1 {
                         use std::io::Write;
                         let pfx = format!("/tmp/attdmp_cpu_l{layer:03}");
-                        let mut wr = |name: &str, d: &[f32]| {
+                        let wr = |name: &str, d: &[f32]| {
                             let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
                             for &v in d {
                                 f.write_all(&v.to_le_bytes()).unwrap();
@@ -7914,7 +7903,9 @@ where
                         // ---- deepseek2 MoE: leading dense layers, sigmoid/
                         // softmax routing, fused-expert tensors, shared
                         // experts (llama.cpp deepseek2.cpp FFN branch) ----
-                        let ds = cfg.deepseek_moe.unwrap();
+                        let Some(ds) = cfg.deepseek_moe else {
+                            unreachable!()
+                        };
                         let router_name = format!("model.layers.{layer}.mlp.gate.weight");
                         let has_router = qweights.get_f32(&router_name).is_some()
                             || qweights.get_typed(&router_name).is_some();
@@ -8223,7 +8214,7 @@ where
                             );
                             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                 use std::io::Write;
-                                let mut wr = |name: &str, d: &[f32]| {
+                                let wr = |name: &str, d: &[f32]| {
                                     let mut f = std::fs::File::create(format!(
                                         "/tmp/ffndmp_cpu_{name}.bin"
                                     ))
@@ -8380,7 +8371,7 @@ where
                                 }
                                 if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                     use std::io::Write;
-                                    let mut wr = |name: &str, d: &[f32]| {
+                                    let wr = |name: &str, d: &[f32]| {
                                         let mut f = std::fs::File::create(format!(
                                             "/tmp/ffndmp_cpu_{name}.bin"
                                         ))
@@ -11462,7 +11453,7 @@ where
                         let b_row = &w[row * row_bytes..(row + 1) * row_bytes];
                         // f16_dot_dispatch selects AVX2/AVX-512 on x86 and the
                         // scalar path elsewhere (NEON port pending).
-                        let val = unsafe { tempura_kernels::f16_gemv::f16_dot_dispatch(a, b_row, h) };
+                        let val = tempura_kernels::f16_gemv::f16_dot_dispatch(a, b_row, h);
                         unsafe { *(logits_ptr as *mut f32).add(row) = val; }
                     }
                 } else if let Some((tiled,_,_)) = qweights.get_q2_tiled("lm_head.weight") {
@@ -14746,7 +14737,7 @@ mod tests {
         let mut full_cfg = swa_cfg.clone();
         full_cfg.sliding_window = None;
 
-        let pipeline = KernelPipeline::cpu_verified();
+        let _pipeline = KernelPipeline::cpu_verified();
         let loader = RandomWeightLoader::from_config(&swa_cfg, 7);
         let mut swa_model = TransformerModel::new(swa_cfg.clone(), KernelPipeline::cpu_verified());
         swa_model.load_weights(&loader).unwrap();
@@ -15529,7 +15520,7 @@ mod tests {
         //            + 0x98d485921a8ffebf (Zen 5 fishtank, @ 10f7f4d)
         //   aarch64: 0x6cd6d19090504114 (gx10-9b99 @ 3f94c76)
         #[cfg(target_arch = "x86_64")]
-        const ROPE_CLASS_FP_FNV64: &[u64] = &[0x9f94_4227_bbad_4b5, 0x98d4_8592_1a8f_febf];
+        const ROPE_CLASS_FP_FNV64: &[u64] = &[0x09f9_4422_7bba_d4b5, 0x98d4_8592_1a8f_febf];
         #[cfg(target_arch = "aarch64")]
         const ROPE_CLASS_FP_FNV64: &[u64] = &[0x6cd6_d190_9050_4114];
         // The class band on the logits (the measured rope-class delta
@@ -15697,7 +15688,9 @@ mod tests {
             let ref_hex = route_fp(&fps[1], route);
             let parse = |hex: &str| -> Vec<f32> {
                 hex.as_bytes()
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|c| {
                         let bits = u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16)
                             .expect("hex bits");
@@ -15933,7 +15926,9 @@ mod tests {
         // children lack at hd=16).
         let parse = |hex: &str| -> Vec<f32> {
             hex.as_bytes()
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|c| {
                     let bits =
                         u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).expect("hex bits");
@@ -16208,7 +16203,7 @@ mod tests {
             let page_stride = paged_cache.page_stride();
             for l in 0..paged_cache.num_layers() {
                 for t in 0..7 {
-                    let phys = paged_cache.block_table(l).get_block(t / bs).unwrap() as usize;
+                    let phys = paged_cache.block_table(l).get_block(t / bs).unwrap();
                     let base = phys * page_stride + (t % bs) * stride;
                     paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
                     paged_cache.v_pages_mut(l)[base..base + stride].fill(-1e30);
@@ -16238,7 +16233,7 @@ mod tests {
             let bs = paged_cache.block_size();
             let page_stride = paged_cache.page_stride();
             for l in 0..paged_cache.num_layers() {
-                let phys = paged_cache.block_table(l).get_block(7 / bs).unwrap() as usize;
+                let phys = paged_cache.block_table(l).get_block(7 / bs).unwrap();
                 let base = phys * page_stride + (7 % bs) * stride;
                 paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
             }
@@ -16890,6 +16885,8 @@ mod tests {
     /// f32 and exceed the upload's f32 threshold, so they take the
     /// requant->Q6K path -- exactly the real model's blob mix (raw-Q4K
     /// gate/up + Q6K down with zero-padded K).
+    // used only by cfg(feature = "cutile") GPU MoE tests
+    #[allow(dead_code)]
     fn qwen4_moe_quantized_weights(
         cfg: &ModelConfig,
         seed: u64,
@@ -17092,7 +17089,7 @@ mod tests {
     /// identical.
     #[test]
     fn test_qwen4_ep_tp_bit_exact_tiny() {
-        use crate::ep::{EpExchange, EpRun};
+        use crate::ep::EpRun;
         use crate::tp::{stamp_rank_composed, validate_qwen4_composed_tp_ep, TpDims, TpShard};
         use tp_ring::alltoall::MemA2aWorld;
 
@@ -17182,12 +17179,10 @@ mod tests {
                     .into_iter()
                     .enumerate()
                     .map(|(r, wire)| {
-                        let full = &full;
                         let cfg = &cfg;
                         let q4 = &q4;
                         let prompt = &prompt;
                         let decode_tokens = &decode_tokens;
-                        let base = base;
                         s.spawn(move || {
                             let dims =
                                 stamp_rank_composed(base, cfg, TpShard::new(r as u32, world))
@@ -17288,16 +17283,14 @@ mod tests {
 
     /// ROUND 20 — qwen4 on the PD path: a tiny-config qwen4 session's KV
     /// + QSA pools + GDN state cross the transfer boundary (loopback
-    /// wire, pages REVERSED + one duplicate — the assembler contract)
-    /// and decode continues BIT-EXACTLY vs the monolithic session. This
-    /// is the gate for the state serialization: without the QSA/GDN
-    /// state riding the wire the decode either asserts ("session state
-    /// lost mid-sequence") or silently diverges.
+    ///   wire, pages REVERSED + one duplicate — the assembler contract)
+    ///   and decode continues BIT-EXACTLY vs the monolithic session. This
+    ///   is the gate for the state serialization: without the QSA/GDN
+    ///   state riding the wire the decode either asserts ("session state
+    ///   lost mid-sequence") or silently diverges.
     #[test]
     fn test_qwen4_pd_transfer_bitexact() {
-        use crate::net_transfer::{
-            header_from_session, session_to_pages, PageAssembler, ShippedPage, TransferError,
-        };
+        use crate::net_transfer::{header_from_session, session_to_pages, PageAssembler};
         let cfg = qwen4_tiny_config();
         let qw = qwen4_random_weights(&cfg, 7);
         let prompt: Vec<u32> = (0..12).collect();
@@ -17919,6 +17912,8 @@ mod tests {
     /// stages the silu rows; the f32 downs exceed the upload threshold
     /// so they take the requant->Q6K path, the 35B UD mix with the
     /// Q4K gate/up).
+    // used only by cfg(feature = "cutile") GPU MoE tests
+    #[allow(dead_code)]
     fn qwen4_moe_tiny_config() -> ModelConfig {
         let mut cfg = qwen4_tiny_config();
         cfg.hidden_size = 256;
@@ -17936,10 +17931,8 @@ mod tests {
             q.hc_low_rank = 128;
         }
         cfg.intermediate_size = 1280;
-        if let Some(ple) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
-            if let Some(ple) = ple {
-                ple.head_dim = 64; // n_heads * head_dim == h
-            }
+        if let Some(Some(ple)) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
+            ple.head_dim = 64; // n_heads * head_dim == h
         }
         cfg
     }
@@ -18658,7 +18651,7 @@ mod tests {
         let mut cfg2 = cfg.clone();
         cfg2.rope_theta_swa = Some(1000.0);
 
-        let pipeline = KernelPipeline::cpu_verified();
+        let _pipeline = KernelPipeline::cpu_verified();
         let loader = RandomWeightLoader::from_config(&cfg, 9);
         let mut m1 = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         m1.load_weights(&loader).unwrap();
@@ -19227,8 +19220,8 @@ mod tests {
     /// End-to-end MLA forward through forward_quantized with synthetic f32
     /// weights: lite q (no q_lora), absorbed attention, MoE (softmax, top-2)
     /// + shared expert + 1 leading dense layer, tied lm_head. Checks
-    /// finiteness, non-degeneracy, cross-step state (KV growth) and
-    /// determinism across identically-seeded sessions.
+    ///   finiteness, non-degeneracy, cross-step state (KV growth) and
+    ///   determinism across identically-seeded sessions.
     #[test]
     fn test_mla_forward_quantized_synthetic() {
         use crate::config::{DeepSeekMoeConfig, MlaConfig};
@@ -19386,7 +19379,7 @@ mod tests {
                             rw(h * e_inter),
                         );
                     }
-                    let s_inter = 1 * e_inter;
+                    let s_inter = e_inter;
                     ins(
                         &mut qw,
                         format!("{p}.mlp.shared_experts.gate_proj.weight"),

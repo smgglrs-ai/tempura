@@ -842,7 +842,7 @@ mod tests {
                 family in prop::sample::select(FAMILIES.to_vec()),
             ) {
                 let tools = sample_tools();
-                let parser = ToolCallParser::for_model(&tools, &family);
+                let parser = ToolCallParser::for_model(&tools, family);
                 if let Some(calls) = parser.parse(&text) {
                     assert_only_known_tools(&calls, &tools)?;
                 }
@@ -890,11 +890,11 @@ mod tests {
                 .is_some());
         }
 
-        /// (a) qwen4 boundary: parameter values are raw text between
-        /// tags; a value that does not embed the terminator round-trips
-        /// exactly. (A value CONTAINING `</parameter>` truncates at the
-        /// terminator -- the documented single-pass scan -- so such
-        /// values are out of scope for the round-trip property.)
+        // (a) qwen4 boundary: parameter values are raw text between
+        // tags; a value that does not embed the terminator round-trips
+        // exactly. (A value CONTAINING `</parameter>` truncates at the
+        // terminator -- the documented single-pass scan -- so such
+        // values are out of scope for the round-trip property.)
         proptest! {
             #[test]
             fn prop_qwen4_parameter_roundtrip(

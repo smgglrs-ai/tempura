@@ -558,7 +558,7 @@ mod tests {
             ..SamplingParams::default()
         };
 
-        let mut run = |seed: u64| {
+        let run = |seed: u64| {
             let mut ts = InferenceSession::new(&config, TraceLevel::Off, seed);
             let mut ds = InferenceSession::new(&config, TraceLevel::Off, seed);
             decoder.generate(&mut ts, &mut ds, &[1, 2], 24, &params, None)

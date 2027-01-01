@@ -171,7 +171,9 @@ fn relu_clamp_sq(x: f32, limit: f32) -> f32 {
 /// BF16 -> f32 (the hc mixes + indexer.proj are BF16 in the GGUF).
 fn bf16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
         .collect()
 }
@@ -186,7 +188,9 @@ pub(crate) fn weight_f32(qw: &QuantizedWeights, name: &str) -> Vec<f32> {
     }
     if let Some(b) = qw.get_f16(name) {
         return b
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect();
     }
@@ -1132,6 +1136,8 @@ fn latent_moe(
         }
         let mut w: Vec<f32> = top.iter().map(|&i| scores[i as usize]).collect();
         let mut sum: f32 = w.iter().sum();
+        // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+        #[allow(clippy::excessive_precision)]
         if sum < 6.103515625e-5 {
             sum = 6.103515625e-5;
         }
@@ -1909,7 +1915,7 @@ fn gdp_sublayer_tp(
     let inner_loc = nx.gdp_inner; // dims.gdp_len * vpw
     let world = dims.base.world as usize;
     let g_all = dims.gdp_groups;
-    let max_len = g_all / world + usize::from(g_all % world > 0);
+    let max_len = g_all / world + usize::from(!g_all.is_multiple_of(world));
     let seg_width = max_len * vpw;
     let mut seg = vec![0.0f32; m * seg_width];
     for t in 0..m {
@@ -2361,6 +2367,8 @@ fn latent_moe_tp(
         let top: Vec<u32> = idx[..k].to_vec();
         let mut w: Vec<f32> = top.iter().map(|&i| scores[i as usize]).collect();
         let mut sum: f32 = w.iter().sum();
+        // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+        #[allow(clippy::excessive_precision)]
         if sum < 6.103515625e-5 {
             sum = 6.103515625e-5;
         }
@@ -2775,7 +2783,7 @@ mod tests {
         let heads = 4usize;
         let h = 32usize;
         let e = 8usize;
-        let c = ModelConfig {
+        ModelConfig {
             hidden_size: h,
             num_attention_heads: heads,
             num_kv_heads: 1,
@@ -2860,8 +2868,7 @@ mod tests {
                 ffn_len: vec![0, 20, 0, 0, 0, 0],
                 ffn_exp_len: vec![24, 0, 24, 24, 0, 24],
             }),
-        };
-        c
+        }
     }
 
     fn prng(seed: u64) -> u64 {
@@ -3146,7 +3153,6 @@ mod tests {
                     .map(|(r, wire)| {
                         let full = &full;
                         let cfg = &cfg;
-                        let nx = &nx;
                         let prompt = &prompt;
                         let decode_tokens = &decode_tokens;
                         let base = base.clone();
@@ -3337,9 +3343,9 @@ mod tests {
     fn test_householder_decay_placement() {
         let d = 4usize;
         let r = 3usize;
-        let k = vec![1.0, 0.0, 0.0, 0.0f32]; // e1
-        let q = vec![0.0, 1.0, 0.0, 0.0f32]; // e2: reads the orthogonal component
-        let v = vec![2.0, 0.0, 0.0, 0.0f32]; // 2*e1
+        let k = [1.0, 0.0, 0.0, 0.0f32]; // e1
+        let q = [0.0, 1.0, 0.0, 0.0f32]; // e2: reads the orthogonal component
+        let v = [2.0, 0.0, 0.0, 0.0f32]; // 2*e1
         let decay = -0.5f32;
         let run_from = |orth: f32, decay_every: bool| -> f32 {
             let mut state = vec![0.0f32; d * d];
