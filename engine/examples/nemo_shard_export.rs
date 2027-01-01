@@ -1107,10 +1107,20 @@ fn verify(
                     );
                     off += len;
                 }
-                assert!(
-                    sbytes[off..].iter().all(|&b| b == 0),
-                    "{engine}: pads zero (loader)"
-                );
+                // The pads region is THE TENSOR'S OWN tail (sl.pad_rows x
+                // unit) — bounded, because the loader's adjacent-offset
+                // length carries the NEXT tensor's alignment gap inside
+                // sbytes (the +24 class at Q6K's 4620-B rows), and that
+                // gap is not this tensor's business. The RAW stage
+                // already proved the file-level pads zero.
+                let pad_len = sl.pad_rows * unit;
+                let pad_region = &sbytes[off..(off + pad_len).min(sbytes.len())];
+                if let Some(pos) = pad_region.iter().position(|&b| b != 0) {
+                    panic!(
+                        "{engine}: pads zero (loader) — first non-zero at pad+{pos} (region {pad_len} B, served overhang {} B)",
+                        sbytes.len().saturating_sub(off + pad_len)
+                    );
+                }
             } else {
                 // replicated: full equality of the served forms
                 assert_eq!(
