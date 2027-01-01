@@ -994,7 +994,7 @@ fn split_fused_gate_up_exps(
     let n_expert = dims[2] as usize;
     let k = dims[0] as usize;
     let n_rows = dims[1] as usize;
-    if n_rows % 2 != 0 || n_expert == 0 || byte_size % n_expert != 0 {
+    if !n_rows.is_multiple_of(2) || n_expert == 0 || !byte_size.is_multiple_of(n_expert) {
         return None;
     }
     let n_ff = n_rows / 2;
@@ -1056,7 +1056,7 @@ fn split_fused_deepseek_exps(
             _ => return None,
         }
     };
-    if n_expert == 0 || byte_size % n_expert != 0 {
+    if n_expert == 0 || !byte_size.is_multiple_of(n_expert) {
         return None;
     }
     let part_len = byte_size / n_expert;
@@ -1650,7 +1650,7 @@ fn build_hadamard_runtime(
             .get(&format!("{arch}.ssm.time_step_rank"))
             .and_then(|v| v.as_u64())
             .unwrap_or(48) as usize;
-        assert!(dt_rank % nk == 0);
+        assert!(dt_rank.is_multiple_of(nk));
         Some((hd, nk, dt_rank / nk))
     } else {
         None

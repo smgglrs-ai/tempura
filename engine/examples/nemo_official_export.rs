@@ -1257,7 +1257,7 @@ fn main() {
             hdr.extend_from_slice(&p.out_dtype.to_le_bytes());
             hdr.extend_from_slice(&(r as u64).to_le_bytes());
         }
-        while hdr.len() % ALIGNMENT != 0 {
+        while !hdr.len().is_multiple_of(ALIGNMENT) {
             hdr.push(0);
         }
         let hdr_len = hdr.len();

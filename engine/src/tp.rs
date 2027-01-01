@@ -295,7 +295,10 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
     // head slots (72/9 vs 64/8), ~11% of the tail rank's attention
     // compute. The FFN pads are window arithmetic only — gate/up/down
     // slice their real ranges (exact conservation).
-    if config.num_attention_heads % config.num_kv_heads != 0 {
+    if !config
+        .num_attention_heads
+        .is_multiple_of(config.num_kv_heads)
+    {
         return err(format!(
             "n_heads {} not a multiple of n_kv_heads {} (the GQA group must be integral)",
             config.num_attention_heads, config.num_kv_heads
@@ -468,7 +471,10 @@ pub fn validate_qwen4_composed_tp_ep(config: &ModelConfig, world: u32) -> TpResu
     if config.use_f16_kv {
         return err("composed TP+EP v1 is f32 KV (use_f16_kv set)");
     }
-    if config.num_attention_heads % config.num_kv_heads != 0 {
+    if !config
+        .num_attention_heads
+        .is_multiple_of(config.num_kv_heads)
+    {
         return err(format!(
             "n_heads {} not a multiple of n_kv_heads {} (the GQA group must be integral)",
             config.num_attention_heads, config.num_kv_heads
@@ -1319,7 +1325,7 @@ impl ShardedQuantWeights {
             None
         };
         let block_check = |name: &str, dtype: GgmlType, span: usize| -> TpResult<()> {
-            if span % dtype.block_size() != 0 {
+            if !span.is_multiple_of(dtype.block_size()) {
                 return err(format!(
                     "{name}: {span} elems not divisible by the {} block size {} \
                      (quantized TP requires block-aligned splits)",

@@ -242,7 +242,7 @@ impl TpPlan {
             if self.ple_global == 0 {
                 return None; // no PLE table in this model
             }
-            if self.ple_global % self.world as usize != 0 {
+            if !self.ple_global.is_multiple_of(self.world as usize) {
                 panic!(
                     "--tp: the PLE hash table ({} rows) must divide by world",
                     self.ple_global
@@ -657,7 +657,7 @@ fn main() {
         hdr.extend_from_slice(&t.dtype.to_le_bytes());
         hdr.extend_from_slice(&(rels[k] as u64).to_le_bytes());
     }
-    while hdr.len() % ALIGNMENT != 0 {
+    while !hdr.len().is_multiple_of(ALIGNMENT) {
         hdr.push(0);
     }
     let hdr_len = hdr.len();

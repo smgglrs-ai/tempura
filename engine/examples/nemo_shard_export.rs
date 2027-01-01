@@ -697,7 +697,7 @@ fn main() {
         hdr.extend_from_slice(&t.dtype.to_le_bytes());
         hdr.extend_from_slice(&(rels[k] as u64).to_le_bytes());
     }
-    while hdr.len() % ALIGNMENT != 0 {
+    while !hdr.len().is_multiple_of(ALIGNMENT) {
         hdr.push(0);
     }
     let hdr_len = hdr.len();
@@ -962,7 +962,7 @@ fn verify(
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 let src_len = st.dims[dim_idx] as usize;
                 assert!(
-                    st.bytes % src_len == 0,
+                    st.bytes.is_multiple_of(src_len),
                     "{}: source not divisible",
                     out.name
                 );
@@ -1131,7 +1131,7 @@ fn verify(
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 let src_len = st.dims[dim_idx] as usize;
                 assert!(
-                    fbytes.len() % src_len == 0,
+                    fbytes.len().is_multiple_of(src_len),
                     "{engine}: full served form not divisible"
                 );
                 let unit = fbytes.len() / src_len;

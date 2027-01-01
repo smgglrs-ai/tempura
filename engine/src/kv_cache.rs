@@ -1482,7 +1482,7 @@ impl PagedKvCache {
         if layer >= self.num_layers
             || logical_block >= self.block_tables[layer].max_blocks()
             || k.len() != v.len()
-            || k.len() % stride != 0
+            || !k.len().is_multiple_of(stride)
             || k.len() > self.page_stride
         {
             return Err(HydrateError::BadShape);

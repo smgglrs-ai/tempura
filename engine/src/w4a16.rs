@@ -248,7 +248,7 @@ pub fn gptq_dequant_f32(
         name: "gptq_dequant".into(),
         reason: r,
     };
-    if k % pf != 0 || n % pf != 0 {
+    if !k.is_multiple_of(pf) || !n.is_multiple_of(pf) {
         return Err(reason(format!(
             "k={k} and n={n} must be multiples of the pack factor {pf}"
         )));
@@ -345,7 +345,7 @@ pub fn awq_dequant_f32(
         name: "awq_dequant".into(),
         reason: r,
     };
-    if n % pf != 0 {
+    if !n.is_multiple_of(pf) {
         return Err(reason(format!(
             "n={n} must be a multiple of the pack factor {pf}"
         )));

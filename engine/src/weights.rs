@@ -582,7 +582,7 @@ impl QuantizedWeights {
         k: usize,
         head_dim: usize,
     ) {
-        debug_assert!(n_rows % head_dim == 0);
+        debug_assert!(n_rows.is_multiple_of(head_dim));
         let half = head_dim / 2;
         // new row j maps to old row: within head h = j / head_dim,
         // d = j % head_dim: old = h*head_dim + (d < half ? 2*d : 2*(d-half)+1)

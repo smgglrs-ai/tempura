@@ -1909,7 +1909,7 @@ fn gdp_sublayer_tp(
     let inner_loc = nx.gdp_inner; // dims.gdp_len * vpw
     let world = dims.base.world as usize;
     let g_all = dims.gdp_groups;
-    let max_len = g_all / world + usize::from(g_all % world > 0);
+    let max_len = g_all / world + usize::from(!g_all.is_multiple_of(world));
     let seg_width = max_len * vpw;
     let mut seg = vec![0.0f32; m * seg_width];
     for t in 0..m {

@@ -1275,7 +1275,7 @@ impl ModelConfig {
     /// Layer `il` applies RoPE (Llama-4 skips every `step`-th layer).
     pub fn layer_uses_rope(&self, layer: usize) -> bool {
         match self.no_rope_layer_step {
-            Some(step) if step > 0 => (layer + 1) % step != 0,
+            Some(step) if step > 0 => !(layer + 1).is_multiple_of(step),
             _ => true,
         }
     }

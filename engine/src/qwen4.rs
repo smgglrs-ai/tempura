@@ -1011,7 +1011,7 @@ pub(crate) fn ple_gather(
                 let r = rows[hh] as usize;
                 let dst = (t * ple.n_heads + hh) * ple.head_dim;
                 let w = ple.head_dim;
-                if w % bs == 0 {
+                if w.is_multiple_of(bs) {
                     // rows are block-aligned
                     let off = r * (w / bs) * tsz;
                     let nbytes = (w / bs) * tsz;
@@ -1107,7 +1107,7 @@ pub(crate) fn ple_gather_tp(
         let bs = dtype.block_size();
         let tsz = dtype.type_size();
         assert!(
-            w % bs == 0,
+            w.is_multiple_of(bs),
             "ple_gather_tp: the sharded PLE table must be row-block aligned"
         );
         let row_bytes = (w / bs) * tsz;

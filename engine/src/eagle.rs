@@ -259,7 +259,10 @@ impl Eagle3Weights {
 /// contract.
 pub fn quantize_q6k_host(w: &[f32], n: usize, k: usize) -> Vec<u8> {
     assert_eq!(w.len(), n * k);
-    assert!(k % Q6K_QK == 0, "eagle: k={k} not a multiple of {Q6K_QK}");
+    assert!(
+        k.is_multiple_of(Q6K_QK),
+        "eagle: k={k} not a multiple of {Q6K_QK}"
+    );
     let k_blocks = k / Q6K_QK;
     let mut out = vec![0u8; n * k_blocks * Q6K_BLOCK_BYTES];
     for row in 0..n {

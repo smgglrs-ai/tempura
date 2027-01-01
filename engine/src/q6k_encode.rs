@@ -86,7 +86,7 @@ pub fn encode_q6k_packed(
     k: usize,
     k_store: usize,
 ) -> Result<Vec<u32>, tempura_kernels::KernelError> {
-    if k_store % Q6K_QK != 0 || k_store < k || weights.len() != n * k {
+    if !k_store.is_multiple_of(Q6K_QK) || k_store < k || weights.len() != n * k {
         return Err(tempura_kernels::KernelError::InvalidConfig(format!(
             "encode_q6k_packed: n={n} k={k} k_store={k_store} len={}",
             weights.len()
@@ -193,7 +193,7 @@ pub fn encode_q6k_packed(
 /// extracted so the qwen4 MoE down blob can concat the IDENTICAL
 /// per-expert encoding).
 pub fn pack_q6k_gguf_bytes(bytes: &[u8], n: usize, k: usize) -> Vec<u32> {
-    debug_assert!(k % Q6K_QK == 0);
+    debug_assert!(k.is_multiple_of(Q6K_QK));
     let k_blocks = k / Q6K_QK;
     let mut packed: Vec<u32> = Vec::with_capacity(n * k_blocks * Q6K_PACKED_U32S);
     const Q6K_BYTES: usize = 210;
