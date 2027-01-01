@@ -1302,7 +1302,7 @@ fn main() {
                 let mut xm = vec![0f32; m * k_store];
                 for r in 0..m {
                     for i in 0..k {
-                        xm[r * k_store + i] = x_host[i] + r as f32 * 1e-3;
+                        xm[r * k_store + i] = x_host[i] + (r as f32) * 1e-3;
                     }
                 }
                 let xm_dev = upload(&xm, &stream);
@@ -1336,7 +1336,7 @@ fn main() {
                 for r in 0..m {
                     let mut ref_acc = 0f64;
                     for i in 0..k_store {
-                        ref_acc += w_dec2[i] as f64 * (x_host[i] + r as f64 * 1e-3) as f64;
+                        ref_acc += w_dec2[i] as f64 * (x_host[i] as f64 + r as f64 * 1e-3);
                     }
                     let wsum: f64 = w_dec2.iter().map(|v| (*v as f64).abs()).sum();
                     let e = (got[r * n] as f64 - ref_acc).abs();
