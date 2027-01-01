@@ -1764,7 +1764,6 @@ where
     }
 
     #[allow(unused_imports)]
-    #[allow(unused_imports)]
     /// Gemma-4 text forward (quantized-weight path; GGUF loads always land
     /// here, including all-f32 GGUFs). A dedicated function rather than
     /// threaded-through generic paths because EVERY mechanism is
@@ -11454,7 +11453,7 @@ where
                         let b_row = &w[row * row_bytes..(row + 1) * row_bytes];
                         // f16_dot_dispatch selects AVX2/AVX-512 on x86 and the
                         // scalar path elsewhere (NEON port pending).
-                        let val = unsafe { tempura_kernels::f16_gemv::f16_dot_dispatch(a, b_row, h) };
+                        let val = tempura_kernels::f16_gemv::f16_dot_dispatch(a, b_row, h);
                         unsafe { *(logits_ptr as *mut f32).add(row) = val; }
                     }
                 } else if let Some((tiled,_,_)) = qweights.get_q2_tiled("lm_head.weight") {

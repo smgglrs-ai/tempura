@@ -227,7 +227,6 @@ pub fn mla_kq_scale(cfg: &ModelConfig, mla: &MlaConfig) -> f32 {
 /// behind the mla_attention_absorbed_index_in_bounds note -- with the
 /// unit tests and the exact-arithmetic identity in
 /// verus-verified/src/mla.rs.
-
 /// One cached latent row: `[c_kv (kv_lora) || k_pe (rope_dim)]` -- the
 /// shared row width of the q and k_rows layouts.
 fn mla_absorbed_row_width(kv_lora: usize, rope_dim: usize) -> usize {

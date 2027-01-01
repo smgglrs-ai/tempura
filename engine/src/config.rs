@@ -1243,13 +1243,11 @@ impl ModelConfig {
         }) {
             return None;
         }
-        let force = FORCE
-            .get_or_init(|| {
-                std::env::var("TEMPURA_SWA_FORCE")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-            })
-            .clone();
+        let force = *FORCE.get_or_init(|| {
+            std::env::var("TEMPURA_SWA_FORCE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        });
         if let Some(w) = force {
             return Some(w);
         }

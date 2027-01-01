@@ -808,7 +808,7 @@ mod tests {
     fn gptq_roundtrip_random() {
         // quantize -> dequant roundtrip: q must survive the packing exactly.
         use rand::Rng;
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let n = 32usize;
         let k = 64usize;
         let g = 32i64;

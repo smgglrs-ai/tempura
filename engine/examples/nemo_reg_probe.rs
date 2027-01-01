@@ -25,7 +25,7 @@ fn main() {
                     let c = CString::new($n).unwrap();
                     let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
                     if !p.is_null() {
-                        found = Some(unsafe { std::mem::transmute(p) });
+                        found = Some(unsafe { std::mem::transmute::<*mut libc::c_void, $t>(p) });
                     }
                 }
             )+

@@ -613,9 +613,9 @@ fn main() {
         // NO `{arch}.vocab_size` key (the loader always derived vocab
         // from the embedding tensor); a sliced embedding needs the
         // number in metadata.
-        const TP_EMBMark_KEY: &str = "tempura.tp.embedding_sliced";
-        kv_bytes.extend_from_slice(&(TP_EMBMark_KEY.len() as u64).to_le_bytes());
-        kv_bytes.extend_from_slice(TP_EMBMark_KEY.as_bytes());
+        const TP_EMBMARK_KEY: &str = "tempura.tp.embedding_sliced";
+        kv_bytes.extend_from_slice(&(TP_EMBMARK_KEY.len() as u64).to_le_bytes());
+        kv_bytes.extend_from_slice(TP_EMBMARK_KEY.as_bytes());
         kv_bytes.extend_from_slice(&4u32.to_le_bytes());
         kv_bytes.extend_from_slice(&1u32.to_le_bytes());
         let vocab_key = format!("{arch_str}.vocab_size");
@@ -830,10 +830,10 @@ fn verify(
             // rB (bytes per ne1 row) recovered from the SHARD's padded
             // envelope: shard bytes == env * rB exactly.
             assert_eq!(sb.len() % env, 0, "{name}: shard bytes not env-divisible");
-            let rB = sb.len() / env;
-            assert_eq!(fb.len() % rB, 0, "{name}: full bytes not row-divisible");
-            let real_bytes = real * rB;
-            let src_off = lo * rB;
+            let r_b = sb.len() / env;
+            assert_eq!(fb.len() % r_b, 0, "{name}: full bytes not row-divisible");
+            let real_bytes = real * r_b;
+            let src_off = lo * r_b;
             assert!(
                 src_off + real_bytes <= fb.len(),
                 "{name}: slice range exceeds the full tensor"

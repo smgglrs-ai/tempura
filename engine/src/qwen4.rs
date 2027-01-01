@@ -3215,7 +3215,6 @@ pub(crate) fn moe_ffn(
 /// The shared expert never separates from the routed sum's tail (mono
 /// adds shared AFTER the routed accumulation — the EP combine preserves
 /// that, so the shared add below is the common tail of both paths).
-
 /// EP round 29 — the expert-parallel MoE sublayer (CPU forward, v1):
 /// replicated routing (identical math to the `!grouped` arm — every rank
 /// derives the SAME sel table from the same router bytes), home-rank

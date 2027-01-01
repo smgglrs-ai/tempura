@@ -97,7 +97,6 @@ impl TensorStorage {
 /// `ple_row_indices` precedent): the arms call these and the Kani
 /// harnesses prove them, so a drift in the dequant indexing now fails
 /// the proofs. The f32 scale/zero arithmetic stays with the unit tests.
-
 /// The element range of quantization group g:
 /// `[g * group_size, min((g + 1) * group_size, num_elements))` -- the
 /// tail group clips to num_elements.
