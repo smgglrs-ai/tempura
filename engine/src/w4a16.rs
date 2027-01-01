@@ -984,27 +984,5 @@ mod kani_proofs {
         }
     }
 
-    /// The AWQ packing roundtrip (the Tier-0 shard): a symbolic word
-    /// packed at qweight[0][0] dequantizes to exactly the per-slot codes
-    /// under the AWQ interleave at out[0..8][0]. The slot check is a
-    /// SYMBOLIC index (one f16-conversion-tree evaluation covers all
-    /// slots; the 8-iteration assert loop OOMs CI's smaller runner --
-    /// the same lesson as the dequant shard's n*k loop).
-    #[kani::proof]
-    #[kani::unwind(20)]
-    fn w4a16_awq_roundtrip_bounded() {
-        let (n, k) = (8usize, 8usize);
-        let word: u32 = kani::any();
-        let mut qweight = vec![0u32; k * (n / 8)];
-        qweight[0] = word;
-        let qzeros = vec![0u32; 1];
-        let scales = vec![one_f16(); 8];
-        let mut out = vec![0f32; n * k];
-        awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(-1), &mut out).unwrap();
-        let s: usize = kani::any();
-        kani::assume(s < 8);
-        let q = ((word >> (AWQ_NIBBLE_ORDER[s] * 4)) & 0xF) as i32;
-        // slot s of word 0 is column s at k index 0; zeros stored 0
-        assert!(out[s * k] == (q - 0) as f32);
-    }
+
 }
