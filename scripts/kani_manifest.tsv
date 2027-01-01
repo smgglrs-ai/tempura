@@ -585,3 +585,10 @@ dequant_i4_packed_index_in_bounds	engine/src/weights.rs	dequant_group_range,dequ
 q4k_q8k_no_panic_and_bounds	kernels/src/idiomatic/vec_dot.rs	vec_dot_q4_k_q8_k
 q6k_q8k_no_panic_and_bounds	kernels/src/idiomatic/vec_dot.rs	vec_dot_q6_k_q8_k
 q4k_q8k_bit_equal_generic_concrete_scales	kernels/src/idiomatic/vec_dot.rs	vec_dot_q4_k_q8_k,ggml_vec_dot_q4_k_q8_k_generic
+
+# ---- engine/src/w4a16.rs (#57 rung 1: the W4A16 packing roundtrip,
+# Tier-0; born split per the shard contract) ----
+w4a16_gptq_unpack_bounded	engine/src/w4a16.rs	gptq_unpack
+w4a16_awq_unpack_bounded	engine/src/w4a16.rs	awq_unpack
+w4a16_gptq_dequant_bounded	engine/src/w4a16.rs	gptq_dequant_f32
+w4a16_gptq_roundtrip_bounded	engine/src/w4a16.rs	gptq_dequant_f32,gptq_unpack

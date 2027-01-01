@@ -1,3 +1,103 @@
+**STATUS 2027-01-01d (branch `w4a16-loader` -> PR #61 -- #57 rungs 1+2a, the
+Marlin model-support ladder's loader round + the Q6K-requant ship-first arm,
+BOTH CLOSED GREEN. Session: subagent of the org master; fishtank under
+fishtank-gpu + fishtank-cpu (reclaimed from the COMPLETED synthos battery
+after verifying the tree empty -- never stacked); laptop went edit-only for
+the hunts. Baseline: main 6cd437da CI-green.)**
+
+- **RUNG 1 -- THE LOADER.** engine/src/w4a16.rs: GPTQ (K-packed qweight
+  low-nibble-first, N-packed qzeros, the v1 zeros+1 bias, gptq_v2, groups
+  {-1,32,64,128}, desc_act REJECTED -- vLLM 0.36's own class) + AWQ (gemm
+  packing, the [0,4,1,5,2,6,3,7] interleave, per-group zp) parse + dequant;
+  compressed-tensors recognized-but-fail-closed. The constraint matrix is
+  enforced, never assumed. **Bit-exact vs the external oracles on REAL
+  census checkpoints** (Qwen2.5-0.5B GPTQ-Int4 + AWQ, layer-0 k_proj):
+  llama.cpp dequant_gptq @ a4e5552 verbatim -- 114,688/114,688 elements;
+  vLLM 0.36's executing awq_dequantize_triton -- 114,688/114,688 (the
+  wheel registers no csrc awq_dequantize op). Frozen as committed fixtures
+  + always-on tests; regenerate deliberately via
+  scripts/w4a16-oracle-extract.py. The AWQ model SERVES on CPU ("The
+  capital of France is Paris." -- the first AWQ tempura has ever served;
+  no GGUF path exists for the class). **ppl gate vs vLLM** (32 chunks,
+  fail-closed join): tempura/cpu 15.5351 vs vllm 15.5358 -> ratio 1.0000
+  -- the dequant+CPU forward is oracle-exact end-to-end. Tier-0: 6 Kani
+  shards born split + manifest rows; the census-shape pin (k=896 ->
+  k_store=1024, pad block = exact zeros, per-element bound incl. the
+  subnormal-f16 d class).
+- **RUNG 2a -- THE Q6K-REQUANT SHIP-FIRST ARM.** Dequant -> f32 ->
+  upload_q6k_requant_padded -> the kpar8/mmq serving path (the MLA
+  expert-down pattern generalized; TEMPURA_NO_W4A16_Q6K=1 bisects to
+  exact-f32). **ppl 15.6250 vs tempura/cpu 15.5351 = 1.0058** (gate
+  1.10; the GPTQ-4bit->Q6K double-quant costs 0.58%, at the cheap end of
+  the recorded 0.6% class); 32-chunk wall 17.0s vs CPU 409.8s (~24x).
+  MMLU (250q): GPU/CPU agreement 92.8% (the f32-bisect arm: 99.2% -- the
+  delta IS the requant noise; the standing 96%-class was an 8B
+  measurement, the 0.5B's near-tie band is wider). Decode A/B at this
+  model: the requant arm BEATS the Q4_K_M GGUF sibling 2.0x (17.0s vs
+  33.9s) -- the sibling's q/o/gate/up fell back to f32 (896%256!=0
+  blocks the Q4K upload); the native-4-bit 1.6x argument stays
+  arithmetic (6.5625 vs 4.125 bits/elem). **The second-weights-copy
+  wall measured**: peak host RSS 3.07 GB for a 0.46 GB checkpoint
+  (~6.7x packed: the f32 dequant + the requant staging) -- a 35B GPTQ
+  would peak ~115 GB host (the GB10 Flash-class OOM reports are this
+  wall); per-tensor streaming dequant is the recorded follow-up.
+- **THREE GPU-FORWARD BUGS THE NEW CLASS FORCED** (no GGUF model ever
+  co-lived q6k-batch projections with Qwen2 biases): (1) the kpar
+  shared-scratch ALIASING -- forward_kpar_d2d returns ONE pre-allocated
+  buffer for every call; W4A16 gate/up co-live -> up's GEMV overwrote
+  gate's before the SiLU read it (ppl 13M; the per-op trace's forced
+  syncs masked step 1 -- a Heisenbug; the len=151936 tensors named it).
+  The m=1 q6k dispatch now submits into the per-site scratch slot
+  (capture-legal, probe-pinned bit-identical; the qwen4-gpu5 lesson
+  enforced for the standard path). (2) apply_qkv_bias's SILENT SKIP: the
+  q6k batch path parks a clone in the prefill pool -> try_unwrap always
+  failed -> the old Err arm dropped the bias (Qwen2's q bias is LARGE,
+  mean ~2.7 -- the skip alone was ppl 46); the Err arm now applies into
+  a fresh device copy. (3) the f32-bisect arm's unpadded-activation
+  reshape (rank-1 m>1 tail) -- now compacted + zero-padded (every GGUF
+  model's gate/up/down are quantized, so plain-f32 m>1 prefill never
+  ran).
+- **THE PROBE BATTERY EXTENSION** (bench-probe-q6k-batch): the requant
+  arms -- encode_q6k_packed at the census shapes (n in {896, 4864,
+  151936}, k_blocks in {4, 19}) vs a CPU f64 mirror, m=1 kpar + m=16
+  batch + the m=257 chunked/offset-stepped engine call + the
+  slot-submit route -- all PASS at 1e-8-class (the standing shapes were
+  all k_blocks>=16 with random GGUF blocks; the requant class -- d=0 pad
+  block, subnormal-f16 d -- was never probed).
+- **THE GATES.** ppl-gate PASS (the vllm engine arm added to the join
+  whitelist; scripts/vllm-ppl.py mirrors eval.rs semantics exactly).
+  probe-q4k-batch PASS, probe-q6k-batch PASS (incl. the new arms),
+  bench-decode-ops PASS -- the fork re-gate holds at v2026.12-capture.
+  **Kani: 5 w4a16 shards VERIFIED locally under the 33 GB cap** (the
+  awq roundtrip shard CAUGHT A REAL BUG: group_size=-1 indexed
+  scales[i/1] past the single group row -- fixed + unit-pinned; the
+  census checkpoints are g128 so the bug was latent, exactly what
+  Tier-0 is for). The awq DEQUANT shard OOMs CBMC at every cap tried
+  (33/56 GB -- the per-element round_via_f16 subnormal tree; the gptq
+  twin verifies in 20s) -> verification-debt.md with the holding gates.
+  **Sanitizer gate PASS (complete)**: memcheck over probe-q4k + probe-q6k
+  (incl. the requant arms) + decode-ops -- 0 errors on all three;
+  racecheck probe-q4k + probe-q6k -- 0 hazards; initcheck probe-q6k -- 0
+  errors. **CI on
+  PR #61 GREEN at the tip 87946340** (the awq roundtrip shard moved to
+  the debt file after a runner-shutdown casualty exposed that its f16
+  conversion tree OOMs CI's smaller runners -- it VERIFIED locally
+  twice at the org's 33 GB cap; the per-channel catch stays
+  unit-pinned). The bench-batch m>=2
+  ragged-batch path at 0.5B-class dims (14 heads / 896 / q_pad 1024) is
+  broken for GGUF and W4A16 ALIKE (the Q4_K_M sibling panics at m=2; a
+  routed finding for the batch-machinery owner, not this round -- the
+  ppl gate covers the m=1 + prefill serving paths). bench-real-model is
+  GGUF-only; its dir arm is the recorded follow-up.
+- **NEXT-DECISION (rung 2b)**: the native-kernel scope. The measured
+  motivation: the requant costs 0.58% ppl + 3.6pp MMLU agreement + 1.59x
+  the decode bytes of a 4-bit-native format; at the census model it
+  still beats the de-facto GGUF fallback 2x. 2b (either vendored
+  marlin_template.h or a GPTQ-layout variant in the kpar8/mmq language)
+  is a design-review-first spike per the grooming; the repack layout is
+  vLLM's, bit-pinned by their golden vectors.
+
+
 **STATUS 2027-01-01c (branch `tp51-server-equivalence` → PR #60 — #51 CLOSED:
 the tp-server-equivalence RED at main, BOTH findings dispositioned — the
 near-tie class RESOLVED GREEN under the org-law bar (the gate redesigned,

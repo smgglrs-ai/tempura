@@ -44,6 +44,7 @@ pub mod tool_call;
 pub mod tp;
 pub mod trace;
 pub mod trace_diff;
+pub mod w4a16;
 pub mod weights;
 
 pub use config::{ConfigError, ModelConfig, QuantConfig, QuantFormat};

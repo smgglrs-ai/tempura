@@ -380,6 +380,11 @@ pub struct QuantizedWeights {
     q2_row_corrections: HashMap<String, Vec<f32>>,
     q4k_repacked: HashMap<String, Vec<tempura_kernels::ggml::blocks::BlockQ4Kx8>>,
     q6k_repacked: HashMap<String, Vec<tempura_kernels::ggml::blocks::BlockQ6Kx8>>,
+    /// True when the weights were dequantized from a W4A16 packed
+    /// safetensors checkpoint (GPTQ/AWQ, #57): every large projection is
+    /// f32-only, and the GPU upload routes them through the Q6K requant
+    /// (rung 2a) instead of the f32 device upload.
+    pub w4a16_sourced: bool,
 }
 
 impl QuantizedWeights {
@@ -412,6 +417,7 @@ impl QuantizedWeights {
             q2_row_corrections: HashMap::new(),
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
+            w4a16_sourced: false,
         }
     }
 
@@ -445,6 +451,7 @@ impl QuantizedWeights {
             q2_row_corrections: HashMap::new(),
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
+            w4a16_sourced: false,
         }
     }
 
@@ -509,6 +516,7 @@ impl QuantizedWeights {
             q2_row_corrections: HashMap::new(),
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
+            w4a16_sourced: false,
         }
     }
 
@@ -537,6 +545,7 @@ impl QuantizedWeights {
             q2_row_corrections: HashMap::new(),
             q4k_repacked: HashMap::new(),
             q6k_repacked: HashMap::new(),
+            w4a16_sourced: false,
         }
     }
 
@@ -1299,6 +1308,40 @@ impl QuantizedWeights {
         eprintln!(
             "[safetensors] loaded {} BF16 projection tensors, {} f32 tensors",
             qw.bf16_vecs.len(),
+            qw.f32_tensors.len()
+        );
+        Ok(qw)
+    }
+
+    /// Load a W4A16 packed-safetensors directory (GPTQ/AWQ, #57 rung 1)
+    /// into QuantizedWeights: packed tensors dequantized to f32 under
+    /// their `.weight` names, passthrough tensors converted to f32. The
+    /// CPU quantized forward and the GPU upload both consume the result;
+    /// `w4a16_sourced` routes the GPU side through the Q6K requant
+    /// (rung 2a).
+    pub fn from_safetensors_w4a16_dir(
+        dir: &std::path::Path,
+        cfg: &crate::w4a16::W4a16Config,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut tensors = crate::w4a16::dequant_dir(dir, cfg)?;
+        // Tied lm_head (tie_word_embeddings=true checkpoints carry no
+        // lm_head tensors): mirror ModelWeights::load's tied fallback --
+        // the embedding IS the head. Without this the GPU m=1 path's
+        // lm_head GEMV misses every map and zero-allocs mid-capture.
+        if !tensors.iter().any(|(n, _)| n == "lm_head.weight") {
+            if let Some((_, embed)) = tensors.iter().find(|(n, _)| n == "model.embed_tokens.weight")
+            {
+                tensors.push(("lm_head.weight".to_string(), embed.clone()));
+            }
+        }
+        let mut qw = Self::empty();
+        for (name, data) in tensors {
+            qw.insert_f32(name, data);
+        }
+        qw.w4a16_sourced = true;
+        eprintln!(
+            "[safetensors] W4A16 {:?}: loaded {} dequantized tensors",
+            cfg.format,
             qw.f32_tensors.len()
         );
         Ok(qw)

@@ -4126,40 +4126,44 @@ impl CutileGpuModel {
         let dummy_q = self.to_device(&vec![0.0f32; self.q_pad], 1, self.q_pad);
         let dummy_inter = self.to_device(&vec![0.0f32; self.inter_pad], 1, self.inter_pad);
 
-        // Use gemm_d2d_slot for m=1 so the coalesced GEMV path gets compiled.
-        // gemm_d2d uses the tiled GEMM and would not trigger cutile_gemv_coalesced.
-        let _ = self.gemm_d2d_slot(
+        // Use gemm_any_d2d_slot for m=1 so every weight class compiles its
+        // GEMV path BEFORE the first decode graph capture: the f32
+        // coalesced GEMV (cutile JIT) and the Q4K/Q6K/Q2 oxide routes
+        // with their pool slots. gemm_d2d_slot alone compiles only the
+        // f32 arm; a W4A16 requant model (all-Q6K projections, #57) would
+        // hit cold kpar paths inside capture (DriverError 900).
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.self_attn.q_proj.weight",
             1,
             SLOT_Q,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.self_attn.k_proj.weight",
             1,
             SLOT_K,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.self_attn.v_proj.weight",
             1,
             SLOT_V,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_q,
             "model.layers.0.self_attn.o_proj.weight",
             1,
             SLOT_O,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.mlp.gate_proj.weight",
             1,
             SLOT_GATE,
         );
-        let _ = self.gemm_d2d_slot(&dummy_h, "model.layers.0.mlp.up_proj.weight", 1, SLOT_UP);
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(&dummy_h, "model.layers.0.mlp.up_proj.weight", 1, SLOT_UP);
+        let _ = self.gemm_any_d2d_slot(
             &dummy_inter,
             "model.layers.0.mlp.down_proj.weight",
             1,
@@ -4569,9 +4573,35 @@ impl CutileGpuModel {
                 }
                 let uploaded_q2 =
                     Self::maybe_upload_q2(matmul.stream(), &mut dw_q2, qw, &name, n, k)?;
-                if !uploaded_q2 {
-                    Self::maybe_upload(&matmul, &mut dw, qw, &name, n, k)?;
+                if uploaded_q2 {
+                    return Ok(());
                 }
+                // W4A16-sourced f32 (#57 rung 2a): dequantized GPTQ/AWQ
+                // projections ride the Q6K-requant + kpar8/mmq serving
+                // path (the MLA expert-down pattern generalized) --
+                // ~6.56 bits/elem on the device instead of 32.
+                // TEMPURA_NO_W4A16_Q6K=1 bisects to the exact-f32 upload.
+                if qw.w4a16_sourced
+                    && std::env::var("TEMPURA_NO_W4A16_Q6K").is_err()
+                    && n * k > (1 << 18)
+                {
+                    if let Some(w) = qw.get_f32(&name) {
+                        if w.len() == n * k {
+                            let k_store = k.div_ceil(Q6K_QK) * Q6K_QK;
+                            Self::upload_q6k_requant_padded(
+                                matmul.stream(),
+                                &mut dw_q6k,
+                                &name,
+                                w,
+                                n,
+                                k,
+                                k_store,
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                }
+                Self::maybe_upload(&matmul, &mut dw, qw, &name, n, k)?;
                 Ok(())
             })()
         };
@@ -8538,6 +8568,23 @@ impl CutileGpuModel {
     /// n elements (the projection output width for m=1 decode).  On the first
     /// decode forward pass these buffers are zeroed and reused via
     /// `forward_bt_d2d_into` instead of calling `api::zeros` per GEMM.
+    #[cfg(feature = "cutile")]
+    fn pf_dump_op(&self, tag: &str, layer: usize, t: &Arc<Tensor<f32>>) {
+        if let Ok(dir) = std::env::var("TEMPURA_PF_DUMP_OPS") {
+            use std::io::Write;
+            let host = t
+                .clone()
+                .to_host_vec()
+                .sync_on(self.matmul.stream())
+                .expect("PF op dump dl");
+            let path = format!("{dir}/{tag}-L{layer}.bin");
+            let mut f = std::fs::File::create(&path).unwrap();
+            for v in host.iter() {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+    }
+
     fn preallocate_scratch(&self) {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -9219,18 +9266,62 @@ impl CutileGpuModel {
             )])
             .expect("gemm_q6k_d2d_slot: reshape failed");
 
-        // Prefer kpar (sm120_mbar or dp4a_kpar8) for best throughput.
-        // kpar allocates its own output, so it must be called outside graph capture.
-        // For CUDA-graph-captured paths, the slot-hit below uses submit_kpar_d2d_into_on.
-        // NOTE: this check MUST run before the pool take below -- taking the slot
-        // and returning here leaked it (Q6K down_projs drained pool[SLOT_DOWN],
-        // which the Q4K kpar path of a mixed-quant model then found empty).
-        if let Some(oxide) = &self.oxide_q6k_gemv {
-            if oxide.has_kpar() {
-                return oxide
-                    .forward_kpar_d2d(&a_flat, &dw.tensor, dw.n, dw.k_blocks)
-                    .expect("OxideQ6kGemv::forward_kpar_d2d failed in gemm_q6k_d2d_slot");
+        // kpar route (#57 aliasing fix): submit into the CALLER'S SLOT
+        // buffer, NOT forward_kpar_d2d's shared kpar_out_scratch. That
+        // scratch is ONE buffer sized max(n) returned for EVERY call --
+        // two kpar outputs live at once (W4A16 gate/up, #57) alias, and
+        // gate's buffer already holds up's GEMV result when the SiLU
+        // reads it (the qwen4-gpu5 lesson: kpar outputs retained past
+        // the next GEMV must be path-owned; GGUF models never co-live
+        // two Q6K kpar outputs, which is why the 8B's down_proj was
+        // safe). Slot-hit = the capture-legal submit (no alloc/sync);
+        // slot-miss (drained or caller-held) falls back to the shared
+        // scratch -- single-live-output callers only, the pre-#57 class.
+        let kpar_available = self
+            .oxide_q6k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar())
+            .unwrap_or(false);
+        let kpar_slot_tensor = if kpar_available {
+            let mut pool = self.scratch.borrow_mut();
+            match pool[slot].take() {
+                Some(arc) => match Arc::try_unwrap(arc) {
+                    Ok(tensor) => Some(tensor),
+                    Err(arc_back) => {
+                        pool[slot] = Some(arc_back);
+                        None
+                    }
+                },
+                None => None,
             }
+        } else {
+            None
+        };
+        if let Some(tensor) = kpar_slot_tensor {
+            if let Some(oxide) = &self.oxide_q6k_gemv {
+                if let Ok(result) = unsafe {
+                    oxide.submit_kpar_d2d_into_on(
+                        &a_flat,
+                        &dw.tensor,
+                        tensor,
+                        dw.n,
+                        dw.k_blocks,
+                        self.matmul.stream().cu_stream(),
+                    )
+                } {
+                    self.scratch.borrow_mut()[slot] = Some(result.clone());
+                    return result;
+                }
+            }
+            // Submit failed (the submit consumes the tensor -- the slot
+            // stays empty; the shared-scratch fallback below serves the
+            // pre-#57 single-live-output class).
+        }
+        if kpar_available {
+            let oxide = self.oxide_q6k_gemv.as_ref().unwrap();
+            return oxide
+                .forward_kpar_d2d(&a_flat, &dw.tensor, dw.n, dw.k_blocks)
+                .expect("OxideQ6kGemv::forward_kpar_d2d failed in gemm_q6k_d2d_slot");
         }
 
         let maybe_tensor = {
@@ -9520,65 +9611,84 @@ impl CutileGpuModel {
                 pooled.is_some()
             );
         }
-        match Arc::try_unwrap(x) {
-            Ok(tensor) => {
-                if std::env::var("TEMPURA_DEBUG_QKV_BIAS").is_ok() {
-                    eprintln!("[qkv-bias] {bias_name}: UNWRAP OK, applying");
-                }
-                if tensor.size() % cols != 0 || tensor.size() == 0 {
-                    // Unexpected shape -- restore and skip rather than guess.
-                    let arc = Arc::new(tensor);
-                    self.scratch.borrow_mut()[slot] = pooled.or(Some(arc.clone()));
-                    return arc;
-                }
-                // cutile tile dims must be powers of two: Qwen2's q bias is
-                // 3584 = 2^9 * 7 wide, so partitioning by [cols] (the
-                // original one-program-per-row kernel) panics. Tile with
-                // B = largest pow2 divisor of cols (clamped to 512) and
-                // TPR = cols / B tiles per row; b always divides cols
-                // exactly, so no masking is needed.
-                let b = (cols & cols.wrapping_neg()).min(512);
-                let tpr = cols / b;
-                let out_part = tensor.partition([b]);
-                let (out_part, _) = unsafe {
-                    tempura_kernels::cutile_elementwise::kernels::cutile_bias_add_rows_tiled(
-                        out_part,
-                        bias,
+        // #57: the q6k batch path PARKS a clone in the prefill pool, so
+        // try_unwrap ALWAYS fails on its outputs and the old Err arm
+        // SILENTLY SKIPPED the bias -- every W4A16 requant prefill
+        // dropped Qwen2's q/k/v biases (large: mean |q bias| ~2.7 on the
+        // census model -- the skip alone produced ppl 46). Fall back to a
+        // fresh device copy; the pool's unbiased original is overwritten
+        // by the next consumer. (The bias kernel takes the RANK-1
+        // partitioned form -- do NOT reshape to [rows, cols].)
+        let owned: Tensor<f32> = match Arc::try_unwrap(x) {
+            Ok(tensor) => tensor,
+            Err(x_back) => {
+                let stream = self.matmul.stream();
+                let copy = api::zeros::<f32>(&[x_back.size()])
+                    .sync_on(stream)
+                    .expect("apply_qkv_bias: copy alloc");
+                unsafe {
+                    cuda_core::memcpy_dtod_async::<f32>(
+                        copy.device_pointer().cu_deviceptr(),
+                        x_back.device_pointer().cu_deviceptr(),
+                        x_back.size(),
+                        stream,
                     )
-                    .generics(vec![b.to_string(), tpr.to_string()])
-                    .async_on(self.matmul.stream())
-                    .expect("apply_qkv_bias: kernel launch failed")
-                };
-                let arc = Arc::new(out_part.unpartition());
-                let mut pool = self.scratch.borrow_mut();
-                if pool[slot].is_none() {
-                    // Restore the buffer taken at the top when it did not
-                    // alias x (the preallocated slot cell); only when that
-                    // buffer was consumed (it aliased x) does the biased
-                    // tensor re-populate the slot. Parking the biased tensor
-                    // in BOTH the slot pool and the name pool would leave a
-                    // dangling second reference -- the next named-GEMV take
-                    // could not unwrap (the 2026-12-02 capture round).
-                    pool[slot] = pooled.or(Some(arc.clone()));
+                    .expect("apply_qkv_bias: copy D->D");
                 }
-                drop(pool);
-                if let Some(w) = wname_park {
-                    self.hybrid_gemv_bufs.borrow_mut().insert(w, arc.clone());
-                }
-                arc
-            }
-            Err(x) => {
-                // Pool held a non-aliasing reference we could not take;
-                // restore it (or keep the slot populated so a later captured
-                // step does not allocate) and skip the bias.
-                if let Some(p) = pooled {
-                    self.scratch.borrow_mut()[slot] = Some(p);
+                if let Some(p) = pooled.as_ref() {
+                    self.scratch.borrow_mut()[slot] = Some(p.clone());
                 } else {
-                    self.scratch.borrow_mut()[slot] = Some(x.clone());
+                    self.scratch.borrow_mut()[slot] = Some(x_back.clone());
                 }
-                x
+                copy
             }
+        };
+        if std::env::var("TEMPURA_DEBUG_QKV_BIAS").is_ok() {
+            eprintln!("[qkv-bias] {bias_name}: applying (owned)");
         }
+        if owned.size() % cols != 0 || owned.size() == 0 {
+            // Unexpected shape -- restore rather than guess.
+            let arc = Arc::new(owned);
+            if self.scratch.borrow()[slot].is_none() {
+                self.scratch.borrow_mut()[slot] = Some(arc.clone());
+            }
+            return arc;
+        }
+        // cutile tile dims must be powers of two: Qwen2's q bias is
+        // 3584 = 2^9 * 7 wide, so partitioning by [cols] (the
+        // original one-program-per-row kernel) panics. Tile with
+        // B = largest pow2 divisor of cols (clamped to 512) and
+        // TPR = cols / B tiles per row; b always divides cols
+        // exactly, so no masking is needed.
+        let b = (cols & cols.wrapping_neg()).min(512);
+        let tpr = cols / b;
+        let out_part = owned.partition([b]);
+        let (out_part, _) = unsafe {
+            tempura_kernels::cutile_elementwise::kernels::cutile_bias_add_rows_tiled(
+                out_part,
+                bias,
+            )
+            .generics(vec![b.to_string(), tpr.to_string()])
+            .async_on(self.matmul.stream())
+            .expect("apply_qkv_bias: kernel launch failed")
+        };
+        let arc = Arc::new(out_part.unpartition());
+        let mut pool = self.scratch.borrow_mut();
+        if pool[slot].is_none() {
+            // Restore the buffer taken at the top when it did not
+            // alias x (the preallocated slot cell); only when that
+            // buffer was consumed (it aliased x) does the biased
+            // tensor re-populate the slot. Parking the biased tensor
+            // in BOTH the slot pool and the name pool would leave a
+            // dangling second reference -- the next named-GEMV take
+            // could not unwrap (the 2026-12-02 capture round).
+            pool[slot] = pooled.or(Some(arc.clone()));
+        }
+        drop(pool);
+        if let Some(w) = wname_park {
+            self.hybrid_gemv_bufs.borrow_mut().insert(w, arc.clone());
+        }
+        arc
     }
 
     /// Dispatch Q, K, V projections with multi-stream concurrency for decode (seq_len=1).
@@ -11988,18 +12098,18 @@ impl CutileGpuModel {
         // activations (silu / GDN norm_z outputs) need the rank fix --
         // pad_prefill_activation_for_f32_gemm does this for the host-dequant
         // arms (found by the GDN tiny-config test: inter_pad == inter left
-        // the silu output rank-1).
+        // the silu output rank-1). The activation may arrive UNPADDED
+        // (m*inter < m*inter_pad -- the W4A16 f32-bisect arm's down_proj,
+        // #57): the same helper compacts + zero-pads; a bare reshape
+        // panicked there.
         if m > 1 && a.shape().len() == 1 {
             let k_pad = self
                 .device_weights
                 .get(weight_name)
                 .map(|dw| dw.k_pad)
                 .unwrap_or(self.h_pad);
-            let a2: Arc<Tensor<f32>> = a
-                .clone()
-                .reshape(&[m, k_pad])
-                .expect("gemm_any_d2d_slot: rank fix reshape")
-                .into();
+            let k = a.size() / m;
+            let a2: Arc<Tensor<f32>> = self.pad_prefill_activation_for_f32_gemm(a, m, k, k_pad);
             return self.gemm_d2d_slot(&a2, weight_name, m, slot);
         }
         // f32 fallthrough: the m=1 coalesced GEMV requires a RANK-2 [1, w]
@@ -13995,7 +14105,7 @@ impl CutileGpuModel {
                 v.len()
             );
         } else {
-            eprintln!("[nan-trace] {label}: ok bits_sum={bits_sum}");
+            eprintln!("[nan-trace] {label}: ok len={} bits_sum={bits_sum}", v.len());
         }
         // Per-1k-element slice sums: localizes WHICH region of a diverging
         // tensor moves (stale tail vs whole-tensor difference).
@@ -21438,6 +21548,16 @@ impl CutileGpuModel {
                 let q_dev = self.apply_qkv_bias(q_dev, &bias_of(q_w_name), SLOT_Q);
                 let k_dev = self.apply_qkv_bias(k_dev, &bias_of(k_w_name), SLOT_K);
                 let v_dev = self.apply_qkv_bias(v_dev, &bias_of(v_w_name), SLOT_V);
+                if self.debug_nan_trace {
+                    self.nan_report(&format!("PF L{layer} q-proj"), &q_dev);
+                    self.nan_report(&format!("PF L{layer} k-proj"), &k_dev);
+                    self.nan_report(&format!("PF L{layer} v-proj"), &v_dev);
+                    self.nan_report(&format!("PF L{layer} pre-attn-norm"), &normed_dev);
+                }
+                self.pf_dump_op("pf-q", layer, &q_dev);
+                self.pf_dump_op("pf-k", layer, &k_dev);
+                self.pf_dump_op("pf-v", layer, &v_dev);
+                self.pf_dump_op("pf-normed1", layer, &normed_dev);
 
                 // -- 2c. RoPE (GPU) -- rotate Q and K entirely on device -----------
                 // Prefill uses the dedicated scratch pair: buffers grow to the
@@ -21760,6 +21880,8 @@ impl CutileGpuModel {
                     self.nan_report(&format!("L{layer} attn-out"), &attn_padded_dev);
                     self.nan_report(&format!("L{layer} o-proj"), &o_dev);
                 }
+                self.pf_dump_op("pf-attnpad", layer, &attn_padded_dev);
+                self.pf_dump_op("pf-o", layer, &o_dev);
 
                 // Gemma-2: norm the attention OUTPUT before the residual add
                 // (GGUF post_attention_norm) -- on the h_pad-strided padded
@@ -21961,6 +22083,12 @@ impl CutileGpuModel {
                         self.nan_report(&format!("L{layer} up-dev"), up_dev);
                     }
                 }
+                self.pf_dump_op("pf-postattnhidden", layer, &hidden_dev);
+                self.pf_dump_op("pf-normed2", layer, &normed2_dev);
+                self.pf_dump_op("pf-gate", layer, &gate_dev);
+                if let Some(up_dev) = &up_dev_dbg {
+                    self.pf_dump_op("pf-up", layer, up_dev);
+                }
 
                 // -- 2k. FFN down -- device-to-device ------------------------------
                 // Pad gate_silu from inter to inter_pad for the down_proj GEMM.
@@ -22027,6 +22155,8 @@ impl CutileGpuModel {
                             self.nan_report(&format!("L{layer} gate-silu"), &gate_silu_dev);
                             self.nan_report(&format!("L{layer} down-proj"), &down_dev);
                         }
+                        self.pf_dump_op("pf-silu", layer, &gate_silu_dev);
+                        self.pf_dump_op("pf-down", layer, &down_dev);
 
                         // Gemma-2: norm the FFN OUTPUT before the residual add
                         // (GGUF post_ffw_norm) -- on the h_pad-strided padded
@@ -22161,6 +22291,22 @@ impl CutileGpuModel {
             );
         }
 
+        if let Ok(path) = std::env::var("TEMPURA_PF_DUMP_HIDDEN") {
+            use std::io::Write;
+            let host = hidden_dev
+                .clone()
+                .to_host_vec()
+                .sync_on(self.matmul.stream())
+                .expect("PF hidden dump dl");
+            let mut f = std::fs::File::create(&path).unwrap();
+            for v in host.iter() {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+            eprintln!(
+                "[dbg] PF hidden [{} elems] dumped to {path}",
+                host.len()
+            );
+        }
         // -- 3. Final norm + lm_head --------------------------------------------
         // For decode (seq_len=1) hidden_dev IS the last token -- pass it directly
         // to the final RMSNorm, skipping the unnecessary D->H download + H->D re-upload
@@ -22258,6 +22404,22 @@ impl CutileGpuModel {
         } else {
             self.lm_head_gemm(&last_dev, 1, SLOT_LOGITS)
         };
+        if self.debug_nan_trace {
+            self.nan_report("PF final-normed", &last_dev);
+            self.nan_report("PF lm_head", &logits_dev);
+        }
+        if let Ok(path) = std::env::var("TEMPURA_PF_DUMP_NORMED") {
+            use std::io::Write;
+            let host = last_dev
+                .to_host_vec()
+                .sync_on(self.matmul.stream())
+                .expect("PF dump dl");
+            let mut f = std::fs::File::create(&path).unwrap();
+            for v in host.iter() {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+            eprintln!("[dbg] PF final-normed dumped to {path}");
+        }
         self.download_logits(&logits_dev)
     }
 

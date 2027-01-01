@@ -852,7 +852,8 @@ pub async fn run_server(args: ServeArgs) {
             .unwrap();
         return;
     } else if is_model_dir {
-        let config_path = model_path.unwrap().join("config.json");
+        let model_p = model_path.unwrap();
+        let config_path = model_p.join("config.json");
         let config = if config_path.exists() {
             let c = ModelConfig::from_hf_config(&config_path).unwrap();
             tracing::info!("Loaded model config from {}", config_path.display());
@@ -865,7 +866,7 @@ pub async fn run_server(args: ServeArgs) {
                 _ => ModelConfig::llama2_7b(),
             }
         };
-        (config, model_path.unwrap().display().to_string())
+        (config, model_p.display().to_string())
     } else if let Some(model_p) = model_path {
         let config = match args.model_config.as_str() {
             "micro-llama" => ModelConfig::micro_llama(),
@@ -884,6 +885,25 @@ pub async fn run_server(args: ServeArgs) {
     };
 
     let model: Arc<dyn tempura_engine::InferenceModel> = if let Some(model_p) = model_path {
+        // W4A16 packed checkpoints (GPTQ/AWQ, #57): the quantized serving
+        // path -- dequantized weights ride QuantizedWeights so the CPU
+        // quantized forward AND the GPU upload both work. Plain
+        // f32/bf16/f16 dirs keep the SafetensorsLoader path below.
+        if is_model_dir && config.w4a16.is_some() {
+            let qweights = tempura_engine::weights::QuantizedWeights::
+                from_safetensors_w4a16_dir(model_p, config.w4a16.as_ref().unwrap()).unwrap();
+            tracing::info!("Loaded W4A16 weights from {}", model_p.display());
+            build_gguf_model(
+                use_gpu,
+                config.clone(),
+                qweights,
+                pd_wanted,
+                #[cfg(feature = "nixl")]
+                &mut pd_typed,
+                #[cfg(not(feature = "nixl"))]
+                &mut None,
+            )
+        } else {
         let loader = if is_model_dir {
             tempura_engine::loader::SafetensorsLoader::from_dir(model_p).unwrap()
         } else {
@@ -902,6 +922,7 @@ pub async fn run_server(args: ServeArgs) {
             typed
         } else {
             build_model(&config, &loader)
+        }
         }
     } else {
         if pd_wanted {

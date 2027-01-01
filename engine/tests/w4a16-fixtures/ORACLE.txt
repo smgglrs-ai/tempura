@@ -1,0 +1,4 @@
+gptq: llama.cpp conversion/base.py dequant_gptq @ a4e5552 (verbatim)
+awq: vllm awq_dequantize csrc + triton twin, csrc==triton: True
+gptq ckpt: /data/models/gptq-census/Qwen2.5-0.5B-Instruct-GPTQ-Int4
+awq ckpt: /data/models/gptq-census/Qwen2.5-0.5B-Instruct-AWQ

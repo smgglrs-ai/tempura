@@ -20,7 +20,12 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-pub const ENGINES: &[&str] = &["tempura", "llama"];
+pub const ENGINES: &[&str] = &["tempura", "llama", "vllm"];
+/// `vllm` = the external-oracle arm for the W4A16 family (#57): GPTQ/AWQ
+/// checkpoints are vLLM's own format surface -- llama.cpp cannot gate
+/// them (no AWQ path at all, and its GPTQ path dequantizes through a
+/// lossy GGUF detour). scripts/vllm-ppl.py writes this record with the
+/// same join key (git sha = the tempura tree under comparison).
 /// `npu` = the zeolite-compiled-blob arm (#26): engine tempura only, the
 /// Lunar Lake NPU host, the executed artifact named by the record's
 /// artifact fields.
