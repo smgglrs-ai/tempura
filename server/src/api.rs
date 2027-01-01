@@ -87,7 +87,7 @@ fn wire_tool_calls(calls: Vec<tempura_engine::tool_call::ToolCall>) -> Vec<opena
 }
 
 pub fn router() -> Router<AppState> {
-    let mut r = Router::new()
+    let r = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models", get(list_models))
@@ -112,9 +112,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/embeddings", post(embeddings))
         .route("/props", get(props));
     #[cfg(feature = "nixl")]
-    {
-        r = r.route("/tempura/v1/pd/prefill", post(crate::pd::pd_prefill));
-    }
+    let r = r.route("/tempura/v1/pd/prefill", post(crate::pd::pd_prefill));
     r
 }
 
@@ -275,7 +273,7 @@ async fn chat_completions(
         .encode(&prompt)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if std::env::var("TEMPURA_TRACE_PROMPT").is_ok() {
-        eprintln!("[TOKEN_IDS] len={} ids={:?}", token_ids.len(), &token_ids);
+        eprintln!("[TOKEN_IDS] len={} ids={:?}", token_ids.len(), token_ids);
     }
 
     if req.n < 1 || req.n > 128 {

@@ -300,7 +300,8 @@ fn build_npu_model(
 }
 
 fn build_gguf_model(
-    use_gpu: bool,
+    #[cfg(feature = "cutile")] use_gpu: bool,
+    #[cfg(not(feature = "cutile"))] _use_gpu: bool,
     config: ModelConfig,
     qweights: tempura_engine::weights::QuantizedWeights,
     pd_wanted: bool,
@@ -591,7 +592,7 @@ pub async fn run_server(args: ServeArgs) {
         std::process::exit(1);
     }
     #[cfg(not(feature = "nixl"))]
-    let tp_state: Option<()> = None;
+    let _tp_state: Option<()> = None;
 
     let build_model = |config: &ModelConfig,
                        loader: &dyn tempura_engine::loader::WeightLoader|
@@ -889,10 +890,9 @@ pub async fn run_server(args: ServeArgs) {
         // path -- dequantized weights ride QuantizedWeights so the CPU
         // quantized forward AND the GPU upload both work. Plain
         // f32/bf16/f16 dirs keep the SafetensorsLoader path below.
-        if is_model_dir && config.w4a16.is_some() {
+        if let (true, Some(w4a16)) = (is_model_dir, config.w4a16.as_ref()) {
             let qweights = tempura_engine::weights::QuantizedWeights::from_safetensors_w4a16_dir(
-                model_p,
-                config.w4a16.as_ref().unwrap(),
+                model_p, w4a16,
             )
             .unwrap();
             tracing::info!("Loaded W4A16 weights from {}", model_p.display());
