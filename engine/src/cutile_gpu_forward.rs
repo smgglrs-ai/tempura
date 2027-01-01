@@ -12018,18 +12018,18 @@ impl CutileGpuModel {
         // activations (silu / GDN norm_z outputs) need the rank fix --
         // pad_prefill_activation_for_f32_gemm does this for the host-dequant
         // arms (found by the GDN tiny-config test: inter_pad == inter left
-        // the silu output rank-1).
+        // the silu output rank-1). The activation may arrive UNPADDED
+        // (m*inter < m*inter_pad -- the W4A16 f32-bisect arm's down_proj,
+        // #57): the same helper compacts + zero-pads; a bare reshape
+        // panicked there.
         if m > 1 && a.shape().len() == 1 {
             let k_pad = self
                 .device_weights
                 .get(weight_name)
                 .map(|dw| dw.k_pad)
                 .unwrap_or(self.h_pad);
-            let a2: Arc<Tensor<f32>> = a
-                .clone()
-                .reshape(&[m, k_pad])
-                .expect("gemm_any_d2d_slot: rank fix reshape")
-                .into();
+            let k = a.size() / m;
+            let a2: Arc<Tensor<f32>> = self.pad_prefill_activation_for_f32_gemm(a, m, k, k_pad);
             return self.gemm_d2d_slot(&a2, weight_name, m, slot);
         }
         // f32 fallthrough: the m=1 coalesced GEMV requires a RANK-2 [1, w]
