@@ -591,6 +591,5 @@ q4k_q8k_bit_equal_generic_concrete_scales	kernels/src/idiomatic/vec_dot.rs	vec_d
 w4a16_gptq_unpack_bounded	engine/src/w4a16.rs	gptq_unpack
 w4a16_awq_unpack_bounded	engine/src/w4a16.rs	awq_unpack
 w4a16_gptq_dequant_bounded	engine/src/w4a16.rs	gptq_dequant_f32
-w4a16_awq_dequant_bounded	engine/src/w4a16.rs	awq_dequant_f32
 w4a16_gptq_roundtrip_bounded	engine/src/w4a16.rs	gptq_dequant_f32,gptq_unpack
 w4a16_awq_roundtrip_bounded	engine/src/w4a16.rs	awq_dequant_f32,awq_unpack

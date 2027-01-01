@@ -65,3 +65,21 @@ memory cap + timeout) burn this file down.
 ## Closed
 
 (migrate entries here with the closing round/date)
+
+## w4a16 AWQ dequant Kani shard (added 2027-01-01, #57 rung 1)
+
+- WHAT: a `w4a16_awq_dequant_bounded` harness for `awq_dequant_f32` (full
+  index-safety + value-class bounds over symbolic packed words).
+- WHY deferred: the per-element `round_via_f16` conversion's subnormal branch
+  tree makes the CBMC formula OOM at every cap tried (33 GB and 56 GB, k=8/n=8
+  two-group shape, even with only TWO symbolic words -- the 64 concrete
+  elements' conversion trees alone exceed the cap). The gptq twin (same shape,
+  plain f32 multiply, no conversion) verifies in ~20 s.
+- HOLDING GATE: `w4a16_awq_roundtrip_bounded` (VERIFIED: full-symbolic packed
+  word through dequant + the composition), the per-channel -1 unit pin, the
+  layout pin, the bit-exact oracle fixture (114,688 elements vs vLLM 0.36's
+  executing dequant), and the end-to-end ppl gate (tempura/cpu == vllm at
+  1.0000).
+- TRIGGER: a Kani/CBMC upgrade with a smaller float-conversion encoding, or a
+  harness decomposition that stubs `f32_to_f16` (the value class then carried
+  entirely by the unit + oracle gates).
