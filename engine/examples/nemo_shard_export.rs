@@ -458,6 +458,41 @@ fn main() {
             }
             // The window slices (tp.rs plan — physical namespace here).
             if let Some(sl) = plan.slice(&t.name, &kinds) {
+                // R8 guard: the slice's byte math (uniform unit per
+                // sliced row) and the loader's per-class accessors are
+                // validated against the GGUF-template dtype surface
+                // (F32/F16/Q8_0 for the windowed classes). A source
+                // carrying a windowed-class tensor at a different dtype
+                // (the official-class converter's first cut put ssm_beta
+                // at Q6_K) breaks BOTH silently-because-self-consistently
+                // (the RAW stage compares the plan's own ranges) — fail
+                // LOUDLY at plan time, before a single byte is written,
+                // naming the tensor (the R7c vacuous-PASS lesson).
+                // EXCEPTION — the VOCAB class (token_embd/output): a
+                // dim-0 ROW slice is block-aligned by construction when
+                // the inner axis divides 256 (the Flash's 5632 = 22
+                // blocks/row), so Q6_K rows are semantically exact —
+                // the official-class product carries the lm_head/embed
+                // at Q6K (the converter owner's choice, proven served
+                // through the q6k accessor chain).
+                let vocab_q6k = matches!(t.name.as_str(), "token_embd.weight" | "output.weight")
+                    && t.dtype == 14;
+                if vocab_q6k {
+                    let inner = t.dims[0] as usize;
+                    assert!(
+                        inner % 256 == 0 && t.bytes % (t.dims[1] as usize) == 0,
+                        "vocab Q6K row slice not block-aligned: {} dims {:?}",
+                        t.name,
+                        t.dims
+                    );
+                } else {
+                    assert!(
+                        matches!(t.dtype, 0 | 1 | 8),
+                        "windowed-class tensor {} carries dtype {} — the slice/loader surface is validated for F32/F16/Q8_0 only (the template's set); fix the SOURCE's dtype policy for this class",
+                        t.name,
+                        t.dtype
+                    );
+                }
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 assert!(
                     t.dims.len() > dim_idx,
@@ -802,6 +837,10 @@ fn verify(
                     b
                 })
             })
+            // R8: the q4k/q6k typed accessors — the same chain gap as the
+            // loader-path serve check (the official-class Q6K trunk).
+            .or_else(|| qw.get_q6k(engine).map(|b| b.to_vec()))
+            .or_else(|| qw.get_q4k(engine).map(|b| b.to_vec()))
             .unwrap_or_else(|| panic!("unserved tensor {engine}"))
     }
 
@@ -985,12 +1024,20 @@ fn verify(
     for out in kept {
         let engine = nemo_engine(out);
         let logical = logical_bytes(&out.dims, out.dtype);
+        // R8: the chain must include the q4k/q6k typed accessors — the
+        // R7b loader fix routes those types to get_q4k/get_q6k, NEVER
+        // get_typed ("Q4K/Q6K shards ride get_q4k/get_q6k, not
+        // get_typed"). The GGUF-class shards carry no Q6K so the gap
+        // was invisible; the official-class Q6K trunk exposed it as a
+        // false "missing served tensor" on o_proj.
         let served_len = sq
             .get_typed(&engine)
             .map(|(_dt, b)| b.len())
             .or_else(|| sq.get_bf16(&engine).map(|b| b.len()))
             .or_else(|| sq.get_f16(&engine).map(|b| b.len()))
             .or_else(|| sq.get_f32(&engine).map(|v| v.len() * 4))
+            .or_else(|| sq.get_q6k(&engine).map(|b| b.len()))
+            .or_else(|| sq.get_q4k(&engine).map(|b| b.len()))
             .unwrap_or_else(|| panic!("shard missing served tensor {engine} ({})", out.name));
         assert!(served_len >= logical, "{engine}: served {served_len} < logical {logical}");
         n_served += 1;
@@ -1034,10 +1081,18 @@ fn verify(
                     "{engine}: full served form not divisible"
                 );
                 let unit = fbytes.len() / src_len;
-                assert_eq!(
+                // >= not ==: the loader computes a tensor's served
+                // length from ADJACENT OFFSETS, so the exporter's 32-B
+                // inter-tensor alignment padding rides inside the slice
+                // (the Q6K rows are 4,620 B — mod 32 = 4; the Q8_0 rows
+                // the R7b surface ran were 32-divisible so the padding
+                // never appeared). The CONTENT compare below is the
+                // gate; this is the preflight.
+                assert!(
+                    sbytes.len() >= sl.out_len * unit,
+                    "{engine}: shard served form vs the plan ({} < {})",
                     sbytes.len(),
-                    sl.out_len * unit,
-                    "{engine}: shard served form vs the plan"
+                    sl.out_len * unit
                 );
                 let mut off = 0usize;
                 for (lo, rows) in &sl.ranges {
@@ -1052,10 +1107,29 @@ fn verify(
                     );
                     off += len;
                 }
-                assert!(
-                    sbytes[off..].iter().all(|&b| b == 0),
-                    "{engine}: pads zero (loader)"
-                );
+                // The pads region is THE TENSOR'S OWN tail (sl.pad_rows x
+                // unit) — bounded, because the loader's adjacent-offset
+                // length carries the NEXT tensor's alignment gap inside
+                // sbytes (the +24 class at Q6K's 4620-B rows), and that
+                // gap is not this tensor's business. The RAW stage
+                // already proved the file-level pads zero.
+                // FORM TOLERANCE: the served form may be the loader's
+                // F32 DEQUANT (the embed's keep_raw class) — a zero
+                // Q6_K block dequants to -0.0 (0x80000000: the (q-32)
+                // offset times d=0), which is a legitimate zero-value
+                // pad. Accept +0.0 and -0.0 words; raw-quant zero pads
+                // are all-zero bytes (a subset).
+                let pad_len = sl.pad_rows * unit;
+                let pad_region = &sbytes[off..(off + pad_len).min(sbytes.len())];
+                assert_eq!(pad_region.len() % 4, 0, "{engine}: pad region not word-aligned");
+                for (wi, w) in pad_region.chunks_exact(4).enumerate() {
+                    let bits = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                    if bits != 0 && bits != 0x8000_0000 {
+                        panic!(
+                            "{engine}: pads zero (loader) — word {wi} bits {bits:#x} (region {pad_len} B, unit {unit})"
+                        );
+                    }
+                }
             } else {
                 // replicated: full equality of the served forms
                 assert_eq!(

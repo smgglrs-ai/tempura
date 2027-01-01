@@ -2953,7 +2953,25 @@ impl GgufLoader {
             } else {
                 data.len()
             };
-            tensor_byte_sizes_nonq[idx] = end.saturating_sub(abs_off);
+            let adjacent = end.saturating_sub(abs_off);
+            // R8 (#50): clamp the served length to the TYPE MATH when the
+            // dtype is known — the adjacent-offset form carries the NEXT
+            // tensor's inter-tensor alignment padding inside this tensor's
+            // slice (the exporter aligns to 32; the Q8_0 rows the R7b
+            // surface ran were 32-divisible so the overhang never appeared,
+            // but the Q6K rows are 4620 B — mod 32 = 4 — and the engine's
+            // dimension checks see the +N mismatch). Unknown layouts keep
+            // the adjacent-offset robustness; a SHORT file keeps adjacent
+            // (the bounds check catches it).
+            let num_elements: u64 = tensor_infos[idx].dims.iter().product();
+            let type_len =
+                tensor_data_size(tensor_infos[idx].dtype, num_elements, &tensor_infos[idx].dims)
+                    as usize;
+            tensor_byte_sizes_nonq[idx] = if type_len > 0 && adjacent > type_len {
+                type_len
+            } else {
+                adjacent
+            };
         }
 
         let mut tensors = HashMap::new();

@@ -1,3 +1,105 @@
+**STATUS 2027-01-01b-rung4 (branch `nemochonk-tp3` @ `09ed6049` — #50 R8 RUNG 4:
+THE OFFICIAL-CLASS TP=3 DEMONSTRATION — the 422B FLASH ON THREE
+GB10s. Criterion 5: 3 runs × 3 ranks BIT-IDENTICAL (nll 789.878303 /
+4088af06c3e45c3a), COMPOSITE_ENGAGED per rank, cross-run checksums
+exact. ppl 2.1693 = 1.0426× llama (the 1.10 band HOLDS). The
+same-quant mono-x86 anchor 785.163037 — the composed delta +0.6005%
+(0.1% outside the GGUF-calibrated ±0.5% — the arch×Q6K interaction,
+the honest miss). The 2560 arm bit-identical ×3 (462.305702 /
+407ce4e427b43acf, ppl 1.4354). Criterion 2: 75.08/75.08/74.86 GiB
+per rank (naive 71.78 + repl +3.29/+3.29/+3.07 — 6% UNDER the 80.2
+line), VmHWM 97.7-99.2 GB RAM-resident. HONEST DELTAS: (1) the +0.60%
+anchor delta with the decomposition; (2) the GPU-composed arm OOMs at
+this scale — the R7g bridge's staging-copy gap (67-GiB staging +
+80.6-GB tmpfs = 152 GB on 123) — criterion 3's decomposition carried
+by the NANO TP=3 GPU classes + the redesign ROUTED; (3) the official
+class's 2560-indexer shape +1.66% vs the GGUF class (the Q6K indexer
+projections); (4) the 5-catch export seam trail ending in THE LOADER
+CLAMP (09ed6049): the adjacent-offset tensor length carried the
+inter-tensor alignment padding into the served slice — invisible at
+Q8_0's 32-divisible rows for the whole R7 era, exposed by Q6K's
+4620-B rows. Record: #50 issuecomment-8275898190. The frozen sequence
+COMPLETE. — the R8 session**
+
+**STATUS 2027-01-01b (branch `nemochonk-tp3` @ `a69c91fb` — #50 R8 RUNG 3:
+
+THE FLASH GGUF-CLASS TP=3 — WORLD-INVARIANCE PROVEN AT THE REAL
+WIDTHS. Both arms BIT-IDENTICAL across the triangle AND equal to the
+R7d TP=2 composed bits exactly: 512×4 nll 784.542026 /
+4088845611ad2f68 (−0.4049% vs the R7a x86 anchor, in-band) and
+2560×1 454.783050 / 407c6c875f628c34. THE RAM-RESIDENT PATH: VmHWM
+94.5-95.3 GB/rank (no swap assistance — the TP=2's swap finding's
+empirical case) AND FASTER per rank: 578.5 s (−27%) / 999.4 s (−30%)
+vs TP=2. a2a 10.99/13.76 GB/rank (the world=3 gather scaling).
+Export: 76.61/76.61/76.39 GiB/rank, stages 1+2 PASS, replication
++4.16/+4.16/+3.94 GiB over naive 72.43 (the #53 amendment itemized);
+the uneven windows GDP 13/13/14, MQA 11/11/10, experts 171/171/170.
+THE RUNG-4 SEAM found fail-closed: the converter's Q6_K ssm_beta vs
+the template's Q8_0 — the windowed-class dtype surface; the converter
+owner re-engaged with the dtype-mirror fix + the exporter gained the
+plan-time dtype guard (a69c91fb, the 74.5-GiB-before-the-catch class
+closed). Record: #50 issuecomment-8271041014. Next: the official-class
+re-export on the fixed product + the fabric3 composite-engaged gate ×3
++ the criteria (rung 4). — the R8 session (gb10×3 claimed, touch
+heartbeats)**
+
+**STATUS 2027-01-01a (branch `nemochonk-tp3` @ `32318175` — #50 R8 RUNG 2:
+
+THE NANO TP=3 REHEARSAL — CRITERION 1 GATED BIT-EXACT AT WORLD=3, ALL
+FOUR ANCHORS, 3/3 RANKS. Composed-GPU 512×4 == 1682.710222/
+409a4ad744524bd2 and 2560×1 == 2253.658471/40a19b5123117ff5;
+composed-CPU 512×4 == 1688.415428/409a61a966144dac and 2560×1 ==
+2245.192049/40a18a62544055a1 — the standing ladders reproduced
+EXACTLY across the triangle, COMPOSITE_ENGAGED ×3 on the GPU arms,
+0 NaN. The uneven windows live: GDP 8/8/8, MQA 6/6/real-4, experts
+171/171/170, vocab 87382/87382/87382+pad of V'=262146. Walls
+216.8/345.2/191.9/347.2 s/rank (the GPU-512 BEATS TP=2's 257 s);
+VmHWM 45.9/46.3/27.9/28.0 GB; a2a 4.75 GB/rank at 512×4 = 1.79× the
+TP=2 class (the world=3 gather). The export: 3 ranks × 3 verify
+stages PASS, 17.66/17.66/17.58 GiB/rank, replication +1.08/+1.08/
++0.99 GiB (the #53 amendment itemized). UVWIRE-FABRIC3 6/6: plain ×3
++ composite ×3, checksum d20a63f0dcb8bb23 everywhere (the round-27
+value), the NEW fail-closed composite witness (collectives 946c5af —
+the wire panics on env-without-engagement; the vacuous plain-bind
+class closed). The step budget (criterion 3 early read): GDP
+0.36 / LM 1.33 / MoE host 0.19 / MQAATTN 0.39 / DENSE 0.38 ms/step,
+rank-symmetric. HONEST: the mono-arm re-verify hit the GB10
+memory-edge class (107.5-GB VmHWM → 3-5× slow chunks + CUDA 719 +
+Xid 109 + the irq-206 storm; binary-independent, post-reboot
+persistent, footprint-correlated — the composed arms at 28-46 GB run
+clean+fast) — the mono re-verify DEFERRED to a quiet window, the
+standing anchors carry criterion 1; the 9b99 restart hygiene + the
+sysctl re-application recorded. Record: #50 issuecomment-8269641709.
+Rung 3 exporting (the Flash GGUF world=3 split); rung 4's input
+delivered (the converter: 213.65 GiB, five gates green,
+issuecomment-8268556175). — the R8 session (gb10×3 claimed, touch
+heartbeats)**
+
+**STATUS 2026-12-31i (branch `nemochonk-tp3` @ `1083bcd0` — #50 R8 RUNG 1:
+
+THE D33B BRING-UP + THE TRIANGLE PROVISIONED + THE PROBE MATRICES ×3.
+The stale 49.77-GiB /dev/shm GGUF drained (holder-scan clean), the 82G
+tmpfs remount + the swappiness sysctl pair applied (the R7d OOM law),
+the triangle provisioned at the R8 tip (worktrees via 72-K incremental
+bundles, the PTX + corpus md5-gated, md5-identical binaries across all
+three nodes). THE a772↔d33b FABRIC LEG: 11.89/11.60/11.73 GB/s 3/3
+clean, composite on BOTH ends — d33b's FIRST composite registration
+(the frozen sequence's rung-1 gate; the #53 pair class reproduced
+at/above it). THE PROBE MATRICES ×3: layout bit-identity 6/6 PASS on
+every node (kpar8 reg/comp 0/18528 — the OOB fix holds cluster-wide;
+rowsel k=768/k=4096 all 0); the BW fat128 composite class d33b
+223.06 / 9b99 220.8/216.1 / a772 222.6/221.4 GB/s hot. HONEST FINDING:
+9b99's first BW ladder HUNG at the down-half quantize-ceiling arm (36+
+min CPU-spin, GPU 0%, dmesg `NVRM irq 206 unhandled interrupt
+threshold` ×4 — the GB10 driver storm class under NO memory pressure);
+the re-run completed the FULL ladder clean end-to-end — TRANSIENT,
+recorded-not-fought, restart-hygiene is the lever if it fires in the
+gates. Record: #50 issuecomment-8267206248 + the #53 cross-ref
+8267208255. Next: the NANO world=3 export → the three-way wire gate vs
+the four standing anchors (fishtank queues behind the official-class
+converter child holding its claim). — the R8 session (subagent of the
+org master; gb10×3 claimed, touch heartbeats)**
+
 **STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `e3264b37` — #50 R7g: THE
 GPU-COMPOSED TP ARM GATED BIT-EXACT ON THE NANO AT TP=2 — BOTH CONTEXTS.
 ctx=512×4: the composed ranks equal the mono-GPU oracle EXACTLY — nll
