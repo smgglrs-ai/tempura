@@ -1518,7 +1518,7 @@ fn compare_preq_dot_q8_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("preq_dot_q8 n={n}");
-    if n == 0 || n % 256 != 0 {
+    if n == 0 || !n.is_multiple_of(256) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1565,7 +1565,7 @@ fn compare_f32_dot_q6k_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("f32_dot_q6k n={n}");
-    if n == 0 || n % 256 != 0 {
+    if n == 0 || !n.is_multiple_of(256) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1644,7 +1644,7 @@ fn compare_gemm_iq4xs_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("gemm_iq4xs m={m} n={n} k={k}");
-    if m < 8 || k == 0 || k % 256 != 0 || n == 0 {
+    if m < 8 || k == 0 || !k.is_multiple_of(256) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1986,7 +1986,7 @@ fn compare_gemm_grid_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("gemm_grid[{name}] m={m} n={n} k={k}");
-    if m < 8 || k == 0 || k % 256 != 0 || n == 0 {
+    if m < 8 || k == 0 || !k.is_multiple_of(256) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2458,7 +2458,7 @@ fn compare_gemv_tl2_single(
     // hold for every real BitNet dim (2560/640/6912/8640/3200); k=96
     // (pre-packed-converter data only) and two_k % 32 != 0 are outside
     // the repack+oracle contract -- see the marker block in tl2.rs.
-    if k % 128 != 0 || k % 96 % 32 != 0 {
+    if !k.is_multiple_of(128) || !(k % 96).is_multiple_of(32) {
         return KernelTestResult {
             test_name,
             pass: false,

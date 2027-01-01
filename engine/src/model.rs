@@ -4422,7 +4422,8 @@ where
                 let q8k_gate_ptr = q8k_gate.as_mut_ptr() as usize;
 
                 // Repacked Q8Kx4 buffers for 8x8 GEMM (only when m%4==0 and x8 weights exist)
-                let use_repacked_gemm = m % 4 == 0 && indexed_layers[0].q_proj_x8.is_some();
+                let use_repacked_gemm =
+                    m.is_multiple_of(4) && indexed_layers[0].q_proj_x8.is_some();
                 let blank_x4 = BlockQ8Kx4 {
                     d: [0.0f32; 4],
                     qs: [0i8; 1024],
