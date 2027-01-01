@@ -5494,7 +5494,7 @@ mod tq_gate_tests {
                     || dtype == tempura_kernels::ggml::GgmlType::TQ2_0,
                 "{name}: expected a real ggml TQ dtype, got {dtype:?}"
             );
-            assert!(w.len() > 0);
+            assert!(!w.is_empty());
             assert!(
                 qw.get_i2s(name).is_none(),
                 "{name} must NOT resolve through the bitnet I2S route"

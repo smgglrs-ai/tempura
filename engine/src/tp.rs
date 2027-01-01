@@ -1367,19 +1367,20 @@ impl ShardedQuantWeights {
             dims.inter_pad = dims.inter_loc * shard.world as usize - config.intermediate_size;
         }
         let dims = stamp_rank(dims, config, shard)?;
-        for name in ["model.norm.weight"] {
-            if let Some(w) = qw.get_f32(name) {
-                map.insert(name.to_string(), ProjWeight::F32(offset_norm(w.to_vec())));
-            } else if let Some((dtype, bytes)) = typed(name) {
-                map.insert(
-                    name.to_string(),
-                    ProjWeight::F32(offset_norm(
-                        tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
-                    )),
-                );
-            } else {
-                return err(format!("missing norm tensor {name}"));
-            }
+        if let Some(w) = qw.get_f32("model.norm.weight") {
+            map.insert(
+                "model.norm.weight".to_string(),
+                ProjWeight::F32(offset_norm(w.to_vec())),
+            );
+        } else if let Some((dtype, bytes)) = typed("model.norm.weight") {
+            map.insert(
+                "model.norm.weight".to_string(),
+                ProjWeight::F32(offset_norm(
+                    tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
+                )),
+            );
+        } else {
+            return err(format!("missing norm tensor model.norm.weight"));
         }
 
         // vocab tables: row ranges (quantized or f32)
@@ -3078,7 +3079,7 @@ mod tests {
         }
         // BOTH ranks must run the collective (a one-rank allgather
         // deadlocks by definition).
-        let mut got = vec![Vec::new(), Vec::new()];
+        let mut got = [Vec::new(), Vec::new()];
         std::thread::scope(|s| {
             for (((w, ar), out), r) in shards
                 .iter()
@@ -3123,7 +3124,7 @@ mod tests {
                 h,
             )
             .unwrap();
-        let mut got = vec![Vec::new(), Vec::new()];
+        let mut got = [Vec::new(), Vec::new()];
         std::thread::scope(|s| {
             for (((w, ar), out), r) in shards
                 .iter()

@@ -874,20 +874,14 @@ where
 
     pub fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
         if let Some(qw) = &self.quantized_weights {
-            if self.config.qwen4.is_some() {
-                return crate::qwen4::forward_qwen4(
-                    qw,
-                    &self.config,
-                    self.config.qwen4.as_ref().unwrap(),
-                    session,
-                    token_ids,
-                );
+            if let Some(q4) = &self.config.qwen4 {
+                return crate::qwen4::forward_qwen4(qw, &self.config, q4, session, token_ids);
             }
-            if self.config.nemochonk.is_some() {
+            if let Some(n4) = &self.config.nemochonk {
                 return crate::nemochonk::forward_nemochonk(
                     qw,
                     &self.config,
-                    self.config.nemochonk.as_ref().unwrap(),
+                    n4,
                     session,
                     token_ids,
                 );
@@ -7914,7 +7908,9 @@ where
                         // ---- deepseek2 MoE: leading dense layers, sigmoid/
                         // softmax routing, fused-expert tensors, shared
                         // experts (llama.cpp deepseek2.cpp FFN branch) ----
-                        let ds = cfg.deepseek_moe.unwrap();
+                        let Some(ds) = cfg.deepseek_moe else {
+                            unreachable!()
+                        };
                         let router_name = format!("model.layers.{layer}.mlp.gate.weight");
                         let has_router = qweights.get_f32(&router_name).is_some()
                             || qweights.get_typed(&router_name).is_some();
@@ -17192,7 +17188,6 @@ mod tests {
                         let q4 = &q4;
                         let prompt = &prompt;
                         let decode_tokens = &decode_tokens;
-                        let base = base;
                         s.spawn(move || {
                             let dims =
                                 stamp_rank_composed(base, cfg, TpShard::new(r as u32, world))
@@ -17941,10 +17936,8 @@ mod tests {
             q.hc_low_rank = 128;
         }
         cfg.intermediate_size = 1280;
-        if let Some(ple) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
-            if let Some(ple) = ple {
-                ple.head_dim = 64; // n_heads * head_dim == h
-            }
+        if let Some(Some(ple)) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
+            ple.head_dim = 64; // n_heads * head_dim == h
         }
         cfg
     }

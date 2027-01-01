@@ -444,12 +444,10 @@ fn tp_inproc_main(args: &[String], corpus: &Path) {
     let results = std::thread::scope(|s| {
         let handles: Vec<_> = wires
             .into_iter()
-            .zip(shards.into_iter())
+            .zip(shards)
             .enumerate()
             .map(|(_r, (wire, shard))| {
                 let corpus = &corpus;
-                let seg_bytes = seg_bytes;
-                let slots = slots;
                 s.spawn(move || {
                     let name = format!("tp{}", shard.dims.base.rank);
                     let run = NemoTpRun::new(shard, wire, seg_bytes, slots);
@@ -730,8 +728,7 @@ fn main() {
         greedy_arm(&model, &config, &tokenizer, &metadata);
     }
     let run = mode == "all" || mode == "ppl" || mode == "digest";
-    if run && corpus_path.is_some() {
-        let corpus_path = corpus_path.unwrap();
+    if let Some(corpus_path) = corpus_path.filter(|_| run) {
         // R7c: ONE protocol implementation shared with the composed-TP
         // arms (ppl_arm) — any deviation would void the bit-exact
         // comparison.

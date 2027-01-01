@@ -36,8 +36,8 @@ fn main() {
     let names: Vec<String> = qw
         .all_typed_names()
         .into_iter()
-        .chain(qw.typed_tensor_names().into_iter())
-        .chain(qw.f32_tensor_names().into_iter())
+        .chain(qw.typed_tensor_names())
+        .chain(qw.f32_tensor_names())
         .collect();
     let uniq: std::collections::BTreeSet<&str> = names.iter().map(|s| s.as_str()).collect();
     println!(

@@ -763,7 +763,6 @@ fn emit_tensor(p: &Plan, ctx: &Ctx) -> Vec<u8> {
                     let r0 = ti * per_thread;
                     let r1 = (r0 + per_thread).min(rows);
                     let order = &order[r0..r1];
-                    let src = src;
                     s.spawn(move || {
                         let mut batch = (Q6K_BATCH_ELEMS / k).max(1);
                         if batch > order.len() {

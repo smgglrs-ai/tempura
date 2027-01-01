@@ -2783,7 +2783,7 @@ mod tests {
         let heads = 4usize;
         let h = 32usize;
         let e = 8usize;
-        let c = ModelConfig {
+        ModelConfig {
             hidden_size: h,
             num_attention_heads: heads,
             num_kv_heads: 1,
@@ -2868,8 +2868,7 @@ mod tests {
                 ffn_len: vec![0, 20, 0, 0, 0, 0],
                 ffn_exp_len: vec![24, 0, 24, 24, 0, 24],
             }),
-        };
-        c
+        }
     }
 
     fn prng(seed: u64) -> u64 {
@@ -3344,9 +3343,9 @@ mod tests {
     fn test_householder_decay_placement() {
         let d = 4usize;
         let r = 3usize;
-        let k = vec![1.0, 0.0, 0.0, 0.0f32]; // e1
-        let q = vec![0.0, 1.0, 0.0, 0.0f32]; // e2: reads the orthogonal component
-        let v = vec![2.0, 0.0, 0.0, 0.0f32]; // 2*e1
+        let k = [1.0, 0.0, 0.0, 0.0f32]; // e1
+        let q = [0.0, 1.0, 0.0, 0.0f32]; // e2: reads the orthogonal component
+        let v = [2.0, 0.0, 0.0, 0.0f32]; // 2*e1
         let decay = -0.5f32;
         let run_from = |orth: f32, decay_every: bool| -> f32 {
             let mut state = vec![0.0f32; d * d];
