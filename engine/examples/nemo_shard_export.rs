@@ -468,12 +468,31 @@ fn main() {
                 // (the RAW stage compares the plan's own ranges) — fail
                 // LOUDLY at plan time, before a single byte is written,
                 // naming the tensor (the R7c vacuous-PASS lesson).
-                assert!(
-                    matches!(t.dtype, 0 | 1 | 8),
-                    "windowed-class tensor {} carries dtype {} — the slice/loader surface is validated for F32/F16/Q8_0 only (the template's set); fix the SOURCE's dtype policy for this class",
-                    t.name,
-                    t.dtype
-                );
+                // EXCEPTION — the VOCAB class (token_embd/output): a
+                // dim-0 ROW slice is block-aligned by construction when
+                // the inner axis divides 256 (the Flash's 5632 = 22
+                // blocks/row), so Q6_K rows are semantically exact —
+                // the official-class product carries the lm_head/embed
+                // at Q6K (the converter owner's choice, proven served
+                // through the q6k accessor chain).
+                let vocab_q6k = matches!(t.name.as_str(), "token_embd.weight" | "output.weight")
+                    && t.dtype == 14;
+                if vocab_q6k {
+                    let inner = t.dims[0] as usize;
+                    assert!(
+                        inner % 256 == 0 && t.bytes % (t.dims[1] as usize) == 0,
+                        "vocab Q6K row slice not block-aligned: {} dims {:?}",
+                        t.name,
+                        t.dims
+                    );
+                } else {
+                    assert!(
+                        matches!(t.dtype, 0 | 1 | 8),
+                        "windowed-class tensor {} carries dtype {} — the slice/loader surface is validated for F32/F16/Q8_0 only (the template's set); fix the SOURCE's dtype policy for this class",
+                        t.name,
+                        t.dtype
+                    );
+                }
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 assert!(
                     t.dims.len() > dim_idx,
