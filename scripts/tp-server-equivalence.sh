@@ -412,7 +412,7 @@ echo "== teacher-forced anchor (tp_gate mono vs TP=2: nll band + agreement) =="
 TFBIN="target/$PROFILE/examples/tp_gate"
 cargo build -q -p tempura-engine --features nixl --example tp_gate $([ "$PROFILE" = release ] && echo --release)
 TF_TOKENS="${TF_TOKENS:-128}"
-TF_STEPS="${TF_STEPS:-32}"
+TF_STEPS="${TF_STEPS:-160}"
 "$TFBIN" mono --model "$MODEL" --tokens "$TF_TOKENS" --tf "$TF_STEPS" --quant --bench 0 --decode 0 \
     > "$OUT_DIR/tf_mono.log" 2>&1
 grep -q "TP-GATE TF mono" "$OUT_DIR/tf_mono.log" || {

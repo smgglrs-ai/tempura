@@ -180,7 +180,22 @@ fn report_mem(tag: &str) {
     );
 }
 
-/// The teacher-forced anchor leg (#51): score the FIXED pseudo-token
+/// The teacher-forced anchor's fixed REAL-TEXT passage (wikitext-style
+/// prose). WHY real text and not pseudo-tokens (#51): the anchor's
+/// near-tie decomposition needs CONFIDENT positions — random tokens are
+/// OOD for a trained model, the logits flatten, every position becomes
+/// a "near-tie" and the decomposition proves nothing. Real prose gives
+/// sharp top-2 gaps almost everywhere; the association class then
+/// flips only the rare genuine near-ties, which is exactly the
+/// org-law's ppl/agreement bar (the "edge of chaos" ruling applied to
+/// the server shape).
+const TF_TEXT: &str = r#"The city of Paris is the capital and largest city of France, with an estimated population of two million residents. Located in the north of the country on the river Seine, Paris has been a major settlement for more than two thousand years, and by the twelfth century it had become one of the largest cities in Europe. The city is home to some of the finest museums in the world, including the Louvre, which houses the Mona Lisa, and the Musée d'Orsay, known for its collection of impressionist paintings. Visitors from every country travel to see the Eiffel Tower, the Gothic cathedral of Notre Dame, and the Arc de Triomphe at the western end of the Champs Élysées.
+
+France itself is a unitary semi-presidential republic, and its government has been based in Paris since the Middle Ages. The French National Assembly and the Senate both meet in the city, and the President resides at the Élysée Palace. The country is divided into eighteen administrative regions, thirteen of which are in metropolitan France and five of which are overseas. Each region is further divided into departments, of which there are one hundred and one in total. The economy of France is among the largest in the world, driven by tourism, manufacturing, and financial services. Millions of visitors arrive every year, making tourism one of the most important industries in the country.
+
+The history of the region is long and complex. Celtic tribes settled the area in the Iron Age, and the Romans later founded the city of Lutetia on the left bank of the Seine. After the fall of the Roman Empire, the Frankish kingdoms rose to power, and Clovis I made Paris his capital in the sixth century. The city grew in importance during the medieval period, becoming a center of learning and religion. The University of Paris, founded in the twelfth century, was one of the first universities in Europe and attracted scholars from across the continent. Today the city remains a global center for art, fashion, science, and culture, and it continues to be one of the most visited cities in the world."#;
+
+/// The teacher-forced anchor leg (#51): score the FIXED real-text token
 /// sequence under this arm's forward — per-step -log p(next), argmax,
 /// top-2 logits (first-max ordering, matching `greedy_argmax`). The
 /// mono and sharded arms print IDENTICALLY-shaped lines, so the driver
@@ -304,8 +319,23 @@ fn main() {
         dims.inter_pad
     );
     let tokens = pseudo_tokens(a.tokens, config.vocab_size as u32);
+    // The anchor's REAL-TEXT tokens: tokenize the fixed passage with the
+    // model's OWN GGUF tokenizer so mono and rank arms score byte-identical
+    // ids (a metadata-only mmap — cheap even for the quant arm).
     let tf_tokens = if a.tf > 0 {
-        pseudo_tokens(a.tokens + a.tf, config.vocab_size as u32)
+        let g =
+            GgufLoader::from_file_quantized(Path::new(&a.model)).expect("load gguf (tf tokenizer)");
+        let tok = tempura_engine::tokenizer::Tokenizer::from_gguf_metadata(&g.metadata)
+            .expect("tokenizer from gguf metadata");
+        let ids = tok.encode(TF_TEXT).expect("encode the anchor passage");
+        assert!(
+            ids.len() >= a.tokens + a.tf,
+            "the anchor passage tokenizes to {} ids, needs prefill {} + steps {}",
+            ids.len(),
+            a.tokens,
+            a.tf
+        );
+        ids
     } else {
         Vec::new()
     };
@@ -463,12 +493,14 @@ fn main() {
             }
             // #51: the teacher-forced anchor leg (mono-vs-rank comparison
             // driven by the server gate; rank-vs-rank bit-identity gated
-            // by the driver).
+            // by the driver). The session is built from the LOCAL config
+            // (every rank-mode leg's discipline — the cache carries the
+            // sharded kv geometry); the forward keeps the GLOBAL config.
             if a.tf > 0 {
                 let cfg = &config;
                 let w: &dyn TpWeights = shard.as_ref();
                 let ar: &dyn AllReduce = &ar;
-                tf_leg("rank", cfg, &tf_tokens, a.tokens, a.tf, |s, toks| {
+                tf_leg("rank", &lcfg, &tf_tokens, a.tokens, a.tf, |s, toks| {
                     forward_tp(cfg, w, s, ar, toks).unwrap()
                 });
             }
