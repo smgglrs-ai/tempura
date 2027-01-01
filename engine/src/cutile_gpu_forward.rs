@@ -4126,40 +4126,44 @@ impl CutileGpuModel {
         let dummy_q = self.to_device(&vec![0.0f32; self.q_pad], 1, self.q_pad);
         let dummy_inter = self.to_device(&vec![0.0f32; self.inter_pad], 1, self.inter_pad);
 
-        // Use gemm_d2d_slot for m=1 so the coalesced GEMV path gets compiled.
-        // gemm_d2d uses the tiled GEMM and would not trigger cutile_gemv_coalesced.
-        let _ = self.gemm_d2d_slot(
+        // Use gemm_any_d2d_slot for m=1 so every weight class compiles its
+        // GEMV path BEFORE the first decode graph capture: the f32
+        // coalesced GEMV (cutile JIT) and the Q4K/Q6K/Q2 oxide routes
+        // with their pool slots. gemm_d2d_slot alone compiles only the
+        // f32 arm; a W4A16 requant model (all-Q6K projections, #57) would
+        // hit cold kpar paths inside capture (DriverError 900).
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.self_attn.q_proj.weight",
             1,
             SLOT_Q,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.self_attn.k_proj.weight",
             1,
             SLOT_K,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.self_attn.v_proj.weight",
             1,
             SLOT_V,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_q,
             "model.layers.0.self_attn.o_proj.weight",
             1,
             SLOT_O,
         );
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(
             &dummy_h,
             "model.layers.0.mlp.gate_proj.weight",
             1,
             SLOT_GATE,
         );
-        let _ = self.gemm_d2d_slot(&dummy_h, "model.layers.0.mlp.up_proj.weight", 1, SLOT_UP);
-        let _ = self.gemm_d2d_slot(
+        let _ = self.gemm_any_d2d_slot(&dummy_h, "model.layers.0.mlp.up_proj.weight", 1, SLOT_UP);
+        let _ = self.gemm_any_d2d_slot(
             &dummy_inter,
             "model.layers.0.mlp.down_proj.weight",
             1,

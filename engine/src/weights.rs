@@ -1323,7 +1323,17 @@ impl QuantizedWeights {
         dir: &std::path::Path,
         cfg: &crate::w4a16::W4a16Config,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let tensors = crate::w4a16::dequant_dir(dir, cfg)?;
+        let mut tensors = crate::w4a16::dequant_dir(dir, cfg)?;
+        // Tied lm_head (tie_word_embeddings=true checkpoints carry no
+        // lm_head tensors): mirror ModelWeights::load's tied fallback --
+        // the embedding IS the head. Without this the GPU m=1 path's
+        // lm_head GEMV misses every map and zero-allocs mid-capture.
+        if !tensors.iter().any(|(n, _)| n == "lm_head.weight") {
+            if let Some((_, embed)) = tensors.iter().find(|(n, _)| n == "model.embed_tokens.weight")
+            {
+                tensors.push(("lm_head.weight".to_string(), embed.clone()));
+            }
+        }
         let mut qw = Self::empty();
         for (name, data) in tensors {
             qw.insert_f32(name, data);
