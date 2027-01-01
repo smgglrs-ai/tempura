@@ -2624,7 +2624,7 @@ where
         token_ids: &[u32],
         qweights: &crate::weights::QuantizedWeights,
     ) -> Vec<f32> {
-        use tempura_kernels::{RMSNorm, RoPE};
+        use tempura_kernels::RMSNorm;
         let cfg = &self.config;
         let h = cfg.hidden_size;
         let n_heads = cfg.num_attention_heads;
@@ -3051,7 +3051,6 @@ where
             }
             // mmap Q4K/Q6K tensors (stored separately from typed_tensors)
             if let Some(w) = qweights.get_q4k(name) {
-                use tempura_kernels::ggml::GgmlType;
                 if m == 1 {
                     if let Some(pq) = preq {
                         q4k.forward_q4k_preq(pq, a_f32, w, out, n).unwrap();
@@ -17100,7 +17099,7 @@ mod tests {
     /// identical.
     #[test]
     fn test_qwen4_ep_tp_bit_exact_tiny() {
-        use crate::ep::{EpExchange, EpRun};
+        use crate::ep::EpRun;
         use crate::tp::{stamp_rank_composed, validate_qwen4_composed_tp_ep, TpDims, TpShard};
         use tp_ring::alltoall::MemA2aWorld;
 
@@ -17302,9 +17301,7 @@ mod tests {
     ///   lost mid-sequence") or silently diverges.
     #[test]
     fn test_qwen4_pd_transfer_bitexact() {
-        use crate::net_transfer::{
-            header_from_session, session_to_pages, PageAssembler, ShippedPage, TransferError,
-        };
+        use crate::net_transfer::{header_from_session, session_to_pages, PageAssembler};
         let cfg = qwen4_tiny_config();
         let qw = qwen4_random_weights(&cfg, 7);
         let prompt: Vec<u32> = (0..12).collect();

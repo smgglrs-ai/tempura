@@ -1107,7 +1107,6 @@ pub(crate) fn ple_gather_tp(
     let (ple_lo, rows_loc): (usize, usize);
     let mut emb = vec![0.0f32; m * row_elems];
     if let Some((dtype, bytes)) = qw.get_typed(name) {
-        use tempura_kernels::ggml::GgmlType;
         let bs = dtype.block_size();
         let tsz = dtype.type_size();
         assert!(

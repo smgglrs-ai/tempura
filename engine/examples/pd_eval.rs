@@ -21,7 +21,6 @@ use std::path::Path;
 use tempura_engine::config::ModelConfig;
 use tempura_engine::eval::{perplexity, PplOptions, PplResult};
 use tempura_engine::eval_pd::{perplexity_pd, LoopbackWire, PagedLoopbackWire, PD_BLOCK_SIZE};
-use tempura_engine::model::InferenceModel;
 use tempura_engine::model::TransformerModel;
 use tempura_engine::pipeline::KernelPipeline;
 use tempura_engine::tokenizer::Tokenizer;
