@@ -1501,7 +1501,7 @@ mod tests {
         let x = [BlockQ6K {
             ql: std::array::from_fn(|i| (i & 0x3f) as u8),
             qh: std::array::from_fn(|i| (i & 0x3) as u8),
-            scales: std::array::from_fn(|i| ((i as i8) - 8)),
+            scales: std::array::from_fn(|i| (i as i8) - 8),
             d: f32_to_f16(0.1),
         }];
 

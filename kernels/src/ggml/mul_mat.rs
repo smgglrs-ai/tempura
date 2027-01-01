@@ -885,7 +885,7 @@ mod tests {
         // production seam (the round-1 q5k wiring-pin pattern, compacted)
         use crate::ggml::blocks::*;
         use rand::{Rng, SeedableRng};
-        let f16 = |v: f32| half::f16::from_f32(v).to_bits();
+        let _f16 = |v: f32| half::f16::from_f32(v).to_bits();
         let cases: &[(&str, crate::ggml::GgmlType, usize, usize, bool)] = &[
             ("q2k", crate::ggml::GgmlType::Q2K, 84, 80, true),
             ("q3k", crate::ggml::GgmlType::Q3K, 110, 108, false),

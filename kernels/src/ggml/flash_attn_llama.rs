@@ -493,8 +493,8 @@ pub fn flash_attn_ext_reduce_partials(
     n_kv: usize,
     chunk_size: usize,
     dv: usize,
-    neq1: usize, // n_tokens (N) -- for dst layout
-    neq2: usize, // n_head
+    _neq1: usize, // n_tokens (N) -- for dst layout
+    _neq2: usize, // n_head
     ith: usize,
     nth: usize,
 ) {

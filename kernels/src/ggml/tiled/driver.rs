@@ -329,7 +329,6 @@ pub fn mul_mat_q_tiled(
 ///
 /// Panics (fail-closed) on shape violations: src0.len() == n*k/256*136,
 /// act_q8k.len() == m*k/256*292, dst.len() == m*n, m >= 8, k % 256 == 0.
-#[expect(clippy::too_many_arguments)]
 /// The IQ4_XS forced entry (the round-2 signature preserved for
 /// kernel-verify's compare_gemm sides and the bisect wiring proofs).
 pub fn mul_mat_q_tiled_forced(

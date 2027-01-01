@@ -666,17 +666,14 @@ pub fn flash_attn_f32(
 
             // online max update
             let m_old = m_max;
-            let ms; // rescale factor for existing accumulator
-            let vs; // softmax weight for this key
-
-            if s > m_max {
+            // ms: rescale factor for existing accumulator; vs: softmax
+            // weight for this key
+            let (ms, vs) = if s > m_max {
                 m_max = s;
-                ms = (m_old - m_max).exp();
-                vs = 1.0; // exp(s - s) == 1
+                ((m_old - m_max).exp(), 1.0) // exp(s - s) == 1
             } else {
-                ms = 1.0;
-                vs = (s - m_max).exp();
-            }
+                (1.0, (s - m_max).exp())
+            };
 
             // rescale accumulator
             for vi in vkq.iter_mut() {

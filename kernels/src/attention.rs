@@ -3946,7 +3946,7 @@ mod tests {
                     hd, scale, window,
                 );
                 let mut max_abs = 0.0f32;
-                for (i, (a, b)) in out.iter().zip(&scalar_out).enumerate() {
+                for (_i, (a, b)) in out.iter().zip(&scalar_out).enumerate() {
                     if a.to_bits() != b.to_bits() {
                         any_diff[ai] = true;
                     }
