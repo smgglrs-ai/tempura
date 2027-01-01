@@ -22338,6 +22338,10 @@ impl CutileGpuModel {
         } else {
             self.lm_head_gemm(&last_dev, 1, SLOT_LOGITS)
         };
+        if self.debug_nan_trace {
+            self.nan_report("PF final-normed", &last_dev);
+            self.nan_report("PF lm_head", &logits_dev);
+        }
         self.download_logits(&logits_dev)
     }
 
