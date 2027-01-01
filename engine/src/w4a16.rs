@@ -964,7 +964,7 @@ mod kani_proofs {
     /// at k=16): no panic/OOB; the f16 round-trip of integers in
     /// [-15, 15] is exact, so the value class is [-15, 15].
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(20)]
     fn w4a16_awq_dequant_bounded() {
         let (n, k) = (8usize, 8usize);
         let mut qweight = Vec::with_capacity(k * (n / 8));
