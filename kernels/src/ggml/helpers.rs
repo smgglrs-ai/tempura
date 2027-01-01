@@ -139,7 +139,7 @@ pub fn ue4m3_to_f32(x: u8) -> f32 {
 /// for scales below 2^-6, saturation at 448.0 (0x7E). Non-positive / NaN -> 0.
 pub fn f32_to_ue4m3(x: f32) -> u8 {
     let mut x = x;
-    if !(x > 0.0) {
+    if x <= 0.0 || x.is_nan() {
         return 0;
     }
     if x > 448.0 {

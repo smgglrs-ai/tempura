@@ -6285,7 +6285,7 @@ impl Dequantize for CpuDequantize {
                 }
             }
             QuantDtype::Fp16 => {
-                for (i, chunk) in quantized.chunks_exact(2).enumerate() {
+                for (i, chunk) in quantized.as_chunks::<2>().0.iter().enumerate() {
                     if i >= output.len() {
                         break;
                     }

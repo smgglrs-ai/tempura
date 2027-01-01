@@ -560,7 +560,7 @@ mod tests {
     }
 
     fn build_t1<const ROWS: usize>(q8rows: &[BlockQ8K], n_rows: usize) -> TileSrc1<ROWS, 1> {
-        let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(|r| std::slice::from_ref(r)).collect();
+        let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(std::slice::from_ref).collect();
         let mut t = TileSrc1::<ROWS, 1>::zeroed();
         unpack_src1_q8_k(&row_refs, 0, n_rows, &mut t);
         t

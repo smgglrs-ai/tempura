@@ -30,7 +30,7 @@ static KV_SIM_GROUP: AtomicUsize = AtomicUsize::new(0);
 /// class with `bits` code bits and groups of `group_size` elements
 /// (within each `head_dim` row, exactly like `CpuPolarQuant`).
 pub fn kv_sim_set(bits: u8, group_size: usize) {
-    assert!(bits >= 1 && bits <= 8, "kv sim bits must be 1..=8");
+    assert!((1..=8).contains(&bits), "kv sim bits must be 1..=8");
     assert!(group_size > 0, "kv sim group_size must be > 0");
     KV_SIM_BITS.store(bits, Ordering::Relaxed);
     KV_SIM_GROUP.store(group_size, Ordering::Relaxed);

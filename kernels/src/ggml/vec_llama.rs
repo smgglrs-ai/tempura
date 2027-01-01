@@ -1928,7 +1928,9 @@ mod tests {
         fn load_f32s(name: &str) -> Option<Vec<f32>> {
             let b = load_bin(name)?;
             Some(
-                b.chunks_exact(4)
+                b.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect(),
             )

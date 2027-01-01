@@ -532,9 +532,7 @@ pub fn rope_neox_f32(
             rotate_pairs_f32(n_dims, n_dims / 2, &cache, &src, dst, 2);
             // copy non-rotated part unchanged (already in place since src == dst for those)
             // positions n_dims..head_dim are already correct (they came from src copy)
-            for i in n_dims..head_dim {
-                dst[i] = src[i];
-            }
+            dst[n_dims..head_dim].copy_from_slice(&src[n_dims..head_dim]);
         }
     }
 }
@@ -589,9 +587,7 @@ pub fn rope_normal_f32(
             let dst = &mut x[base..base + head_dim];
             // scale=1 ??? ic = i0 (interleaved pairs)
             rotate_pairs_f32(n_dims, 1, &cache, &src, dst, 1);
-            for i in n_dims..head_dim {
-                dst[i] = src[i];
-            }
+            dst[n_dims..head_dim].copy_from_slice(&src[n_dims..head_dim]);
         }
     }
 }
@@ -770,7 +766,7 @@ mod tests {
         layer_norm_rows_f32(&x, &mut out, 4, 1e-8);
         // mean = 0, var = (1+0+1+0)/4 = 0.5, scale = sqrt(2)
         let scale = 2.0f32.sqrt();
-        assert!(approx_eq(out[0], -1.0 * scale, 1e-5));
+        assert!(approx_eq(out[0], -scale, 1e-5));
         assert!(approx_eq(out[1], 0.0, 1e-6));
         assert!(approx_eq(out[2], 1.0 * scale, 1e-5));
         assert!(approx_eq(out[3], 0.0, 1e-6));

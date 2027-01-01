@@ -1629,7 +1629,7 @@ mod tests {
         let kblocks = k / 256;
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x6210);
         let w: Vec<u8> = (0..n * kblocks)
-            .map(|_| {
+            .flat_map(|_| {
                 let blk = BlockIQ2XS {
                     d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
                     qs: std::array::from_fn(|_| rng.random::<u16>()),
@@ -1643,7 +1643,6 @@ mod tests {
                     .to_vec()
                 }
             })
-            .flatten()
             .collect();
         let acts = make_acts(0x6211, m * k);
         let preq = PreQuantizedQ8::from_f32(&acts, k, GgmlType::IQ2XS);

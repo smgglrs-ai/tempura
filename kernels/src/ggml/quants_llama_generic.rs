@@ -633,10 +633,8 @@ pub fn ggml_vec_dot_q4_k_q8_k_generic(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) 
 
         a_off = 0;
         let mut q8_off = 0usize;
-        let mut is = 0usize;
-        for _jj in 0..QK_K / 32 {
+        for (is, _jj) in (0..QK_K / 32).enumerate() {
             let scale = scale_byte(is) as i32;
-            is += 1;
 
             for l in 0..8usize {
                 aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
@@ -768,10 +766,8 @@ pub fn ggml_vec_dot_q5_k_q8_k_generic(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) 
 
         a_off = 0;
         let mut q8_off = 0usize;
-        let mut is = 0usize;
-        for _jj in 0..QK_K / 32 {
+        for (is, _jj) in (0..QK_K / 32).enumerate() {
             let scale = scale_byte(is) as i32;
-            is += 1;
 
             for l in 0..8usize {
                 aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
@@ -867,10 +863,8 @@ pub fn ggml_vec_dot_q6_k_q8_k_generic(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) 
 
         a_off = 0;
         let mut q8_off = 0usize;
-        let mut is = 0usize;
-        for _jj in 0..QK_K / 16 {
+        for (is, _jj) in (0..QK_K / 16).enumerate() {
             let scale = x[i].scales[is] as i32;
-            is += 1;
 
             for l in 0..8usize {
                 aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
