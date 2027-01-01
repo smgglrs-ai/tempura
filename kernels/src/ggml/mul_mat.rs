@@ -919,31 +919,30 @@ mod tests {
             let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() - 0.5).collect();
             // quantize the activation row to the weight format's vec_dot
             // pairing (Q8_K for the K-quants, Q8_0 for the legacy pair)
-            let act_bytes: Vec<u8>;
-            match gt {
+            let act_bytes: Vec<u8> = match gt {
                 crate::ggml::GgmlType::Q5_0 => {
                     let mut act = vec![unsafe { std::mem::zeroed::<BlockQ8_0>() }; nb];
                     crate::ggml::quantize::quantize_row_q8_0(&src, &mut act);
-                    act_bytes = unsafe {
+                    unsafe {
                         std::slice::from_raw_parts(
                             act.as_ptr() as *const u8,
                             nb * std::mem::size_of::<BlockQ8_0>(),
                         )
                         .to_vec()
-                    };
+                    }
                 }
                 _ => {
                     let mut act = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; nb];
                     crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
-                    act_bytes = unsafe {
+                    unsafe {
                         std::slice::from_raw_parts(
                             act.as_ptr() as *const u8,
                             nb * std::mem::size_of::<BlockQ8K>(),
                         )
                         .to_vec()
-                    };
+                    }
                 }
-            }
+            };
             let mut r_best: f32 = 0.0;
             super::vec_dot_best(n, &mut r_best, &wbytes, &act_bytes, gt);
             let r_direct: f32 = match gt {

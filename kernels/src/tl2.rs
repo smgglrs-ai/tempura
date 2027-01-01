@@ -667,7 +667,7 @@ impl Tl2Config {
         // weight column for odd m (found by the Kani harness
         // tl2_config_three_k_two_k_partition, 2026-11-05). All real BitNet
         // dims are even; reject odd k instead of packing it wrongly.
-        if k % 2 != 0 {
+        if !k.is_multiple_of(2) {
             return None;
         }
         Some(Self::new(m, k, bm, bk))
@@ -719,7 +719,7 @@ pub fn repack_i2s_to_tl2_with_config(
     k: usize,
     cfg: &Tl2Config,
 ) -> Option<(Vec<u8>, f32)> {
-    if k % 128 != 0 {
+    if !k.is_multiple_of(128) {
         return None;
     }
     let big_bm = cfg.bm; // BM in the Python -- tile height

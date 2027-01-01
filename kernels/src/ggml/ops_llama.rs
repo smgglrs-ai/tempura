@@ -404,7 +404,7 @@ pub fn mrope_cache_init(
                 theta_h
             } else if sector % 3 == 2 && sector < 3 * sections[2] as usize {
                 theta_w
-            } else if sector % 3 == 0 && sector < 3 * sections[0] as usize {
+            } else if sector.is_multiple_of(3) && sector < 3 * sections[0] as usize {
                 theta_t
             } else {
                 theta_e

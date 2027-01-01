@@ -3107,7 +3107,7 @@ mod tests {
     #[test]
     fn test_make_block_q4_0x8_interleaving() {
         let mut blocks = [zero_block_q4_0(); 8];
-        for (_i, b) in blocks.iter_mut().enumerate() {
+        for b in blocks.iter_mut() {
             // Fill qs with value (i+1) repeated (without XOR for checking, raw)
             // XOR mask 0x88 per byte; to get predictable output, use 0
             b.qs.fill(0u8);

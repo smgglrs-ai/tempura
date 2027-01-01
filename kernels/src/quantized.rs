@@ -1087,7 +1087,7 @@ pub unsafe fn q4k_prefill_gemm_x8_range(
         return;
     }
     let nc = j_end - j_start;
-    if nc == 0 || nc % 8 != 0 || m % 4 != 0 {
+    if nc == 0 || !nc.is_multiple_of(8) || !m.is_multiple_of(4) {
         return;
     }
     let bx8_row_bytes = bpr * std::mem::size_of::<BlockQ4Kx8>();
@@ -1157,7 +1157,7 @@ pub unsafe fn q6k_prefill_gemm_x8_range(
         return;
     }
     let nc = j_end - j_start;
-    if nc == 0 || nc % 8 != 0 || m % 4 != 0 {
+    if nc == 0 || !nc.is_multiple_of(8) || !m.is_multiple_of(4) {
         return;
     }
     let bx8_row_bytes = bpr * std::mem::size_of::<BlockQ6Kx8>();
@@ -5314,8 +5314,8 @@ impl CpuMatMulQ4KOpt {
     ) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            if m % 4 == 0
-                && n % 8 == 0
+            if m.is_multiple_of(4)
+                && n.is_multiple_of(8)
                 && is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("f16c")
                 && is_x86_feature_detected!("fma")
@@ -5719,7 +5719,7 @@ impl MatMulQ for CpuMatMulQ4KOpt {
 
         // m=1 decode fast path: repack weights into BlockQ6Kx8 (interleave_block=8)
         // and run 8-wide scalar GEMV (ggml_gemv_q6_k_8x8_q8_k). Requires n%8==0.
-        if m == 1 && n % 8 == 0 {
+        if m == 1 && n.is_multiple_of(8) {
             use crate::ggml::blocks::{BlockQ6K, BlockQ6Kx8};
             use crate::ggml::repack_llama::repack_q6_k_to_q6_k_8_bl;
 
@@ -5766,7 +5766,7 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         // m>1 prefill fast path: repack weights into BlockQ6Kx8 (interleave_block=4)
         // and activations into BlockQ8Kx4, then run ggml_gemm_q6_k_8x4_q8_k.
         // Requires m%4==0 and n%8==0.
-        if m % 4 == 0 && n % 8 == 0 {
+        if m.is_multiple_of(4) && n.is_multiple_of(8) {
             use crate::ggml::blocks::{BlockQ6K, BlockQ6Kx8};
             use crate::ggml::repack::quantize_mat_q8k_4x4;
             use crate::ggml::repack_llama::{ggml_gemm_q6_k_8x4_q8_k, repack_q6_k_to_q6_k_8_bl};

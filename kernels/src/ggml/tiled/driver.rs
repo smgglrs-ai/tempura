@@ -232,7 +232,7 @@ fn tiled_arch_ok() -> bool {
 pub fn tiled_eligible(src0_type: GgmlType, m: usize, k: usize) -> bool {
     TiledFormat::from_type(src0_type).is_some()
         && m >= 8
-        && k % 256 == 0
+        && k.is_multiple_of(256)
         && k >= 256
         && tiled_mm_enabled()
         && tiled_arch_ok()

@@ -21,8 +21,10 @@
 ///   unpacked to s8 A-fragment words at load time with a borrow-free SWAR:
 ///   for element x = nibble | (qhbits << 4) in [0,63], the s8 byte (x - 32)
 ///   is computed WORD-wise as
+///   ```
 ///   v = (((ql >> sh) & 0x0F0F0F0F) | ((((qh >> qsh) & 0x03030303)) << 4))
-///   + 0x60606060 ^ 0x80808080
+///       + 0x60606060 ^ 0x80808080
+///   ```
 ///   (per-byte x + 96 never carries -- x <= 63 -- and the bit-7 toggle maps
 ///   x + 96 to the two's-complement encoding of x - 32 for both halves of
 ///   the range). 8 ops per 4-element word instead of ~28 scalar ones.
