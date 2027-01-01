@@ -1,8 +1,11 @@
 # The org toolchain floor (owner ruling 2026-12-30, org #9): stable
 # 1.101.0 — the x86_64 + CI surface, matching the other org repos.
 #
-# aarch64 EXCEPTION (#58, org #9 option b): the GB10 targets keep
-# nightly-2026-04-03 — kernels' four NEON feature gates
+# aarch64 EXCEPTION (#58, org #9 option b; bumped 2027-01-01 to clear
+# model-hub's 1.98 MSRV floor — the old nightly-2026-04-03 (rustc 1.96)
+# walled the aarch64 workspace at cargo's MSRV validation, #58's recorded
+# finding): the GB10 targets keep nightly-2027-01-01 (rustc 1.103.0-nightly)
+# — kernels' four NEON feature gates
 # (stdarch_neon_f16, stdarch_neon_dotprod, stdarch_arm_hints, f16)
 # are E0554 on stable. aarch64 builds resolve it via RUSTUP_TOOLCHAIN
 # env pins in the GB10 build scripts (rustup precedence: env wins over

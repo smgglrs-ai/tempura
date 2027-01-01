@@ -22,7 +22,7 @@
 set -uo pipefail
 # aarch64 exception (#58, org #9 option b): repo pin is stable 1.101.0;
 # aarch64's NEON gates need the nightly — env wins over rust-toolchain.toml.
-if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2026-04-03; fi
+if [ "$(uname -m)" = "aarch64" ]; then export RUSTUP_TOOLCHAIN=nightly-2027-01-01; fi
 # big.LITTLE (verified on all three GB10s): X925 perf = 5-9,15-19
 # (3.9 GHz); A725 = 0-4,10-14 (2.808 GHz). Engine processes pinned;
 # affinity is scheduling, not arithmetic.
@@ -70,7 +70,7 @@ if [ -z "${SKIP_BUILD:-}" ]; then
     for h in $R1 $R2; do
         # fail LOUDLY: a swallowed remote build failure left d33b with no
         # binary and the gate timing out at /health (run-1 finding)
-        ssh $h "cd \"$W\" && export RUSTUP_TOOLCHAIN=nightly-2026-04-03 NIXL_PREFIX=$NIXL_PREFIX LD_LIBRARY_PATH=$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib && export LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -p tempura --features $FEAT $PROFILE_FLAG" 2>&1 | tail -n 2 \
+        ssh $h "cd \"$W\" && export RUSTUP_TOOLCHAIN=nightly-2027-01-01 NIXL_PREFIX=$NIXL_PREFIX LD_LIBRARY_PATH=$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib && export LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -p tempura --features $FEAT $PROFILE_FLAG" 2>&1 | tail -n 2 \
             || { echo "FAIL: remote build on $h"; exit 1; }
         ssh $h "[ -x \"$W/target/$PROFILE/tempura\" ]" || { echo "FAIL: no tempura binary on $h"; exit 1; }
     done

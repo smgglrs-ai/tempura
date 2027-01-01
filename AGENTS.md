@@ -41,7 +41,7 @@ gx10-d33b.local (192.168.1.93); aarch64 Grace-Blackwell (sm_121), 20 cores,
 122 GB UNIFIED memory (device memory IS host memory — no cuda_copy needed in
 UCX for device-adjacent transfers), driver 620.70.10, CUDA 13.5 (nvcc at
 /usr/local/cuda-13.5/bin, OFF PATH), RHEL 10.3, rustc 1.100.1 + the pinned
-nightly-2026-04-03 aarch64. **BIG.LITTLE TOPOLOGY (verified on all three,
+nightly-2027-01-01 aarch64. **BIG.LITTLE TOPOLOGY (verified on all three,
 2026-12-11): Cortex-X925 PERFORMANCE cores = CPUs 5-9 and 15-19 (3.9 GHz);
 Cortex-A725 efficiency = CPUs 0-4 and 10-14 (2.808 GHz)** — the O/S
 scheduler splits threads freely over BOTH, so any unpinned parallel run
@@ -2539,7 +2539,7 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # 1.101.0 (org #9 option b, 2026-12-31): the
                          # x86_64/CI surface — with ONE formalized
                          # exception, tracked debt #58: aarch64 (the GB10
-                         # targets) resolves nightly-2026-04-03 via
+                         # targets) resolves nightly-2027-01-01 via
                          # RUSTUP_TOOLCHAIN env pins in the GB10 build
                          # scripts (kernels' four NEON feature gates are
                          # E0554 on stable); the cargo-oxide flows env-pin
