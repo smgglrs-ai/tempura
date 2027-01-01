@@ -1359,6 +1359,53 @@ fn main() {
                 );
             }
 
+            // The SLOT-SUBMIT route (#57 aliasing fix): the engine's m=1
+            // decode dispatch takes the scratch slot and submits
+            // kpar_d2d_into_on into it -- a wrapper the forward_kpar_d2d
+            // arms above do not cover.
+            {
+                let label = format!("requant-slot [n={n}, k={k}, k_store={k_store}]");
+                let out: Arc<Tensor<f32>> = api::zeros::<f32>(&[n])
+                    .sync_on(&stream)
+                    .expect("slot out alloc")
+                    .into();
+                let x1 = upload(&x_host, &stream);
+                unsafe {
+                    oxide
+                        .submit_kpar_d2d_into_on(
+                            &x1,
+                            &packed,
+                            (*out).clone(),
+                            n,
+                            k_blocks,
+                            stream.cu_stream(),
+                        )
+                        .expect("slot submit");
+                }
+                let got = out.to_host_vec().sync_on(&stream).expect("slot dl");
+                let mut max_rel = 0f64;
+                let mut bad = 0usize;
+                let mut w_dec2 = Vec::new();
+                for row in 0..n {
+                    dequant_packed_row(&packed_host, row, k_blocks, &mut w_dec2);
+                    let wsum: f64 = w_dec2.iter().map(|v| (*v as f64).abs()).sum();
+                    let e = (got[row] as f64 - ref_out[row]).abs();
+                    let r = e / (wsum * 0.5 + 1e-30);
+                    if r > 1e-4 {
+                        bad += 1;
+                    }
+                    max_rel = max_rel.max(r);
+                }
+                let ok = bad == 0;
+                if !ok {
+                    any_fail = true;
+                }
+                println!(
+                    "  {label}: {} max_rel={max_rel:.3e} bad={bad}/{n} (gate 1e-4)",
+                    if ok { "OK" } else { "MISMATCH" },
+                );
+            }
+
             for &m in &[1usize, 16] {
                 let label = format!("requant [n={n}, k={k}, k_store={k_store}]");
                 let got: Vec<f32> = if m == 1 {
