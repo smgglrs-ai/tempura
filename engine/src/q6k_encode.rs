@@ -383,8 +383,12 @@ mod w4a16_shape_tests {
 
     /// The #57 rung-2a shape class: k=896 -> k_store=1024 (the exact
     /// q/o/gate/up/lm_head shapes of the Qwen2.5-0.5B census model).
-    /// Round-trip vs the ggml reference dequant, plus the pad block must
-    /// dequantize to EXACT zeros.
+    /// Round-trip vs the ggml reference dequant with a PER-ELEMENT bound:
+    /// half the group step (d*sc_g) + the d f16-narrowing at the element's
+    /// own magnitude. The census scales make d SUBNORMAL in f16 (~1.3e-5:
+    /// relative rounding up to ~0.24%, not 2^-11) -- a flat amax-based
+    /// bound under-covers that class. The pad block must dequantize to
+    /// EXACT zeros.
     #[test]
     fn roundtrip_at_w4a16_padded_shape() {
         use tempura_kernels::ggml::blocks::BlockQ6K;
@@ -394,7 +398,7 @@ mod w4a16_shape_tests {
         let w: Vec<f32> = (0..n * k)
             .map(|i| {
                 if i == 900 {
-                    42.0 // an outlier in the second block
+                    42.0 // an outlier in the second row's first block
                 } else {
                     let v = lcg(&mut seed) as f32 / (u32::MAX as f32 / 2.0) - 1.0;
                     v * 0.05
@@ -409,27 +413,52 @@ mod w4a16_shape_tests {
             unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const BlockQ6K, n_blocks) };
         let mut y = vec![0.0f32; n * k_store];
         for (r, row) in y.chunks_mut(k_store).enumerate() {
-            let blk: &[BlockQ6K] =
-                unsafe { std::slice::from_raw_parts(blocks[r * 4..].as_ptr() as *const BlockQ6K, 4) };
+            let blk: &[BlockQ6K] = unsafe {
+                std::slice::from_raw_parts(blocks[r * 4..].as_ptr() as *const BlockQ6K, 4)
+            };
             dequantize_row_q6_k(blk, &mut row[..]);
         }
-        // real region within class bound
+        let f32_to_f16 = |v: f32| {
+            tempura_kernels::ggml::helpers::f16_to_f32(
+                tempura_kernels::ggml::helpers::f32_to_f16(v),
+            )
+        };
         for r in 0..n {
             for blk in 0..4 {
-                let amax = w[r * k + blk * 256..(r * k + (blk + 1) * 256).min(k)]
-                    .iter()
-                    .fold(0.0f32, |a, &v| a.max(v.abs()));
-                // Class bound: half the group step (<= (gmax/31 + d)/2)
-                // plus the d f16-narrowing at full weight scale
-                // (|w| <= amax, relative 2^-11).
-                let bound = amax * (0.5 / 31.0 + f32::powi(2.0, -11)) + 1e-30;
-                for i in 0..256 {
-                    let idx = blk * 256 + i;
-                    if idx < k {
-                        let e = (y[r * k_store + idx] - w[r * k + idx]).abs();
-                        assert!(e <= bound, "row {r} blk {blk} elem {idx}: |e|={e} > {bound}");
+                // Re-derive the encoder's per-block d and per-group sc to
+                // build the per-element bound (the encoder's exact math).
+                let vals: Vec<f32> = (0..256)
+                    .map(|i| {
+                        let idx = blk * 256 + i;
+                        if idx < k { w[r * k + idx] } else { 0.0 }
+                    })
+                    .collect();
+                let amax = vals.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let d = if amax > 0.0 { amax / (31.0 * 127.0) } else { 0.0 };
+                let d16 = f32_to_f16(d);
+                let rel_d = if d > 0.0 { ((d16 - d) / d).abs() } else { 0.0 };
+                for g in 0..16usize {
+                    let gmax = vals[g * 16..g * 16 + 16]
+                        .iter()
+                        .fold(0.0f32, |a, &v| a.max(v.abs()));
+                    let sc = if d > 0.0 {
+                        (gmax / (31.0 * d)).ceil().clamp(1.0, 127.0)
                     } else {
-                        assert_eq!(y[r * k_store + idx], 0.0, "pad elem {idx} not zero");
+                        1.0
+                    };
+                    let step = d * sc;
+                    for l in 0..16 {
+                        let idx = blk * 256 + g * 16 + l;
+                        if idx < k {
+                            let e = (y[r * k_store + idx] - w[r * k + idx]).abs();
+                            let bound = step / 2.0 + w[r * k + idx].abs() * rel_d + 1e-30;
+                            assert!(
+                                e <= bound,
+                                "row {r} blk {blk} group {g} elem {idx}: |e|={e} > {bound}"
+                            );
+                        } else {
+                            assert_eq!(y[r * k_store + idx], 0.0, "pad elem {idx} not zero");
+                        }
                     }
                 }
             }
