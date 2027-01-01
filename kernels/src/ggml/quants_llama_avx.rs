@@ -674,7 +674,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k_avx(n: usize, x: &[BlockQ3K], y: &[BlockQ8K
             (((aux[1] >> 4) & KMASK2) | (((aux[2] >> 6) & KMASK1) << 4)) as i32,
             (((aux[0] >> 4) & KMASK2) | (((aux[2] >> 4) & KMASK1) << 4)) as i32,
             ((aux[1] & KMASK2) | (((aux[2] >> 2) & KMASK1) << 4)) as i32,
-            ((aux[0] & KMASK2) | (((aux[2] >> 0) & KMASK1) << 4)) as i32,
+            ((aux[0] & KMASK2) | ((aux[2] & KMASK1) << 4)) as i32,
         );
         scales128 = _mm_sub_epi8(scales128, m32);
         let scales_0 = _mm_cvtepi8_epi16(scales128);
@@ -843,7 +843,7 @@ pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(n: usize, x: &[BlockIQ2XXS], y: &[Bl
             );
             let s2_1_0 = _mm_set_epi64x(
                 signs64((aux32[1] >> 7) as usize & 127) as i64,
-                signs64((aux32[1] >> 0) as usize & 127) as i64,
+                signs64(aux32[1] as usize & 127) as i64,
             );
             let s2_1_1 = _mm_set_epi64x(
                 signs64((aux32[1] >> 21) as usize & 127) as i64,
@@ -851,7 +851,7 @@ pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(n: usize, x: &[BlockIQ2XXS], y: &[Bl
             );
             let s2_2_0 = _mm_set_epi64x(
                 signs64((aux32[3] >> 7) as usize & 127) as i64,
-                signs64((aux32[3] >> 0) as usize & 127) as i64,
+                signs64(aux32[3] as usize & 127) as i64,
             );
             let s2_2_1 = _mm_set_epi64x(
                 signs64((aux32[3] >> 21) as usize & 127) as i64,
@@ -1050,9 +1050,9 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(n: usize, x: &[BlockIQ2XS], y: &[Bloc
             let dot3_1 = _mm_maddubs_epi16(q2_3_1, q8s_3_1);
             let dot4_0 = _mm_maddubs_epi16(q2_4_0, q8s_4_0);
             let dot4_1 = _mm_maddubs_epi16(q2_4_1, q8s_4_1);
-            let sc1_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 0)));
+            let sc1_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32)));
             let sc1_1 = _mm_cvtepi8_epi16(_mm_srli_si128(
-                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 0)),
+                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32)),
                 8,
             ));
             let sc2_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 1)));
@@ -1199,9 +1199,8 @@ pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(n: usize, x: &[BlockIQ2S], y: &[BlockQ
             let dot2_0 = _mm_maddubs_epi16(q2_2_0, q8s_2_0);
             let dot2_1 = _mm_maddubs_epi16(q2_2_1, q8s_2_1);
             // scales: use get_k4_shuffle but split lo/hi
-            let sh0 = get_k4_shuffle(ib32 + 0);
-            let sh1 =
-                _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32 + 0) * 32 + 16) as *const __m128i);
+            let sh0 = get_k4_shuffle(ib32);
+            let sh1 = _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add(ib32 * 32 + 16) as *const __m128i);
             let sh2 = get_k4_shuffle(ib32 + 1);
             let sh3 =
                 _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32 + 1) * 32 + 16) as *const __m128i);
@@ -1285,7 +1284,7 @@ pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(n: usize, x: &[BlockIQ3XXS], y: &[Bl
             std::ptr::copy_nonoverlapping(gas.add(ib32 * 4), aux32.as_mut_ptr() as *mut u8, 8);
             let s2_1_0 = _mm_set_epi64x(
                 signs64((aux32[0] >> 7) as usize & 127) as i64,
-                signs64((aux32[0] >> 0) as usize & 127) as i64,
+                signs64(aux32[0] as usize & 127) as i64,
             );
             let s2_1_1 = _mm_set_epi64x(
                 signs64((aux32[0] >> 21) as usize & 127) as i64,
@@ -1293,7 +1292,7 @@ pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(n: usize, x: &[BlockIQ3XXS], y: &[Bl
             );
             let s2_2_0 = _mm_set_epi64x(
                 signs64((aux32[1] >> 7) as usize & 127) as i64,
-                signs64((aux32[1] >> 0) as usize & 127) as i64,
+                signs64(aux32[1] as usize & 127) as i64,
             );
             let s2_2_1 = _mm_set_epi64x(
                 signs64((aux32[1] >> 21) as usize & 127) as i64,
@@ -1675,7 +1674,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ
             let dot4_0 = mul_add_epi8_sse(delta2_0, q8_2_0);
             let dot4_1 = mul_add_epi8_sse(delta2_1, q8_2_1);
             let sc_ib = *sc.add(ib / 2);
-            let mut sc1_0 = _mm_set1_epi16((sc_ib >> 0) as i16);
+            let mut sc1_0 = _mm_set1_epi16(sc_ib as i16);
             let mut sc1_1 = _mm_set1_epi16((sc_ib >> 3) as i16);
             let mut sc2_0 = _mm_set1_epi16((sc_ib >> 6) as i16);
             let mut sc2_1 = _mm_set1_epi16((sc_ib >> 9) as i16);

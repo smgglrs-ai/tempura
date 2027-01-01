@@ -399,7 +399,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
             (((aux[1] >> 4) & KMASK2) | (((aux[2] >> 6) & KMASK1) << 4)) as i32,
             (((aux[0] >> 4) & KMASK2) | (((aux[2] >> 4) & KMASK1) << 4)) as i32,
             ((aux[1] & KMASK2) | (((aux[2] >> 2) & KMASK1) << 4)) as i32,
-            ((aux[0] & KMASK2) | (((aux[2] >> 0) & KMASK1) << 4)) as i32,
+            ((aux[0] & KMASK2) | ((aux[2] & KMASK1) << 4)) as i32,
         );
         scales128 = _mm_sub_epi8(scales128, m32);
         let all_scales = _mm256_cvtepi8_epi16(scales128);
@@ -488,7 +488,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -
             p16_3 = _mm256_sub_epi16(p16_3, q8s_3);
 
             p16_0 = _mm256_madd_epi16(
-                _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(is + 0)),
+                _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(is)),
                 p16_0,
             );
             p16_1 = _mm256_madd_epi16(
@@ -750,7 +750,7 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) -
         let mut bit: i32 = 0;
 
         for j in 0..(256 / 64) {
-            let scale_0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));
+            let scale_0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4((2 * j)));
             let scale_1 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
 
             let q5bits = _mm256_loadu_si256(q5 as *const __m256i);

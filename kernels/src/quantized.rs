@@ -10725,7 +10725,7 @@ mod q4k_bisect {
         let mut mk = |d: f32, n0: u8, n2: u8, n8: u8| {
             let mut qs = [0u8; 128];
             qs[0] = n0;
-            qs[2] = n2 << 0; // element 2 = low nibble of byte 2
+            qs[2] = n2; // element 2 = low nibble of byte 2
             qs[8] = n8; // element 8 = low nibble of byte 8
             BlockQ4K {
                 d: f16b(d),

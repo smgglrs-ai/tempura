@@ -2150,7 +2150,7 @@ pub fn gemm_q4k_8x8_scalar(
                     let uaux0 = u1 & KMASK1;
                     utmp[sb * 4 + 1] = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
                     utmp[sb * 4 + 2] = uaux0;
-                    utmp[sb * 4 + 0] = u0 & KMASK1;
+                    utmp[(sb * 4)] = u0 & KMASK1;
                 }
 
                 // Materialise as bytes (little-endian, consistent with C memcpy view).

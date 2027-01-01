@@ -2699,9 +2699,9 @@ pub unsafe fn ggml_gemm_q4_k_8x4_q8_k_generic(
                         ((utmp[base + 2] >> 4) & KMASK2) | (((utmp[base + 1] >> 6) & KMASK3) << 4);
                     let uaux = utmp[base + 1] & KMASK1;
                     utmp[base + 1] =
-                        (utmp[base + 2] & KMASK2) | (((utmp[base + 0] >> 6) & KMASK3) << 4);
+                        (utmp[base + 2] & KMASK2) | (((utmp[base] >> 6) & KMASK3) << 4);
                     utmp[base + 2] = uaux;
-                    utmp[base + 0] &= KMASK1;
+                    utmp[base] &= KMASK1;
                 }
 
                 // For each (k, m, j) compute dot products

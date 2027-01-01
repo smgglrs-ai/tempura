@@ -339,7 +339,7 @@ unsafe fn iqp_decode_iq2_xxs(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfa
             (aux32_0 >> 24) as u8,
         ];
 
-        let signs = (iqp_unpack_ksigns((aux32_1 >> 0) & 127) as u32)
+        let signs = (iqp_unpack_ksigns(aux32_1 & 127) as u32)
             | ((iqp_unpack_ksigns((aux32_1 >> 7) & 127) as u32) << 8)
             | ((iqp_unpack_ksigns((aux32_1 >> 14) & 127) as u32) << 16)
             | ((iqp_unpack_ksigns((aux32_1 >> 21) & 127) as u32) << 24);
@@ -434,7 +434,7 @@ unsafe fn iqp_decode_iq3_xxs(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfa
         *iscales.add(2 * ib32) = ls;
         *iscales.add(2 * ib32 + 1) = ls;
 
-        let signs = (iqp_unpack_ksigns((aux32 >> 0) & 127) as u32)
+        let signs = (iqp_unpack_ksigns(aux32 & 127) as u32)
             | ((iqp_unpack_ksigns((aux32 >> 7) & 127) as u32) << 8)
             | ((iqp_unpack_ksigns((aux32 >> 14) & 127) as u32) << 16)
             | ((iqp_unpack_ksigns((aux32 >> 21) & 127) as u32) << 24);
@@ -527,7 +527,7 @@ unsafe fn iqp_decode_iq1_s(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac:
         *iscales.add(2 * ib) = dl;
         *iscales.add(2 * ib + 1) = dl;
 
-        let idx0 = (x.qs[qs_off] as u32) | (((qh as u32 >> 0) & 7) << 8);
+        let idx0 = (x.qs[qs_off] as u32) | (((qh as u32) & 7) << 8);
         let idx1 = (x.qs[qs_off + 1] as u32) | (((qh as u32 >> 3) & 7) << 8);
         let idx2 = (x.qs[qs_off + 2] as u32) | (((qh as u32 >> 6) & 7) << 8);
         let idx3 = (x.qs[qs_off + 3] as u32) | (((qh as u32 >> 9) & 7) << 8);
@@ -570,7 +570,7 @@ unsafe fn iqp_decode_iq1_m(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac:
 
     for ib in 0..(QK_K / 32) {
         let sc_ib = sc[ib / 2];
-        *iscales.add(2 * ib) = (2 * ((sc_ib >> (6 * (ib % 2) as u32 + 0)) & 0x7) + 1) as i8;
+        *iscales.add(2 * ib) = (2 * ((sc_ib >> (6 * (ib % 2) as u32)) & 0x7) + 1) as i8;
         *iscales.add(2 * ib + 1) = (2 * ((sc_ib >> (6 * (ib % 2) as u32 + 3)) & 0x7) + 1) as i8;
 
         let qh0 = x.qh[qh_off];
@@ -677,7 +677,7 @@ unsafe fn iqp_interleave_x8(dst: *mut i8, vals: &[[i8; QK_K]; IQP_NB_ROWS], off:
         _mm256_permute2x128_si256(b0, b4, 0x20),
     );
     _mm256_storeu_si256(
-        dst.add(1 * 32) as *mut __m256i,
+        dst.add(32) as *mut __m256i,
         _mm256_permute2x128_si256(b1, b5, 0x20),
     );
     _mm256_storeu_si256(
@@ -1051,7 +1051,7 @@ pub unsafe fn iqp_gemm_8x8_q8_k_generic(
 
     for y in 0..(nr / 4) {
         let a_ptr: [*const BlockQ8K; 4] = [
-            vy.add((y * 4 + 0) * nb),
+            vy.add((y * 4) * nb),
             vy.add((y * 4 + 1) * nb),
             vy.add((y * 4 + 2) * nb),
             vy.add((y * 4 + 3) * nb),
@@ -1137,7 +1137,7 @@ pub unsafe fn iqp_gemm_8x8_q8_k(
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         for y in 0..(nr / 4) {
             let a_ptr: [*const BlockQ8K; 4] = [
-                vy.add((y * 4 + 0) * nb),
+                vy.add((y * 4) * nb),
                 vy.add((y * 4 + 1) * nb),
                 vy.add((y * 4 + 2) * nb),
                 vy.add((y * 4 + 3) * nb),
