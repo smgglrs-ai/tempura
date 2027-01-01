@@ -22342,6 +22342,18 @@ impl CutileGpuModel {
             self.nan_report("PF final-normed", &last_dev);
             self.nan_report("PF lm_head", &logits_dev);
         }
+        if let Ok(path) = std::env::var("TEMPURA_PF_DUMP_NORMED") {
+            use std::io::Write;
+            let host = last_dev
+                .to_host_vec()
+                .sync_on(self.matmul.stream())
+                .expect("PF dump dl");
+            let mut f = std::fs::File::create(&path).unwrap();
+            for v in host.iter() {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+            eprintln!("[dbg] PF final-normed dumped to {path}");
+        }
         self.download_logits(&logits_dev)
     }
 
