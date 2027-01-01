@@ -21,7 +21,7 @@
 ///   unpacked to s8 A-fragment words at load time with a borrow-free SWAR:
 ///   for element x = nibble | (qhbits << 4) in [0,63], the s8 byte (x - 32)
 ///   is computed WORD-wise as
-///   ```
+///   ```text
 ///   v = (((ql >> sh) & 0x0F0F0F0F) | ((((qh >> qsh) & 0x03030303)) << 4))
 ///       + 0x60606060 ^ 0x80808080
 ///   ```
