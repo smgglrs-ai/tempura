@@ -76,9 +76,13 @@ the hunts. Baseline: main 6cd437da CI-green.)**
   (33/56 GB -- the per-element round_via_f16 subnormal tree; the gptq
   twin verifies in 20s) -> verification-debt.md with the holding gates.
   **Sanitizer: memcheck over probe-q4k + probe-q6k (incl. the requant
-  arms) + decode-ops: 0 errors on all three**; racecheck/initcheck on
-  the probes [tail pending]. CI on PR #61: deny green, the Kani matrix
-  re-enumerated per push [final verdict pending]. The bench-batch m>=2
+  arms) + decode-ops: 0 errors on all three; racecheck probe-q4k: 0
+  hazards; racecheck probe-q6k + initcheck tails [pending]**. **CI on
+  PR #61 GREEN at the tip 87946340** (the awq roundtrip shard moved to
+  the debt file after a runner-shutdown casualty exposed that its f16
+  conversion tree OOMs CI's smaller runners -- it VERIFIED locally
+  twice at the org's 33 GB cap; the per-channel catch stays
+  unit-pinned). The bench-batch m>=2
   ragged-batch path at 0.5B-class dims (14 heads / 896 / q_pad 1024) is
   broken for GGUF and W4A16 ALIKE (the Q4_K_M sibling panics at m=2; a
   routed finding for the batch-machinery owner, not this round -- the
