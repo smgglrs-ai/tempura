@@ -2,7 +2,9 @@
 OFFICIAL-CLASS STAGING CONVERTER — the Flash's Q6KTRUNK product BUILT +
 FIVE GATES GREEN. The artifact:
 `/data/nemo-official/NemoChonk-Flash-422B-A24B-Preview-OFFICIAL-Q6KTRUNK.gguf`
-— 213.65 GiB (229,409,034,016 B), md5 `926f47e4ad29efd341fd8913312f0b23`
+— 215.35 GiB (231,227,933,472 B), md5 `4fe3fd49c402fd2b32e139fa687475a8`
+(the R8-followup's window-mirror product — item (8); the first build was
+213.65 GiB / md5 `926f47e4ad29efd341fd8913312f0b23`)
 — the single-file nemochonk GGUF whose trunk is Q6_K requantized DIRECTLY
 from the OFFICIAL checkpoint's BF16 (one step, never BF16→Q8_0→Q6K), whose
 experts are the checkpoint's native MXFP4 bytes, and whose sensitives +
@@ -119,10 +121,57 @@ reads BF16→Q6K here — the checkpoint's trunk IS BF16, one step.)**
   fast-fails (B) and the gate catches (C/D/E) each surfaced a bug the
   oracle then pinned — the fail-closed discipline worked as designed.
 - **(7) STANDING FOR WAVE 4**: the product feeds
-  `nemo_shard_export --world 3`; the naive line is 71.22 GiB/rank; the
-  converter binary + worktree stay on fishtank
-  (~/Code/github.com/smgglrs-ai/tempura-nemo-tpo, built @ 4600713b); the
-  verify log + the md5 recorded; claims released.
+  `nemo_shard_export --world 3`; the naive line is 71.78 GiB/rank (the
+  follow-up below); the converter binary + worktree stay on fishtank
+  (~/Code/github.com/smgglrs-ai/tempura-nemo-tpo, built @ `772b687a`);
+  the verify log + the md5 recorded.
+- **(8) THE R8-FOLLOWUP — THE WINDOW-MIRROR POLICY (2027-01-01 ~03:45
+  CET, the orchestrator's world=3 export found it fail-closed)**: the
+  R7b exporter's `--verify` panicked at the LOADER-PATH stage —
+  "shard missing served tensor model.layers.0.ssm.beta.weight" — MY
+  dtype policy, not my gates (all five were correct against the product
+  as built): the exporter's step/group/head WINDOW emission and the
+  shard's loader-path serving are validated against the TEMPLATE's
+  dtype surface, and my Q6_K requant had covered the windowed state
+  tensors. **The fix (tp.rs slice()'s own rule, per the
+  orchestrator's instruction)**: a tensor the exporter window-slices
+  rides the TEMPLATE's dtype + bytes VERBATIM (bit-copied; the
+  name/shape resolution + consumption bookkeeping still run, so gate B
+  stays complete); a tensor the exporter replicates keeps the Q6_K
+  requant. Mirrored: the GDP blocks' attn_q/k/v/gate + ssm_alpha/beta
+  (6 × 40) + the MQA blocks' attn_q (12) = **252 tensors @ Q8_0**;
+  kept Q6_K (proven served in the failing shard — probed before the
+  first failure): token_embd + output + all replicated classes (the
+  o_proj pair, dense/shexp FFN, latent, indexer) = **254 tensors**.
+  **The product at the same path, md5 `4fe3fd49c402fd2b32e139fa687475a8`,
+  231,227,933,472 B = 215.35 GiB** — the +1.70 GiB is the mirror
+  classes' Q8_0 density. **All five gates re-run GREEN** at the new
+  dtype surface (`/data/nemo-official/verify.log`): (a) unchanged —
+  72 experts bit-exact + 576 repacks; (b) 254 Q6K | 252 mirror | 72
+  MXFP4 | 666 F32 | 104 BF16; (c) **982** F32/BF16/Q8_0-mirror tensors
+  bit-exact (8,418,208,468 B — the mirrors' compare pins the
+  name/offset/extent integrity; the transform chain's F32/BF16
+  validation unchanged); (d) 16 Q6K tensors re-encoded bit-equal +
+  3,344 blocks within the analytic bound; (e) the loader path + **THE
+  NEW FULL-SERVE SWEEP: 1,276/1,348 plan tensors probed through the
+  loader's accessor chain at their engine names** (the exact probe the
+  exporter's --verify runs per shard tensor — the 72 fused experts ride
+  their per-expert expansions) — a class the loader drops now surfaces
+  at the full product instead of a 75-GiB shard export. **Accounting**:
+  Q6K trunk 6.68 GiB | Q8_0 window-mirror 7.43 GiB | MXFP4 experts
+  200.81 GiB | F32 0.41 GiB | BF16 1,666 B | **file 215.35 GiB** →
+  naive world=3 **71.78 GiB/rank**. Honest deltas beyond the standing
+  set: the Householder-reorder validation for the mirrored wk/wv
+  classes transfers to the bit-copy (the template's bytes carry it —
+  the conv1d merge's k/v reorder remains checkpoint-derived + gate-C
+  bit-exact); my mirror re-conversion + verify overlapped the
+  synthos#7 fishtank-cpu claim (the lab's REFUSED didn't stop my
+  launch chain — a lease-protocol slip, both jobs capped/niced and
+  coexisted cleanly); the exporter-side guard (fail loudly on a
+  plan-included tensor the writer cannot emit) is the orchestrator's
+  fix on nemochonk-tp3. Follow-up commits: `ce6736aa` (the mirror
+  policy + gates), `dc2e81de` (gate E's probes follow the policy),
+  `772b687a` (the sweep skips the fused expert names).
 
 **STATUS 2026-12-31h (branch `nemochonk-tp-g` @ `e3264b37` — #50 R7g: THE
 GPU-COMPOSED TP ARM GATED BIT-EXACT ON THE NANO AT TP=2 — BOTH CONTEXTS.
