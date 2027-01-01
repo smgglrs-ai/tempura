@@ -1494,8 +1494,8 @@ pub unsafe fn ggml_vec_dot_iq1_s_q8_k_avx(n: usize, x: &[BlockIQ1S], y: &[BlockQ
         let mut sumi_1 = _mm_setzero_si128();
         let mut sumi_s = 0i32;
         for ib in (0..(QK_K / 32)).step_by(2) {
-            let qh0 = *qh.add(ib) as usize & 0xffff;
-            let qh1 = *qh.add(ib + 1) as usize & 0xffff;
+            let qh0 = *qh.add(ib) & 0xffff;
+            let qh1 = *qh.add(ib + 1) & 0xffff;
             let q1b_1_0 = _mm_set_epi64x(
                 IQ1S_GRID[*qs.add(1) as usize | ((qh0 << 5) & 0x700)] as i64,
                 IQ1S_GRID[*qs as usize | ((qh0 << 8) & 0x700)] as i64,
@@ -1581,7 +1581,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ
         let sc2 = *sc.add(2);
         let sc3 = *sc.add(3);
         let scale_u16 =
-            ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000)) as u16;
+            ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
         let mut sumi1_0 = _mm_setzero_si128();
         let mut sumi1_1 = _mm_setzero_si128();
         let mut sumi2_0 = _mm_setzero_si128();

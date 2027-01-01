@@ -272,7 +272,7 @@ pub unsafe fn ggml_gemv_q4_k_8x8_q8_k(
 
                     // First sub-block scales
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(24 * sb) as *const u8,
+                        scales_base.offset(24 * sb),
                         utmp_0.as_mut_ptr() as *mut u8,
                         12,
                     );
@@ -284,7 +284,7 @@ pub unsafe fn ggml_gemv_q4_k_8x8_q8_k(
 
                     // Second sub-block scales
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(12 + sb * 24) as *const u8,
+                        scales_base.offset(12 + sb * 24),
                         utmp_1.as_mut_ptr() as *mut u8,
                         12,
                     );
@@ -710,7 +710,7 @@ pub unsafe fn ggml_gemm_q4_k_8x8_q8_k_avx2_tail(
                     let scales_base = bp.scales.as_ptr();
 
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(24 * sb) as *const u8,
+                        scales_base.offset(24 * sb),
                         utmp_0.as_mut_ptr() as *mut u8,
                         12,
                     );
@@ -721,7 +721,7 @@ pub unsafe fn ggml_gemm_q4_k_8x8_q8_k_avx2_tail(
                     utmp_0[0] &= KMASK1;
 
                     std::ptr::copy_nonoverlapping(
-                        scales_base.offset(12 + sb * 24) as *const u8,
+                        scales_base.offset(12 + sb * 24),
                         utmp_1.as_mut_ptr() as *mut u8,
                         12,
                     );

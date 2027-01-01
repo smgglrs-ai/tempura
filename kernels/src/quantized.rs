@@ -5146,8 +5146,7 @@ impl CpuMatMulQ4KOpt {
             let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
             let out_ptr = output.as_mut_ptr();
             let bq_ptr = b_quantized.as_ptr();
-            let act_q8k =
-                unsafe { std::slice::from_raw_parts(preq.q8k.as_ptr() as *const BlockQ8K, bpr) };
+            let act_q8k = unsafe { std::slice::from_raw_parts(preq.q8k.as_ptr(), bpr) };
             // Wave-1 step 8: the dot choice is hoisted ONCE (the
             // OnceLock read is not per row) -- default on an AVX2+FMA
             // host = the raw translation (the unchanged hot path;
@@ -11062,7 +11061,7 @@ mod preq_f32_family {
                     let v = unsafe { q6k_dot_block_avx2(&block, &a) };
                     if s.to_bits() != v.to_bits() {
                         n_diff += 1;
-                        let rel = ((s - v).abs() / s.abs().max(1e-30)) as f32;
+                        let rel = ((s - v).abs() / s.abs().max(1e-30));
                         worst = worst.max(rel);
                     }
                 }

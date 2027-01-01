@@ -859,7 +859,7 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -
     // Hoist 6-bit extraction masks (GCC: ymm9-ymm11)
     let m_12 = _mm256_set1_epi8(12);
     let m_48 = _mm256_set1_epi8(48);
-    let m_n64 = _mm256_set1_epi8(-64i8 as i8);
+    let m_n64 = _mm256_set1_epi8(-64_i8);
     // Hoist XMM scale shuffle constants before block loop. LLVM keeps sh0-sh3
     // in xmm5-xmm8 and reuses them for both halves (via vpunpcklbw/vpunpckhbw
     // that interleaves each scale byte with itself, letting sh0 select s0 from
