@@ -958,23 +958,24 @@ mod kani_proofs {
         assert!(out[idx] >= -16.0 && out[idx] <= 15.0);
     }
 
-    /// AWQ dequant, fully symbolic packed words over a concrete shape
-    /// (k=8, n=8, g=4 -- the smallest TWO-group shape; the round_via_f16
-    /// subnormal branches double the formula and CBMC OOMs the 33 GB cap
-    /// at k=16): no panic/OOB; the f16 round-trip of integers in
-    /// [-15, 15] is exact, so the value class is [-15, 15].
+    /// AWQ dequant over the smallest TWO-group shape (k=8, n=8, g=4),
+    /// with TWO symbolic packed words (one qweight word at k-index 0,
+    /// one qzeros word at group 0) and the rest concrete: the per-element
+    /// round_via_f16 subnormal branch tree makes the FULLY-symbolic
+    /// shard OOM CBMC at every cap tried (33/56 GB) -- this reduction
+    /// keeps the index-arithmetic safety + the value-class bound while
+    /// the composition (incl. full-word symbolism) is carried by
+    /// w4a16_awq_roundtrip_bounded (one fully-symbolic word, verified)
+    /// and the unit pins. No panic/OOB; the f16 round-trip of integers
+    /// in [-15, 15] is exact, so the value class is [-15, 15].
     #[kani::proof]
     #[kani::unwind(20)]
     fn w4a16_awq_dequant_bounded() {
         let (n, k) = (8usize, 8usize);
-        let mut qweight = Vec::with_capacity(k * (n / 8));
-        for _ in 0..k * (n / 8) {
-            qweight.push(kani::any());
-        }
-        let mut qzeros = Vec::with_capacity(2 * (n / 8));
-        for _ in 0..2 * (n / 8) {
-            qzeros.push(kani::any());
-        }
+        let mut qweight = vec![0u32; k * (n / 8)];
+        qweight[0] = kani::any();
+        let mut qzeros = vec![0u32; 2 * (n / 8)];
+        qzeros[0] = kani::any();
         let scales: Vec<u16> = vec![one_f16(); 16];
         let mut out = vec![0f32; n * k];
         awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(4), &mut out).unwrap();
