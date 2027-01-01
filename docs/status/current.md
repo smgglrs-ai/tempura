@@ -109,15 +109,15 @@ green at the tip (Kani + deny + pages).)**
   re-baselined it from round-25's `3c82927a23eb6af3`; rank == the
   order-faithful reference BIT-EXACT, the 0.500x weight-store split
   preserved — the example's standing modes unchanged; `--tf` defaults
-  off). server-nixl green. CI on PR #60
+  off). server-nixl **124/0** (lib 115 + 3 + 6 across the suites, cargo
+  rc=0). CI on PR #60
   green. Diff-scoped Kani bill: verify-delta reports NO manifest-covered
   harnesses in scope (the changed surface is the serving seam + gate
   scripts + the example; the flush change is Tier-2 plumbing with
   `TEMPURA_TP_FLUSH_GRACE_MS=0` as its bisect probe) — CI's Kani battery
   confirms on the PR. The world-3/world-2 standing gates are NOT
   re-run: the round touched no engine-lib or wire code (the tp-gen
-  sentinel re-proves the one example they share). server-nixl **124/0**
-  (lib 115 + 3 + 6 across the suites, cargo rc=0).
+  sentinel re-proves the one example they share).
 
 - **(4) THE RECORD.** Issue #51 closed with both dispositions (the
   near-tie gate-design change cites the org law; the stall cites the
