@@ -1458,7 +1458,7 @@ mod tests {
         //          packed[j+4] = 10>>2 | ((1>>2) << 4) = 2 | 0 = 2  ... this needs the
         // actual encoder. Since we don't have quantize_row_q4_k, use a cross-check with
         // the existing function instead: build any block, call both functions, compare.
-        let mut x = [BlockQ4K {
+        let x = [BlockQ4K {
             d: f32_to_f16(0.25),
             dmin: f32_to_f16(0.01),
             scales: [

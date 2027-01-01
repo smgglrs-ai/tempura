@@ -594,7 +594,7 @@ mod tests {
             bsums[0] = (127 * (s0 as i32 + s8 as i32)) as i16;
             BlockQ8K { d, qs: act, bsums }
         };
-        let mut mk_a1 = || {
+        let mk_a1 = || {
             let mut act = [0i8; 256];
             act[0] = 1;
             let mut bsums = [0i16; 16];

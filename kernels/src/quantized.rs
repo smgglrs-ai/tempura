@@ -10715,7 +10715,7 @@ mod q4k_bisect {
 
         // Weight row: nibble 7@els 0/8 (A), nibble 0@el0 + nibble 1@el2
         // (B), nibble 7@els 0/8 (C); d = f16(74), f16(-2^-8), f16(74).
-        let mut mk = |d: f32, n0: u8, n2: u8, n8: u8| {
+        let mk = |d: f32, n0: u8, n2: u8, n8: u8| {
             let mut qs = [0u8; 128];
             qs[0] = n0;
             qs[2] = n2; // element 2 = low nibble of byte 2

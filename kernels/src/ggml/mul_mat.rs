@@ -919,7 +919,7 @@ mod tests {
             let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() - 0.5).collect();
             // quantize the activation row to the weight format's vec_dot
             // pairing (Q8_K for the K-quants, Q8_0 for the legacy pair)
-            let mut act_bytes: Vec<u8>;
+            let act_bytes: Vec<u8>;
             match gt {
                 crate::ggml::GgmlType::Q5_0 => {
                     let mut act = vec![unsafe { std::mem::zeroed::<BlockQ8_0>() }; nb];
@@ -1901,7 +1901,7 @@ mod tests {
             bsums[0] = (127 * (s0 as i32 + s8 as i32)) as i16;
             BlockQ8K { d, qs: act, bsums }
         };
-        let mut mk_a1 = || {
+        let mk_a1 = || {
             let mut act = [0i8; 256];
             act[0] = 1;
             let mut bsums = [0i16; 16];

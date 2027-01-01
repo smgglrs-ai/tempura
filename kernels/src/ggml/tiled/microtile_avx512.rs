@@ -648,7 +648,7 @@ mod tests {
 
         let mut t0: TileSrc0<256, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         super::super::unpack::unpack_iq4_xs(&weights, 1, 256, &mut t0);
-        let mut t1: TileSrc1<256, 1> = build_t1(&q8rows, 16);
+        let t1: TileSrc1<256, 1> = build_t1(&q8rows, 16);
         let mut t1_v: TileSrc1<256, 1> = build_t1(&q8rows, 16);
 
         let mut acc_avx2: TileAcc<256> = TileAcc::zeroed();
@@ -745,7 +745,7 @@ mod tests {
         let q8rows = make_q8k(0x621E, 16);
         let mut t0 = t0_nb16();
         unpack_iq2_xs(&w2xs, 1, 256, &mut t0);
-        let mut t1 = t1_256(&q8rows);
+        let t1 = t1_256(&q8rows);
         let mut t1_v = t1_256(&q8rows);
 
         let mut acc_scalar = acc256();
@@ -807,7 +807,7 @@ mod tests {
             .collect();
         let mut t0b = t0_nb8();
         unpack_iq3_xxs(&w3xxs, 1, 256, &mut t0b);
-        let mut t1b = t1_256(&q8rows);
+        let t1b = t1_256(&q8rows);
         let mut t1bv = t1_256(&q8rows);
         let mut acc_scalar_b = acc256();
         run_microtile_scalar::<256, 256, 256, NB_IQ4_XS>(&t0b, &t1b, 0, 0, &mut acc_scalar_b);

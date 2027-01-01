@@ -404,7 +404,7 @@ mod tests {
 
         // (t0 build, NB) per format; run the generic microtile and the
         // element-by-element mirror at the format's SUBBLK
-        let mut check = |nb: usize, t0: &TileSrc0<256, 1, 16>, name: &str| {
+        let check = |nb: usize, t0: &TileSrc0<256, 1, 16>, name: &str| {
             let subblk = subblk_of_nb(nb);
             let mut acc: TileAcc<256> = TileAcc::zeroed();
             run_microtile_scalar::<256, 256, 256, 16>(t0, &t1, 0, 0, &mut acc);
@@ -445,7 +445,7 @@ mod tests {
         }
         // NB=8 formats (SUBBLK=32) -- TileSrc0<.., 8> needs the NB=8
         // check variant
-        let mut check8 = |t0: &TileSrc0<256, 1, NB_IQ4_XS>, name: &str| {
+        let check8 = |t0: &TileSrc0<256, 1, NB_IQ4_XS>, name: &str| {
             let subblk = subblk_of_nb(NB_IQ4_XS);
             let mut acc: TileAcc<256> = TileAcc::zeroed();
             run_microtile_scalar::<256, 256, 256, NB_IQ4_XS>(t0, &t1, 0, 0, &mut acc);
