@@ -842,7 +842,7 @@ mod tests {
                 family in prop::sample::select(FAMILIES.to_vec()),
             ) {
                 let tools = sample_tools();
-                let parser = ToolCallParser::for_model(&tools, &family);
+                let parser = ToolCallParser::for_model(&tools, family);
                 if let Some(calls) = parser.parse(&text) {
                     assert_only_known_tools(&calls, &tools)?;
                 }

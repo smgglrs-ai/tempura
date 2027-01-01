@@ -1526,9 +1526,8 @@ where
             } // end Attention block
 
             // --- FFN block ---
-            let ffn_normed;
-            if cfg.parallel_attn_ffn {
-                ffn_normed = normed.clone();
+            let ffn_normed = if cfg.parallel_attn_ffn {
+                normed.clone()
             } else {
                 let post_ln_w = weights
                     .get(&format!("{prefix}.post_attention_layernorm.weight"))
@@ -1569,8 +1568,8 @@ where
                         )
                         .unwrap();
                 }
-                ffn_normed = normed2;
-            }
+                normed2
+            };
 
             let up_w = weights
                 .get(&format!("{prefix}.mlp.up_proj.weight"))

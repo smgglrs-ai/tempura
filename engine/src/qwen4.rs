@@ -2108,8 +2108,7 @@ fn forward_qwen4_exec(
                 );
             }
             let mut envelope = vec![0.0f32; world * rows * vocab_loc];
-            ep.as_deref_mut()
-                .expect("tp mode requires the EP exchange")
+            ep.expect("tp mode requires the EP exchange")
                 .gather(&seg, &mut envelope)
                 .unwrap_or_else(|e| panic!("ep gather (lm_head): {e}"));
             let mut padded = vec![0.0f32; rows * vocab_padded];

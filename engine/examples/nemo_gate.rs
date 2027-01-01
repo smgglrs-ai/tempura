@@ -621,7 +621,7 @@ fn main() {
         std::process::exit(2);
     }
     let model_path = Path::new(&args[1]);
-    let corpus_path = args.get(2).map(|s| Path::new(s));
+    let corpus_path = args.get(2).map(Path::new);
     let mode = args.get(3).map(|s| s.as_str()).unwrap_or("all");
 
     // FAIL CLOSED on the vacuous-GPU-arm class (found by the R7c

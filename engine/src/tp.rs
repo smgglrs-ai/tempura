@@ -1327,9 +1327,8 @@ impl ShardedQuantWeights {
         let block_check = |name: &str, dtype: GgmlType, span: usize| -> TpResult<()> {
             if !span.is_multiple_of(dtype.block_size()) {
                 return err(format!(
-                    "{name}: {span} elems not divisible by the {} block size {} \
+                    "{name}: {span} elems not divisible by the {dtype:?} block size {} \
                      (quantized TP requires block-aligned splits)",
-                    format!("{dtype:?}"),
                     dtype.block_size()
                 ));
             }
@@ -1563,7 +1562,7 @@ impl ShardedQuantWeights {
                             ProjWeight::F32(if replicated_kv {
                                 w.to_vec()
                             } else if is_head {
-                                shard_rows_pad_zeros(&w, h, row_lo, real, loc)
+                                shard_rows_pad_zeros(w, h, row_lo, real, loc)
                             } else {
                                 w[row_lo * h..(row_lo + real) * h].to_vec()
                             }),
@@ -1626,7 +1625,7 @@ impl ShardedQuantWeights {
                         }
                         map.insert(
                             name,
-                            ProjWeight::F32(shard_cols_range(&w, in_dim, col_lo, real)),
+                            ProjWeight::F32(shard_cols_range(w, in_dim, col_lo, real)),
                         );
                     }
                 }

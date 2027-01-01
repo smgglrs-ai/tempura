@@ -765,16 +765,16 @@ fn main() {
         hdr = hdr_len,
         n = kept.len(),
     );
-    let ladder = a.ladder_gib.or_else(|| {
-        // The two known #53 classes
-        if cfg.num_layers == 52 && cfg.hidden_size == 5632 {
+    // The two known #53 classes
+    let ladder = a
+        .ladder_gib
+        .or(if cfg.num_layers == 52 && cfg.hidden_size == 5632 {
             Some(108.7)
         } else if cfg.num_layers == 40 && cfg.hidden_size == 3072 {
             Some(26.5)
         } else {
             None
-        }
-    });
+        });
     match ladder {
         Some(line) => {
             let delta = 100.0 * (file_gib / line - 1.0);

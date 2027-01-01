@@ -50,7 +50,7 @@ fn main() {
         vec![1]
     };
 
-    eprintln!("Prompt: {} tokens {:?}", prompt_ids.len(), &prompt_ids);
+    eprintln!("Prompt: {} tokens {:?}", prompt_ids.len(), prompt_ids);
 
     let params = SamplingParams {
         temperature,
@@ -75,7 +75,7 @@ fn main() {
         eprintln!(
             "  pos={}: top5={:?}",
             prompt_ids.len() - 1,
-            &top[..5]
+            top[..5]
                 .iter()
                 .map(|(i, v)| format!("{}({:.4})", i, v))
                 .collect::<Vec<_>>()
@@ -88,7 +88,7 @@ fn main() {
         eprintln!(
             "  pos={}: top5={:?}",
             prompt_ids.len(),
-            &top1[..5]
+            top1[..5]
                 .iter()
                 .map(|(i, v)| format!("{}({:.4})", i, v))
                 .collect::<Vec<_>>()
@@ -101,7 +101,7 @@ fn main() {
         eprintln!(
             "  pos={}: top5={:?}",
             prompt_ids.len() + 1,
-            &top2[..5]
+            top2[..5]
                 .iter()
                 .map(|(i, v)| format!("{}({:.4})", i, v))
                 .collect::<Vec<_>>()
@@ -141,7 +141,7 @@ fn main() {
         timing.prompt_ms, timing.generation_ms, timing.tokens_per_second
     );
 
-    eprintln!("Output token IDs: {:?}", &tokens);
+    eprintln!("Output token IDs: {:?}", tokens);
     if let Some(ref tok) = tokenizer {
         let decoded = tok
             .decode(&tokens)

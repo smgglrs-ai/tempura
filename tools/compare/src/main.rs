@@ -389,7 +389,7 @@ fn print_divergence(result: &PromptResult, index: usize, label_a: &str, label_b:
             s.to_string()
         }
     };
-    println!("  [{index}] {:?} -- diverged", &result.prompt);
+    println!("  [{index}] {:?} -- diverged", result.prompt);
     if let Some(pos) = result.first_diff_char {
         println!("    {label_a:12}: \"{}\"", preview(a));
         println!("    {label_b:12}: \"{}\"", preview(b));

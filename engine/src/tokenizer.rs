@@ -1240,7 +1240,7 @@ mod tests {
                     ids.iter().map(|i| tok.decode(&[*i]).unwrap()).collect();
                 prop_assert_eq!(&joined, &expected.join(" "));
                 // encode never fails on arbitrary text either
-                tok.encode(&"\u{1F600}\u{00E9}<wired>").unwrap();
+                tok.encode("\u{1F600}\u{00E9}<wired>").unwrap();
             }
 
             /// (c) Chat-template determinism: rendering is a pure
