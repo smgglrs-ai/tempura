@@ -1369,7 +1369,7 @@ fn main() {
                     .sync_on(&stream)
                     .expect("slot out alloc");
                 let x1 = upload(&x_host, &stream);
-                let returned: Tensor<f32> = unsafe {
+                let returned: Arc<Tensor<f32>> = unsafe {
                     oxide
                         .submit_kpar_d2d_into_on(
                             &x1,
