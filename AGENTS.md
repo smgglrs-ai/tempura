@@ -290,12 +290,27 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   scheduler, prefix caching, spec decode, logprobs/tools stay
   monolithic-only; session cap TEMPURA_TP_MAX_SESSIONS=8 with clean
   503s; SSE prefix-delta streaming per the PD discipline). GATE
-  scripts/tp-server-equivalence.sh: TP=2 (two processes, loopback
-  NIXL) text-identical vs the monolithic server on Qwen3-0.6B-Q8_0 —
-  greedy completions, 3-concurrent, completions streaming (TP stream
-  vs mono non-stream: mono /v1/completions ignores stream — the PD
-  gate's shape), chat non-stream + chat stream-vs-stream; the sampled
-  arm is smoke-only (the sum-order class at the draw, recorded). The
+  scripts/tp-server-equivalence.sh — REDESIGNED #51 (2027-01-01): the
+  text-identity arms are TP-vs-TP (like-for-like association: the
+  solo-TP per-request reference vs concurrent/streaming/stop/chat
+  arms + a determinism arm — same prompt twice, byte-identical); the
+  CROSS-ENGINE claim is the tp_gate --tf TEACHER-FORCED anchor (nll
+  band + per-position argmax agreement + the near-tie decomposition
+  of every divergence vs mono — TP-vs-mono free-running greedy text
+  is NEVER asserted: the association near-tie class diverges by
+  design, one argmax flip free-runs into a different continuation,
+  org AGENTS practice 4; TP-vs-mono divergences are recorded
+  informationally, 1-of-8 standing prompts at the redesign). The
+  serving flush carries TEMPURA_TP_FLUSH_GRACE_MS (default 200, =0
+  the round-26 bisect): the #51 RING_AG_STALL — the ms=0 flush
+  returns the instant a write is in flight, the worker blocks on its
+  control socket, and the just-posted argmax segment's notification
+  AM is orphaned in the sender's queue — the grace waits out exactly
+  that window. Two processes, loopback NIXL, on Qwen3-0.6B-Q8_0:
+  greedy completions x8 prompts, 3-concurrent, completions streaming,
+  stop-sequence truncation, chat non-stream + chat stream-vs-stream,
+  chat-stop; the sampled arm is smoke-only (the sum-order class at
+  the draw, recorded). The
   mono arm pins the TP v1 f32-KV storage class via TEMPURA_CPU_KV_F32
   (TP v1 rejects use_f16_kv at the engine gate). TWO TRANSPORT BUGS
   FOUND+FIXED BY THE GATE (both in tp-ring/nixl.rs): (1) the
@@ -2094,8 +2109,11 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       --tp-ctrl` — rank 0 serves OpenAI-compatible HTTP through the sharded
       forward over the NIXL/UCX ring, workers execute broadcast frames;
       greedy (argmax collective) + sampled decode, non-streaming + SSE,
-      session cap with 503s; gated text-identical vs the monolithic server
-      (scripts/tp-server-equivalence.sh); v1 single-session-per-step (no
+      session cap with 503s; gated TP-vs-TP text-identical + the
+      tp_gate --tf teacher-forced anchor vs mono (#51 — the org-law
+      bar: TP-vs-mono free-running greedy text is never asserted,
+      the f32-association near-tie class diverges by design);
+      scripts/tp-server-equivalence.sh; v1 single-session-per-step (no
       batch scheduler/prefix-cache/spec on the TP path — recorded scope)
 
 **CPU inference**
