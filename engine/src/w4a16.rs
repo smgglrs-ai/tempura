@@ -982,7 +982,7 @@ mod kani_proofs {
     /// packed at qweight[0][0] dequantizes to exactly the per-slot codes
     /// under the AWQ interleave at out[0..8][0].
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(20)]
     fn w4a16_awq_roundtrip_bounded() {
         let (n, k) = (8usize, 8usize);
         let word: u32 = kani::any();
