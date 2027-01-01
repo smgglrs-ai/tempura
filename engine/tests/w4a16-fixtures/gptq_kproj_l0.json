@@ -1,0 +1,42 @@
+{
+ "name": "gptq_kproj_l0",
+ "qweight": {
+  "dtype": "u32",
+  "shape": [
+   112,
+   128
+  ],
+  "file": "gptq_kproj_l0.qweight.bin"
+ },
+ "qzeros": {
+  "dtype": "u32",
+  "shape": [
+   7,
+   16
+  ],
+  "file": "gptq_kproj_l0.qzeros.bin"
+ },
+ "scales": {
+  "dtype": "f16",
+  "shape": [
+   7,
+   128
+  ],
+  "file": "gptq_kproj_l0.scales.bin"
+ },
+ "g_idx": {
+  "dtype": "i32",
+  "shape": [
+   896
+  ],
+  "file": "gptq_kproj_l0.g_idx.bin"
+ },
+ "oracle_f32": {
+  "dtype": "f32",
+  "shape": [
+   128,
+   896
+  ],
+  "file": "gptq_kproj_l0.oracle_f32.bin"
+ }
+}
