@@ -314,6 +314,11 @@ fn build_gguf_model(
     // CPU-only: the GPU mixer kernel is rung T2; refuse --device cuda
     // fail-closed rather than silently building the wrong forward.
     if config.architecture == tempura_engine::config::Architecture::MatmulFree {
+        // cfg-gated: the param is the cfg-split use_gpu/_use_gpu pair above —
+        // #66's auto-merged MatmulFree guard referenced the cutile arm's name
+        // ungated (different hunks, semantically incompatible; caught by the
+        // full-workspace compile, invisible to every -p-scoped check).
+        #[cfg(feature = "cutile")]
         if use_gpu {
             panic!(
                 "--device cuda: the matmulfree family is CPU-only at T1 \
