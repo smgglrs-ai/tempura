@@ -1369,21 +1369,19 @@ fn main() {
                     .sync_on(&stream)
                     .expect("slot out alloc");
                 let x1 = upload(&x_host, &stream);
-                let out_ptr = out_tensor.device_pointer().cu_deviceptr();
-                let out: Arc<Tensor<f32>> = Arc::new(out_tensor);
-                unsafe {
+                let returned: Tensor<f32> = unsafe {
                     oxide
                         .submit_kpar_d2d_into_on(
                             &x1,
                             &packed,
-                            Arc::try_unwrap(Arc::clone(&out)).unwrap(),
+                            out_tensor,
                             n,
                             k_blocks,
                             stream.cu_stream(),
                         )
-                        .expect("slot submit");
-                }
-                let got = out.to_host_vec().sync_on(&stream).expect("slot dl");
+                        .expect("slot submit")
+                };
+                let got = returned.to_host_vec().sync_on(&stream).expect("slot dl");
                 let mut max_rel = 0f64;
                 let mut bad = 0usize;
                 let mut w_dec2 = Vec::new();
