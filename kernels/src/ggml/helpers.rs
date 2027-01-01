@@ -419,6 +419,10 @@ mod tests {
     }
 
     fn reference_gelu(x: f32) -> f32 {
+        // Verbatim llama.cpp constant (ggml-cpu/vec.h:
+        // 0.79788456080286535587989211986876f) — digits kept for the
+        // translation tie.
+        #[allow(clippy::excessive_precision)]
         const SQRT_2_OVER_PI: f32 = 0.797_884_56;
         const GELU_COEF_A: f32 = 0.044715;
         0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh())
