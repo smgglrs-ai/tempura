@@ -18,8 +18,9 @@
 //! Common: `--tokens K` (prompt length, deterministic pseudo-tokens),
 //! `--decode K` (decode steps after prefill), `--bench K` (repeat the
 //! prefill K times, fresh session each, report median), `--tf K`
-//! (teacher-forced anchor leg: prefill `--tokens` then K teacher-forced
-//! m=1 steps over the SAME pseudo-token sequence, printing per-step
+//! (teacher-forced anchor leg: prefill `--tokens` ids of the fixed
+//! REAL-TEXT passage (TF_TEXT, tokenized by the model's own GGUF
+//! tokenizer) then K teacher-forced m=1 steps, printing per-step
 //! -log p(next)/argmax/top-2 — the #51 cross-engine bar; free-running
 //! greedy text identity is NOT comparable across f32 association
 //! classes, ppl + agreement are — the "edge of chaos" ruling,
