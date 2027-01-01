@@ -86,8 +86,7 @@ const QK_K: usize = 256;
 fn mmla_arm_active() -> bool {
     static MMLA_ARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MMLA_ARM.get_or_init(|| {
-        std::arch::is_aarch64_feature_detected!("i8mm")
-            && std::env::var("TEMPURA_NO_MMLA").is_err()
+        std::arch::is_aarch64_feature_detected!("i8mm") && std::env::var("TEMPURA_NO_MMLA").is_err()
     })
 }
 
@@ -1106,11 +1105,7 @@ pub unsafe fn ggml_vec_dot_q2_k_q8_k(n: usize, x: &[BlockQ2K], y: &[BlockQ8K]) -
 /// Returns the block's integer sum (SADDV) — the caller applies d.
 #[target_feature(enable = "sve")]
 #[inline(never)]
-unsafe fn q3_k_block_sve_vl128(
-    x_ptr: *const u8,
-    y_ptr: *const u8,
-    scale_ptr: *const i8,
-) -> i64 {
+unsafe fn q3_k_block_sve_vl128(x_ptr: *const u8, y_ptr: *const u8, scale_ptr: *const i8) -> i64 {
     let isum: i64;
     unsafe {
         core::arch::asm!(
@@ -1369,9 +1364,8 @@ unsafe fn ggml_vec_dot_q4_k_q8_k_sve_vl128(n: usize, x: &[BlockQ4K], y: &[BlockQ
         let dmin = y[i].d * f16_to_f32(x[i].dmin);
 
         // the C's NEON mins term, scalar-exact
-        let q8sums: [i32; 8] = std::array::from_fn(|k| {
-            y[i].bsums[2 * k] as i32 + y[i].bsums[2 * k + 1] as i32
-        });
+        let q8sums: [i32; 8] =
+            std::array::from_fn(|k| y[i].bsums[2 * k] as i32 + y[i].bsums[2 * k + 1] as i32);
         let mut utmp = [0u32; 4];
         unsafe {
             std::ptr::copy_nonoverlapping(x[i].scales.as_ptr(), utmp.as_mut_ptr() as *mut u8, 12);
@@ -1382,15 +1376,13 @@ unsafe fn ggml_vec_dot_q4_k_q8_k_sve_vl128(n: usize, x: &[BlockQ4K], y: &[BlockQ
         utmp[0] &= KMASK1;
 
         let mut mins = [0i32; 8];
-        mins[..4].copy_from_slice(
-            &mins8_lo.to_le_bytes().map(|b| b as i32),
-        );
-        mins[4..].copy_from_slice(
-            &mins8_hi.to_le_bytes().map(|b| b as i32),
-        );
+        mins[..4].copy_from_slice(&mins8_lo.to_le_bytes().map(|b| b as i32));
+        mins[4..].copy_from_slice(&mins8_hi.to_le_bytes().map(|b| b as i32));
         // prod lanes: (low + high fold), then the vaddvq sequential fold
         // (integer-exact — the order is transcription, not numerics)
-        let total = (0..4).map(|k| q8sums[k] * mins[k] + q8sums[k + 4] * mins[k + 4]).sum::<i32>();
+        let total = (0..4)
+            .map(|k| q8sums[k] * mins[k] + q8sums[k + 4] * mins[k + 4])
+            .sum::<i32>();
         sumf -= dmin * total as f32;
 
         // the 8 scale bytes for the j loop
@@ -2089,9 +2081,7 @@ fn sve_mmla_active() -> bool {
 /// TEMPURA_NO_MMLA).
 fn neon_mmla_active() -> bool {
     static NEON_MMLA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NEON_MMLA.get_or_init(|| {
-        mmla_arm_active() && std::env::var("TEMPURA_NO_NEON_MMLA").is_err()
-    })
+    *NEON_MMLA.get_or_init(|| mmla_arm_active() && std::env::var("TEMPURA_NO_NEON_MMLA").is_err())
 }
 
 /// The q4_K nrc==2 arch entry point: tiered MMLA dispatch with the
@@ -2866,7 +2856,11 @@ unsafe fn ggml_vec_dot_q4_k_q8_k_nrc2_sve_vl128(
         let decode = |blk: &BlockQ4K| -> ([u8; 8], [u8; 8]) {
             let mut utmp = [0u32; 4];
             unsafe {
-                std::ptr::copy_nonoverlapping(blk.scales.as_ptr(), utmp.as_mut_ptr() as *mut u8, 12);
+                std::ptr::copy_nonoverlapping(
+                    blk.scales.as_ptr(),
+                    utmp.as_mut_ptr() as *mut u8,
+                    12,
+                );
             }
             let mins8_lo = utmp[1] & KMASK1;
             let mins8_hi = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
@@ -2898,10 +2892,26 @@ unsafe fn ggml_vec_dot_q4_k_q8_k_nrc2_sve_vl128(
         let qs0 = q8sums(&y0[i]);
         let qs1 = q8sums(&y1[i]);
         let bias = [
-            mins0.iter().zip(&qs0).map(|(m, q)| *m as i32 * q).sum::<i32>(),
-            mins1.iter().zip(&qs0).map(|(m, q)| *m as i32 * q).sum::<i32>(),
-            mins0.iter().zip(&qs1).map(|(m, q)| *m as i32 * q).sum::<i32>(),
-            mins1.iter().zip(&qs1).map(|(m, q)| *m as i32 * q).sum::<i32>(),
+            mins0
+                .iter()
+                .zip(&qs0)
+                .map(|(m, q)| *m as i32 * q)
+                .sum::<i32>(),
+            mins1
+                .iter()
+                .zip(&qs0)
+                .map(|(m, q)| *m as i32 * q)
+                .sum::<i32>(),
+            mins0
+                .iter()
+                .zip(&qs1)
+                .map(|(m, q)| *m as i32 * q)
+                .sum::<i32>(),
+            mins1
+                .iter()
+                .zip(&qs1)
+                .map(|(m, q)| *m as i32 * q)
+                .sum::<i32>(),
         ];
 
         // -- the super-block scales + negated dmin products (the C's
@@ -3498,8 +3508,7 @@ mod tests {
         let k = 33 * 32;
         let x: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
         let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
-        let via_alias =
-            unsafe { super::super::quants_llama::ggml_vec_dot_q8_0_q8_0(k, &x, &y) };
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q8_0_q8_0(k, &x, &y) };
         let raw = unsafe { ggml_vec_dot_q8_0_q8_0_sve_vl128(k, &x, &y) };
         assert_eq!(
             via_alias.to_bits(),
@@ -3573,8 +3582,7 @@ mod tests {
         let k = 33 * 32;
         let x: Vec<BlockQ5_0> = (0..k / 32).map(|_| make_q5_0(&mut rng)).collect();
         let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
-        let via_alias =
-            unsafe { super::super::quants_llama::ggml_vec_dot_q5_0_q8_0(k, &x, &y) };
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q5_0_q8_0(k, &x, &y) };
         let raw = unsafe { ggml_vec_dot_q5_0_q8_0_sve_vl128(k, &x, &y) };
         assert_eq!(
             via_alias.to_bits(),
@@ -3627,8 +3635,7 @@ mod tests {
         let k = 33 * 32;
         let x: Vec<BlockQ5_1> = (0..k / 32).map(|_| make_q5_1(&mut rng)).collect();
         let y: Vec<BlockQ8_1> = (0..k / 32).map(|_| make_q8_1(&mut rng)).collect();
-        let via_alias =
-            unsafe { super::super::quants_llama::ggml_vec_dot_q5_1_q8_1(k, &x, &y) };
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q5_1_q8_1(k, &x, &y) };
         let raw = unsafe { ggml_vec_dot_q5_1_q8_1_sve_vl128(k, &x, &y) };
         assert_eq!(
             via_alias.to_bits(),
@@ -3681,8 +3688,7 @@ mod tests {
         let k = 256;
         let x: Vec<BlockQ2K> = (0..k / 256).map(|_| make_q2k(&mut rng)).collect();
         let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-        let via_alias =
-            unsafe { super::super::quants_llama::ggml_vec_dot_q2_k_q8_k(k, &x, &y) };
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q2_k_q8_k(k, &x, &y) };
         let raw = unsafe { ggml_vec_dot_q2_k_q8_k_sve_vl128(k, &x, &y) };
         assert_eq!(
             via_alias.to_bits(),
@@ -3735,8 +3741,7 @@ mod tests {
         let k = 256;
         let x: Vec<BlockQ3K> = (0..k / 256).map(|_| make_q3k(&mut rng)).collect();
         let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-        let via_alias =
-            unsafe { super::super::quants_llama::ggml_vec_dot_q3_k_q8_k(k, &x, &y) };
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q3_k_q8_k(k, &x, &y) };
         let raw = unsafe { ggml_vec_dot_q3_k_q8_k_sve_vl128(k, &x, &y) };
         assert_eq!(
             via_alias.to_bits(),
@@ -3789,8 +3794,7 @@ mod tests {
         let k = 256;
         let x: Vec<BlockQ4K> = (0..k / 256).map(|_| make_q4k(&mut rng)).collect();
         let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-        let via_alias =
-            unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(k, &x, &y) };
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(k, &x, &y) };
         let raw = unsafe { ggml_vec_dot_q4_k_q8_k_sve_vl128(k, &x, &y) };
         assert_eq!(
             via_alias.to_bits(),
@@ -3843,8 +3847,7 @@ mod tests {
         let k = 256;
         let x: Vec<BlockQ6K> = (0..k / 256).map(|_| make_q6k(&mut rng)).collect();
         let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-        let via_alias =
-            unsafe { super::super::quants_llama::ggml_vec_dot_q6_k_q8_k(k, &x, &y) };
+        let via_alias = unsafe { super::super::quants_llama::ggml_vec_dot_q6_k_q8_k(k, &x, &y) };
         let raw = unsafe { ggml_vec_dot_q6_k_q8_k_sve_vl128(k, &x, &y) };
         assert_eq!(
             via_alias.to_bits(),
@@ -3984,7 +3987,9 @@ mod tests {
                 (0..nb)
                     .map(|b| {
                         super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(
-                            256, &xs[b..b + 1], &ys[b..b + 1],
+                            256,
+                            &xs[b..b + 1],
+                            &ys[b..b + 1],
                         )
                         .abs() as f64
                     })
@@ -4209,7 +4214,9 @@ mod tests {
                 (0..nb)
                     .map(|b| {
                         super::super::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(
-                            256, &xs[b..b + 1], &ys[b..b + 1],
+                            256,
+                            &xs[b..b + 1],
+                            &ys[b..b + 1],
                         )
                         .abs() as f64
                     })
@@ -4328,12 +4335,7 @@ mod tests {
             let mut got = [0.0f32; 4];
             unsafe { ggml_vec_dot_q4_1_q8_1_nrc2(k, &mut got, &x0, &x1, &y0, &y1) };
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-                check_close(
-                    *g,
-                    *w,
-                    1e-4,
-                    &format!("q4_1 nrc2 tile lane {i} k={k}"),
-                );
+                check_close(*g, *w, 1e-4, &format!("q4_1 nrc2 tile lane {i} k={k}"));
             }
         }
     }
@@ -4363,7 +4365,12 @@ mod tests {
         let mut got = [0.0f32; 4];
         unsafe { ggml_vec_dot_q4_1_q8_1_nrc2(k, &mut got, &x0, &x1, &y0, &y1) };
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-            check_close(*g, *w, 1e-4, &format!("q4_1 nrc2-vs-generic lane {i} k={k}"));
+            check_close(
+                *g,
+                *w,
+                1e-4,
+                &format!("q4_1 nrc2-vs-generic lane {i} k={k}"),
+            );
         }
     }
 

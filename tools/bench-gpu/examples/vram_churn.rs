@@ -101,5 +101,9 @@ fn main() {
         std::thread::sleep(Duration::from_millis(nap_ms));
     }
     let _ = stream.synchronize();
-    println!("[churn] done after {} iters, {:.1}s", iter, start.elapsed().as_secs_f32());
+    println!(
+        "[churn] done after {} iters, {:.1}s",
+        iter,
+        start.elapsed().as_secs_f32()
+    );
 }

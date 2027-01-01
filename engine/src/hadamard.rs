@@ -194,7 +194,9 @@ mod tests {
     #[test]
     fn fwht_matches_dense_sylvester() {
         let n = 1024;
-        let x: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let x: Vec<f32> = (0..n)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
         let mut got = x.clone();
         HadamardRuntime::fwht(&mut got);
         let scale = 1.0 / (n as f32).sqrt();
@@ -226,12 +228,19 @@ mod tests {
             inverse: HashSet::new(),
             gdn_v_grouped: None,
         };
-        let x: Vec<f32> = (0..1024).map(|i| ((i * 53 % 97) as f32 - 48.0) / 48.0).collect();
+        let x: Vec<f32> = (0..1024)
+            .map(|i| ((i * 53 % 97) as f32 - 48.0) / 48.0)
+            .collect();
         let fwd = rt.prepare(&x, "w", 1, 1024).unwrap();
         let mut back = fwd.clone();
         rt.inverse_rows(&mut back, 1024);
         for i in 0..1024 {
-            assert!((back[i] - x[i]).abs() < 1e-4, "i={i}: {} vs {}", back[i], x[i]);
+            assert!(
+                (back[i] - x[i]).abs() < 1e-4,
+                "i={i}: {} vs {}",
+                back[i],
+                x[i]
+            );
         }
     }
 

@@ -222,8 +222,7 @@ impl PagedLoopbackWire {
             // ship straight from pool page memory (round 15)
             crate::net_transfer::send_paged_cache_pages(&mut tx, &paged)
                 .map_err(|e| e.to_string())?;
-            crate::net_transfer::send_extra_state_page(&mut tx, &t)
-                .map_err(|e| e.to_string())?;
+            crate::net_transfer::send_extra_state_page(&mut tx, &t).map_err(|e| e.to_string())?;
         }
         let mut rx = crate::net_transfer::PagedSessionReceiver::new(
             Box::new(rx),
@@ -261,12 +260,12 @@ fn wait_hydrated<F: FnMut() -> Result<ReceiverState, TransferError>>(
 #[cfg(feature = "nixl")]
 mod nixl_wires {
     use crate::config::ModelConfig;
+    use crate::net_transfer::HydratedSession;
     use crate::net_transfer::{
         header_from_session, send_paged_cache_pages, send_transfer_pages, MultiSessionAssembler,
         PageAssembler, PagedPageAssembler, TransferEndpoint, TransferError,
     };
     use crate::nixl_backend::{model_arena_bytes, MdExchange, NixlReceiver, NixlSender};
-    use crate::net_transfer::HydratedSession;
     use crate::session::SessionTransfer;
     use std::time::{Duration, Instant};
 
@@ -304,8 +303,8 @@ mod nixl_wires {
             let receiver =
                 NixlReceiver::new_sized("pd_eval_rx", &exchange, model_arena_bytes(config))
                     .map_err(|e| e.to_string())?;
-            let sender =
-                NixlSender::new("pd_eval_tx", "pd_eval_rx", &exchange).map_err(|e| e.to_string())?;
+            let sender = NixlSender::new("pd_eval_tx", "pd_eval_rx", &exchange)
+                .map_err(|e| e.to_string())?;
             Ok(Self {
                 sender,
                 receiver,
@@ -324,7 +323,8 @@ mod nixl_wires {
             drain_until_hydrated(&mut self.receiver, &mut self.multi, sid)?;
             let asm = self.multi.take_session(sid).ok_or("session vanished")?;
             Ok(HydratedSession::Contiguous(
-                asm.into_session().map_err(|e: TransferError| e.to_string())?,
+                asm.into_session()
+                    .map_err(|e: TransferError| e.to_string())?,
             ))
         }
     }
@@ -351,8 +351,8 @@ mod nixl_wires {
             let receiver =
                 NixlReceiver::new_sized("pd_eval_rxp", &exchange, model_arena_bytes(config))
                     .map_err(|e| e.to_string())?;
-            let sender =
-                NixlSender::new("pd_eval_txp", "pd_eval_rxp", &exchange).map_err(|e| e.to_string())?;
+            let sender = NixlSender::new("pd_eval_txp", "pd_eval_rxp", &exchange)
+                .map_err(|e| e.to_string())?;
             Ok(Self {
                 sender,
                 receiver,
@@ -391,7 +391,9 @@ mod nixl_wires {
                 sid,
                 n_state,
             );
-            self.sender.send_header(&header).map_err(|e| e.to_string())?;
+            self.sender
+                .send_header(&header)
+                .map_err(|e| e.to_string())?;
             // ship straight from pool page memory (round 15): identical
             // frames to paged_to_pages + send_pages, no owned-page pass
             send_paged_cache_pages(&mut self.sender, &paged).map_err(|e| e.to_string())?;
@@ -404,9 +406,7 @@ mod nixl_wires {
             loop {
                 for ev in self.receiver.poll().map_err(|e| e.to_string())? {
                     self.multi
-                        .apply_with(ev, |h| {
-                            PagedPageAssembler::new(h, total_pages, max_seq_len)
-                        })
+                        .apply_with(ev, |h| PagedPageAssembler::new(h, total_pages, max_seq_len))
                         .map_err(|e| e.to_string())?;
                 }
                 if self.multi.is_hydrated(sid) {
@@ -585,9 +585,10 @@ mod tests {
         let toks = corpus(&config);
         let mono = perplexity(&*model, &config, &toks, &opts()).expect("mono");
         let mut wire = PagedLoopbackWire::new(&config, 4, true);
-        let pd =
-            perplexity_pd(&*model, &config, &toks, &opts(), &mut |t, sid| wire.ship(t, sid))
-                .expect("pd");
+        let pd = perplexity_pd(&*model, &config, &toks, &opts(), &mut |t, sid| {
+            wire.ship(t, sid)
+        })
+        .expect("pd");
         assert_eq!(pd.count, mono.count);
         assert!(
             pd.nll.to_bits() == mono.nll.to_bits(),

@@ -11,7 +11,8 @@ use cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
 
 fn main() {
     let ctx = cuda_core::Context::new(0).unwrap();
-    let stream = ctx.new_stream().unwrap();    let mode = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+    let stream = ctx.new_stream().unwrap();
+    let mode = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
     let mut rounds = 0u64;
     loop {
         rounds += 1;

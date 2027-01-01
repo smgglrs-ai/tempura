@@ -12,8 +12,8 @@
 //! table.  This is the arithmetic the cutile paged gather mirrors on GPU
 //! (plan p20-paged-attention-kernel).
 
-use vstd::prelude::*;
 use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_bound};
+use vstd::prelude::*;
 
 verus! {
 

@@ -56,9 +56,8 @@ fn env_f64(name: &str, default: f64) -> f64 {
 /// same root the gpu-remote workflow uses.
 fn resolve_model_path(arg: Option<String>) -> PathBuf {
     let store = {
-        let cache = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| {
-            format!("{}/.cache", std::env::var("HOME").unwrap_or_default())
-        });
+        let cache = std::env::var("XDG_CACHE_HOME")
+            .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
         Path::new(&cache).join("tempura/models")
     };
     match arg {
@@ -153,8 +152,7 @@ fn greedy_generate(
         teacher_forced: follow.is_some(),
         elapsed_s: 0.0,
     };
-    let mut logits =
-        forward_catch(model, &mut session, prompt).expect("prefill forward failed");
+    let mut logits = forward_catch(model, &mut session, prompt).expect("prefill forward failed");
     while run.tokens.len() < max_new {
         let nan_count = logits.iter().filter(|v| v.is_nan()).count();
         if nan_count > 0 {
@@ -180,8 +178,7 @@ fn greedy_generate(
             Some(t) => t,
             None => break,
         };
-        logits =
-            forward_catch(model, &mut session, &[next]).expect("decode forward failed");
+        logits = forward_catch(model, &mut session, &[next]).expect("decode forward failed");
     }
     run.elapsed_s = t0.elapsed().as_secs_f64();
     run
@@ -263,15 +260,18 @@ fn compare_runs(cpu: &GreedyRun, gpu: &GreedyRun) -> Comparison {
 
 fn main() {
     let model_path = resolve_model_path(std::env::args().nth(1));
-    let prompt_text = std::env::var("TEMPURA_QUALITY_PROMPT")
-        .unwrap_or_else(|_| DEFAULT_PROMPT.to_string());
+    let prompt_text =
+        std::env::var("TEMPURA_QUALITY_PROMPT").unwrap_or_else(|_| DEFAULT_PROMPT.to_string());
     let max_new = env_usize("TEMPURA_QUALITY_TOKENS", DEFAULT_TOKENS);
     let min_agree = env_f64("TEMPURA_QUALITY_MIN_AGREE", DEFAULT_MIN_AGREE);
 
     println!("=== tempura GPU generation-quality validation (GPU vs CPU) ===\n");
     println!("  Model: {}", model_path.display());
     println!("  Prompt: {prompt_text:?}");
-    println!("  Tokens per side: {max_new}, min agreement: {:.0}%", min_agree * 100.0);
+    println!(
+        "  Tokens per side: {max_new}, min agreement: {:.0}%",
+        min_agree * 100.0
+    );
 
     // --- Load GGUF (GPU side; to_quantized_weights consumes the loader) ---
     println!("Loading GGUF (GPU side)...");
@@ -309,7 +309,7 @@ fn main() {
                 &[tempura_engine::tokenizer::ChatMessageInput {
                     role: "user".to_string(),
                     content: prompt_text.clone(),
-                ..Default::default()
+                    ..Default::default()
                 }],
                 true,
             )
@@ -329,7 +329,9 @@ fn main() {
         prompt_text
     };
     let prompt: Vec<u32> = match &tokenizer {
-        Some(tok) => tok.encode(&prompt_text).expect("prompt tokenization failed"),
+        Some(tok) => tok
+            .encode(&prompt_text)
+            .expect("prompt tokenization failed"),
         None => {
             // Same synthetic fallback as the other benches: quality numbers
             // are meaningless without a tokenizer, but the argmax agreement
@@ -360,8 +362,7 @@ fn main() {
     let loader_cpu =
         GgufLoader::from_file_quantized(&model_path).expect("failed to re-open GGUF file");
     let qw_cpu = loader_cpu.to_quantized_weights();
-    let mut cpu_model =
-        TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
+    let mut cpu_model = TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
     cpu_model.quantized_weights = Some(qw_cpu);
     println!("  Ready in {:.2}s", t2.elapsed().as_secs_f64());
 
@@ -387,7 +388,11 @@ fn main() {
     );
 
     println!("\n--- GPU greedy generation ---");
-    let follow = if teacher { Some(&cpu_run.tokens[..]) } else { None };
+    let follow = if teacher {
+        Some(&cpu_run.tokens[..])
+    } else {
+        None
+    };
     let gpu_run = greedy_generate(&wrapper, &config, &prompt, max_new, eos, follow);
     println!(
         "  GPU: {} tokens in {:.1}s ({:.1} tok/s), NaN entries: {}, {}",
@@ -415,8 +420,7 @@ fn main() {
             let mut prefix = prompt.clone();
             prefix.extend_from_slice(&cpu_run.tokens[..j]);
             let mut sess = InferenceSession::new(&config, TraceLevel::Off, 0);
-            let pl = forward_catch(&wrapper, &mut sess, &prefix)
-                .expect("selftest prefill failed");
+            let pl = forward_catch(&wrapper, &mut sess, &prefix).expect("selftest prefill failed");
             let dl = &gpu_run.logits[j];
             let mut max_abs = 0.0f32;
             let mut nan_diffs = 0usize;
@@ -479,7 +483,11 @@ fn main() {
         "  GPU NaN steps:  {} ({} entries, {})",
         gpu_run.nan_steps,
         gpu_run.nan_entries,
-        if gpu_run.nan_steps == 0 { "clean" } else { "FAIL" },
+        if gpu_run.nan_steps == 0 {
+            "clean"
+        } else {
+            "FAIL"
+        },
     );
     println!(
         "  NaN-mismatched logits entries (one side NaN): {}",
@@ -568,13 +576,19 @@ fn main() {
             std::io::stdout().flush().ok();
 
             let output = std::process::Command::new(&llama_bin)
-                .arg("-m").arg(&model_path)
-                .arg("-p").arg(&prompt_text)
-                .arg("-n").arg(max_new.to_string())
-                .arg("--temp").arg("0.0")
+                .arg("-m")
+                .arg(&model_path)
+                .arg("-p")
+                .arg(&prompt_text)
+                .arg("-n")
+                .arg(max_new.to_string())
+                .arg("--temp")
+                .arg("0.0")
                 .arg("--simple-io")
-                .arg("-ngl").arg("0")
-                .arg("-s").arg("42")
+                .arg("-ngl")
+                .arg("0")
+                .arg("-s")
+                .arg("42")
                 .output();
 
             let llama_tokens: Option<Vec<u32>> = match output {
@@ -639,10 +653,7 @@ fn main() {
 
             match llama_tokens {
                 Some(llama_toks) => {
-                    println!(
-                        " {} tokens",
-                        llama_toks.len()
-                    );
+                    println!(" {} tokens", llama_toks.len());
 
                     // Run tempura GPU with llama.cpp's tokens as the
                     // teacher-forced reference.
@@ -670,14 +681,12 @@ fn main() {
                     // argmax match llama.cpp's choice?
                     let agree_gpu = (0..n_follow)
                         .filter(|&i| {
-                            i < gpu_vs_llama.tokens.len()
-                                && gpu_vs_llama.tokens[i] == llama_toks[i]
+                            i < gpu_vs_llama.tokens.len() && gpu_vs_llama.tokens[i] == llama_toks[i]
                         })
                         .count();
                     let agree_cpu = (0..n_follow)
                         .filter(|&i| {
-                            i < cpu_vs_llama.tokens.len()
-                                && cpu_vs_llama.tokens[i] == llama_toks[i]
+                            i < cpu_vs_llama.tokens.len() && cpu_vs_llama.tokens[i] == llama_toks[i]
                         })
                         .count();
 
@@ -718,8 +727,7 @@ fn main() {
                                     && cpu_simd_vs_llama.tokens[i] == llama_toks[i]
                             })
                             .count();
-                        let pct_simd =
-                            100.0 * agree_simd as f64 / n_follow.max(1) as f64;
+                        let pct_simd = 100.0 * agree_simd as f64 / n_follow.max(1) as f64;
                         println!(
                             "  tempura CPU (ggml SIMD) vs llama.cpp \
                              (teacher-forced): {}/{} ({:.1}%)",
@@ -756,9 +764,8 @@ fn main() {
     }
 
     // --- Verdict + JSON report ---
-    let passed = agreement >= min_agree && fast_path_ok
-        && gpu_run.nan_steps == 0
-        && cmp.nan_diffs == 0;
+    let passed =
+        agreement >= min_agree && fast_path_ok && gpu_run.nan_steps == 0 && cmp.nan_diffs == 0;
     println!("\n--- Verdict ---");
     println!(
         "  {} (agreement {:.1}% vs threshold {:.0}%, NaN {} steps/{} entries, {} NaN-mismatched)",
@@ -772,19 +779,32 @@ fn main() {
 
     let mut json = String::new();
     json.push_str("{\n");
-    json.push_str(&format!("  \"model\": {:?},\n", model_path.display().to_string()));
+    json.push_str(&format!(
+        "  \"model\": {:?},\n",
+        model_path.display().to_string()
+    ));
     json.push_str(&format!("  \"prompt\": {:?},\n", prompt_text));
     json.push_str(&format!("  \"tokens_compared\": {n},\n"));
     json.push_str(&format!("  \"agreement\": {agreement:.4},\n"));
-    json.push_str(&format!("  \"first_divergence\": {},\n",
-        cmp.first_div.map(|p| p.to_string()).unwrap_or_else(|| "null".into())));
-    json.push_str(&format!("  \"logits_max_abs\": {:.6},\n", cmp.max_logit_abs));
+    json.push_str(&format!(
+        "  \"first_divergence\": {},\n",
+        cmp.first_div
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "null".into())
+    ));
+    json.push_str(&format!(
+        "  \"logits_max_abs\": {:.6},\n",
+        cmp.max_logit_abs
+    ));
     json.push_str(&format!("  \"logits_avg_abs\": {:.6},\n", avg_logit_abs));
     json.push_str(&format!(
         "  \"gpu_nan_steps\": {},\n  \"gpu_nan_entries\": {},\n  \"nan_diffs\": {},\n",
         gpu_run.nan_steps, gpu_run.nan_entries, cmp.nan_diffs
     ));
-    json.push_str(&format!("  \"teacher_forced\": {},\n", gpu_run.teacher_forced));
+    json.push_str(&format!(
+        "  \"teacher_forced\": {},\n",
+        gpu_run.teacher_forced
+    ));
     json.push_str(&format!("  \"cpu_tokens\": {:?},\n", cpu_run.tokens));
     json.push_str(&format!("  \"gpu_tokens\": {:?},\n", gpu_run.tokens));
     json.push_str(&format!("  \"mismatches\": [\n"));
@@ -798,8 +818,7 @@ fn main() {
     json.push_str("  ],\n");
     json.push_str(&format!("  \"passed\": {passed}\n"));
     json.push_str("}\n");
-    std::fs::write("bench-quality.json", &json)
-        .expect("failed to write bench-quality.json");
+    std::fs::write("bench-quality.json", &json).expect("failed to write bench-quality.json");
     println!("\n  Report written to bench-quality.json");
 
     if !passed {

@@ -25,9 +25,7 @@ pub mod attention;
 #[cfg(feature = "cutile")]
 pub mod cutile_attention;
 #[cfg(feature = "cutile")]
-pub mod pool_poison;
-#[cfg(feature = "cutile")]
-pub mod pool_dbg;
+pub mod cutile_cksum;
 #[cfg(feature = "cutile")]
 pub mod cutile_deltanet;
 #[cfg(feature = "cutile")]
@@ -55,8 +53,6 @@ pub mod cutile_qsa;
 #[cfg(feature = "cutile")]
 pub mod cutile_quantized_gemm;
 #[cfg(feature = "cutile")]
-pub mod cutile_cksum;
-#[cfg(feature = "cutile")]
 pub mod cutile_qwen4;
 #[cfg(feature = "cutile")]
 pub mod cutile_rmsnorm;
@@ -81,6 +77,10 @@ pub mod oxide_q2_gemv_host;
 pub mod oxide_q4k_gemv_host;
 #[cfg(feature = "cutile")]
 pub mod oxide_q6k_gemv_host;
+#[cfg(feature = "cutile")]
+pub mod pool_dbg;
+#[cfg(feature = "cutile")]
+pub mod pool_poison;
 pub mod q4k_batch_sm120_ptx;
 pub mod q4k_fused_silu_v4_ptx;
 #[cfg(feature = "cutile")]
@@ -117,10 +117,10 @@ pub mod f16_gemv;
 pub mod fp8_sim;
 pub mod fused;
 pub mod ggml;
-pub mod idiomatic;
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 pub mod gpu;
 pub mod guided;
+pub mod idiomatic;
 pub mod inference_pool;
 pub mod kv_quant_sim;
 pub mod layernorm;

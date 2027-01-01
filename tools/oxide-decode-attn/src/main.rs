@@ -33,10 +33,10 @@
  *   exp2(score_exp2) = exp(Q*K * scale)
  */
 
-use cuda_device::{DynamicSharedArray, kernel, thread, warp, float};
-use cuda_host::cuda_module;
-use cuda_core::{CudaContext, DeviceBuffer};
 use cuda_core::LaunchConfig;
+use cuda_core::{CudaContext, DeviceBuffer};
+use cuda_device::{float, kernel, thread, warp, DynamicSharedArray};
+use cuda_host::cuda_module;
 
 const WARPS_PER_BLOCK_KPAR: u32 = 8;
 const BLOCK_DIM_KPAR: u32 = WARPS_PER_BLOCK_KPAR * 32;
@@ -82,7 +82,6 @@ fn f16_bits_to_f32(h: u16) -> f32 {
 // above).
 include!("../../../kernels/src/e4m3.rs");
 
-
 /// Base f32 index of the (head, split) scratch slot:
 /// acc at [base..base+head_dim), m at [base+head_dim], l at [base+head_dim+1].
 /// Mirrors `tempura_kernels::decode_attn_splitk::slot_base` (Kani-proven).
@@ -104,8 +103,8 @@ mod kernels {
     ///   [D+2W..D+2W+W*D]    acc_local per warp (each warp owns D floats)
     #[kernel]
     pub unsafe fn oxide_decode_attn_kpar(
-        out: *mut f32,          // [n_heads * head_dim] -- raw ptr avoids DisjointSlice 2-param ABI
-        q:   *const f32,
+        out: *mut f32, // [n_heads * head_dim] -- raw ptr avoids DisjointSlice 2-param ABI
+        q: *const f32,
         k_cache: *const f32,
         v_cache: *const f32,
         kv_len_ptr: *const i32,
@@ -114,17 +113,19 @@ mod kernels {
         head_dim: u32,
         heads_per_group: u32,
     ) {
-        let h       = thread::blockIdx_x();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         let kv_len = *kv_len_ptr;
-        if kv_len <= 0 { return; }
+        if kv_len <= 0 {
+            return;
+        }
 
-        let kv_h      = h / heads_per_group;
+        let kv_h = h / heads_per_group;
         let kv_stride = n_kv_heads * head_dim;
-        let ln2: f32  = 0.693_147_18_f32;
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -163,16 +164,16 @@ mod kernels {
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = *v_cache.add(kv_base + vi as usize);
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -185,14 +186,16 @@ mod kernels {
             *smem.add((head_dim + warp_id) as usize) = m_local;
             *smem.add((head_dim + w + warp_id) as usize) = l_local;
         }
-        thread::sync_threads();   // barrier 1: m/l visible to all
+        thread::sync_threads(); // barrier 1: m/l visible to all
 
         // All threads compute m_global (tiny loop, W=8, trivial)
         let mut m_global: f32 = f32::NEG_INFINITY;
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -204,7 +207,7 @@ mod kernels {
             *smem.add(acc_base + di as usize) = a * alpha_w;
             di += 32;
         }
-        thread::sync_threads();   // barrier 2: all acc rescaled
+        thread::sync_threads(); // barrier 2: all acc rescaled
 
         // Warp 0 computes l_global and final output (lanes cover head_dim)
         if warp_id == 0 {
@@ -260,39 +263,47 @@ mod kernels {
     ///   [D+2W..D+2W+W*D)     acc_local per warp
     #[kernel]
     pub unsafe fn oxide_decode_attn_splitk(
-        scratch:    *mut f32,        // [n_heads * n_splits * (head_dim + 2)]
-        q:          *const f32,
-        k_cache:    *const f32,
-        v_cache:    *const f32,
+        scratch: *mut f32, // [n_heads * n_splits * (head_dim + 2)]
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
         kv_len_ptr: *const i32,
-        scale:      f32,
+        scale: f32,
         n_kv_heads: u32,
-        head_dim:   u32,
+        head_dim: u32,
         heads_per_group: u32,
-        n_splits:   u32,
+        n_splits: u32,
     ) {
-        let h       = thread::blockIdx_x();
-        let s       = thread::blockIdx_y();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let s = thread::blockIdx_y();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
-        let w       = WARPS_PER_BLOCK_SPLITK;
+        let lane = tid % 32;
+        let w = WARPS_PER_BLOCK_SPLITK;
 
         let kv_len = *kv_len_ptr;
 
-        let kv_h      = h / heads_per_group;
+        let kv_h = h / heads_per_group;
         let kv_stride = n_kv_heads * head_dim;
-        let ln2: f32  = 0.693_147_18_f32;
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         // Split bounds derived from the CURRENT kv_len (device-read).
         let n_splits_i = n_splits as i32;
-        let chunk = if kv_len > 0 { (kv_len + n_splits_i - 1) / n_splits_i } else { 0 };
-        let t0    = s as i32 * chunk;
-        let t1    = if t0 + chunk < kv_len { t0 + chunk } else { kv_len };
+        let chunk = if kv_len > 0 {
+            (kv_len + n_splits_i - 1) / n_splits_i
+        } else {
+            0
+        };
+        let t0 = s as i32 * chunk;
+        let t1 = if t0 + chunk < kv_len {
+            t0 + chunk
+        } else {
+            kv_len
+        };
 
         let dstride = (head_dim + 2) as usize;
-        let base    = (h as usize * n_splits as usize + s as usize) * dstride;
+        let base = (h as usize * n_splits as usize + s as usize) * dstride;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
 
@@ -343,16 +354,16 @@ mod kernels {
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = *v_cache.add(kv_base + vi as usize);
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -365,14 +376,16 @@ mod kernels {
             *smem.add((head_dim + warp_id) as usize) = m_local;
             *smem.add((head_dim + w + warp_id) as usize) = l_local;
         }
-        thread::sync_threads();   // barrier 1: m/l visible to all
+        thread::sync_threads(); // barrier 1: m/l visible to all
 
         // All threads compute m_global (tiny loop, W=4, trivial)
         let mut m_global: f32 = f32::NEG_INFINITY;
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -384,7 +397,7 @@ mod kernels {
             *smem.add(acc_base + di as usize) = a * alpha_w;
             di += 32;
         }
-        thread::sync_threads();   // barrier 2: all acc rescaled
+        thread::sync_threads(); // barrier 2: all acc rescaled
 
         // Warp 0 merges the per-warp partials into this split's scratch slot.
         if warp_id == 0 {
@@ -425,12 +438,12 @@ mod kernels {
     /// splits are empty (then l_global == 0 and the output is written as 0).
     #[kernel]
     pub unsafe fn oxide_decode_attn_combine(
-        out:     *mut f32,        // [n_heads * head_dim]
-        scratch: *const f32,      // [n_heads * n_splits * (head_dim + 2)]
+        out: *mut f32,       // [n_heads * head_dim]
+        scratch: *const f32, // [n_heads * n_splits * (head_dim + 2)]
         n_splits: u32,
         head_dim: u32,
     ) {
-        let h   = thread::blockIdx_x();
+        let h = thread::blockIdx_x();
         let tid = thread::threadIdx_x();
         let dstride = (head_dim + 2) as usize;
 
@@ -439,7 +452,9 @@ mod kernels {
         while s < n_splits {
             let b = split_slot_base(h, n_splits, dstride, s);
             let m_s = *scratch.add(b + head_dim as usize);
-            if m_s > m_global { m_global = m_s; }
+            if m_s > m_global {
+                m_global = m_s;
+            }
             s += 1;
         }
 
@@ -449,7 +464,8 @@ mod kernels {
             let b = split_slot_base(h, n_splits, dstride, s2);
             let m_s = *scratch.add(b + head_dim as usize);
             if m_s != f32::NEG_INFINITY {
-                l_global += float::ex2_approx_f32(m_s - m_global) * *scratch.add(b + head_dim as usize + 1);
+                l_global +=
+                    float::ex2_approx_f32(m_s - m_global) * *scratch.add(b + head_dim as usize + 1);
             }
             s2 += 1;
         }
@@ -466,8 +482,11 @@ mod kernels {
                 }
                 s3 += 1;
             }
-            *out.add((h * head_dim + d) as usize) =
-                if l_global > 0.0_f32 { total / l_global } else { 0.0_f32 };
+            *out.add((h * head_dim + d) as usize) = if l_global > 0.0_f32 {
+                total / l_global
+            } else {
+                0.0_f32
+            };
             d += BLOCK_DIM_SPLITK;
         }
     }
@@ -478,18 +497,18 @@ mod kernels {
     /// graph replay -- the kernel reads the CURRENT kv_len at execution time.
     #[kernel]
     pub unsafe fn oxide_decode_attn(
-        out: *mut f32,                // [n_heads * head_dim] -- raw ptr, 1 PTX param
-        q:       *const f32,          // [n_heads * head_dim]
-        k_cache: *const f32,          // [gpu_max_seq_len * n_kv_heads * head_dim]
-        v_cache: *const f32,          // same layout as k_cache
-        kv_len_ptr: *const i32,       // device pointer -- read at execution time
+        out: *mut f32,          // [n_heads * head_dim] -- raw ptr, 1 PTX param
+        q: *const f32,          // [n_heads * head_dim]
+        k_cache: *const f32,    // [gpu_max_seq_len * n_kv_heads * head_dim]
+        v_cache: *const f32,    // same layout as k_cache
+        kv_len_ptr: *const i32, // device pointer -- read at execution time
         scale: f32,
         n_kv_heads: u32,
         head_dim: u32,
-        heads_per_group: u32,         // n_heads / n_kv_heads
+        heads_per_group: u32, // n_heads / n_kv_heads
     ) {
-        let h    = thread::blockIdx_x();         // attention head index
-        let lane = thread::threadIdx_x();         // 0..31
+        let h = thread::blockIdx_x(); // attention head index
+        let lane = thread::threadIdx_x(); // 0..31
 
         // Read kv_len from device memory at execution time.
         // The pointer address is baked into the graph; only the value changes.
@@ -498,8 +517,8 @@ mod kernels {
             return;
         }
 
-        let kv_h = h / heads_per_group;          // GQA: which KV head
-        let kv_stride = n_kv_heads * head_dim;   // stride between KV tokens
+        let kv_h = h / heads_per_group; // GQA: which KV head
+        let kv_stride = n_kv_heads * head_dim; // stride between KV tokens
 
         // Shared memory: smem[0..head_dim] = Q staging; smem[head_dim..2*head_dim] = acc
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -541,21 +560,21 @@ mod kernels {
                 qk += *smem.add(di as usize) * *k_cache.add(kv_base + di as usize);
                 di += 32;
             }
-            qk = warp::reduce_sum_f32(qk);  // all lanes now hold full dot product
+            qk = warp::reduce_sum_f32(qk); // all lanes now hold full dot product
 
             let score = qk * scale_log2;
 
             // Online softmax update.
             let m_new = if score > m_val { score } else { m_val };
             let alpha: f32 = float::ex2_approx_f32(m_val - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_val = l_val * alpha + p;
 
             // Accumulate weighted V.
             let mut vi = lane;
             while vi < head_dim {
-                let v_val  = *v_cache.add(kv_base + vi as usize);
+                let v_val = *v_cache.add(kv_base + vi as usize);
                 let acc_old = *acc_smem.add(vi as usize);
                 *acc_smem.add(vi as usize) = acc_old * alpha + v_val * p;
                 vi += 32;
@@ -586,16 +605,16 @@ mod kernels {
     #[kernel]
     pub unsafe fn oxide_decode_attn_f16(
         out: *mut f32,
-        q:       *const f32,
-        k_cache: *const u16,         // f16 bits
-        v_cache: *const u16,         // f16 bits
+        q: *const f32,
+        k_cache: *const u16, // f16 bits
+        v_cache: *const u16, // f16 bits
         kv_len_ptr: *const i32,
         scale: f32,
         n_kv_heads: u32,
         head_dim: u32,
         heads_per_group: u32,
     ) {
-        let h    = thread::blockIdx_x();
+        let h = thread::blockIdx_x();
         let lane = thread::threadIdx_x();
 
         let kv_len = *kv_len_ptr;
@@ -645,13 +664,13 @@ mod kernels {
 
             let m_new = if score > m_val { score } else { m_val };
             let alpha: f32 = float::ex2_approx_f32(m_val - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_val = l_val * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
-                let v_val  = f16_bits_to_f32(*v_cache.add(kv_base + vi as usize));
+                let v_val = f16_bits_to_f32(*v_cache.add(kv_base + vi as usize));
                 let acc_old = *acc_smem.add(vi as usize);
                 *acc_smem.add(vi as usize) = acc_old * alpha + v_val * p;
                 vi += 32;
@@ -674,26 +693,28 @@ mod kernels {
     #[kernel]
     pub unsafe fn oxide_decode_attn_kpar_f16(
         out: *mut f32,
-        q:   *const f32,
-        k_cache: *const u16,         // f16 bits
-        v_cache: *const u16,         // f16 bits
+        q: *const f32,
+        k_cache: *const u16, // f16 bits
+        v_cache: *const u16, // f16 bits
         kv_len_ptr: *const i32,
         scale: f32,
         n_kv_heads: u32,
         head_dim: u32,
         heads_per_group: u32,
     ) {
-        let h       = thread::blockIdx_x();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         let kv_len = *kv_len_ptr;
-        if kv_len <= 0 { return; }
+        if kv_len <= 0 {
+            return;
+        }
 
-        let kv_h      = h / heads_per_group;
+        let kv_h = h / heads_per_group;
         let kv_stride = n_kv_heads * head_dim;
-        let ln2: f32  = 0.693_147_18_f32;
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -729,16 +750,16 @@ mod kernels {
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = f16_bits_to_f32(*v_cache.add(kv_base + vi as usize));
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -756,7 +777,9 @@ mod kernels {
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -796,38 +819,46 @@ mod kernels {
 
     #[kernel]
     pub unsafe fn oxide_decode_attn_splitk_f16(
-        scratch:    *mut f32,
-        q:          *const f32,
-        k_cache:    *const u16,     // f16 bits
-        v_cache:    *const u16,     // f16 bits
+        scratch: *mut f32,
+        q: *const f32,
+        k_cache: *const u16, // f16 bits
+        v_cache: *const u16, // f16 bits
         kv_len_ptr: *const i32,
-        scale:      f32,
+        scale: f32,
         n_kv_heads: u32,
-        head_dim:   u32,
+        head_dim: u32,
         heads_per_group: u32,
-        n_splits:   u32,
+        n_splits: u32,
     ) {
-        let h       = thread::blockIdx_x();
-        let s       = thread::blockIdx_y();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let s = thread::blockIdx_y();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
-        let w       = WARPS_PER_BLOCK_SPLITK;
+        let lane = tid % 32;
+        let w = WARPS_PER_BLOCK_SPLITK;
 
         let kv_len = *kv_len_ptr;
 
-        let kv_h      = h / heads_per_group;
+        let kv_h = h / heads_per_group;
         let kv_stride = n_kv_heads * head_dim;
-        let ln2: f32  = 0.693_147_18_f32;
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let n_splits_i = n_splits as i32;
-        let chunk = if kv_len > 0 { (kv_len + n_splits_i - 1) / n_splits_i } else { 0 };
-        let t0    = s as i32 * chunk;
-        let t1    = if t0 + chunk < kv_len { t0 + chunk } else { kv_len };
+        let chunk = if kv_len > 0 {
+            (kv_len + n_splits_i - 1) / n_splits_i
+        } else {
+            0
+        };
+        let t0 = s as i32 * chunk;
+        let t1 = if t0 + chunk < kv_len {
+            t0 + chunk
+        } else {
+            kv_len
+        };
 
         let dstride = (head_dim + 2) as usize;
-        let base    = (h as usize * n_splits as usize + s as usize) * dstride;
+        let base = (h as usize * n_splits as usize + s as usize) * dstride;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
 
@@ -874,16 +905,16 @@ mod kernels {
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = f16_bits_to_f32(*v_cache.add(kv_base + vi as usize));
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -901,7 +932,9 @@ mod kernels {
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -955,16 +988,16 @@ mod kernels {
     #[kernel]
     pub unsafe fn oxide_decode_attn_e4m3(
         out: *mut f32,
-        q:       *const f32,
-        k_cache: *const u8,          // e4m3 bits
-        v_cache: *const u8,          // e4m3 bits
+        q: *const f32,
+        k_cache: *const u8, // e4m3 bits
+        v_cache: *const u8, // e4m3 bits
         kv_len_ptr: *const i32,
         scale: f32,
         n_kv_heads: u32,
         head_dim: u32,
         heads_per_group: u32,
     ) {
-        let h    = thread::blockIdx_x();
+        let h = thread::blockIdx_x();
         let lane = thread::threadIdx_x();
 
         let kv_len = *kv_len_ptr;
@@ -1005,7 +1038,8 @@ mod kernels {
             let mut qk: f32 = 0.0_f32;
             let mut di = lane;
             while di < head_dim {
-                qk += *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
+                qk +=
+                    *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
                 di += 32;
             }
             qk = warp::reduce_sum_f32(qk);
@@ -1014,13 +1048,13 @@ mod kernels {
 
             let m_new = if score > m_val { score } else { m_val };
             let alpha: f32 = float::ex2_approx_f32(m_val - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_val = l_val * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
-                let v_val  = e4m3_bits_to_f32(*v_cache.add(kv_base + vi as usize));
+                let v_val = e4m3_bits_to_f32(*v_cache.add(kv_base + vi as usize));
                 let acc_old = *acc_smem.add(vi as usize);
                 *acc_smem.add(vi as usize) = acc_old * alpha + v_val * p;
                 vi += 32;
@@ -1043,26 +1077,28 @@ mod kernels {
     #[kernel]
     pub unsafe fn oxide_decode_attn_kpar_e4m3(
         out: *mut f32,
-        q:   *const f32,
-        k_cache: *const u8,          // e4m3 bits
-        v_cache: *const u8,          // e4m3 bits
+        q: *const f32,
+        k_cache: *const u8, // e4m3 bits
+        v_cache: *const u8, // e4m3 bits
         kv_len_ptr: *const i32,
         scale: f32,
         n_kv_heads: u32,
         head_dim: u32,
         heads_per_group: u32,
     ) {
-        let h       = thread::blockIdx_x();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         let kv_len = *kv_len_ptr;
-        if kv_len <= 0 { return; }
+        if kv_len <= 0 {
+            return;
+        }
 
-        let kv_h      = h / heads_per_group;
+        let kv_h = h / heads_per_group;
         let kv_stride = n_kv_heads * head_dim;
-        let ln2: f32  = 0.693_147_18_f32;
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -1092,22 +1128,23 @@ mod kernels {
             let mut qk: f32 = 0.0_f32;
             let mut di = lane;
             while di < head_dim {
-                qk += *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
+                qk +=
+                    *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
                 di += 32;
             }
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = e4m3_bits_to_f32(*v_cache.add(kv_base + vi as usize));
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -1125,7 +1162,9 @@ mod kernels {
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -1177,32 +1216,34 @@ mod kernels {
 
     #[kernel]
     pub unsafe fn oxide_decode_attn_batch(
-        out:     *mut f32,          // [m * n_heads * head_dim]
-        q:       *const f32,        // [m * n_heads * head_dim]
-        k_ptrs:  *const u64,        // [m] device array: per-request K run base
-        v_ptrs:  *const u64,        // [m] device array: per-request V run base
-        kv_lens: *const i32,        // [m] device array: per-request kv_len
-        _m:      u32,
+        out: *mut f32,       // [m * n_heads * head_dim]
+        q: *const f32,       // [m * n_heads * head_dim]
+        k_ptrs: *const u64,  // [m] device array: per-request K run base
+        v_ptrs: *const u64,  // [m] device array: per-request V run base
+        kv_lens: *const i32, // [m] device array: per-request kv_len
+        _m: u32,
         n_heads: u32,
         n_kv_heads: u32,
         head_dim: u32,
-        kv_stride: u32,             // n_kv_heads * head_dim
-        scale:   f32,
+        kv_stride: u32, // n_kv_heads * head_dim
+        scale: f32,
     ) {
-        let h       = thread::blockIdx_x();
-        let r       = thread::blockIdx_y();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let r = thread::blockIdx_y();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         let kv_len = *kv_lens.add(r as usize);
-        if kv_len <= 0 { return; }
+        if kv_len <= 0 {
+            return;
+        }
 
         let k_cache = *k_ptrs.add(r as usize) as *const f32;
         let v_cache = *v_ptrs.add(r as usize) as *const f32;
 
-        let kv_h      = h / (n_heads / n_kv_heads);
-        let ln2: f32  = 0.693_147_18_f32;
+        let kv_h = h / (n_heads / n_kv_heads);
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -1239,16 +1280,16 @@ mod kernels {
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = *v_cache.add(kv_base + vi as usize);
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -1266,7 +1307,9 @@ mod kernels {
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -1307,32 +1350,34 @@ mod kernels {
     /// f16 KV-pool batch twin: K/V caches hold f16 bits (u16).
     #[kernel]
     pub unsafe fn oxide_decode_attn_batch_f16(
-        out:     *mut f32,
-        q:       *const f32,
-        k_ptrs:  *const u64,
-        v_ptrs:  *const u64,
+        out: *mut f32,
+        q: *const f32,
+        k_ptrs: *const u64,
+        v_ptrs: *const u64,
         kv_lens: *const i32,
-        _m:      u32,
+        _m: u32,
         n_heads: u32,
         n_kv_heads: u32,
         head_dim: u32,
         kv_stride: u32,
-        scale:   f32,
+        scale: f32,
     ) {
-        let h       = thread::blockIdx_x();
-        let r       = thread::blockIdx_y();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let r = thread::blockIdx_y();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         let kv_len = *kv_lens.add(r as usize);
-        if kv_len <= 0 { return; }
+        if kv_len <= 0 {
+            return;
+        }
 
         let k_cache = *k_ptrs.add(r as usize) as *const u16;
         let v_cache = *v_ptrs.add(r as usize) as *const u16;
 
-        let kv_h      = h / (n_heads / n_kv_heads);
-        let ln2: f32  = 0.693_147_18_f32;
+        let kv_h = h / (n_heads / n_kv_heads);
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -1368,16 +1413,16 @@ mod kernels {
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = f16_bits_to_f32(*v_cache.add(kv_base + vi as usize));
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -1395,7 +1440,9 @@ mod kernels {
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -1436,32 +1483,34 @@ mod kernels {
     /// e4m3 KV-pool batch twin: K/V caches hold e4m3 bits (u8).
     #[kernel]
     pub unsafe fn oxide_decode_attn_batch_e4m3(
-        out:     *mut f32,
-        q:       *const f32,
-        k_ptrs:  *const u64,
-        v_ptrs:  *const u64,
+        out: *mut f32,
+        q: *const f32,
+        k_ptrs: *const u64,
+        v_ptrs: *const u64,
         kv_lens: *const i32,
-        _m:      u32,
+        _m: u32,
         n_heads: u32,
         n_kv_heads: u32,
         head_dim: u32,
         kv_stride: u32,
-        scale:   f32,
+        scale: f32,
     ) {
-        let h       = thread::blockIdx_x();
-        let r       = thread::blockIdx_y();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let r = thread::blockIdx_y();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         let kv_len = *kv_lens.add(r as usize);
-        if kv_len <= 0 { return; }
+        if kv_len <= 0 {
+            return;
+        }
 
         let k_cache = *k_ptrs.add(r as usize) as *const u8;
         let v_cache = *v_ptrs.add(r as usize) as *const u8;
 
-        let kv_h      = h / (n_heads / n_kv_heads);
-        let ln2: f32  = 0.693_147_18_f32;
+        let kv_h = h / (n_heads / n_kv_heads);
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -1491,22 +1540,23 @@ mod kernels {
             let mut qk: f32 = 0.0_f32;
             let mut di = lane;
             while di < head_dim {
-                qk += *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
+                qk +=
+                    *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
                 di += 32;
             }
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = e4m3_bits_to_f32(*v_cache.add(kv_base + vi as usize));
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -1524,7 +1574,9 @@ mod kernels {
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -1564,38 +1616,46 @@ mod kernels {
 
     #[kernel]
     pub unsafe fn oxide_decode_attn_splitk_e4m3(
-        scratch:    *mut f32,
-        q:          *const f32,
-        k_cache: *const u8,          // e4m3 bits
-        v_cache: *const u8,          // e4m3 bits
+        scratch: *mut f32,
+        q: *const f32,
+        k_cache: *const u8, // e4m3 bits
+        v_cache: *const u8, // e4m3 bits
         kv_len_ptr: *const i32,
-        scale:      f32,
+        scale: f32,
         n_kv_heads: u32,
-        head_dim:   u32,
+        head_dim: u32,
         heads_per_group: u32,
-        n_splits:   u32,
+        n_splits: u32,
     ) {
-        let h       = thread::blockIdx_x();
-        let s       = thread::blockIdx_y();
-        let tid     = thread::threadIdx_x();
+        let h = thread::blockIdx_x();
+        let s = thread::blockIdx_y();
+        let tid = thread::threadIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
-        let w       = WARPS_PER_BLOCK_SPLITK;
+        let lane = tid % 32;
+        let w = WARPS_PER_BLOCK_SPLITK;
 
         let kv_len = *kv_len_ptr;
 
-        let kv_h      = h / heads_per_group;
+        let kv_h = h / heads_per_group;
         let kv_stride = n_kv_heads * head_dim;
-        let ln2: f32  = 0.693_147_18_f32;
+        let ln2: f32 = 0.693_147_18_f32;
         let scale_log2 = scale / ln2;
 
         let n_splits_i = n_splits as i32;
-        let chunk = if kv_len > 0 { (kv_len + n_splits_i - 1) / n_splits_i } else { 0 };
-        let t0    = s as i32 * chunk;
-        let t1    = if t0 + chunk < kv_len { t0 + chunk } else { kv_len };
+        let chunk = if kv_len > 0 {
+            (kv_len + n_splits_i - 1) / n_splits_i
+        } else {
+            0
+        };
+        let t0 = s as i32 * chunk;
+        let t1 = if t0 + chunk < kv_len {
+            t0 + chunk
+        } else {
+            kv_len
+        };
 
         let dstride = (head_dim + 2) as usize;
-        let base    = (h as usize * n_splits as usize + s as usize) * dstride;
+        let base = (h as usize * n_splits as usize + s as usize) * dstride;
 
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
 
@@ -1636,22 +1696,23 @@ mod kernels {
             let mut qk: f32 = 0.0_f32;
             let mut di = lane;
             while di < head_dim {
-                qk += *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
+                qk +=
+                    *smem.add(di as usize) * e4m3_bits_to_f32(*k_cache.add(kv_base + di as usize));
                 di += 32;
             }
             qk = warp::reduce_sum_f32(qk);
 
             let score = qk * scale_log2;
-            let m_new  = if score > m_local { score } else { m_local };
+            let m_new = if score > m_local { score } else { m_local };
             let alpha: f32 = float::ex2_approx_f32(m_local - m_new);
-            let p:     f32 = float::ex2_approx_f32(score - m_new);
+            let p: f32 = float::ex2_approx_f32(score - m_new);
 
             l_local = l_local * alpha + p;
 
             let mut vi = lane;
             while vi < head_dim {
                 let v_val = e4m3_bits_to_f32(*v_cache.add(kv_base + vi as usize));
-                let old   = *smem.add(acc_base + vi as usize);
+                let old = *smem.add(acc_base + vi as usize);
                 *smem.add(acc_base + vi as usize) = old * alpha + v_val * p;
                 vi += 32;
             }
@@ -1669,7 +1730,9 @@ mod kernels {
         let mut ww = 0u32;
         while ww < w {
             let mw = *smem.add((head_dim + ww) as usize);
-            if mw > m_global { m_global = mw; }
+            if mw > m_global {
+                m_global = mw;
+            }
             ww += 1;
         }
 
@@ -1709,7 +1772,6 @@ mod kernels {
             }
         }
     }
-
 }
 
 // -- Host-side correctness test ------------------------------------------------
@@ -1745,18 +1807,18 @@ fn main() {
 
     let kv_len_host: i32 = kv_len;
 
-    let q_dev   = DeviceBuffer::from_host(&stream, &q_host).expect("q upload");
-    let k_dev   = DeviceBuffer::from_host(&stream, &k_host).expect("k upload");
-    let v_dev   = DeviceBuffer::from_host(&stream, &v_host).expect("v upload");
+    let q_dev = DeviceBuffer::from_host(&stream, &q_host).expect("q upload");
+    let k_dev = DeviceBuffer::from_host(&stream, &k_host).expect("k upload");
+    let v_dev = DeviceBuffer::from_host(&stream, &v_host).expect("v upload");
     let mut out_dev = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("out alloc");
-    let kv_len_dev  = DeviceBuffer::from_host(&stream, &[kv_len_host]).expect("kv_len upload");
+    let kv_len_dev = DeviceBuffer::from_host(&stream, &[kv_len_host]).expect("kv_len upload");
 
     let module = kernels::load(&ctx).expect("load oxide decode-attn module");
 
     // -- Test 1: original single-warp kernel ------------------------------------
     let shared_bytes = (2 * head_dim * std::mem::size_of::<f32>()) as u32;
     let cfg = LaunchConfig {
-        grid_dim:  (n_heads as u32, 1, 1),
+        grid_dim: (n_heads as u32, 1, 1),
         block_dim: (32, 1, 1),
         shared_mem_bytes: shared_bytes,
     };
@@ -1775,13 +1837,19 @@ fn main() {
             head_dim as u32,
             heads_per_group,
         )
-    }.expect("single-warp kernel launch");
+    }
+    .expect("single-warp kernel launch");
 
     let result = out_dev.to_host_vec(&stream).expect("download");
     let expected = 0.5_f32;
-    let max_err = result.iter().map(|v| (v - expected).abs()).fold(0.0_f32, f32::max);
+    let max_err = result
+        .iter()
+        .map(|v| (v - expected).abs())
+        .fold(0.0_f32, f32::max);
     if max_err < 0.01 {
-        println!("oxide-decode-attn single-warp: PASSED (expected~={expected:.3}, max_err={max_err:.4})");
+        println!(
+            "oxide-decode-attn single-warp: PASSED (expected~={expected:.3}, max_err={max_err:.4})"
+        );
     } else {
         eprintln!("oxide-decode-attn single-warp: FAILED (max_err={max_err:.4})");
         std::process::exit(1);
@@ -1792,12 +1860,13 @@ fn main() {
     // smem: (head_dim*(W+1) + 2*W) * 4 bytes
     let kpar_smem = ((head_dim * (w + 1) + 2 * w) * std::mem::size_of::<f32>()) as u32;
     let kpar_cfg = LaunchConfig {
-        grid_dim:  (n_heads as u32, 1, 1),
+        grid_dim: (n_heads as u32, 1, 1),
         block_dim: (BLOCK_DIM_KPAR, 1, 1),
         shared_mem_bytes: kpar_smem,
     };
 
-    let mut out_kpar = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("out_kpar alloc");
+    let mut out_kpar =
+        DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("out_kpar alloc");
     unsafe {
         module.oxide_decode_attn_kpar(
             stream.as_ref(),
@@ -1812,16 +1881,27 @@ fn main() {
             head_dim as u32,
             heads_per_group,
         )
-    }.expect("kpar kernel launch");
+    }
+    .expect("kpar kernel launch");
 
     let result_kpar = out_kpar.to_host_vec(&stream).expect("kpar download");
-    let max_err_kpar = result.iter().zip(result_kpar.iter())
-        .map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    let max_err_kpar = result
+        .iter()
+        .zip(result_kpar.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
     if max_err_kpar < 0.01 {
-        println!("oxide-decode-attn kpar (W={w}): PASSED vs single-warp (max_diff={max_err_kpar:.4})");
+        println!(
+            "oxide-decode-attn kpar (W={w}): PASSED vs single-warp (max_diff={max_err_kpar:.4})"
+        );
     } else {
-        eprintln!("oxide-decode-attn kpar (W={w}): FAILED vs single-warp (max_diff={max_err_kpar:.4})");
-        eprintln!("  kpar[0..8] = {:?}", &result_kpar[..8.min(result_kpar.len())]);
+        eprintln!(
+            "oxide-decode-attn kpar (W={w}): FAILED vs single-warp (max_diff={max_err_kpar:.4})"
+        );
+        eprintln!(
+            "  kpar[0..8] = {:?}",
+            &result_kpar[..8.min(result_kpar.len())]
+        );
         eprintln!("  ref [0..8] = {:?}", &result[..8.min(result.len())]);
         std::process::exit(1);
     }
@@ -1847,14 +1927,15 @@ fn main() {
     let scratch_dev = DeviceBuffer::<f32>::zeroed(&stream, scratch_len).expect("scratch alloc");
 
     let splitk_smem = ((head_dim * (WARPS_PER_BLOCK_SPLITK as usize + 1)
-        + 2 * WARPS_PER_BLOCK_SPLITK as usize) * std::mem::size_of::<f32>()) as u32;
+        + 2 * WARPS_PER_BLOCK_SPLITK as usize)
+        * std::mem::size_of::<f32>()) as u32;
     let splitk_cfg = LaunchConfig {
-        grid_dim:  (n_heads as u32, splits, 1),
+        grid_dim: (n_heads as u32, splits, 1),
         block_dim: (BLOCK_DIM_SPLITK, 1, 1),
         shared_mem_bytes: splitk_smem,
     };
     let combine_cfg = LaunchConfig {
-        grid_dim:  (n_heads as u32, 1, 1),
+        grid_dim: (n_heads as u32, 1, 1),
         block_dim: (BLOCK_DIM_SPLITK, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -1862,7 +1943,8 @@ fn main() {
     for &kv3 in &[3usize, 13, 100] {
         // Reference: single-warp kernel on the same varied data.
         let kv_dev = DeviceBuffer::from_host(&stream, &[kv3 as i32]).expect("kv upload");
-        let mut ref_dev = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("ref alloc");
+        let mut ref_dev =
+            DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("ref alloc");
         unsafe {
             module.oxide_decode_attn(
                 stream.as_ref(),
@@ -1877,7 +1959,8 @@ fn main() {
                 head_dim as u32,
                 heads_per_group,
             )
-        }.expect("single-warp reference launch");
+        }
+        .expect("single-warp reference launch");
         let reference = ref_dev.to_host_vec(&stream).expect("ref download");
 
         unsafe {
@@ -1895,8 +1978,10 @@ fn main() {
                 heads_per_group,
                 splits,
             )
-        }.expect("splitk launch");
-        let mut out3_dev = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("out3 alloc");
+        }
+        .expect("splitk launch");
+        let mut out3_dev =
+            DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("out3 alloc");
         unsafe {
             module.oxide_decode_attn_combine(
                 stream.as_ref(),
@@ -1906,16 +1991,23 @@ fn main() {
                 splits,
                 head_dim as u32,
             )
-        }.expect("combine launch");
+        }
+        .expect("combine launch");
         let result3 = out3_dev.to_host_vec(&stream).expect("out3 download");
 
-        let max_err3 = reference.iter().zip(result3.iter())
-            .map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        let max_err3 = reference
+            .iter()
+            .zip(result3.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
         if max_err3 < 1e-3 {
             println!("oxide-decode-attn splitk (S={splits}, kv_len={kv3}): PASSED vs single-warp (max_diff={max_err3:.6})");
         } else {
             eprintln!("oxide-decode-attn splitk (S={splits}, kv_len={kv3}): FAILED vs single-warp (max_diff={max_err3:.6})");
-            eprintln!("  ref    [0..8] = {:?}", &reference[..8.min(reference.len())]);
+            eprintln!(
+                "  ref    [0..8] = {:?}",
+                &reference[..8.min(reference.len())]
+            );
             eprintln!("  splitk [0..8] = {:?}", &result3[..8.min(result3.len())]);
             std::process::exit(1);
         }
@@ -1959,7 +2051,8 @@ fn main() {
         let kv_dev = DeviceBuffer::from_host(&stream, &[kv3 as i32]).expect("kv upload");
 
         // Reference: f32 single-warp kernel on the dequantized values.
-        let mut ref_dev = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("ref alloc");
+        let mut ref_dev =
+            DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("ref alloc");
         unsafe {
             module.oxide_decode_attn(
                 stream.as_ref(),
@@ -1974,17 +2067,23 @@ fn main() {
                 head_dim as u32,
                 heads_per_group,
             )
-        }.expect("f32 reference launch");
+        }
+        .expect("f32 reference launch");
         let reference = ref_dev.to_host_vec(&stream).expect("ref download");
 
         let mut run_f16 = |name: &str, launch: &dyn Fn() -> Vec<f32>| {
             let out = launch();
-            let max_err = reference.iter().zip(out.iter())
-                .map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let max_err = reference
+                .iter()
+                .zip(out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
             if max_err < 1e-5 {
                 println!("oxide-decode-attn {name} (kv_len={kv3}): PASSED vs dequantized f32 reference (max_diff={max_err:.7})");
             } else {
-                eprintln!("oxide-decode-attn {name} (kv_len={kv3}): FAILED (max_diff={max_err:.7})");
+                eprintln!(
+                    "oxide-decode-attn {name} (kv_len={kv3}): FAILED (max_diff={max_err:.7})"
+                );
                 eprintln!("  ref [0..8] = {:?}", &reference[..8.min(reference.len())]);
                 eprintln!("  f16 [0..8] = {:?}", &out[..8.min(out.len())]);
                 std::process::exit(1);
@@ -2008,7 +2107,8 @@ fn main() {
                     head_dim as u32,
                     heads_per_group,
                 )
-            }.expect("f16 single-warp launch");
+            }
+            .expect("f16 single-warp launch");
             out_dev.to_host_vec(&stream).unwrap()
         });
 
@@ -2029,7 +2129,8 @@ fn main() {
                     head_dim as u32,
                     heads_per_group,
                 )
-            }.expect("f16 kpar launch");
+            }
+            .expect("f16 kpar launch");
             out_dev.to_host_vec(&stream).unwrap()
         });
 
@@ -2051,7 +2152,8 @@ fn main() {
                     heads_per_group,
                     splits,
                 )
-            }.expect("f16 splitk launch");
+            }
+            .expect("f16 splitk launch");
             let mut out_dev = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
             unsafe {
                 module.oxide_decode_attn_combine(
@@ -2062,7 +2164,8 @@ fn main() {
                     splits,
                     head_dim as u32,
                 )
-            }.expect("combine launch");
+            }
+            .expect("combine launch");
             out_dev.to_host_vec(&stream).unwrap()
         });
     }
@@ -2090,7 +2193,8 @@ fn main() {
         let kv_dev = DeviceBuffer::from_host(&stream, &[kv3 as i32]).expect("kv upload");
 
         // Reference: f32 single-warp kernel on the dequantized values.
-        let mut ref_dev = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("ref alloc");
+        let mut ref_dev =
+            DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).expect("ref alloc");
         unsafe {
             module.oxide_decode_attn(
                 stream.as_ref(),
@@ -2105,17 +2209,23 @@ fn main() {
                 head_dim as u32,
                 heads_per_group,
             )
-        }.expect("f32 reference launch (e4m3)");
+        }
+        .expect("f32 reference launch (e4m3)");
         let reference = ref_dev.to_host_vec(&stream).expect("ref download");
 
         let mut run_e4m3 = |name: &str, launch: &dyn Fn() -> Vec<f32>| {
             let out = launch();
-            let max_err = reference.iter().zip(out.iter())
-                .map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let max_err = reference
+                .iter()
+                .zip(out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
             if max_err < 1e-5 {
                 println!("oxide-decode-attn {name} (kv_len={kv3}): PASSED vs dequantized f32 reference (max_diff={max_err:.7})");
             } else {
-                eprintln!("oxide-decode-attn {name} (kv_len={kv3}): FAILED (max_diff={max_err:.7})");
+                eprintln!(
+                    "oxide-decode-attn {name} (kv_len={kv3}): FAILED (max_diff={max_err:.7})"
+                );
                 eprintln!("  ref  [0..8] = {:?}", &reference[..8.min(reference.len())]);
                 eprintln!("  e4m3 [0..8] = {:?}", &out[..8.min(out.len())]);
                 std::process::exit(1);
@@ -2139,7 +2249,8 @@ fn main() {
                     head_dim as u32,
                     heads_per_group,
                 )
-            }.expect("e4m3 single-warp launch");
+            }
+            .expect("e4m3 single-warp launch");
             out_dev.to_host_vec(&stream).unwrap()
         });
 
@@ -2160,7 +2271,8 @@ fn main() {
                     head_dim as u32,
                     heads_per_group,
                 )
-            }.expect("e4m3 kpar launch");
+            }
+            .expect("e4m3 kpar launch");
             out_dev.to_host_vec(&stream).unwrap()
         });
 
@@ -2182,7 +2294,8 @@ fn main() {
                     heads_per_group,
                     splits,
                 )
-            }.expect("e4m3 splitk launch");
+            }
+            .expect("e4m3 splitk launch");
             let mut out_dev = DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
             unsafe {
                 module.oxide_decode_attn_combine(
@@ -2193,369 +2306,385 @@ fn main() {
                     splits,
                     head_dim as u32,
                 )
-            }.expect("combine launch");
+            }
+            .expect("combine launch");
             out_dev.to_host_vec(&stream).unwrap()
         });
     }
 
-
-    
-#[allow(clippy::too_many_lines)]
-fn batch_tests(ctx: &std::sync::Arc<CudaContext>, stream: std::sync::Arc<cuda_core::Stream>) {
-    let n_heads: usize = 4;
-    let n_kv_heads: usize = 2;
-    let head_dim: usize = 8;
-    let heads_per_group = (n_heads / n_kv_heads) as u32;
-    let scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let kv_max = 128usize;
-    let w = WARPS_PER_BLOCK_KPAR as usize;
-    let kpar_smem = ((head_dim * (w + 1) + 2 * w) * std::mem::size_of::<f32>()) as u32;
-    let kpar_cfg = LaunchConfig {
-        grid_dim:  (n_heads as u32, 1, 1),
-        block_dim: (BLOCK_DIM_KPAR, 1, 1),
-        shared_mem_bytes: kpar_smem,
-    };
-    let f32_to_f16_bits = |x: f32| -> u16 {
-        let b = x.to_bits();
-        let sign = ((b >> 16) & 0x8000) as u16;
-        let exp = ((b >> 23) & 0xFF) as i32;
-        let man = b & 0x7F_FFFF;
-        if exp == 0xFF {
-            return sign | 0x7C00;
-        }
-        let e2 = exp - 127 + 15;
-        if e2 >= 0x1F {
-            return sign | 0x7C00;
-        }
-        if e2 <= 0 {
-            return sign;
-        }
-        sign | ((e2 as u16) << 10) | ((man >> 13) as u16)
-    };
-    let module = kernels::load(ctx).expect("load oxide decode-attn module");
-    // -- Tests 10-12: BATCH twins (grid (n_heads, m)) ---------------------------
-    //
-    // Composition invariance contract: a batch launch must be BIT-IDENTICAL
-    // to m independent single-request kpar launches on the same per-request
-    // data (the engine's A/B gates compare batched vs solo sessions).  Each
-    // request gets a DIFFERENT kv_len and different random K/V so a block
-    // reading a neighbor's pointers or kv_len cannot pass.
-    let kv_lens_all: [usize; 6] = [3, 13, 100, 7, 1, 64];
-    let q_batch_rng: Vec<f32> = (0..6 * n_heads * head_dim)
-        .map(|i| ((((i * 22695477 + 1) >> 16) as i32 % 21) - 10) as f32 * 0.07)
-        .collect();
-
-    let batch_cfg_for = |m: u32| LaunchConfig {
-        grid_dim:  (n_heads as u32, m, 1),
-        block_dim: (BLOCK_DIM_KPAR, 1, 1),
-        shared_mem_bytes: kpar_smem,
-    };
-
-    for &m in &[2usize, 3, 6] {
-        if std::env::var("TEMPURA_BATCH_M").is_ok() {
-            let only: usize = std::env::var("TEMPURA_BATCH_M").unwrap().parse().unwrap();
-            if m != only {
-                continue;
+    #[allow(clippy::too_many_lines)]
+    fn batch_tests(ctx: &std::sync::Arc<CudaContext>, stream: std::sync::Arc<cuda_core::Stream>) {
+        let n_heads: usize = 4;
+        let n_kv_heads: usize = 2;
+        let head_dim: usize = 8;
+        let heads_per_group = (n_heads / n_kv_heads) as u32;
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let kv_max = 128usize;
+        let w = WARPS_PER_BLOCK_KPAR as usize;
+        let kpar_smem = ((head_dim * (w + 1) + 2 * w) * std::mem::size_of::<f32>()) as u32;
+        let kpar_cfg = LaunchConfig {
+            grid_dim: (n_heads as u32, 1, 1),
+            block_dim: (BLOCK_DIM_KPAR, 1, 1),
+            shared_mem_bytes: kpar_smem,
+        };
+        let f32_to_f16_bits = |x: f32| -> u16 {
+            let b = x.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xFF) as i32;
+            let man = b & 0x7F_FFFF;
+            if exp == 0xFF {
+                return sign | 0x7C00;
             }
-        }
-        let kv_lens: Vec<i32> = kv_lens_all[..m].iter().map(|&l| l as i32).collect();
-        // Per-request K/V: distinct random data per request, each request's
-        // cache covering its own kv_len tokens of the shared kv_max buffer.
-        let k_req: Vec<Vec<f32>> = (0..m)
-            .map(|r| {
-                (0..kv_max * n_kv_heads * head_dim)
-                    .map(|i| {
-                        let seed = (i as i64 * 1103515245 + 12345 + r as i64 * 977) as i32;
-                        ((((seed >> 16) as i32) % 13) - 6) as f32 * 0.1
-                    })
-                    .collect()
-            })
+            let e2 = exp - 127 + 15;
+            if e2 >= 0x1F {
+                return sign | 0x7C00;
+            }
+            if e2 <= 0 {
+                return sign;
+            }
+            sign | ((e2 as u16) << 10) | ((man >> 13) as u16)
+        };
+        let module = kernels::load(ctx).expect("load oxide decode-attn module");
+        // -- Tests 10-12: BATCH twins (grid (n_heads, m)) ---------------------------
+        //
+        // Composition invariance contract: a batch launch must be BIT-IDENTICAL
+        // to m independent single-request kpar launches on the same per-request
+        // data (the engine's A/B gates compare batched vs solo sessions).  Each
+        // request gets a DIFFERENT kv_len and different random K/V so a block
+        // reading a neighbor's pointers or kv_len cannot pass.
+        let kv_lens_all: [usize; 6] = [3, 13, 100, 7, 1, 64];
+        let q_batch_rng: Vec<f32> = (0..6 * n_heads * head_dim)
+            .map(|i| ((((i * 22695477 + 1) >> 16) as i32 % 21) - 10) as f32 * 0.07)
             .collect();
-        let v_req: Vec<Vec<f32>> = (0..m)
-            .map(|r| {
-                (0..kv_max * n_kv_heads * head_dim)
-                    .map(|i| {
-                        let x = (i as u32).wrapping_mul(2654435761).wrapping_add((r as u32 + 7) * 911);
-                        (((x >> 13) & 0xFF) as f32) / 255.0
-                    })
-                    .collect()
-            })
-            .collect();
-        let q_rows: Vec<Vec<f32>> = (0..m)
-            .map(|r| q_batch_rng[r * n_heads * head_dim..(r + 1) * n_heads * head_dim].to_vec())
-            .collect();
-        let q_batch: Vec<f32> = q_rows.iter().flatten().copied().collect();
 
-        // -- f32 batch vs per-row kpar: bit-identical --------------------------
-        {
-            let k_devs: Vec<_> = k_req
-                .iter()
-                .map(|k| DeviceBuffer::from_host(&stream, k).unwrap())
-                .collect();
-            let v_devs: Vec<_> = v_req
-                .iter()
-                .map(|v| DeviceBuffer::from_host(&stream, v).unwrap())
-                .collect();
-            let q_devs: Vec<_> = q_rows
-                .iter()
-                .map(|q| DeviceBuffer::from_host(&stream, q).unwrap())
-                .collect();
-            let q_batch_dev = DeviceBuffer::from_host(&stream, &q_batch).unwrap();
-            let k_ptrs: Vec<u64> = k_devs.iter().map(|k| k.cu_deviceptr() as u64).collect();
-            let v_ptrs: Vec<u64> = v_devs.iter().map(|v| v.cu_deviceptr() as u64).collect();
-            let kv_lens_dev = DeviceBuffer::from_host(&stream, &kv_lens).unwrap();
-            let k_ptrs_dev = DeviceBuffer::from_host(&stream, &k_ptrs).unwrap();
-            let v_ptrs_dev = DeviceBuffer::from_host(&stream, &v_ptrs).unwrap();
+        let batch_cfg_for = |m: u32| LaunchConfig {
+            grid_dim: (n_heads as u32, m, 1),
+            block_dim: (BLOCK_DIM_KPAR, 1, 1),
+            shared_mem_bytes: kpar_smem,
+        };
 
-            // Reference: per-row kpar launches.
-            let mut reference: Vec<f32> = Vec::with_capacity(m * n_heads * head_dim);
-            for r in 0..m {
-                let kv_dev = DeviceBuffer::from_host(&stream, &[kv_lens[r]]).unwrap();
+        for &m in &[2usize, 3, 6] {
+            if std::env::var("TEMPURA_BATCH_M").is_ok() {
+                let only: usize = std::env::var("TEMPURA_BATCH_M").unwrap().parse().unwrap();
+                if m != only {
+                    continue;
+                }
+            }
+            let kv_lens: Vec<i32> = kv_lens_all[..m].iter().map(|&l| l as i32).collect();
+            // Per-request K/V: distinct random data per request, each request's
+            // cache covering its own kv_len tokens of the shared kv_max buffer.
+            let k_req: Vec<Vec<f32>> = (0..m)
+                .map(|r| {
+                    (0..kv_max * n_kv_heads * head_dim)
+                        .map(|i| {
+                            let seed = (i as i64 * 1103515245 + 12345 + r as i64 * 977) as i32;
+                            ((((seed >> 16) as i32) % 13) - 6) as f32 * 0.1
+                        })
+                        .collect()
+                })
+                .collect();
+            let v_req: Vec<Vec<f32>> = (0..m)
+                .map(|r| {
+                    (0..kv_max * n_kv_heads * head_dim)
+                        .map(|i| {
+                            let x = (i as u32)
+                                .wrapping_mul(2654435761)
+                                .wrapping_add((r as u32 + 7) * 911);
+                            (((x >> 13) & 0xFF) as f32) / 255.0
+                        })
+                        .collect()
+                })
+                .collect();
+            let q_rows: Vec<Vec<f32>> = (0..m)
+                .map(|r| q_batch_rng[r * n_heads * head_dim..(r + 1) * n_heads * head_dim].to_vec())
+                .collect();
+            let q_batch: Vec<f32> = q_rows.iter().flatten().copied().collect();
+
+            // -- f32 batch vs per-row kpar: bit-identical --------------------------
+            {
+                let k_devs: Vec<_> = k_req
+                    .iter()
+                    .map(|k| DeviceBuffer::from_host(&stream, k).unwrap())
+                    .collect();
+                let v_devs: Vec<_> = v_req
+                    .iter()
+                    .map(|v| DeviceBuffer::from_host(&stream, v).unwrap())
+                    .collect();
+                let q_devs: Vec<_> = q_rows
+                    .iter()
+                    .map(|q| DeviceBuffer::from_host(&stream, q).unwrap())
+                    .collect();
+                let q_batch_dev = DeviceBuffer::from_host(&stream, &q_batch).unwrap();
+                let k_ptrs: Vec<u64> = k_devs.iter().map(|k| k.cu_deviceptr() as u64).collect();
+                let v_ptrs: Vec<u64> = v_devs.iter().map(|v| v.cu_deviceptr() as u64).collect();
+                let kv_lens_dev = DeviceBuffer::from_host(&stream, &kv_lens).unwrap();
+                let k_ptrs_dev = DeviceBuffer::from_host(&stream, &k_ptrs).unwrap();
+                let v_ptrs_dev = DeviceBuffer::from_host(&stream, &v_ptrs).unwrap();
+
+                // Reference: per-row kpar launches.
+                let mut reference: Vec<f32> = Vec::with_capacity(m * n_heads * head_dim);
+                for r in 0..m {
+                    let kv_dev = DeviceBuffer::from_host(&stream, &[kv_lens[r]]).unwrap();
+                    let mut out_dev =
+                        DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
+                    unsafe {
+                        module.oxide_decode_attn_kpar(
+                            stream.as_ref(),
+                            kpar_cfg,
+                            out_dev.cu_deviceptr() as *mut f32,
+                            q_devs[r].cu_deviceptr() as *const f32,
+                            k_devs[r].cu_deviceptr() as *const f32,
+                            v_devs[r].cu_deviceptr() as *const f32,
+                            kv_dev.cu_deviceptr() as *const i32,
+                            scale,
+                            n_kv_heads as u32,
+                            head_dim as u32,
+                            heads_per_group,
+                        )
+                    }
+                    .expect("kpar reference launch");
+                    reference.extend(out_dev.to_host_vec(&stream).unwrap());
+                }
+
                 let mut out_dev =
-                    DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
+                    DeviceBuffer::<f32>::zeroed(&stream, m * n_heads * head_dim).unwrap();
                 unsafe {
-                    module.oxide_decode_attn_kpar(
+                    module.oxide_decode_attn_batch(
                         stream.as_ref(),
-                        kpar_cfg,
+                        batch_cfg_for(m as u32),
                         out_dev.cu_deviceptr() as *mut f32,
-                        q_devs[r].cu_deviceptr() as *const f32,
-                        k_devs[r].cu_deviceptr() as *const f32,
-                        v_devs[r].cu_deviceptr() as *const f32,
-                        kv_dev.cu_deviceptr() as *const i32,
-                        scale,
+                        q_batch_dev.cu_deviceptr() as *const f32,
+                        k_ptrs_dev.cu_deviceptr() as *const u64,
+                        v_ptrs_dev.cu_deviceptr() as *const u64,
+                        kv_lens_dev.cu_deviceptr() as *const i32,
+                        m as u32,
+                        n_heads as u32,
                         n_kv_heads as u32,
                         head_dim as u32,
-                        heads_per_group,
+                        (n_kv_heads * head_dim) as u32,
+                        scale,
                     )
                 }
-                .expect("kpar reference launch");
-                reference.extend(out_dev.to_host_vec(&stream).unwrap());
-            }
+                .expect("batch f32 launch");
+                let batch_out = out_dev.to_host_vec(&stream).unwrap();
 
-            let mut out_dev =
-                DeviceBuffer::<f32>::zeroed(&stream, m * n_heads * head_dim).unwrap();
-            unsafe {
-                module.oxide_decode_attn_batch(
-                    stream.as_ref(),
-                    batch_cfg_for(m as u32),
-                    out_dev.cu_deviceptr() as *mut f32,
-                    q_batch_dev.cu_deviceptr() as *const f32,
-                    k_ptrs_dev.cu_deviceptr() as *const u64,
-                    v_ptrs_dev.cu_deviceptr() as *const u64,
-                    kv_lens_dev.cu_deviceptr() as *const i32,
-                    m as u32,
-                    n_heads as u32,
-                    n_kv_heads as u32,
-                    head_dim as u32,
-                    (n_kv_heads * head_dim) as u32,
-                    scale,
-                )
-            }
-            .expect("batch f32 launch");
-            let batch_out = out_dev.to_host_vec(&stream).unwrap();
-
-            let mismatch = reference
-                .iter()
-                .zip(batch_out.iter())
-                .enumerate()
-                .find(|(_, (a, b))| a.to_bits() != b.to_bits());
-            match mismatch {
-                None => println!(
-                    "oxide-decode-attn batch f32 (m={m}): PASSED bit-identical to per-row kpar"
-                ),
-                Some((idx, (a, b))) => {
-                    let row = idx / (n_heads * head_dim);
-                    eprintln!(
+                let mismatch = reference
+                    .iter()
+                    .zip(batch_out.iter())
+                    .enumerate()
+                    .find(|(_, (a, b))| a.to_bits() != b.to_bits());
+                match mismatch {
+                    None => println!(
+                        "oxide-decode-attn batch f32 (m={m}): PASSED bit-identical to per-row kpar"
+                    ),
+                    Some((idx, (a, b))) => {
+                        let row = idx / (n_heads * head_dim);
+                        eprintln!(
                         "oxide-decode-attn batch f32 (m={m}): FAILED at idx={idx} row={row} (ref {a} vs batch {b})"
                     );
-                    eprintln!("  ref  row{row} [0..8] = {:?}", &reference[row * n_heads * head_dim..(row * n_heads * head_dim + 8)]);
-                    eprintln!("  bat  row{row} [0..8] = {:?}", &batch_out[row * n_heads * head_dim..(row * n_heads * head_dim + 8)]);
-                    std::process::exit(1);
+                        eprintln!(
+                            "  ref  row{row} [0..8] = {:?}",
+                            &reference[row * n_heads * head_dim..(row * n_heads * head_dim + 8)]
+                        );
+                        eprintln!(
+                            "  bat  row{row} [0..8] = {:?}",
+                            &batch_out[row * n_heads * head_dim..(row * n_heads * head_dim + 8)]
+                        );
+                        std::process::exit(1);
+                    }
                 }
             }
-        }
 
-        // -- f16 batch twin vs per-row kpar f16: bit-identical ------------------
-        if std::env::var("TEMPURA_BATCH_SKIP_F16").is_ok() { continue; }
-        {
-            let to16 = |k: &Vec<f32>| -> Vec<u16> {
-                k.iter().map(|&x| f32_to_f16_bits(x)).collect::<Vec<u16>>()
-            };
-            let k_devs: Vec<_> = k_req.iter().map(|k| {
-                let b = to16(k);
-                DeviceBuffer::from_host(&stream, &b).unwrap()
-            }).collect();
-            let v_devs: Vec<_> = v_req.iter().map(|v| {
-                let b = to16(v);
-                DeviceBuffer::from_host(&stream, &b).unwrap()
-            }).collect();
-            let q_devs: Vec<_> = q_rows
-                .iter()
-                .map(|q| DeviceBuffer::from_host(&stream, q).unwrap())
-                .collect();
-            let q_batch_dev = DeviceBuffer::from_host(&stream, &q_batch).unwrap();
-            let k_ptrs: Vec<u64> = k_devs.iter().map(|k| k.cu_deviceptr() as u64).collect();
-            let v_ptrs: Vec<u64> = v_devs.iter().map(|v| v.cu_deviceptr() as u64).collect();
-            let kv_lens_dev = DeviceBuffer::from_host(&stream, &kv_lens).unwrap();
-            let k_ptrs_dev = DeviceBuffer::from_host(&stream, &k_ptrs).unwrap();
-            let v_ptrs_dev = DeviceBuffer::from_host(&stream, &v_ptrs).unwrap();
+            // -- f16 batch twin vs per-row kpar f16: bit-identical ------------------
+            if std::env::var("TEMPURA_BATCH_SKIP_F16").is_ok() {
+                continue;
+            }
+            {
+                let to16 = |k: &Vec<f32>| -> Vec<u16> {
+                    k.iter().map(|&x| f32_to_f16_bits(x)).collect::<Vec<u16>>()
+                };
+                let k_devs: Vec<_> = k_req
+                    .iter()
+                    .map(|k| {
+                        let b = to16(k);
+                        DeviceBuffer::from_host(&stream, &b).unwrap()
+                    })
+                    .collect();
+                let v_devs: Vec<_> = v_req
+                    .iter()
+                    .map(|v| {
+                        let b = to16(v);
+                        DeviceBuffer::from_host(&stream, &b).unwrap()
+                    })
+                    .collect();
+                let q_devs: Vec<_> = q_rows
+                    .iter()
+                    .map(|q| DeviceBuffer::from_host(&stream, q).unwrap())
+                    .collect();
+                let q_batch_dev = DeviceBuffer::from_host(&stream, &q_batch).unwrap();
+                let k_ptrs: Vec<u64> = k_devs.iter().map(|k| k.cu_deviceptr() as u64).collect();
+                let v_ptrs: Vec<u64> = v_devs.iter().map(|v| v.cu_deviceptr() as u64).collect();
+                let kv_lens_dev = DeviceBuffer::from_host(&stream, &kv_lens).unwrap();
+                let k_ptrs_dev = DeviceBuffer::from_host(&stream, &k_ptrs).unwrap();
+                let v_ptrs_dev = DeviceBuffer::from_host(&stream, &v_ptrs).unwrap();
 
-            let mut reference: Vec<f32> = Vec::with_capacity(m * n_heads * head_dim);
-            for r in 0..m {
-                let kv_dev = DeviceBuffer::from_host(&stream, &[kv_lens[r]]).unwrap();
+                let mut reference: Vec<f32> = Vec::with_capacity(m * n_heads * head_dim);
+                for r in 0..m {
+                    let kv_dev = DeviceBuffer::from_host(&stream, &[kv_lens[r]]).unwrap();
+                    let mut out_dev =
+                        DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
+                    unsafe {
+                        module.oxide_decode_attn_kpar_f16(
+                            stream.as_ref(),
+                            kpar_cfg,
+                            out_dev.cu_deviceptr() as *mut f32,
+                            q_devs[r].cu_deviceptr() as *const f32,
+                            k_devs[r].cu_deviceptr() as *const u16,
+                            v_devs[r].cu_deviceptr() as *const u16,
+                            kv_dev.cu_deviceptr() as *const i32,
+                            scale,
+                            n_kv_heads as u32,
+                            head_dim as u32,
+                            heads_per_group,
+                        )
+                    }
+                    .expect("kpar f16 reference launch");
+                    reference.extend(out_dev.to_host_vec(&stream).unwrap());
+                }
+
                 let mut out_dev =
-                    DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
+                    DeviceBuffer::<f32>::zeroed(&stream, m * n_heads * head_dim).unwrap();
                 unsafe {
-                    module.oxide_decode_attn_kpar_f16(
+                    module.oxide_decode_attn_batch_f16(
                         stream.as_ref(),
-                        kpar_cfg,
+                        batch_cfg_for(m as u32),
                         out_dev.cu_deviceptr() as *mut f32,
-                        q_devs[r].cu_deviceptr() as *const f32,
-                        k_devs[r].cu_deviceptr() as *const u16,
-                        v_devs[r].cu_deviceptr() as *const u16,
-                        kv_dev.cu_deviceptr() as *const i32,
-                        scale,
+                        q_batch_dev.cu_deviceptr() as *const f32,
+                        k_ptrs_dev.cu_deviceptr() as *const u64,
+                        v_ptrs_dev.cu_deviceptr() as *const u64,
+                        kv_lens_dev.cu_deviceptr() as *const i32,
+                        m as u32,
+                        n_heads as u32,
                         n_kv_heads as u32,
                         head_dim as u32,
-                        heads_per_group,
+                        (n_kv_heads * head_dim) as u32,
+                        scale,
                     )
                 }
-                .expect("kpar f16 reference launch");
-                reference.extend(out_dev.to_host_vec(&stream).unwrap());
-            }
+                .expect("batch f16 launch");
+                let batch_out = out_dev.to_host_vec(&stream).unwrap();
 
-            let mut out_dev =
-                DeviceBuffer::<f32>::zeroed(&stream, m * n_heads * head_dim).unwrap();
-            unsafe {
-                module.oxide_decode_attn_batch_f16(
-                    stream.as_ref(),
-                    batch_cfg_for(m as u32),
-                    out_dev.cu_deviceptr() as *mut f32,
-                    q_batch_dev.cu_deviceptr() as *const f32,
-                    k_ptrs_dev.cu_deviceptr() as *const u64,
-                    v_ptrs_dev.cu_deviceptr() as *const u64,
-                    kv_lens_dev.cu_deviceptr() as *const i32,
-                    m as u32,
-                    n_heads as u32,
-                    n_kv_heads as u32,
-                    head_dim as u32,
-                    (n_kv_heads * head_dim) as u32,
-                    scale,
-                )
-            }
-            .expect("batch f16 launch");
-            let batch_out = out_dev.to_host_vec(&stream).unwrap();
-
-            let mismatch = reference
-                .iter()
-                .zip(batch_out.iter())
-                .find(|(a, b)| a.to_bits() != b.to_bits());
-            match mismatch {
-                None => println!(
-                    "oxide-decode-attn batch f16 (m={m}): PASSED bit-identical to per-row kpar"
-                ),
-                Some((a, b)) => {
-                    eprintln!(
-                        "oxide-decode-attn batch f16 (m={m}): FAILED (ref {a} vs batch {b})"
-                    );
-                    std::process::exit(1);
+                let mismatch = reference
+                    .iter()
+                    .zip(batch_out.iter())
+                    .find(|(a, b)| a.to_bits() != b.to_bits());
+                match mismatch {
+                    None => println!(
+                        "oxide-decode-attn batch f16 (m={m}): PASSED bit-identical to per-row kpar"
+                    ),
+                    Some((a, b)) => {
+                        eprintln!(
+                            "oxide-decode-attn batch f16 (m={m}): FAILED (ref {a} vs batch {b})"
+                        );
+                        std::process::exit(1);
+                    }
                 }
             }
-        }
 
-        // -- e4m3 batch twin vs per-row kpar e4m3: bit-identical ----------------
-        if std::env::var("TEMPURA_BATCH_SKIP_E4M3").is_ok() { continue; }
-        {
-            let k_devs: Vec<_> = k_req
-                .iter()
-                .map(|k| {
-                    let b: Vec<u8> = k.iter().map(|&x| f32_to_e4m3_bits(x)).collect();
-                    DeviceBuffer::from_host(&stream, &b).unwrap()
-                })
-                .collect();
-            let v_devs: Vec<_> = v_req
-                .iter()
-                .map(|v| {
-                    let b: Vec<u8> = v.iter().map(|&x| f32_to_e4m3_bits(x)).collect();
-                    DeviceBuffer::from_host(&stream, &b).unwrap()
-                })
-                .collect();
-            let q_devs: Vec<_> = q_rows
-                .iter()
-                .map(|q| DeviceBuffer::from_host(&stream, q).unwrap())
-                .collect();
-            let q_batch_dev = DeviceBuffer::from_host(&stream, &q_batch).unwrap();
-            let k_ptrs: Vec<u64> = k_devs.iter().map(|k| k.cu_deviceptr() as u64).collect();
-            let v_ptrs: Vec<u64> = v_devs.iter().map(|v| v.cu_deviceptr() as u64).collect();
-            let kv_lens_dev = DeviceBuffer::from_host(&stream, &kv_lens).unwrap();
-            let k_ptrs_dev = DeviceBuffer::from_host(&stream, &k_ptrs).unwrap();
-            let v_ptrs_dev = DeviceBuffer::from_host(&stream, &v_ptrs).unwrap();
+            // -- e4m3 batch twin vs per-row kpar e4m3: bit-identical ----------------
+            if std::env::var("TEMPURA_BATCH_SKIP_E4M3").is_ok() {
+                continue;
+            }
+            {
+                let k_devs: Vec<_> = k_req
+                    .iter()
+                    .map(|k| {
+                        let b: Vec<u8> = k.iter().map(|&x| f32_to_e4m3_bits(x)).collect();
+                        DeviceBuffer::from_host(&stream, &b).unwrap()
+                    })
+                    .collect();
+                let v_devs: Vec<_> = v_req
+                    .iter()
+                    .map(|v| {
+                        let b: Vec<u8> = v.iter().map(|&x| f32_to_e4m3_bits(x)).collect();
+                        DeviceBuffer::from_host(&stream, &b).unwrap()
+                    })
+                    .collect();
+                let q_devs: Vec<_> = q_rows
+                    .iter()
+                    .map(|q| DeviceBuffer::from_host(&stream, q).unwrap())
+                    .collect();
+                let q_batch_dev = DeviceBuffer::from_host(&stream, &q_batch).unwrap();
+                let k_ptrs: Vec<u64> = k_devs.iter().map(|k| k.cu_deviceptr() as u64).collect();
+                let v_ptrs: Vec<u64> = v_devs.iter().map(|v| v.cu_deviceptr() as u64).collect();
+                let kv_lens_dev = DeviceBuffer::from_host(&stream, &kv_lens).unwrap();
+                let k_ptrs_dev = DeviceBuffer::from_host(&stream, &k_ptrs).unwrap();
+                let v_ptrs_dev = DeviceBuffer::from_host(&stream, &v_ptrs).unwrap();
 
-            let mut reference: Vec<f32> = Vec::with_capacity(m * n_heads * head_dim);
-            for r in 0..m {
-                let kv_dev = DeviceBuffer::from_host(&stream, &[kv_lens[r]]).unwrap();
+                let mut reference: Vec<f32> = Vec::with_capacity(m * n_heads * head_dim);
+                for r in 0..m {
+                    let kv_dev = DeviceBuffer::from_host(&stream, &[kv_lens[r]]).unwrap();
+                    let mut out_dev =
+                        DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
+                    unsafe {
+                        module.oxide_decode_attn_kpar_e4m3(
+                            stream.as_ref(),
+                            kpar_cfg,
+                            out_dev.cu_deviceptr() as *mut f32,
+                            q_devs[r].cu_deviceptr() as *const f32,
+                            k_devs[r].cu_deviceptr() as *const u8,
+                            v_devs[r].cu_deviceptr() as *const u8,
+                            kv_dev.cu_deviceptr() as *const i32,
+                            scale,
+                            n_kv_heads as u32,
+                            head_dim as u32,
+                            heads_per_group,
+                        )
+                    }
+                    .expect("kpar e4m3 reference launch");
+                    reference.extend(out_dev.to_host_vec(&stream).unwrap());
+                }
+
                 let mut out_dev =
-                    DeviceBuffer::<f32>::zeroed(&stream, n_heads * head_dim).unwrap();
+                    DeviceBuffer::<f32>::zeroed(&stream, m * n_heads * head_dim).unwrap();
                 unsafe {
-                    module.oxide_decode_attn_kpar_e4m3(
+                    module.oxide_decode_attn_batch_e4m3(
                         stream.as_ref(),
-                        kpar_cfg,
+                        batch_cfg_for(m as u32),
                         out_dev.cu_deviceptr() as *mut f32,
-                        q_devs[r].cu_deviceptr() as *const f32,
-                        k_devs[r].cu_deviceptr() as *const u8,
-                        v_devs[r].cu_deviceptr() as *const u8,
-                        kv_dev.cu_deviceptr() as *const i32,
-                        scale,
+                        q_batch_dev.cu_deviceptr() as *const f32,
+                        k_ptrs_dev.cu_deviceptr() as *const u64,
+                        v_ptrs_dev.cu_deviceptr() as *const u64,
+                        kv_lens_dev.cu_deviceptr() as *const i32,
+                        m as u32,
+                        n_heads as u32,
                         n_kv_heads as u32,
                         head_dim as u32,
-                        heads_per_group,
+                        (n_kv_heads * head_dim) as u32,
+                        scale,
                     )
                 }
-                .expect("kpar e4m3 reference launch");
-                reference.extend(out_dev.to_host_vec(&stream).unwrap());
-            }
+                .expect("batch e4m3 launch");
+                let batch_out = out_dev.to_host_vec(&stream).unwrap();
 
-            let mut out_dev =
-                DeviceBuffer::<f32>::zeroed(&stream, m * n_heads * head_dim).unwrap();
-            unsafe {
-                module.oxide_decode_attn_batch_e4m3(
-                    stream.as_ref(),
-                    batch_cfg_for(m as u32),
-                    out_dev.cu_deviceptr() as *mut f32,
-                    q_batch_dev.cu_deviceptr() as *const f32,
-                    k_ptrs_dev.cu_deviceptr() as *const u64,
-                    v_ptrs_dev.cu_deviceptr() as *const u64,
-                    kv_lens_dev.cu_deviceptr() as *const i32,
-                    m as u32,
-                    n_heads as u32,
-                    n_kv_heads as u32,
-                    head_dim as u32,
-                    (n_kv_heads * head_dim) as u32,
-                    scale,
-                )
-            }
-            .expect("batch e4m3 launch");
-            let batch_out = out_dev.to_host_vec(&stream).unwrap();
-
-            let mismatch = reference
-                .iter()
-                .zip(batch_out.iter())
-                .find(|(a, b)| a.to_bits() != b.to_bits());
-            match mismatch {
-                None => println!(
+                let mismatch = reference
+                    .iter()
+                    .zip(batch_out.iter())
+                    .find(|(a, b)| a.to_bits() != b.to_bits());
+                match mismatch {
+                    None => println!(
                     "oxide-decode-attn batch e4m3 (m={m}): PASSED bit-identical to per-row kpar"
                 ),
-                Some((a, b)) => {
-                    eprintln!(
-                        "oxide-decode-attn batch e4m3 (m={m}): FAILED (ref {a} vs batch {b})"
-                    );
-                    std::process::exit(1);
+                    Some((a, b)) => {
+                        eprintln!(
+                            "oxide-decode-attn batch e4m3 (m={m}): FAILED (ref {a} vs batch {b})"
+                        );
+                        std::process::exit(1);
+                    }
                 }
             }
         }
     }
-
-}
 
     println!("oxide-decode-attn: all tests PASSED");
 }

@@ -585,7 +585,8 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq2Job {
             }
             #[cfg(not(target_arch = "x86_64"))]
             {
-                let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
+                let val =
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
                 unsafe {
                     *o_ptr = val;
                 }
@@ -729,7 +730,8 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq3Job {
             }
             #[cfg(not(target_arch = "x86_64"))]
             {
-                let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
+                let val =
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
                 unsafe {
                     *o_ptr = val;
                 }
@@ -773,7 +775,8 @@ pub unsafe fn q4k_preq_range_raw(
     // decode -- the old cfg! treated avx512vnni builds as vnni-capable,
     // an overgrant (no such host in the fleet; noted for the record).
     #[cfg(target_arch = "x86_64")]
-    let simd_arm = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    let simd_arm = is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
         && q4k_avx2_arm_enabled();
     #[cfg(target_arch = "x86_64")]
     let use_vnni = is_x86_feature_detected!("avxvnni");
@@ -4453,7 +4456,12 @@ pub unsafe fn q4k_dot_q8_avx2(
 /// directly; the in-tree caller is q4k_preq_range_raw's runtime-probed arm.
 #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,avxvnni")]
-pub unsafe fn q4k_dot_q8_vnni(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f32]) -> f32 {
+pub unsafe fn q4k_dot_q8_vnni(
+    block: &[u8],
+    a_q8: &[i8],
+    a_scale: f32,
+    a_group_sums: &[f32],
+) -> f32 {
     use std::arch::x86_64::*;
 
     let d = q4k_block_d(block);
@@ -5159,7 +5167,9 @@ impl CpuMatMulQ4KOpt {
                     #[cfg(target_arch = "x86_64")]
                     {
                         let val = if avx2_arm {
-                            unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k) }
+                            unsafe {
+                                crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k)
+                            }
                         } else {
                             crate::ggml::vec_dot::vec_dot_q4_k_q8_k(k, w, act_q8k)
                         };
@@ -5169,8 +5179,9 @@ impl CpuMatMulQ4KOpt {
                     }
                     #[cfg(not(target_arch = "x86_64"))]
                     {
-                        let val =
-                            unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k) };
+                        let val = unsafe {
+                            crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k)
+                        };
                         unsafe {
                             *out_ptr.add(j) = val;
                         }
@@ -5511,7 +5522,11 @@ impl MatMulQ for CpuMatMulQ4KOpt {
                     {
                         let val = if avx2_arm {
                             unsafe {
-                                crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k)
+                                crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(
+                                    bpr * 256,
+                                    w,
+                                    act_q8k,
+                                )
                             }
                         } else {
                             crate::ggml::vec_dot::vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k)
@@ -10338,7 +10353,10 @@ mod q6k_bisect {
             out[0],
             bisected()
         );
-        eprintln!("q6k-prefill-child: produced {expected} (bisected={})", bisected());
+        eprintln!(
+            "q6k-prefill-child: produced {expected} (bisected={})",
+            bisected()
+        );
     }
 
     #[test]
@@ -10402,7 +10420,10 @@ mod q6k_bisect {
             out[0],
             bisected()
         );
-        eprintln!("q6k-decode-child: produced {expected} (bisected={})", bisected());
+        eprintln!(
+            "q6k-decode-child: produced {expected} (bisected={})",
+            bisected()
+        );
     }
 
     #[test]
@@ -10557,7 +10578,10 @@ mod q4k_bisect {
             out[0],
             bisected()
         );
-        eprintln!("q4k-preq-child: produced {expected} (bisected={})", bisected());
+        eprintln!(
+            "q4k-preq-child: produced {expected} (bisected={})",
+            bisected()
+        );
     }
 
     #[test]
@@ -10618,9 +10642,22 @@ mod q4k_bisect {
         crate::quantized::CpuMatMulQ4KOpt
             .fused_q4k_preq_2(&preq, &w, &mut out1, 1, &w, &mut out2, 1);
         let expected = if bisected() { 1.0f32 } else { 0.0f32 };
-        assert_eq!(out1[0].to_bits(), expected.to_bits(), "fused out1 (bisected={})", bisected());
-        assert_eq!(out2[0].to_bits(), expected.to_bits(), "fused out2 (bisected={})", bisected());
-        eprintln!("q4k-fused-child: produced {expected} x2 (bisected={})", bisected());
+        assert_eq!(
+            out1[0].to_bits(),
+            expected.to_bits(),
+            "fused out1 (bisected={})",
+            bisected()
+        );
+        assert_eq!(
+            out2[0].to_bits(),
+            expected.to_bits(),
+            "fused out2 (bisected={})",
+            bisected()
+        );
+        eprintln!(
+            "q4k-fused-child: produced {expected} x2 (bisected={})",
+            bisected()
+        );
     }
 
     #[test]
@@ -10698,9 +10735,9 @@ mod q4k_bisect {
             }
         };
         let blocks = [
-            mk(74.0, 7, 0, 7),  // A
+            mk(74.0, 7, 0, 7),        // A
             mk(-0.00390625, 0, 1, 0), // B (d = -2^-8)
-            mk(74.0, 7, 0, 7),  // C (d_C = -256 * 74 = -18944)
+            mk(74.0, 7, 0, 7),        // C (d_C = -256 * 74 = -18944)
         ];
         let w = as_bytes(&blocks);
 
@@ -10717,7 +10754,10 @@ mod q4k_bisect {
             out[0],
             bisected()
         );
-        eprintln!("q4k-decode-child: produced {expected} (bisected={})", bisected());
+        eprintln!(
+            "q4k-decode-child: produced {expected} (bisected={})",
+            bisected()
+        );
     }
 
     #[test]
@@ -10753,7 +10793,9 @@ mod q4k_bisect {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod preq_f32_family {
-    use super::{q4k_dot_q8_avx2, q4k_dot_q8_scalar, q4k_dot_q8_vnni, q6k_dot_block, q6k_dot_block_avx2};
+    use super::{
+        q4k_dot_q8_avx2, q4k_dot_q8_scalar, q4k_dot_q8_vnni, q6k_dot_block, q6k_dot_block_avx2,
+    };
     use super::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -10897,9 +10939,15 @@ mod preq_f32_family {
             let b = make_q4k_block(&mut rng);
             weights[blk * Q4K_BLOCK_BYTES..(blk + 1) * Q4K_BLOCK_BYTES].copy_from_slice(&b);
         }
-        let a_q8: Vec<i8> = std::iter::repeat_with(|| rng.random::<i8>()).take(BPR * Q4K_BLOCK_SIZE).collect();
-        let scales: Vec<f32> = std::iter::repeat_with(|| rng.random::<f32>() * 2.0 - 1.0).take(BPR).collect();
-        let gsums: Vec<f32> = std::iter::repeat_with(|| rng.random::<f32>() * 2.0 - 1.0).take(BPR * Q4K_GROUPS).collect();
+        let a_q8: Vec<i8> = std::iter::repeat_with(|| rng.random::<i8>())
+            .take(BPR * Q4K_BLOCK_SIZE)
+            .collect();
+        let scales: Vec<f32> = std::iter::repeat_with(|| rng.random::<f32>() * 2.0 - 1.0)
+            .take(BPR)
+            .collect();
+        let gsums: Vec<f32> = std::iter::repeat_with(|| rng.random::<f32>() * 2.0 - 1.0)
+            .take(BPR * Q4K_GROUPS)
+            .collect();
 
         let mut out = [0.0f32; 1];
         unsafe {
@@ -10925,7 +10973,13 @@ mod preq_f32_family {
                 ags,
             );
         }
-        assert_eq!(out[0].to_bits(), manual.to_bits(), "range_raw e2e: {} vs {}", out[0], manual);
+        assert_eq!(
+            out[0].to_bits(),
+            manual.to_bits(),
+            "range_raw e2e: {} vs {}",
+            out[0],
+            manual
+        );
     }
 
     // -- the Q6K f32 reassociation class ------------------------------------
@@ -11014,8 +11068,14 @@ mod preq_f32_family {
                 }
             }
         }
-        assert!(n_diff > 0, "class witness missing: the grid found no differing pair");
-        assert!(worst <= 1e-4, "class band blown: worst rel diff {worst:.3e}");
+        assert!(
+            n_diff > 0,
+            "class witness missing: the grid found no differing pair"
+        );
+        assert!(
+            worst <= 1e-4,
+            "class band blown: worst rel diff {worst:.3e}"
+        );
         eprintln!(
             "q6k f32 class: {n_diff}/128 constructed candidates differ in bits, worst rel {worst:.3e}"
         );
@@ -11126,9 +11186,23 @@ mod q6k_f32_preq_bisect {
         let mut out2 = [0.0f32; 1];
         CpuMatMulQ4KOpt.fused_q6k_preq_2(&a, &w, &mut out1, 1, &w, &mut out2, 1, 256);
         let expected = if bisected() { scalar_bits } else { avx2_bits };
-        assert_eq!(out1[0].to_bits(), expected, "fused2 out1 (bisected={})", bisected());
-        assert_eq!(out2[0].to_bits(), expected, "fused2 out2 (bisected={})", bisected());
-        eprintln!("fused_q6k_preq_2 child: {:?} x2 (bisected={})", out1[0], bisected());
+        assert_eq!(
+            out1[0].to_bits(),
+            expected,
+            "fused2 out1 (bisected={})",
+            bisected()
+        );
+        assert_eq!(
+            out2[0].to_bits(),
+            expected,
+            "fused2 out2 (bisected={})",
+            bisected()
+        );
+        eprintln!(
+            "fused_q6k_preq_2 child: {:?} x2 (bisected={})",
+            out1[0],
+            bisected()
+        );
     }
 
     #[test]
@@ -11153,10 +11227,29 @@ mod q6k_f32_preq_bisect {
             &a, &w, &mut out1, 1, &w, &mut out2, 1, &w, &mut out3, 1, 256,
         );
         let expected = if bisected() { scalar_bits } else { avx2_bits };
-        assert_eq!(out1[0].to_bits(), expected, "fused3 out1 (bisected={})", bisected());
-        assert_eq!(out2[0].to_bits(), expected, "fused3 out2 (bisected={})", bisected());
-        assert_eq!(out3[0].to_bits(), expected, "fused3 out3 (bisected={})", bisected());
-        eprintln!("fused_q6k_preq_3 child: {:?} x3 (bisected={})", out1[0], bisected());
+        assert_eq!(
+            out1[0].to_bits(),
+            expected,
+            "fused3 out1 (bisected={})",
+            bisected()
+        );
+        assert_eq!(
+            out2[0].to_bits(),
+            expected,
+            "fused3 out2 (bisected={})",
+            bisected()
+        );
+        assert_eq!(
+            out3[0].to_bits(),
+            expected,
+            "fused3 out3 (bisected={})",
+            bisected()
+        );
+        eprintln!(
+            "fused_q6k_preq_3 child: {:?} x3 (bisected={})",
+            out1[0],
+            bisected()
+        );
     }
 
     #[test]

@@ -107,8 +107,7 @@ pub mod kernels {
         let shift_23: Tile<u32, { [1] }> = broadcast_scalar(23_u32, shape![1]);
         let shift_1: Tile<u32, { [1] }> = broadcast_scalar(1_u32, shape![1]);
         // e == 0 -> e8m0_to_f32_half(0) = 2^-128 (denormal bits 0x00200000)
-        let denorm0: Tile<f32, { [1] }> =
-            bitcast(broadcast_scalar(0x00200000_u32, shape![1]));
+        let denorm0: Tile<f32, { [1] }> = bitcast(broadcast_scalar(0x00200000_u32, shape![1]));
 
         let mut acc: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
 
@@ -126,11 +125,7 @@ pub mod kernels {
             let pow2_full: Tile<f32, { [1] }> =
                 bitcast(shli(sc_bits, shift_23, overflow::NoUnsignedWrap));
             let scale_half: Tile<f32, { [1] }> = pow2_full * half;
-            let scale: Tile<f32, { [1] }> = select(
-                eq_tile(sc_bits, zero_u),
-                denorm0,
-                scale_half,
-            );
+            let scale: Tile<f32, { [1] }> = select(eq_tile(sc_bits, zero_u), denorm0, scale_half);
 
             // 16 data bytes at window bytes (c+1)..(c+17); byte j covers
             // elements (blk*32 + j) [lo] and (blk*32 + 16 + j) [hi].
@@ -148,55 +143,31 @@ pub mod kernels {
                 // KVALUES_MXFP4 magnitude (integer, 2x E2M1):
                 // e2 = (nib >> 1) & 3, m = nib & 1;
                 // kv = e2 == 0 ? m : ((2+m) << e2) >> 1
-                let e2_lo: Tile<u32, { [1] }> =
-                    andi(shri(lo, shift_1), mask_3);
+                let e2_lo: Tile<u32, { [1] }> = andi(shri(lo, shift_1), mask_3);
                 let m_lo: Tile<u32, { [1] }> = andi(lo, mask_1);
-                let e2_hi: Tile<u32, { [1] }> =
-                    andi(shri(hi, shift_1), mask_3);
+                let e2_hi: Tile<u32, { [1] }> = andi(shri(hi, shift_1), mask_3);
                 let m_hi: Tile<u32, { [1] }> = andi(hi, mask_1);
 
                 let shifted_lo: Tile<u32, { [1] }> = shri(
-                    shli(
-                        ori(m_lo, two),
-                        e2_lo,
-                        overflow::NoUnsignedWrap,
-                    ),
+                    shli(ori(m_lo, two), e2_lo, overflow::NoUnsignedWrap),
                     shift_1,
                 );
-                let kv_lo: Tile<u32, { [1] }> = select(
-                    eq_tile(e2_lo, zero_u),
-                    m_lo,
-                    shifted_lo,
-                );
+                let kv_lo: Tile<u32, { [1] }> = select(eq_tile(e2_lo, zero_u), m_lo, shifted_lo);
                 let shifted_hi: Tile<u32, { [1] }> = shri(
-                    shli(
-                        ori(m_hi, two),
-                        e2_hi,
-                        overflow::NoUnsignedWrap,
-                    ),
+                    shli(ori(m_hi, two), e2_hi, overflow::NoUnsignedWrap),
                     shift_1,
                 );
-                let kv_hi: Tile<u32, { [1] }> = select(
-                    eq_tile(e2_hi, zero_u),
-                    m_hi,
-                    shifted_hi,
-                );
+                let kv_hi: Tile<u32, { [1] }> = select(eq_tile(e2_hi, zero_u), m_hi, shifted_hi);
 
                 // kv (<= 12) -> f32 via the IEEE trick; sign from bit 3.
-                let kvf_lo: Tile<f32, { [1] }> =
-                    bitcast(ori(kv_lo, magic)) - bias;
-                let kvf_hi: Tile<f32, { [1] }> =
-                    bitcast(ori(kv_hi, magic)) - bias;
+                let kvf_lo: Tile<f32, { [1] }> = bitcast(ori(kv_lo, magic)) - bias;
+                let kvf_hi: Tile<f32, { [1] }> = bitcast(ori(kv_hi, magic)) - bias;
                 let s_lo: Tile<u32, { [1] }> = andi(lo, mask_8);
                 let s_hi: Tile<u32, { [1] }> = andi(hi, mask_8);
-                let sign_lo: Tile<f32, { [1] }> = bitcast(ori(
-                    one_pos,
-                    shli(s_lo, shift_28, overflow::NoUnsignedWrap),
-                ));
-                let sign_hi: Tile<f32, { [1] }> = bitcast(ori(
-                    one_pos,
-                    shli(s_hi, shift_28, overflow::NoUnsignedWrap),
-                ));
+                let sign_lo: Tile<f32, { [1] }> =
+                    bitcast(ori(one_pos, shli(s_lo, shift_28, overflow::NoUnsignedWrap)));
+                let sign_hi: Tile<f32, { [1] }> =
+                    bitcast(ori(one_pos, shli(s_hi, shift_28, overflow::NoUnsignedWrap)));
 
                 let w_lo: Tile<f32, { [1] }> = kvf_lo * sign_lo * scale;
                 let w_hi: Tile<f32, { [1] }> = kvf_hi * sign_hi * scale;
@@ -280,15 +251,13 @@ pub mod kernels {
             // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
             let six: Tile<f32, { [1] }> = broadcast_scalar(6.0_f32, shape![1]);
             let ratio: Tile<f32, { [1] }> = max_t / six;
-            let log2e: Tile<f32, { [1] }> =
-                broadcast_scalar(1.4426950408889634_f32, shape![1]);
+            let log2e: Tile<f32, { [1] }> = broadcast_scalar(1.4426950408889634_f32, shape![1]);
             let l2: Tile<f32, { [1] }> = log(ratio) * log2e;
             let fl: Tile<f32, { [1] }> = floor(l2);
             let one_f1: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
             let zero_f1: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
             let ceil_l2: Tile<f32, { [1] }> = fl + select(gt_tile(l2, fl), one_f1, zero_f1);
-            let e127: Tile<f32, { [1] }> =
-                ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
+            let e127: Tile<f32, { [1] }> = ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
             let e_clamped: Tile<f32, { [1] }> = minf(
                 maxf(
                     e127,
@@ -300,8 +269,7 @@ pub mod kernels {
                 nan::Disabled,
                 ftz::Disabled,
             );
-            let magic_bias1: Tile<f32, { [1] }> =
-                broadcast_scalar(8388608.0_f32, shape![1]);
+            let magic_bias1: Tile<f32, { [1] }> = broadcast_scalar(8388608.0_f32, shape![1]);
             let e_bits: Tile<u32, { [1] }> = andi(
                 bitcast(e_clamped + magic_bias1),
                 broadcast_scalar(0xFF_u32, shape![1]),
@@ -379,14 +347,10 @@ pub mod kernels {
             let idx_a: Tile<f32, { [16] }> = ladder_a;
             let idx_b: Tile<f32, { [16] }> = ladder_b;
             let mb: Tile<f32, { [16] }> = broadcast_scalar(8388608.0_f32, shape![16]);
-            let nib_a: Tile<u32, { [16] }> = andi(
-                bitcast(idx_a + mb),
-                broadcast_scalar(0x7_u32, shape![16]),
-            );
-            let nib_b: Tile<u32, { [16] }> = andi(
-                bitcast(idx_b + mb),
-                broadcast_scalar(0x7_u32, shape![16]),
-            );
+            let nib_a: Tile<u32, { [16] }> =
+                andi(bitcast(idx_a + mb), broadcast_scalar(0x7_u32, shape![16]));
+            let nib_b: Tile<u32, { [16] }> =
+                andi(bitcast(idx_b + mb), broadcast_scalar(0x7_u32, shape![16]));
             // the sign mask as 1<<31 (the JIT literal parser overflows at 2^31)
             let sign_mask: Tile<u32, { [16] }> = shli(
                 broadcast_scalar(1_u32, shape![16]),
@@ -406,7 +370,11 @@ pub mod kernels {
             // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
             let bytes: Tile<u32, { [16] }> = ori(
                 sa,
-                shli(sb, broadcast_scalar(4_u32, shape![16]), overflow::NoUnsignedWrap),
+                shli(
+                    sb,
+                    broadcast_scalar(4_u32, shape![16]),
+                    overflow::NoUnsignedWrap,
+                ),
             );
             let bytes8: Tile<u8, { [16] }> = trunci(bytes, overflow::NoUnsignedWrap);
             part_p.store(bytes8, [blk_id]);
@@ -427,13 +395,13 @@ pub mod kernels {
     /// never read by the gather (row_src rows only).
     #[cutile::entry()]
     pub unsafe fn mxfp4_quantize_rows_sel<const TBL: i32>(
-        grid_hint: &mut Tensor<u8, {[TBL]}>,
-        packed: &Tensor<u8, {[-1]}>,
-        scales: &Tensor<u8, {[-1]}>,
-        x: &Tensor<f32, {[-1]}>,
-        row_src: &Tensor<i32, {[-1]}>,
+        grid_hint: &mut Tensor<u8, { [TBL] }>,
+        packed: &Tensor<u8, { [-1] }>,
+        scales: &Tensor<u8, { [-1] }>,
+        x: &Tensor<f32, { [-1] }>,
+        row_src: &Tensor<i32, { [-1] }>,
         r: i32,
-        k: i32
+        k: i32,
     ) {
         let pid = program_id(0);
         let kb = k / 32;
@@ -447,154 +415,151 @@ pub mod kernels {
             if vblk < r * kb {
                 let slot = vblk / kb;
                 let cb = vblk - slot * kb;
-                let prow_t: Tile<i32, {[1]}> = rs.load([slot]);
+                let prow_t: Tile<i32, { [1] }> = rs.load([slot]);
                 let prow: i32 = tile_to_scalar(prow_t.reshape(shape![]));
                 let xt: i32 = prow * k + cb * 32;
-            let a: Tile<f32, {[16]}> = part_x.load([xt / 16]);
-            let b: Tile<f32, {[16]}> = part_x.load([xt / 16 + 1]);
-            let zero_f: Tile<f32, {[16]}> = broadcast_scalar(0.0_f32, shape![16]);
-            let abs_a: Tile<f32, {[16]}> = select(gt_tile(a, zero_f), a, zero_f - a);
-            let abs_b: Tile<f32, {[16]}> = select(gt_tile(b, zero_f), b, zero_f - b);
-            let max_a: Tile<f32, {[]}> = reduce_max(abs_a, 0i32);
-            let max_b: Tile<f32, {[]}> = reduce_max(abs_b, 0i32);
-            let max_ab: Tile<f32, {[]}> = maxf(max_a, max_b, nan::Disabled, ftz::Disabled);
-            let max_t: Tile<f32, {[1]}> = max_ab.reshape(shape![1]);
-            // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
-            let six: Tile<f32, {[1]}> = broadcast_scalar(6.0_f32, shape![1]);
-            let ratio: Tile<f32, {[1]}> = max_t / six;
-            let log2e: Tile<f32, {[1]}> =
-                broadcast_scalar(1.4426950408889634_f32, shape![1]);
-            let l2: Tile<f32, {[1]}> = log(ratio) * log2e;
-            let fl: Tile<f32, {[1]}> = floor(l2);
-            let one_f1: Tile<f32, {[1]}> = broadcast_scalar(1.0_f32, shape![1]);
-            let zero_f1: Tile<f32, {[1]}> = broadcast_scalar(0.0_f32, shape![1]);
-            let ceil_l2: Tile<f32, {[1]}> = fl + select(gt_tile(l2, fl), one_f1, zero_f1);
-            let e127: Tile<f32, {[1]}> =
-                ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
-            let e_clamped: Tile<f32, {[1]}> = minf(
-                maxf(
-                    e127,
-                    broadcast_scalar(1.0_f32, shape![1]),
+                let a: Tile<f32, { [16] }> = part_x.load([xt / 16]);
+                let b: Tile<f32, { [16] }> = part_x.load([xt / 16 + 1]);
+                let zero_f: Tile<f32, { [16] }> = broadcast_scalar(0.0_f32, shape![16]);
+                let abs_a: Tile<f32, { [16] }> = select(gt_tile(a, zero_f), a, zero_f - a);
+                let abs_b: Tile<f32, { [16] }> = select(gt_tile(b, zero_f), b, zero_f - b);
+                let max_a: Tile<f32, { [] }> = reduce_max(abs_a, 0i32);
+                let max_b: Tile<f32, { [] }> = reduce_max(abs_b, 0i32);
+                let max_ab: Tile<f32, { [] }> = maxf(max_a, max_b, nan::Disabled, ftz::Disabled);
+                let max_t: Tile<f32, { [1] }> = max_ab.reshape(shape![1]);
+                // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
+                let six: Tile<f32, { [1] }> = broadcast_scalar(6.0_f32, shape![1]);
+                let ratio: Tile<f32, { [1] }> = max_t / six;
+                let log2e: Tile<f32, { [1] }> = broadcast_scalar(1.4426950408889634_f32, shape![1]);
+                let l2: Tile<f32, { [1] }> = log(ratio) * log2e;
+                let fl: Tile<f32, { [1] }> = floor(l2);
+                let one_f1: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
+                let zero_f1: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+                let ceil_l2: Tile<f32, { [1] }> = fl + select(gt_tile(l2, fl), one_f1, zero_f1);
+                let e127: Tile<f32, { [1] }> = ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
+                let e_clamped: Tile<f32, { [1] }> = minf(
+                    maxf(
+                        e127,
+                        broadcast_scalar(1.0_f32, shape![1]),
+                        nan::Disabled,
+                        ftz::Disabled,
+                    ),
+                    broadcast_scalar(254.0_f32, shape![1]),
                     nan::Disabled,
                     ftz::Disabled,
-                ),
-                broadcast_scalar(254.0_f32, shape![1]),
-                nan::Disabled,
-                ftz::Disabled,
-            );
-            let magic_bias1: Tile<f32, {[1]}> =
-                broadcast_scalar(8388608.0_f32, shape![1]);
-            let e_bits: Tile<u32, {[1]}> = andi(
-                bitcast(e_clamped + magic_bias1),
-                broadcast_scalar(0xFF_u32, shape![1]),
-            );
-            // scale value = 2^(e-127)
-            let scale_pow2: Tile<f32, {[1]}> = bitcast(shli(
-                e_bits,
-                broadcast_scalar(23_u32, shape![1]),
-                overflow::NoUnsignedWrap,
-            ));
-            let qa: Tile<f32, {[16]}> = a / scale_pow2.broadcast(shape![16]);
-            let qb: Tile<f32, {[16]}> = b / scale_pow2.broadcast(shape![16]);
-            let abs_qa: Tile<f32, {[16]}> = select(gt_tile(qa, zero_f), qa, zero_f - qa);
-            let abs_qb: Tile<f32, {[16]}> = select(gt_tile(qb, zero_f), qb, zero_f - qb);
-            // the E2M1 midpoint ladder, INLINED (the DSL rejects closures
-            // as standalone values) -- midpoint boundaries, ties up
-            let ladder_a: Tile<f32, {[16]}> = select(
-                lt_tile(abs_qa, broadcast_scalar(0.25_f32, shape![16])),
-                broadcast_scalar(0.0_f32, shape![16]),
-                select(
-                    lt_tile(abs_qa, broadcast_scalar(0.75_f32, shape![16])),
-                    broadcast_scalar(1.0_f32, shape![16]),
+                );
+                let magic_bias1: Tile<f32, { [1] }> = broadcast_scalar(8388608.0_f32, shape![1]);
+                let e_bits: Tile<u32, { [1] }> = andi(
+                    bitcast(e_clamped + magic_bias1),
+                    broadcast_scalar(0xFF_u32, shape![1]),
+                );
+                // scale value = 2^(e-127)
+                let scale_pow2: Tile<f32, { [1] }> = bitcast(shli(
+                    e_bits,
+                    broadcast_scalar(23_u32, shape![1]),
+                    overflow::NoUnsignedWrap,
+                ));
+                let qa: Tile<f32, { [16] }> = a / scale_pow2.broadcast(shape![16]);
+                let qb: Tile<f32, { [16] }> = b / scale_pow2.broadcast(shape![16]);
+                let abs_qa: Tile<f32, { [16] }> = select(gt_tile(qa, zero_f), qa, zero_f - qa);
+                let abs_qb: Tile<f32, { [16] }> = select(gt_tile(qb, zero_f), qb, zero_f - qb);
+                // the E2M1 midpoint ladder, INLINED (the DSL rejects closures
+                // as standalone values) -- midpoint boundaries, ties up
+                let ladder_a: Tile<f32, { [16] }> = select(
+                    lt_tile(abs_qa, broadcast_scalar(0.25_f32, shape![16])),
+                    broadcast_scalar(0.0_f32, shape![16]),
                     select(
-                        lt_tile(abs_qa, broadcast_scalar(1.25_f32, shape![16])),
-                        broadcast_scalar(2.0_f32, shape![16]),
+                        lt_tile(abs_qa, broadcast_scalar(0.75_f32, shape![16])),
+                        broadcast_scalar(1.0_f32, shape![16]),
                         select(
-                            lt_tile(abs_qa, broadcast_scalar(1.75_f32, shape![16])),
-                            broadcast_scalar(3.0_f32, shape![16]),
+                            lt_tile(abs_qa, broadcast_scalar(1.25_f32, shape![16])),
+                            broadcast_scalar(2.0_f32, shape![16]),
                             select(
-                                lt_tile(abs_qa, broadcast_scalar(2.5_f32, shape![16])),
-                                broadcast_scalar(4.0_f32, shape![16]),
+                                lt_tile(abs_qa, broadcast_scalar(1.75_f32, shape![16])),
+                                broadcast_scalar(3.0_f32, shape![16]),
                                 select(
-                                    lt_tile(abs_qa, broadcast_scalar(3.5_f32, shape![16])),
-                                    broadcast_scalar(5.0_f32, shape![16]),
+                                    lt_tile(abs_qa, broadcast_scalar(2.5_f32, shape![16])),
+                                    broadcast_scalar(4.0_f32, shape![16]),
                                     select(
-                                        lt_tile(abs_qa, broadcast_scalar(5.0_f32, shape![16])),
-                                        broadcast_scalar(6.0_f32, shape![16]),
-                                        broadcast_scalar(7.0_f32, shape![16]),
+                                        lt_tile(abs_qa, broadcast_scalar(3.5_f32, shape![16])),
+                                        broadcast_scalar(5.0_f32, shape![16]),
+                                        select(
+                                            lt_tile(abs_qa, broadcast_scalar(5.0_f32, shape![16])),
+                                            broadcast_scalar(6.0_f32, shape![16]),
+                                            broadcast_scalar(7.0_f32, shape![16]),
+                                        ),
                                     ),
                                 ),
                             ),
                         ),
                     ),
-                ),
-            );
-            let ladder_b: Tile<f32, {[16]}> = select(
-                lt_tile(abs_qb, broadcast_scalar(0.25_f32, shape![16])),
-                broadcast_scalar(0.0_f32, shape![16]),
-                select(
-                    lt_tile(abs_qb, broadcast_scalar(0.75_f32, shape![16])),
-                    broadcast_scalar(1.0_f32, shape![16]),
+                );
+                let ladder_b: Tile<f32, { [16] }> = select(
+                    lt_tile(abs_qb, broadcast_scalar(0.25_f32, shape![16])),
+                    broadcast_scalar(0.0_f32, shape![16]),
                     select(
-                        lt_tile(abs_qb, broadcast_scalar(1.25_f32, shape![16])),
-                        broadcast_scalar(2.0_f32, shape![16]),
+                        lt_tile(abs_qb, broadcast_scalar(0.75_f32, shape![16])),
+                        broadcast_scalar(1.0_f32, shape![16]),
                         select(
-                            lt_tile(abs_qb, broadcast_scalar(1.75_f32, shape![16])),
-                            broadcast_scalar(3.0_f32, shape![16]),
+                            lt_tile(abs_qb, broadcast_scalar(1.25_f32, shape![16])),
+                            broadcast_scalar(2.0_f32, shape![16]),
                             select(
-                                lt_tile(abs_qb, broadcast_scalar(2.5_f32, shape![16])),
-                                broadcast_scalar(4.0_f32, shape![16]),
+                                lt_tile(abs_qb, broadcast_scalar(1.75_f32, shape![16])),
+                                broadcast_scalar(3.0_f32, shape![16]),
                                 select(
-                                    lt_tile(abs_qb, broadcast_scalar(3.5_f32, shape![16])),
-                                    broadcast_scalar(5.0_f32, shape![16]),
+                                    lt_tile(abs_qb, broadcast_scalar(2.5_f32, shape![16])),
+                                    broadcast_scalar(4.0_f32, shape![16]),
                                     select(
-                                        lt_tile(abs_qb, broadcast_scalar(5.0_f32, shape![16])),
-                                        broadcast_scalar(6.0_f32, shape![16]),
-                                        broadcast_scalar(7.0_f32, shape![16]),
+                                        lt_tile(abs_qb, broadcast_scalar(3.5_f32, shape![16])),
+                                        broadcast_scalar(5.0_f32, shape![16]),
+                                        select(
+                                            lt_tile(abs_qb, broadcast_scalar(5.0_f32, shape![16])),
+                                            broadcast_scalar(6.0_f32, shape![16]),
+                                            broadcast_scalar(7.0_f32, shape![16]),
+                                        ),
                                     ),
                                 ),
                             ),
                         ),
                     ),
-                ),
-            );
-            let idx_a: Tile<f32, {[16]}> = ladder_a;
-            let idx_b: Tile<f32, {[16]}> = ladder_b;
-            let mb: Tile<f32, {[16]}> = broadcast_scalar(8388608.0_f32, shape![16]);
-            let nib_a: Tile<u32, {[16]}> = andi(
-                bitcast(idx_a + mb),
-                broadcast_scalar(0x7_u32, shape![16]),
-            );
-            let nib_b: Tile<u32, {[16]}> = andi(
-                bitcast(idx_b + mb),
-                broadcast_scalar(0x7_u32, shape![16]),
-            );
-            // the sign mask as 1<<31 (the JIT literal parser overflows at 2^31)
-            let sign_mask: Tile<u32, {[16]}> = shli(
-                broadcast_scalar(1_u32, shape![16]),
-                broadcast_scalar(31_u32, shape![16]),
-                overflow::NoUnsignedWrap,
-            );
-            let sign_a: Tile<u32, {[16]}> = shri(
-                andi(bitcast(a), sign_mask),
-                broadcast_scalar(28_u32, shape![16]),
-            );
-            let sign_b: Tile<u32, {[16]}> = shri(
-                andi(bitcast(b), sign_mask),
-                broadcast_scalar(28_u32, shape![16]),
-            );
-            let sa: Tile<u32, {[16]}> = ori(nib_a, sign_a);
-            let sb: Tile<u32, {[16]}> = ori(nib_b, sign_b);
-            // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
-            let bytes: Tile<u32, {[16]}> = ori(
-                sa,
-                shli(sb, broadcast_scalar(4_u32, shape![16]), overflow::NoUnsignedWrap),
-            );
-            let bytes8: Tile<u8, {[16]}> = trunci(bytes, overflow::NoUnsignedWrap);
-            part_p.store(bytes8, [prow * kb + cb]);
-            // the scale byte at the computed block index
-            let scale8: Tile<u8, {[1]}> = trunci(e_bits, overflow::NoUnsignedWrap);
-            part_s.store(scale8, [prow * kb + cb]);
+                );
+                let idx_a: Tile<f32, { [16] }> = ladder_a;
+                let idx_b: Tile<f32, { [16] }> = ladder_b;
+                let mb: Tile<f32, { [16] }> = broadcast_scalar(8388608.0_f32, shape![16]);
+                let nib_a: Tile<u32, { [16] }> =
+                    andi(bitcast(idx_a + mb), broadcast_scalar(0x7_u32, shape![16]));
+                let nib_b: Tile<u32, { [16] }> =
+                    andi(bitcast(idx_b + mb), broadcast_scalar(0x7_u32, shape![16]));
+                // the sign mask as 1<<31 (the JIT literal parser overflows at 2^31)
+                let sign_mask: Tile<u32, { [16] }> = shli(
+                    broadcast_scalar(1_u32, shape![16]),
+                    broadcast_scalar(31_u32, shape![16]),
+                    overflow::NoUnsignedWrap,
+                );
+                let sign_a: Tile<u32, { [16] }> = shri(
+                    andi(bitcast(a), sign_mask),
+                    broadcast_scalar(28_u32, shape![16]),
+                );
+                let sign_b: Tile<u32, { [16] }> = shri(
+                    andi(bitcast(b), sign_mask),
+                    broadcast_scalar(28_u32, shape![16]),
+                );
+                let sa: Tile<u32, { [16] }> = ori(nib_a, sign_a);
+                let sb: Tile<u32, { [16] }> = ori(nib_b, sign_b);
+                // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
+                let bytes: Tile<u32, { [16] }> = ori(
+                    sa,
+                    shli(
+                        sb,
+                        broadcast_scalar(4_u32, shape![16]),
+                        overflow::NoUnsignedWrap,
+                    ),
+                );
+                let bytes8: Tile<u8, { [16] }> = trunci(bytes, overflow::NoUnsignedWrap);
+                part_p.store(bytes8, [prow * kb + cb]);
+                // the scale byte at the computed block index
+                let scale8: Tile<u8, { [1] }> = trunci(e_bits, overflow::NoUnsignedWrap);
+                part_s.store(scale8, [prow * kb + cb]);
             }
             tb = tb + 1;
         }
@@ -608,14 +573,14 @@ pub mod kernels {
     /// unchanged; the [16]-tile width changes nothing elementwise).
     #[cutile::entry()]
     pub unsafe fn relu_clamp_sq_quantize_rows_sel<const TBL: i32>(
-        grid_hint: &mut Tensor<u8, {[TBL]}>,
-        packed: &Tensor<u8, {[-1]}>,
-        scales: &Tensor<u8, {[-1]}>,
-        x: &Tensor<f32, {[-1]}>,
-        row_src: &Tensor<i32, {[-1]}>,
+        grid_hint: &mut Tensor<u8, { [TBL] }>,
+        packed: &Tensor<u8, { [-1] }>,
+        scales: &Tensor<u8, { [-1] }>,
+        x: &Tensor<f32, { [-1] }>,
+        row_src: &Tensor<i32, { [-1] }>,
         r: i32,
         k: i32,
-        limit: f32
+        limit: f32,
     ) {
         let pid = program_id(0);
         let kb = k / 32;
@@ -629,164 +594,161 @@ pub mod kernels {
             if vblk < r * kb {
                 let slot = vblk / kb;
                 let cb = vblk - slot * kb;
-                let prow_t: Tile<i32, {[1]}> = rs.load([slot]);
+                let prow_t: Tile<i32, { [1] }> = rs.load([slot]);
                 let prow: i32 = tile_to_scalar(prow_t.reshape(shape![]));
                 let xt: i32 = prow * k + cb * 32;
-            let a: Tile<f32, {[16]}> = part_x.load([xt / 16]);
-            let b: Tile<f32, {[16]}> = part_x.load([xt / 16 + 1]);
-            let lim16: Tile<f32, {[16]}> = broadcast_scalar(limit, shape![16]);
-            let t_a: Tile<f32, {[16]}> = tanh(a / lim16);
-            let c_a: Tile<f32, {[16]}> = t_a * lim16;
-            let z16: Tile<f32, {[16]}> = broadcast_scalar(0.0_f32, shape![16]);
-            let rr_a: Tile<f32, {[16]}> = select(gt_tile(c_a, z16), c_a, z16);
-            let a: Tile<f32, {[16]}> = rr_a * rr_a;
-            let t_b: Tile<f32, {[16]}> = tanh(b / lim16);
-            let c_b: Tile<f32, {[16]}> = t_b * lim16;
-            let rr_b: Tile<f32, {[16]}> = select(gt_tile(c_b, z16), c_b, z16);
-            let b: Tile<f32, {[16]}> = rr_b * rr_b;
-            let zero_f: Tile<f32, {[16]}> = broadcast_scalar(0.0_f32, shape![16]);
-            let abs_a: Tile<f32, {[16]}> = select(gt_tile(a, zero_f), a, zero_f - a);
-            let abs_b: Tile<f32, {[16]}> = select(gt_tile(b, zero_f), b, zero_f - b);
-            let max_a: Tile<f32, {[]}> = reduce_max(abs_a, 0i32);
-            let max_b: Tile<f32, {[]}> = reduce_max(abs_b, 0i32);
-            let max_ab: Tile<f32, {[]}> = maxf(max_a, max_b, nan::Disabled, ftz::Disabled);
-            let max_t: Tile<f32, {[1]}> = max_ab.reshape(shape![1]);
-            // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
-            let six: Tile<f32, {[1]}> = broadcast_scalar(6.0_f32, shape![1]);
-            let ratio: Tile<f32, {[1]}> = max_t / six;
-            let log2e: Tile<f32, {[1]}> =
-                broadcast_scalar(1.4426950408889634_f32, shape![1]);
-            let l2: Tile<f32, {[1]}> = log(ratio) * log2e;
-            let fl: Tile<f32, {[1]}> = floor(l2);
-            let one_f1: Tile<f32, {[1]}> = broadcast_scalar(1.0_f32, shape![1]);
-            let zero_f1: Tile<f32, {[1]}> = broadcast_scalar(0.0_f32, shape![1]);
-            let ceil_l2: Tile<f32, {[1]}> = fl + select(gt_tile(l2, fl), one_f1, zero_f1);
-            let e127: Tile<f32, {[1]}> =
-                ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
-            let e_clamped: Tile<f32, {[1]}> = minf(
-                maxf(
-                    e127,
-                    broadcast_scalar(1.0_f32, shape![1]),
+                let a: Tile<f32, { [16] }> = part_x.load([xt / 16]);
+                let b: Tile<f32, { [16] }> = part_x.load([xt / 16 + 1]);
+                let lim16: Tile<f32, { [16] }> = broadcast_scalar(limit, shape![16]);
+                let t_a: Tile<f32, { [16] }> = tanh(a / lim16);
+                let c_a: Tile<f32, { [16] }> = t_a * lim16;
+                let z16: Tile<f32, { [16] }> = broadcast_scalar(0.0_f32, shape![16]);
+                let rr_a: Tile<f32, { [16] }> = select(gt_tile(c_a, z16), c_a, z16);
+                let a: Tile<f32, { [16] }> = rr_a * rr_a;
+                let t_b: Tile<f32, { [16] }> = tanh(b / lim16);
+                let c_b: Tile<f32, { [16] }> = t_b * lim16;
+                let rr_b: Tile<f32, { [16] }> = select(gt_tile(c_b, z16), c_b, z16);
+                let b: Tile<f32, { [16] }> = rr_b * rr_b;
+                let zero_f: Tile<f32, { [16] }> = broadcast_scalar(0.0_f32, shape![16]);
+                let abs_a: Tile<f32, { [16] }> = select(gt_tile(a, zero_f), a, zero_f - a);
+                let abs_b: Tile<f32, { [16] }> = select(gt_tile(b, zero_f), b, zero_f - b);
+                let max_a: Tile<f32, { [] }> = reduce_max(abs_a, 0i32);
+                let max_b: Tile<f32, { [] }> = reduce_max(abs_b, 0i32);
+                let max_ab: Tile<f32, { [] }> = maxf(max_a, max_b, nan::Disabled, ftz::Disabled);
+                let max_t: Tile<f32, { [1] }> = max_ab.reshape(shape![1]);
+                // scale = 2^ceil(log2(max/6)) (compute_ue8m0_scale), e in [1,254]
+                let six: Tile<f32, { [1] }> = broadcast_scalar(6.0_f32, shape![1]);
+                let ratio: Tile<f32, { [1] }> = max_t / six;
+                let log2e: Tile<f32, { [1] }> = broadcast_scalar(1.4426950408889634_f32, shape![1]);
+                let l2: Tile<f32, { [1] }> = log(ratio) * log2e;
+                let fl: Tile<f32, { [1] }> = floor(l2);
+                let one_f1: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
+                let zero_f1: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+                let ceil_l2: Tile<f32, { [1] }> = fl + select(gt_tile(l2, fl), one_f1, zero_f1);
+                let e127: Tile<f32, { [1] }> = ceil_l2 + broadcast_scalar(127.0_f32, shape![1]);
+                let e_clamped: Tile<f32, { [1] }> = minf(
+                    maxf(
+                        e127,
+                        broadcast_scalar(1.0_f32, shape![1]),
+                        nan::Disabled,
+                        ftz::Disabled,
+                    ),
+                    broadcast_scalar(254.0_f32, shape![1]),
                     nan::Disabled,
                     ftz::Disabled,
-                ),
-                broadcast_scalar(254.0_f32, shape![1]),
-                nan::Disabled,
-                ftz::Disabled,
-            );
-            let magic_bias1: Tile<f32, {[1]}> =
-                broadcast_scalar(8388608.0_f32, shape![1]);
-            let e_bits: Tile<u32, {[1]}> = andi(
-                bitcast(e_clamped + magic_bias1),
-                broadcast_scalar(0xFF_u32, shape![1]),
-            );
-            // scale value = 2^(e-127)
-            let scale_pow2: Tile<f32, {[1]}> = bitcast(shli(
-                e_bits,
-                broadcast_scalar(23_u32, shape![1]),
-                overflow::NoUnsignedWrap,
-            ));
-            let qa: Tile<f32, {[16]}> = a / scale_pow2.broadcast(shape![16]);
-            let qb: Tile<f32, {[16]}> = b / scale_pow2.broadcast(shape![16]);
-            let abs_qa: Tile<f32, {[16]}> = select(gt_tile(qa, zero_f), qa, zero_f - qa);
-            let abs_qb: Tile<f32, {[16]}> = select(gt_tile(qb, zero_f), qb, zero_f - qb);
-            // the E2M1 midpoint ladder, INLINED (the DSL rejects closures
-            // as standalone values) -- midpoint boundaries, ties up
-            let ladder_a: Tile<f32, {[16]}> = select(
-                lt_tile(abs_qa, broadcast_scalar(0.25_f32, shape![16])),
-                broadcast_scalar(0.0_f32, shape![16]),
-                select(
-                    lt_tile(abs_qa, broadcast_scalar(0.75_f32, shape![16])),
-                    broadcast_scalar(1.0_f32, shape![16]),
+                );
+                let magic_bias1: Tile<f32, { [1] }> = broadcast_scalar(8388608.0_f32, shape![1]);
+                let e_bits: Tile<u32, { [1] }> = andi(
+                    bitcast(e_clamped + magic_bias1),
+                    broadcast_scalar(0xFF_u32, shape![1]),
+                );
+                // scale value = 2^(e-127)
+                let scale_pow2: Tile<f32, { [1] }> = bitcast(shli(
+                    e_bits,
+                    broadcast_scalar(23_u32, shape![1]),
+                    overflow::NoUnsignedWrap,
+                ));
+                let qa: Tile<f32, { [16] }> = a / scale_pow2.broadcast(shape![16]);
+                let qb: Tile<f32, { [16] }> = b / scale_pow2.broadcast(shape![16]);
+                let abs_qa: Tile<f32, { [16] }> = select(gt_tile(qa, zero_f), qa, zero_f - qa);
+                let abs_qb: Tile<f32, { [16] }> = select(gt_tile(qb, zero_f), qb, zero_f - qb);
+                // the E2M1 midpoint ladder, INLINED (the DSL rejects closures
+                // as standalone values) -- midpoint boundaries, ties up
+                let ladder_a: Tile<f32, { [16] }> = select(
+                    lt_tile(abs_qa, broadcast_scalar(0.25_f32, shape![16])),
+                    broadcast_scalar(0.0_f32, shape![16]),
                     select(
-                        lt_tile(abs_qa, broadcast_scalar(1.25_f32, shape![16])),
-                        broadcast_scalar(2.0_f32, shape![16]),
+                        lt_tile(abs_qa, broadcast_scalar(0.75_f32, shape![16])),
+                        broadcast_scalar(1.0_f32, shape![16]),
                         select(
-                            lt_tile(abs_qa, broadcast_scalar(1.75_f32, shape![16])),
-                            broadcast_scalar(3.0_f32, shape![16]),
+                            lt_tile(abs_qa, broadcast_scalar(1.25_f32, shape![16])),
+                            broadcast_scalar(2.0_f32, shape![16]),
                             select(
-                                lt_tile(abs_qa, broadcast_scalar(2.5_f32, shape![16])),
-                                broadcast_scalar(4.0_f32, shape![16]),
+                                lt_tile(abs_qa, broadcast_scalar(1.75_f32, shape![16])),
+                                broadcast_scalar(3.0_f32, shape![16]),
                                 select(
-                                    lt_tile(abs_qa, broadcast_scalar(3.5_f32, shape![16])),
-                                    broadcast_scalar(5.0_f32, shape![16]),
+                                    lt_tile(abs_qa, broadcast_scalar(2.5_f32, shape![16])),
+                                    broadcast_scalar(4.0_f32, shape![16]),
                                     select(
-                                        lt_tile(abs_qa, broadcast_scalar(5.0_f32, shape![16])),
-                                        broadcast_scalar(6.0_f32, shape![16]),
-                                        broadcast_scalar(7.0_f32, shape![16]),
+                                        lt_tile(abs_qa, broadcast_scalar(3.5_f32, shape![16])),
+                                        broadcast_scalar(5.0_f32, shape![16]),
+                                        select(
+                                            lt_tile(abs_qa, broadcast_scalar(5.0_f32, shape![16])),
+                                            broadcast_scalar(6.0_f32, shape![16]),
+                                            broadcast_scalar(7.0_f32, shape![16]),
+                                        ),
                                     ),
                                 ),
                             ),
                         ),
                     ),
-                ),
-            );
-            let ladder_b: Tile<f32, {[16]}> = select(
-                lt_tile(abs_qb, broadcast_scalar(0.25_f32, shape![16])),
-                broadcast_scalar(0.0_f32, shape![16]),
-                select(
-                    lt_tile(abs_qb, broadcast_scalar(0.75_f32, shape![16])),
-                    broadcast_scalar(1.0_f32, shape![16]),
+                );
+                let ladder_b: Tile<f32, { [16] }> = select(
+                    lt_tile(abs_qb, broadcast_scalar(0.25_f32, shape![16])),
+                    broadcast_scalar(0.0_f32, shape![16]),
                     select(
-                        lt_tile(abs_qb, broadcast_scalar(1.25_f32, shape![16])),
-                        broadcast_scalar(2.0_f32, shape![16]),
+                        lt_tile(abs_qb, broadcast_scalar(0.75_f32, shape![16])),
+                        broadcast_scalar(1.0_f32, shape![16]),
                         select(
-                            lt_tile(abs_qb, broadcast_scalar(1.75_f32, shape![16])),
-                            broadcast_scalar(3.0_f32, shape![16]),
+                            lt_tile(abs_qb, broadcast_scalar(1.25_f32, shape![16])),
+                            broadcast_scalar(2.0_f32, shape![16]),
                             select(
-                                lt_tile(abs_qb, broadcast_scalar(2.5_f32, shape![16])),
-                                broadcast_scalar(4.0_f32, shape![16]),
+                                lt_tile(abs_qb, broadcast_scalar(1.75_f32, shape![16])),
+                                broadcast_scalar(3.0_f32, shape![16]),
                                 select(
-                                    lt_tile(abs_qb, broadcast_scalar(3.5_f32, shape![16])),
-                                    broadcast_scalar(5.0_f32, shape![16]),
+                                    lt_tile(abs_qb, broadcast_scalar(2.5_f32, shape![16])),
+                                    broadcast_scalar(4.0_f32, shape![16]),
                                     select(
-                                        lt_tile(abs_qb, broadcast_scalar(5.0_f32, shape![16])),
-                                        broadcast_scalar(6.0_f32, shape![16]),
-                                        broadcast_scalar(7.0_f32, shape![16]),
+                                        lt_tile(abs_qb, broadcast_scalar(3.5_f32, shape![16])),
+                                        broadcast_scalar(5.0_f32, shape![16]),
+                                        select(
+                                            lt_tile(abs_qb, broadcast_scalar(5.0_f32, shape![16])),
+                                            broadcast_scalar(6.0_f32, shape![16]),
+                                            broadcast_scalar(7.0_f32, shape![16]),
+                                        ),
                                     ),
                                 ),
                             ),
                         ),
                     ),
-                ),
-            );
-            let idx_a: Tile<f32, {[16]}> = ladder_a;
-            let idx_b: Tile<f32, {[16]}> = ladder_b;
-            let mb: Tile<f32, {[16]}> = broadcast_scalar(8388608.0_f32, shape![16]);
-            let nib_a: Tile<u32, {[16]}> = andi(
-                bitcast(idx_a + mb),
-                broadcast_scalar(0x7_u32, shape![16]),
-            );
-            let nib_b: Tile<u32, {[16]}> = andi(
-                bitcast(idx_b + mb),
-                broadcast_scalar(0x7_u32, shape![16]),
-            );
-            // the sign mask as 1<<31 (the JIT literal parser overflows at 2^31)
-            let sign_mask: Tile<u32, {[16]}> = shli(
-                broadcast_scalar(1_u32, shape![16]),
-                broadcast_scalar(31_u32, shape![16]),
-                overflow::NoUnsignedWrap,
-            );
-            let sign_a: Tile<u32, {[16]}> = shri(
-                andi(bitcast(a), sign_mask),
-                broadcast_scalar(28_u32, shape![16]),
-            );
-            let sign_b: Tile<u32, {[16]}> = shri(
-                andi(bitcast(b), sign_mask),
-                broadcast_scalar(28_u32, shape![16]),
-            );
-            let sa: Tile<u32, {[16]}> = ori(nib_a, sign_a);
-            let sb: Tile<u32, {[16]}> = ori(nib_b, sign_b);
-            // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
-            let bytes: Tile<u32, {[16]}> = ori(
-                sa,
-                shli(sb, broadcast_scalar(4_u32, shape![16]), overflow::NoUnsignedWrap),
-            );
-            let bytes8: Tile<u8, {[16]}> = trunci(bytes, overflow::NoUnsignedWrap);
-            part_p.store(bytes8, [prow * kb + cb]);
-            // the scale byte at the computed block index
-            let scale8: Tile<u8, {[1]}> = trunci(e_bits, overflow::NoUnsignedWrap);
-            part_s.store(scale8, [prow * kb + cb]);
+                );
+                let idx_a: Tile<f32, { [16] }> = ladder_a;
+                let idx_b: Tile<f32, { [16] }> = ladder_b;
+                let mb: Tile<f32, { [16] }> = broadcast_scalar(8388608.0_f32, shape![16]);
+                let nib_a: Tile<u32, { [16] }> =
+                    andi(bitcast(idx_a + mb), broadcast_scalar(0x7_u32, shape![16]));
+                let nib_b: Tile<u32, { [16] }> =
+                    andi(bitcast(idx_b + mb), broadcast_scalar(0x7_u32, shape![16]));
+                // the sign mask as 1<<31 (the JIT literal parser overflows at 2^31)
+                let sign_mask: Tile<u32, { [16] }> = shli(
+                    broadcast_scalar(1_u32, shape![16]),
+                    broadcast_scalar(31_u32, shape![16]),
+                    overflow::NoUnsignedWrap,
+                );
+                let sign_a: Tile<u32, { [16] }> = shri(
+                    andi(bitcast(a), sign_mask),
+                    broadcast_scalar(28_u32, shape![16]),
+                );
+                let sign_b: Tile<u32, { [16] }> = shri(
+                    andi(bitcast(b), sign_mask),
+                    broadcast_scalar(28_u32, shape![16]),
+                );
+                let sa: Tile<u32, { [16] }> = ori(nib_a, sign_a);
+                let sb: Tile<u32, { [16] }> = ori(nib_b, sign_b);
+                // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
+                let bytes: Tile<u32, { [16] }> = ori(
+                    sa,
+                    shli(
+                        sb,
+                        broadcast_scalar(4_u32, shape![16]),
+                        overflow::NoUnsignedWrap,
+                    ),
+                );
+                let bytes8: Tile<u8, { [16] }> = trunci(bytes, overflow::NoUnsignedWrap);
+                part_p.store(bytes8, [prow * kb + cb]);
+                // the scale byte at the computed block index
+                let scale8: Tile<u8, { [1] }> = trunci(e_bits, overflow::NoUnsignedWrap);
+                part_s.store(scale8, [prow * kb + cb]);
             }
             tb = tb + 1;
         }
@@ -847,32 +809,22 @@ pub mod kernels {
             // + blk), read through its word: (KB*16 + blk)/4, byte (blk%4)
             let sc_word_idx = row_w + (KB * 16 + blk) / 4;
             let sc_word: Tile<u32, { [1] }> = part_w.load([sc_word_idx]);
-            let sc_byte_shift: Tile<u32, { [1] }> = broadcast_scalar(
-                (((KB * 16 + blk) % 4) * 8) as u32,
-                shape![1],
-            );
-            let sc_bits: Tile<u32, { [1] }> =
-                andi(shri(sc_word, sc_byte_shift), mask_ff);
+            let sc_byte_shift: Tile<u32, { [1] }> =
+                broadcast_scalar((((KB * 16 + blk) % 4) * 8) as u32, shape![1]);
+            let sc_bits: Tile<u32, { [1] }> = andi(shri(sc_word, sc_byte_shift), mask_ff);
             let pow2_full: Tile<f32, { [1] }> =
                 bitcast(shli(sc_bits, shift_23, overflow::NoUnsignedWrap));
             let scale_half: Tile<f32, { [1] }> = pow2_full * half;
-            let scale: Tile<f32, { [1] }> = select(
-                eq_tile(sc_bits, zero_u),
-                denorm0,
-                scale_half,
-            );
+            let scale: Tile<f32, { [1] }> = select(eq_tile(sc_bits, zero_u), denorm0, scale_half);
 
             // 16 data bytes: byte j = word j/4 -- no `match` on runtime
             // values (the JIT rejects it); reload the word per byte (L1)
             let mut j: i32 = 0;
             while j < 16 {
-                let word: Tile<u32, { [1] }> =
-                    part_w.load([row_w + blk * 4 + j / 4]);
+                let word: Tile<u32, { [1] }> = part_w.load([row_w + blk * 4 + j / 4]);
                 let bshift: u32 = ((j % 4) * 8) as u32;
-                let byte: Tile<u32, { [1] }> = andi(
-                    shri(word, broadcast_scalar(bshift, shape![1])),
-                    mask_ff,
-                );
+                let byte: Tile<u32, { [1] }> =
+                    andi(shri(word, broadcast_scalar(bshift, shape![1])), mask_ff);
                 let lo: Tile<u32, { [1] }> = andi(byte, mask_f);
                 let hi: Tile<u32, { [1] }> = shri(byte, shift_4);
 
@@ -885,14 +837,12 @@ pub mod kernels {
                     shli(ori(m_lo, two), e2_lo, overflow::NoUnsignedWrap),
                     shift_1,
                 );
-                let kv_lo: Tile<u32, { [1] }> =
-                    select(eq_tile(e2_lo, zero_u), m_lo, shifted_lo);
+                let kv_lo: Tile<u32, { [1] }> = select(eq_tile(e2_lo, zero_u), m_lo, shifted_lo);
                 let shifted_hi: Tile<u32, { [1] }> = shri(
                     shli(ori(m_hi, two), e2_hi, overflow::NoUnsignedWrap),
                     shift_1,
                 );
-                let kv_hi: Tile<u32, { [1] }> =
-                    select(eq_tile(e2_hi, zero_u), m_hi, shifted_hi);
+                let kv_hi: Tile<u32, { [1] }> = select(eq_tile(e2_hi, zero_u), m_hi, shifted_hi);
 
                 let kvf_lo: Tile<f32, { [1] }> = bitcast(ori(kv_lo, magic)) - bias;
                 let kvf_hi: Tile<f32, { [1] }> = bitcast(ori(kv_hi, magic)) - bias;
@@ -1069,7 +1019,11 @@ pub mod kernels {
         // byte j = lo(elem j) | hi(elem j+16) << 4 -- elementwise pairing
         let bytes: Tile<u32, { [16] }> = ori(
             sa,
-            shli(sb, broadcast_scalar(4_u32, shape![16]), overflow::NoUnsignedWrap),
+            shli(
+                sb,
+                broadcast_scalar(4_u32, shape![16]),
+                overflow::NoUnsignedWrap,
+            ),
         );
         let bytes8: Tile<u8, { [16] }> = trunci(bytes, overflow::NoUnsignedWrap);
         packed.store(bytes8);
@@ -1259,7 +1213,9 @@ impl CutileMxfp4Gemm {
             )));
         }
         if out.size() < r * n || x.size() < r * k || expert_ids.size() < r {
-            return Err(KernelError::InvalidConfig("rows_gemm_repacked: sizes".into()));
+            return Err(KernelError::InvalidConfig(
+                "rows_gemm_repacked: sizes".into(),
+            ));
         }
         let stream = &self.stream;
         let z_view: Tensor<f32> = unsafe {
@@ -1333,8 +1289,7 @@ impl CutileMxfp4Gemm {
         // the rung-2 wide path: [128]-tiles when the length divides (the
         // bridge's g16*N lengths always do); the [1] kernel keeps the
         // tails. TEMPURA_NO_WIDE_CLAMP=1 bisects.
-        let wide = len % 128 == 0
-            && std::env::var("TEMPURA_NO_WIDE_CLAMP").as_deref() != Ok("1");
+        let wide = len % 128 == 0 && std::env::var("TEMPURA_NO_WIDE_CLAMP").as_deref() != Ok("1");
         if wide {
             let (_b, _lim) = unsafe {
                 kernels::relu_clamp_sq_inplace_wide(view.partition([128]), limit as f32)
@@ -1368,18 +1323,35 @@ impl CutileMxfp4Gemm {
         }
         let blocks = rows * k / 32;
         if x.size() < rows * k || packed.size() < rows * k / 2 || scales.size() < blocks {
-            return Err(KernelError::InvalidConfig("quantize_rows: buffer sizes".into()));
+            return Err(KernelError::InvalidConfig(
+                "quantize_rows: buffer sizes".into(),
+            ));
         }
         let stream = &self.stream;
         let ctx = x.context().clone();
         let x_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(x.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                x.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(rows * k) as i32],
+                vec![1],
+            )
         };
         let p_v: Tensor<u8> = unsafe {
-            Tensor::borrow_raw_parts(packed.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k / 2) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                packed.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(rows * k / 2) as i32],
+                vec![1],
+            )
         };
         let s_v: Tensor<u8> = unsafe {
-            Tensor::borrow_raw_parts(scales.device_pointer().cu_deviceptr(), ctx, vec![blocks as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                scales.device_pointer().cu_deviceptr(),
+                ctx,
+                vec![blocks as i32],
+                vec![1],
+            )
         };
         let tb: usize = std::env::var("TEMPURA_NEMO_QUANT_TB")
             .ok()
@@ -1400,15 +1372,10 @@ impl CutileMxfp4Gemm {
                 )
             };
             let (_g, _p, _s, _x) = unsafe {
-                kernels::mxfp4_quantize_blocks(
-                    g_v.partition([tb]),
-                    &p_v,
-                    &s_v,
-                    &x_v,
-                )
-                .generics(vec![tb.to_string()])
-                .async_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                kernels::mxfp4_quantize_blocks(g_v.partition([tb]), &p_v, &s_v, &x_v)
+                    .generics(vec![tb.to_string()])
+                    .async_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             };
         } else {
             let (_p, _s, _x) = unsafe {
@@ -1526,24 +1493,40 @@ impl CutileMxfp4Gemm {
         }
         let blocks = rows * k / 32;
         if x.size() < rows * k || packed.size() < rows * k / 2 || scales.size() < blocks {
-            return Err(KernelError::InvalidConfig("quantize_rows: buffer sizes".into()));
+            return Err(KernelError::InvalidConfig(
+                "quantize_rows: buffer sizes".into(),
+            ));
         }
         let stream = &self.stream;
         let ctx = x.context().clone();
         let x_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(x.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                x.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(rows * k) as i32],
+                vec![1],
+            )
         };
         let p_v: Tensor<u8> = unsafe {
-            Tensor::borrow_raw_parts(packed.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k / 2) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                packed.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(rows * k / 2) as i32],
+                vec![1],
+            )
         };
         let s_v: Tensor<u8> = unsafe {
-            Tensor::borrow_raw_parts(scales.device_pointer().cu_deviceptr(), ctx, vec![blocks as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                scales.device_pointer().cu_deviceptr(),
+                ctx,
+                vec![blocks as i32],
+                vec![1],
+            )
         };
-        let (_p, _s, _x) = unsafe {
-            kernels::mxfp4_quantize_block(p_v.partition([16]), &s_v, &x_v)
-        }
-        .sync_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (_p, _s, _x) =
+            unsafe { kernels::mxfp4_quantize_block(p_v.partition([16]), &s_v, &x_v) }
+                .sync_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         Ok(())
     }
 
@@ -1567,7 +1550,9 @@ impl CutileMxfp4Gemm {
         tb: usize,
     ) -> Result<()> {
         if k % 32 != 0 || r == 0 || rows < r || row_src.size() < r {
-            return Err(KernelError::InvalidConfig("quantize_rows_sel: shape".into()));
+            return Err(KernelError::InvalidConfig(
+                "quantize_rows_sel: shape".into(),
+            ));
         }
         let blocks = r * k / 32;
         if blocks % tb != 0 || tb < 2 {
@@ -1576,7 +1561,9 @@ impl CutileMxfp4Gemm {
             ));
         }
         if x.size() < rows * k || packed.size() < rows * k / 2 || scales.size() < rows * k / 32 {
-            return Err(KernelError::InvalidConfig("quantize_rows_sel: sizes".into()));
+            return Err(KernelError::InvalidConfig(
+                "quantize_rows_sel: sizes".into(),
+            ));
         }
         let stream = &self.stream;
         let ctx = x.context().clone();
@@ -1726,18 +1713,35 @@ impl CutileMxfp4Gemm {
         }
         let blocks = rows * k / 32;
         if x.size() < rows * k || packed.size() < rows * k / 2 || scales.size() < blocks {
-            return Err(KernelError::InvalidConfig("quantize_rows: buffer sizes".into()));
+            return Err(KernelError::InvalidConfig(
+                "quantize_rows: buffer sizes".into(),
+            ));
         }
         let stream = &self.stream;
         let ctx = x.context().clone();
         let x_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(x.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                x.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(rows * k) as i32],
+                vec![1],
+            )
         };
         let p_v: Tensor<u8> = unsafe {
-            Tensor::borrow_raw_parts(packed.device_pointer().cu_deviceptr(), ctx.clone(), vec![(rows * k / 2) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                packed.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(rows * k / 2) as i32],
+                vec![1],
+            )
         };
         let s_v: Tensor<u8> = unsafe {
-            Tensor::borrow_raw_parts(scales.device_pointer().cu_deviceptr(), ctx, vec![blocks as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                scales.device_pointer().cu_deviceptr(),
+                ctx,
+                vec![blocks as i32],
+                vec![1],
+            )
         };
         let (_p, _s, _x) = unsafe {
             kernels::mxfp4_quantize_block(p_v.partition([16]), &s_v, &x_v)
@@ -1772,7 +1776,9 @@ impl CutileMxfp4Gemm {
         k_blocks: usize,
     ) -> Result<()> {
         if n % 8 != 0 || g16 % 16 != 0 {
-            return Err(KernelError::InvalidConfig("mma_grouped: n%8 / g16%16".into()));
+            return Err(KernelError::InvalidConfig(
+                "mma_grouped: n%8 / g16%16".into(),
+            ));
         }
         if out.size() < g16 * n {
             return Err(KernelError::InvalidConfig("mma_grouped: out size".into()));
@@ -1820,7 +1826,9 @@ impl CutileMxfp4Gemm {
         k_blocks: usize,
     ) -> Result<()> {
         if n % 8 != 0 || g16 % 16 != 0 {
-            return Err(KernelError::InvalidConfig("mma_grouped: n%8 / g16%16".into()));
+            return Err(KernelError::InvalidConfig(
+                "mma_grouped: n%8 / g16%16".into(),
+            ));
         }
         if out.size() < g16 * n {
             return Err(KernelError::InvalidConfig("mma_grouped: out size".into()));
@@ -1911,7 +1919,9 @@ impl CutileMxfp4Gemm {
             ));
         }
         if out.size() < g16 * n {
-            return Err(KernelError::InvalidConfig("mma_grouped_fat: out size".into()));
+            return Err(KernelError::InvalidConfig(
+                "mma_grouped_fat: out size".into(),
+            ));
         }
         let stream = &self.stream;
         let ctx = out.context().clone();
@@ -1956,10 +1966,20 @@ impl CutileMxfp4Gemm {
         let stream = &self.stream;
         let ctx = out.context().clone();
         let out_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(out.device_pointer().cu_deviceptr(), ctx.clone(), vec![(r * n) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                out.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(r * n) as i32],
+                vec![1],
+            )
         };
         let padded_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(padded.device_pointer().cu_deviceptr(), ctx, vec![padded_len as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                padded.device_pointer().cu_deviceptr(),
+                ctx,
+                vec![padded_len as i32],
+                vec![1],
+            )
         };
         let (_o, _p, _s, _n) = kernels::gather_rows(
             out_v.partition([1]),
@@ -1986,10 +2006,20 @@ impl CutileMxfp4Gemm {
         let stream = &self.stream;
         let ctx = out.context().clone();
         let out_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(out.device_pointer().cu_deviceptr(), ctx.clone(), vec![(r * n) as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                out.device_pointer().cu_deviceptr(),
+                ctx.clone(),
+                vec![(r * n) as i32],
+                vec![1],
+            )
         };
         let padded_v: Tensor<f32> = unsafe {
-            Tensor::borrow_raw_parts(padded.device_pointer().cu_deviceptr(), ctx, vec![padded_len as i32], vec![1])
+            Tensor::borrow_raw_parts(
+                padded.device_pointer().cu_deviceptr(),
+                ctx,
+                vec![padded_len as i32],
+                vec![1],
+            )
         };
         let (_o, _p, _s, _n) = unsafe {
             kernels::gather_rows(
@@ -2076,11 +2106,12 @@ mod tests {
         let x: Vec<f32> = (0..rows * k).map(|_| rnd()).collect();
         // slot -> padded row: the g16 layout (group*16 + pos)
         let row_src: Vec<i32> = (0..r).map(|slot| (slot * 16 + 3) as i32).collect();
-        let row_src_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(row_src.clone()))
-            .sync_on(&stream)
-            .map_err(|e| e.to_string())
-            .unwrap()
-            .into();
+        let row_src_dev: Arc<Tensor<i32>> =
+            api::copy_host_vec_to_device(&Arc::new(row_src.clone()))
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .into();
 
         let run = |sel: bool| -> (Vec<u8>, Vec<u8>) {
             let x_dev = up_f32(&stream, &x);
@@ -2104,8 +2135,16 @@ mod tests {
                 gemm.quantize_rows_wide_async(&x_dev, &p_dev, &s_dev, rows, k)
                     .unwrap();
             }
-            let p: Vec<u8> = p_dev.to_host_vec().sync_on(&stream).map_err(|e| e.to_string()).unwrap();
-            let sc: Vec<u8> = s_dev.to_host_vec().sync_on(&stream).map_err(|e| e.to_string()).unwrap();
+            let p: Vec<u8> = p_dev
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            let sc: Vec<u8> = s_dev
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
             (p, sc)
         };
 
@@ -2163,11 +2202,12 @@ mod tests {
         };
         let act: Vec<f32> = (0..rows * f).map(|_| rnd()).collect();
         let row_src: Vec<i32> = (0..r).map(|slot| (slot * 16 + 5) as i32).collect();
-        let row_src_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(row_src.clone()))
-            .sync_on(&stream)
-            .map_err(|e| e.to_string())
-            .unwrap()
-            .into();
+        let row_src_dev: Arc<Tensor<i32>> =
+            api::copy_host_vec_to_device(&Arc::new(row_src.clone()))
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .into();
 
         // arm A: the pair (clamp IN PLACE on a device copy, then quantize)
         let (pair_p, pair_s) = {
@@ -2185,8 +2225,16 @@ mod tests {
             gemm.relu_clamp_sq_async(&act_dev, limit, rows * f).unwrap();
             gemm.quantize_rows_wide_async(&act_dev, &p_dev, &s_dev, rows, f)
                 .unwrap();
-            let p: Vec<u8> = p_dev.to_host_vec().sync_on(&stream).map_err(|e| e.to_string()).unwrap();
-            let sc: Vec<u8> = s_dev.to_host_vec().sync_on(&stream).map_err(|e| e.to_string()).unwrap();
+            let p: Vec<u8> = p_dev
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            let sc: Vec<u8> = s_dev
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
             (p, sc)
         };
 
@@ -2206,11 +2254,27 @@ mod tests {
                 .unwrap()
                 .into();
             gemm.relu_clamp_sq_quantize_rows_sel_async(
-                &act_dev, &p_dev, &s_dev, &row_src_dev, r, rows, f, limit, tb,
+                &act_dev,
+                &p_dev,
+                &s_dev,
+                &row_src_dev,
+                r,
+                rows,
+                f,
+                limit,
+                tb,
             )
             .unwrap();
-            let p: Vec<u8> = p_dev.to_host_vec().sync_on(&stream).map_err(|e| e.to_string()).unwrap();
-            let sc: Vec<u8> = s_dev.to_host_vec().sync_on(&stream).map_err(|e| e.to_string()).unwrap();
+            let p: Vec<u8> = p_dev
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            let sc: Vec<u8> = s_dev
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
             (p, sc)
         };
 
@@ -2253,8 +2317,7 @@ mod tests {
         let mut xh = vec![0.0f32; len];
         for v in xh.iter_mut() {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            *v = f32::from_bits((seed >> 40) as u32 & 0x3F800000 | 0x20000000)
-                - 3.0;
+            *v = f32::from_bits((seed >> 40) as u32 & 0x3F800000 | 0x20000000) - 3.0;
         }
         let run = |wide: bool| -> Vec<f32> {
             let buf = up_f32(&stream, &xh);
@@ -2380,7 +2443,9 @@ mod tests {
                 vec![1],
             )
         };
-        let _ = gemm.quantize_rows_wide_async(&x_v, &p, &s, rows, k).unwrap();
+        let _ = gemm
+            .quantize_rows_wide_async(&x_v, &p, &s, rows, k)
+            .unwrap();
     }
 
     /// The rung-2 fat-tile A/B + the CPU-dequant anchor, at both recorded
@@ -2455,15 +2520,14 @@ mod tests {
                     )
                 }
             };
-            gemm
-                .quantize_rows(
-                    &x_v,
-                    &flat(&packed_dev, 32 * k / 2),
-                    &flat(&scales_dev, 32 * k / 32),
-                    32,
-                    k,
-                )
-                .expect("quantize");
+            gemm.quantize_rows(
+                &x_v,
+                &flat(&packed_dev, 32 * k / 2),
+                &flat(&scales_dev, 32 * k / 32),
+                32,
+                k,
+            )
+            .expect("quantize");
             let typed = |b: &Arc<Tensor<u8>>, cols: usize| -> Arc<Tensor<f4e2m1fnx2>> {
                 Arc::new(unsafe {
                     Tensor::<f4e2m1fnx2>::borrow_raw_parts(
@@ -2589,8 +2653,7 @@ mod tests {
                         for b in 0..kb {
                             let mut blk = [0u8; 17];
                             blk[0] = pool[row + kb * 16 + b];
-                            blk[1..17]
-                                .copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
+                            blk[1..17].copy_from_slice(&pool[row + b * 16..row + b * 16 + 16]);
                             let rb: &[BlockMxfp4] = unsafe {
                                 std::slice::from_raw_parts(
                                     &blk as *const u8 as *const BlockMxfp4,
@@ -2611,12 +2674,16 @@ mod tests {
                         worst_cpu = worst_cpu.max(rel);
                         if gotf[idx].to_bits() != got8[idx].to_bits() {
                             mism += 1;
-                            worst_ab = worst_ab.max((gotf[idx] - got8[idx]).abs() as f64 / (abs_acc + 1e-9));
+                            worst_ab = worst_ab
+                                .max((gotf[idx] - got8[idx]).abs() as f64 / (abs_acc + 1e-9));
                         }
                     }
                 }
                 if bn == 16 {
-                    assert_eq!(mism, 0, "{label}: bn=16 must be bit-identical to the 8-wide kernel");
+                    assert_eq!(
+                        mism, 0,
+                        "{label}: bn=16 must be bit-identical to the 8-wide kernel"
+                    );
                 } else {
                     assert!(
                         worst_ab <= 1.0e-5,

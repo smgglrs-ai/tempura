@@ -54,14 +54,12 @@ pub const PRODUCTION_Q4K_PTX_MD5: &[(&str, &str)] = &[
 /// pre-2026-11-28 32-lane `quantize_q8_1`, shipped as the mma16 round's
 /// crate-root fallback). These can never be legitimately rebuilt — their
 /// source is retired — so matching one is a hard failure, not an advisory.
-pub const STALE_Q4K_PTX_MD5: &[(&str, &str)] = &[
-    (
-        "f4ad2283a57eb948dc23e4240d7b5616",
-        "the laptop tempura crate-root copy of 2026-12-02 (273592 B, no \
+pub const STALE_Q4K_PTX_MD5: &[(&str, &str)] = &[(
+    "f4ad2283a57eb948dc23e4240d7b5616",
+    "the laptop tempura crate-root copy of 2026-12-02 (273592 B, no \
          quantize_q8_1_verified entry; preserved as \
          kernels/tests/fixtures/oxide_gemv_q4k_stale_f4ad2283.ptx)",
-    ),
-];
+)];
 
 /// The module entry whose presence dates an `oxide_gemv_q4k.ptx` to the
 /// Lean-verified era: the 32-lane `quantize_q8_1_verified` twin has shipped
@@ -137,9 +135,9 @@ pub fn q4k_embed_provenance(ptx: &[u8]) -> String {
 /// `md5sum` output, so the fingerprint must be a real md5, not a home hash).
 pub fn md5_hex(data: &[u8]) -> String {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
-        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -185,10 +183,7 @@ pub fn md5_hex(data: &[u8]) -> String {
                 2 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | !d), (7 * i) % 16),
             };
-            let f2 = f
-                .wrapping_add(a)
-                .wrapping_add(K[i])
-                .wrapping_add(m[g]);
+            let f2 = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
             a = d;
             d = c;
             c = b;

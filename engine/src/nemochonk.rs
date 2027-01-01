@@ -350,9 +350,7 @@ fn gdp_sublayer(
     {
         if m == 1 && crate::nemochonk_gpu::nemo_gpu_enabled() {
             if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
-                if let Some(gpu_out) =
-                    gpu.gdp_sublayer_gpu(layer, dn_idx, x, m, nx, dn_state)
-                {
+                if let Some(gpu_out) = gpu.gdp_sublayer_gpu(layer, dn_idx, x, m, nx, dn_state) {
                     out[..m * h].copy_from_slice(&gpu_out);
                     return;
                 }
@@ -384,9 +382,33 @@ fn gdp_sublayer(
     let mut q_seg = vec![0.0f32; m * qd];
     let mut k_seg = vec![0.0f32; m * kd];
     let mut v_seg = vec![0.0f32; m * vd];
-    qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q_seg, m, qd, h);
-    qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_seg, m, kd, h);
-    qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_seg, m, vd, h);
+    qmm(
+        qw,
+        x,
+        &format!("{prefix}.self_attn.q_proj.weight"),
+        &mut q_seg,
+        m,
+        qd,
+        h,
+    );
+    qmm(
+        qw,
+        x,
+        &format!("{prefix}.self_attn.k_proj.weight"),
+        &mut k_seg,
+        m,
+        kd,
+        h,
+    );
+    qmm(
+        qw,
+        x,
+        &format!("{prefix}.self_attn.v_proj.weight"),
+        &mut v_seg,
+        m,
+        vd,
+        h,
+    );
     let mut qkv = vec![0.0f32; m * channels];
     for t in 0..m {
         let row = &mut qkv[t * channels..(t + 1) * channels];
@@ -399,12 +421,28 @@ fn gdp_sublayer(
     // decay g = softplus(alpha(x) + dt_b) * ssm_a  (ssm_a is a RAW
     // multiplier here, not an A_log — the name rides the ssm.A_log map).
     let mut beta = vec![0.0f32; m * g * r];
-    qmm(qw, x, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, g * r, h);
+    qmm(
+        qw,
+        x,
+        &format!("{prefix}.ssm.beta.weight"),
+        &mut beta,
+        m,
+        g * r,
+        h,
+    );
     for b in beta.iter_mut() {
         *b = sigmoid(*b);
     }
     let mut alpha = vec![0.0f32; m * g];
-    qmm(qw, x, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, g, h);
+    qmm(
+        qw,
+        x,
+        &format!("{prefix}.ssm.alpha.weight"),
+        &mut alpha,
+        m,
+        g,
+        h,
+    );
     let dt_b = weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias"));
     let ssm_a = weight_f32(qw, &format!("{prefix}.ssm.A_log.weight"));
     let mut decay = vec![0.0f32; m * g];
@@ -531,8 +569,8 @@ fn gdp_sublayer(
                 let k_src = &k[t * kd + j * qd + gi * d..t * kd + j * qd + (gi + 1) * d];
                 k_d.copy_from_slice(k_src);
                 v_pad.fill(0.0);
-                let v_src = &v[t * vd + j * (g * vpw) + gi * vpw
-                    ..t * vd + j * (g * vpw) + (gi + 1) * vpw];
+                let v_src =
+                    &v[t * vd + j * (g * vpw) + gi * vpw..t * vd + j * (g * vpw) + (gi + 1) * vpw];
                 v_pad[..vpw].copy_from_slice(v_src);
                 let beta_val = beta[t * (g * r) + j * g + gi];
                 // delta[j] = beta * (v[j] - dot(state row j, k)) — the SVE
@@ -565,7 +603,15 @@ fn gdp_sublayer(
     // z gate (SiLU — the mamba2 output gate), per-group RMSNorm over
     // vpw=64, ssm_norm multiply, out_proj.
     let mut z = vec![0.0f32; m * nx.gdp_inner];
-    qmm(qw, x, &format!("{prefix}.ssm.gate_proj.weight"), &mut z, m, nx.gdp_inner, h);
+    qmm(
+        qw,
+        x,
+        &format!("{prefix}.ssm.gate_proj.weight"),
+        &mut z,
+        m,
+        nx.gdp_inner,
+        h,
+    );
     if ladder() && layer == 0 {
         dump_row("silu_z-0", &z, m, nx.gdp_inner);
         dump_row("gdn_out-0", &gdn_out, m, nx.gdp_inner);
@@ -587,7 +633,15 @@ fn gdp_sublayer(
                 .unwrap();
         }
     }
-    qmm(qw, &gdn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, nx.gdp_inner);
+    qmm(
+        qw,
+        &gdn_out,
+        &format!("{prefix}.self_attn.o_proj.weight"),
+        out,
+        m,
+        h,
+        nx.gdp_inner,
+    );
 }
 
 /// One token's MQA attention-mask row (len == n_kv_total, 0.0 = visible,
@@ -658,9 +712,7 @@ fn mqa_sublayer(
     #[cfg(feature = "cutile")]
     if crate::nemochonk_gpu::nemo_gpu_enabled() {
         if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
-            if let Some(concat) =
-                gpu.mqa_qkv_gpu(layer, x, m, n_heads * hd + 2 * hd + idx_dim, h)
-            {
+            if let Some(concat) = gpu.mqa_qkv_gpu(layer, x, m, n_heads * hd + 2 * hd + idx_dim, h) {
                 let mut off = 0;
                 for (dst, len) in [
                     (&mut q, n_heads * hd),
@@ -676,10 +728,42 @@ fn mqa_sublayer(
         }
     }
     if !qkv_done {
-        qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.q_proj.weight"),
+            &mut q,
+            m,
+            n_heads * hd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.k_proj.weight"),
+            &mut k_cur,
+            m,
+            hd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.v_proj.weight"),
+            &mut v_cur,
+            m,
+            hd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.indexer_attn_k.weight"),
+            &mut idx_k_cur,
+            m,
+            idx_dim,
+            h,
+        );
     }
     // llama.cpp caches K/V in the cache's type_k (F16 default); tempura's
     // aarch64 KvCache stores F32 (no F16C), so the round trip is applied
@@ -729,7 +813,7 @@ fn mqa_sublayer(
     let mut unmask: Vec<Vec<u32>> = Vec::new();
     if engage {
         let n_h = nx.idx_heads; // 4
-        // q = LN(x, q_norm_w, q_norm_b) -> indexer_attn_q_b -> [m][n_h*idx_dim]
+                                // q = LN(x, q_norm_w, q_norm_b) -> indexer_attn_q_b -> [m][n_h*idx_dim]
         let q_norm_w = weight_f32(qw, &format!("{prefix}.self_attn.indexer_q_norm.weight"));
         let q_norm_b = weight_f32(qw, &format!("{prefix}.self_attn.indexer_q_norm.bias"));
         let mut qn = vec![0.0f32; m * h];
@@ -757,11 +841,27 @@ fn mqa_sublayer(
             }
         }
         if !iq_done {
-            qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+            qmm(
+                qw,
+                &qn,
+                &format!("{prefix}.self_attn.indexer_attn_q_b.weight"),
+                &mut iq,
+                m,
+                n_h * idx_dim,
+                h,
+            );
         }
         // weights = (indexer_proj @ x) * 1/sqrt(dim*heads)
         let mut w_raw = vec![0.0f32; m * n_h];
-        qmm(qw, x, &format!("{prefix}.self_attn.indexer_proj.weight"), &mut w_raw, m, n_h, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.indexer_proj.weight"),
+            &mut w_raw,
+            m,
+            n_h,
+            h,
+        );
         let wscale = 1.0f32 / ((idx_dim * n_h) as f32).sqrt();
         for w in w_raw.iter_mut() {
             *w *= wscale;
@@ -783,8 +883,8 @@ fn mqa_sublayer(
                 let krow = &keys[cell * idx_dim..(cell + 1) * idx_dim];
                 let mut score = 0.0f32;
                 for hh in 0..n_h {
-                    let qrow = &iq[t * n_h * idx_dim + hh * idx_dim
-                        ..t * n_h * idx_dim + (hh + 1) * idx_dim];
+                    let qrow = &iq
+                        [t * n_h * idx_dim + hh * idx_dim..t * n_h * idx_dim + (hh + 1) * idx_dim];
                     let mut dot = 0.0f32;
                     for i in 0..idx_dim {
                         dot += qrow[i] * krow[i];
@@ -912,7 +1012,15 @@ fn mqa_sublayer(
         }
     }
     if !o_done {
-        qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, n_heads * hd);
+        qmm(
+            qw,
+            &attn_out,
+            &format!("{prefix}.self_attn.o_proj.weight"),
+            out,
+            m,
+            h,
+            n_heads * hd,
+        );
     }
 }
 
@@ -956,8 +1064,24 @@ fn latent_moe(
         }
     }
     if !pre_done {
-        qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
-        qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+        qmm(
+            qw,
+            routed,
+            &format!("{prefix}.mlp.gate.weight"),
+            &mut logits,
+            m,
+            e,
+            h,
+        );
+        qmm(
+            qw,
+            routed,
+            &format!("{prefix}.mlp.latent_down.weight"),
+            &mut lat,
+            m,
+            latent,
+            h,
+        );
     }
 
     // per-token top-k routing: sigmoid scores, score-space bias, unbiased
@@ -1000,7 +1124,10 @@ fn latent_moe(
         if ladder() && layer == 3 && t == 0 {
             eprintln!(
                 "NEMO-LADDER ffn_moe_topk-3: [{}]",
-                top.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+                top.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
             );
         }
         let mut w: Vec<f32> = top.iter().map(|&i| scores[i as usize]).collect();
@@ -1154,16 +1281,7 @@ fn latent_moe(
     #[cfg(feature = "cutile")]
     if crate::nemochonk_gpu::nemo_gpu_enabled() {
         if let Some(gpu) = crate::nemochonk_gpu::nemo_gpu() {
-            if let Some(o) = gpu.moe_host_post(
-                layer,
-                &moe,
-                x,
-                m,
-                h,
-                latent,
-                f,
-                nx.relu_clamp,
-            ) {
+            if let Some(o) = gpu.moe_host_post(layer, &moe, x, m, h, latent, f, nx.relu_clamp) {
                 out[..m * h].copy_from_slice(&o);
                 post_done = true;
             }
@@ -1172,14 +1290,38 @@ fn latent_moe(
     if !post_done {
         let mut shared = vec![0.0f32; m * h];
         let mut s_up = vec![0.0f32; m * f];
-        qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.mlp.shared_experts.up_proj.weight"),
+            &mut s_up,
+            m,
+            f,
+            h,
+        );
         for a in s_up.iter_mut() {
             *a = relu_clamp_sq(*a, nx.relu_clamp);
         }
-        qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
+        qmm(
+            qw,
+            &s_up,
+            &format!("{prefix}.mlp.shared_experts.down_proj.weight"),
+            &mut shared,
+            m,
+            h,
+            f,
+        );
 
         // out = shared + latent_up @ routed (ggml: add(shared, mm(latent_up)))
-        qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
+        qmm(
+            qw,
+            &moe,
+            &format!("{prefix}.mlp.latent_up.weight"),
+            out,
+            m,
+            h,
+            latent,
+        );
         for (o, s) in out.iter_mut().zip(&shared) {
             *o += s;
         }
@@ -1214,7 +1356,15 @@ fn dense_ffn(
         }
     }
     if !dense_done {
-        qmm(qw, x, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, f, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.mlp.up_proj.weight"),
+            &mut up,
+            m,
+            f,
+            h,
+        );
         for a in up.iter_mut() {
             *a = relu_clamp_sq(*a, nx.relu_clamp);
         }
@@ -1225,7 +1375,15 @@ fn dense_ffn(
             dump_row("ffn_in-0", x, m, h);
             dump_row("ffn_relu-0", &up, m, f);
         }
-        qmm(qw, &up, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, f);
+        qmm(
+            qw,
+            &up,
+            &format!("{prefix}.mlp.down_proj.weight"),
+            out,
+            m,
+            h,
+            f,
+        );
     }
 }
 
@@ -1283,7 +1441,16 @@ pub fn forward_nemochonk(
         if need_shortcut {
             let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
             let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
-            hc_read(&streams, &moe_read, &pre_exp_norm, eps, m, h, hc, &mut shortcut);
+            hc_read(
+                &streams,
+                &moe_read,
+                &pre_exp_norm,
+                eps,
+                m,
+                h,
+                hc,
+                &mut shortcut,
+            );
         }
         if ladder() && matches!(layer, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 10 | 16 | 30 | 39) {
             dump_row(&format!("attn_norm-{layer}"), &cur, m, h);
@@ -1296,7 +1463,17 @@ pub fn forward_nemochonk(
             gdp_sublayer(qw, nx, h, layer, dn_idx, &cur, m, deltanet, &mut mixer_out);
             dn_idx += 1;
         } else {
-            mqa_sublayer(qw, nx, cfg, layer, attn_idx, &cur, m, session, &mut mixer_out);
+            mqa_sublayer(
+                qw,
+                nx,
+                cfg,
+                layer,
+                attn_idx,
+                &cur,
+                m,
+                session,
+                &mut mixer_out,
+            );
             attn_idx += 1;
         }
         if ladder() && layer == 0 {
@@ -1352,8 +1529,7 @@ pub fn forward_nemochonk(
     // fails soft to the CPU qmm. TEMPURA_NO_LM_HEAD_GPU bisects.
     #[cfg(feature = "cutile")]
     let lm_gpu = if crate::nemochonk_gpu::nemo_gpu_enabled() {
-        crate::nemochonk_gpu::nemo_gpu()
-            .and_then(|g| g.lm_head_gpu(last, cfg.vocab_size, h))
+        crate::nemochonk_gpu::nemo_gpu().and_then(|g| g.lm_head_gpu(last, cfg.vocab_size, h))
     } else {
         None
     };
@@ -1361,10 +1537,26 @@ pub fn forward_nemochonk(
     if let Some(gl) = lm_gpu {
         logits.copy_from_slice(&gl);
     } else {
-        qmm(qw, last, "lm_head.weight", &mut logits, 1, cfg.vocab_size, h);
+        qmm(
+            qw,
+            last,
+            "lm_head.weight",
+            &mut logits,
+            1,
+            cfg.vocab_size,
+            h,
+        );
     }
     #[cfg(not(feature = "cutile"))]
-    qmm(qw, last, "lm_head.weight", &mut logits, 1, cfg.vocab_size, h);
+    qmm(
+        qw,
+        last,
+        "lm_head.weight",
+        &mut logits,
+        1,
+        cfg.vocab_size,
+        h,
+    );
     if ladder() {
         dump_row("logits_last", &logits, 1, cfg.vocab_size);
     }
@@ -1495,9 +1687,33 @@ fn gdp_sublayer_tp(
         let mut q_seg = vec![0.0f32; m * qd];
         let mut k_seg = vec![0.0f32; m * kd];
         let mut v_seg = vec![0.0f32; m * vd];
-        qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q_seg, m, qd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_seg, m, kd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_seg, m, vd, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.q_proj.weight"),
+            &mut q_seg,
+            m,
+            qd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.k_proj.weight"),
+            &mut k_seg,
+            m,
+            kd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.v_proj.weight"),
+            &mut v_seg,
+            m,
+            vd,
+            h,
+        );
         let mut qkv = vec![0.0f32; m * channels];
         for t in 0..m {
             let row = &mut qkv[t * channels..(t + 1) * channels];
@@ -1507,12 +1723,28 @@ fn gdp_sublayer_tp(
         }
 
         let mut beta = vec![0.0f32; m * g * r];
-        qmm(qw, x, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, g * r, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.ssm.beta.weight"),
+            &mut beta,
+            m,
+            g * r,
+            h,
+        );
         for b in beta.iter_mut() {
             *b = sigmoid(*b);
         }
         let mut alpha = vec![0.0f32; m * g];
-        qmm(qw, x, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, g, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.ssm.alpha.weight"),
+            &mut alpha,
+            m,
+            g,
+            h,
+        );
         let dt_b = weight_f32(qw, &format!("{prefix}.ssm.dt_proj.bias"));
         let ssm_a = weight_f32(qw, &format!("{prefix}.ssm.A_log.weight"));
         let mut decay = vec![0.0f32; m * g];
@@ -1638,7 +1870,15 @@ fn gdp_sublayer_tp(
         }
 
         let mut z = vec![0.0f32; m * nx.gdp_inner];
-        qmm(qw, x, &format!("{prefix}.ssm.gate_proj.weight"), &mut z, m, nx.gdp_inner, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.ssm.gate_proj.weight"),
+            &mut z,
+            m,
+            nx.gdp_inner,
+            h,
+        );
         for (o, zv) in gdn_out.iter_mut().zip(z.iter()) {
             *o *= silu(*zv);
         }
@@ -1701,7 +1941,15 @@ fn gdp_sublayer_tp(
             }
         }
     }
-    qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, inner_global);
+    qmm(
+        qw,
+        &full,
+        &format!("{prefix}.self_attn.o_proj.weight"),
+        out,
+        m,
+        h,
+        inner_global,
+    );
 }
 
 /// The composed sparse-MQA sublayer — mono [`mqa_sublayer`]'s body with
@@ -1756,10 +2004,42 @@ fn mqa_sublayer_tp(
         }
     }
     if !qkv_done {
-        qmm(qw, x, &format!("{prefix}.self_attn.q_proj.weight"), &mut q, m, n_heads * hd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.k_proj.weight"), &mut k_cur, m, hd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.v_proj.weight"), &mut v_cur, m, hd, h);
-        qmm(qw, x, &format!("{prefix}.self_attn.indexer_attn_k.weight"), &mut idx_k_cur, m, idx_dim, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.q_proj.weight"),
+            &mut q,
+            m,
+            n_heads * hd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.k_proj.weight"),
+            &mut k_cur,
+            m,
+            hd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.v_proj.weight"),
+            &mut v_cur,
+            m,
+            hd,
+            h,
+        );
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.indexer_attn_k.weight"),
+            &mut idx_k_cur,
+            m,
+            idx_dim,
+            h,
+        );
     }
     for v in k_cur.iter_mut() {
         *v = f16_to_f32(f32_to_f16(*v));
@@ -1824,10 +2104,26 @@ fn mqa_sublayer_tp(
             }
         }
         if !iq_done {
-            qmm(qw, &qn, &format!("{prefix}.self_attn.indexer_attn_q_b.weight"), &mut iq, m, n_h * idx_dim, h);
+            qmm(
+                qw,
+                &qn,
+                &format!("{prefix}.self_attn.indexer_attn_q_b.weight"),
+                &mut iq,
+                m,
+                n_h * idx_dim,
+                h,
+            );
         }
         let mut w_raw = vec![0.0f32; m * n_h];
-        qmm(qw, x, &format!("{prefix}.self_attn.indexer_proj.weight"), &mut w_raw, m, n_h, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.self_attn.indexer_proj.weight"),
+            &mut w_raw,
+            m,
+            n_h,
+            h,
+        );
         let wscale = 1.0f32 / ((idx_dim * n_h) as f32).sqrt();
         for w in w_raw.iter_mut() {
             *w *= wscale;
@@ -1849,8 +2145,8 @@ fn mqa_sublayer_tp(
                 let krow = &keys[cell * idx_dim..(cell + 1) * idx_dim];
                 let mut score = 0.0f32;
                 for hh in 0..n_h {
-                    let qrow = &iq[t * n_h * idx_dim + hh * idx_dim
-                        ..t * n_h * idx_dim + (hh + 1) * idx_dim];
+                    let qrow = &iq
+                        [t * n_h * idx_dim + hh * idx_dim..t * n_h * idx_dim + (hh + 1) * idx_dim];
                     let mut dot = 0.0f32;
                     for i in 0..idx_dim {
                         dot += qrow[i] * krow[i];
@@ -1965,7 +2261,15 @@ fn mqa_sublayer_tp(
             }
         }
     }
-    qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_global);
+    qmm(
+        qw,
+        &full,
+        &format!("{prefix}.self_attn.o_proj.weight"),
+        out,
+        m,
+        h,
+        q_global,
+    );
 }
 
 /// The composed latent-shortcut MoE — mono [`latent_moe`]'s replicated
@@ -2011,8 +2315,24 @@ fn latent_moe_tp(
         }
     }
     if !pre_done {
-        qmm(qw, routed, &format!("{prefix}.mlp.gate.weight"), &mut logits, m, e, h);
-        qmm(qw, routed, &format!("{prefix}.mlp.latent_down.weight"), &mut lat, m, latent, h);
+        qmm(
+            qw,
+            routed,
+            &format!("{prefix}.mlp.gate.weight"),
+            &mut logits,
+            m,
+            e,
+            h,
+        );
+        qmm(
+            qw,
+            routed,
+            &format!("{prefix}.mlp.latent_down.weight"),
+            &mut lat,
+            m,
+            latent,
+            h,
+        );
     }
 
     let mut weights_per_tok: Vec<Vec<f32>> = Vec::with_capacity(m);
@@ -2125,8 +2445,8 @@ fn latent_moe_tp(
         let dst = &mut moe[t * latent..(t + 1) * latent];
         for (slot, &eid) in experts_per_tok[t].iter().enumerate() {
             let owner = tp_ring::alltoall::expert_owner(e, eid as usize, world) as usize;
-            let cell = &envelope[owner * seg + (t * k + slot) * latent
-                ..owner * seg + (t * k + slot + 1) * latent];
+            let cell = &envelope
+                [owner * seg + (t * k + slot) * latent..owner * seg + (t * k + slot + 1) * latent];
             if slot == 0 {
                 for (o, cv) in dst.iter_mut().zip(cell) {
                     *o = *cv;
@@ -2169,12 +2489,36 @@ fn latent_moe_tp(
     if !post_done {
         let mut shared = vec![0.0f32; m * h];
         let mut s_up = vec![0.0f32; m * f];
-        qmm(qw, x, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, f, h);
+        qmm(
+            qw,
+            x,
+            &format!("{prefix}.mlp.shared_experts.up_proj.weight"),
+            &mut s_up,
+            m,
+            f,
+            h,
+        );
         for a in s_up.iter_mut() {
             *a = relu_clamp_sq(*a, nx.relu_clamp);
         }
-        qmm(qw, &s_up, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut shared, m, h, f);
-        qmm(qw, &moe, &format!("{prefix}.mlp.latent_up.weight"), out, m, h, latent);
+        qmm(
+            qw,
+            &s_up,
+            &format!("{prefix}.mlp.shared_experts.down_proj.weight"),
+            &mut shared,
+            m,
+            h,
+            f,
+        );
+        qmm(
+            qw,
+            &moe,
+            &format!("{prefix}.mlp.latent_up.weight"),
+            out,
+            m,
+            h,
+            latent,
+        );
         for (o, s) in out.iter_mut().zip(&shared) {
             *o += s;
         }
@@ -2216,7 +2560,11 @@ pub fn forward_nemochonk_tp(
         for (t, &tok) in token_ids.iter().enumerate() {
             let tok = tok as usize;
             if tok >= dims.base.vocab_lo && tok < dims.base.vocab_lo + dims.base.vocab_loc {
-                qw.embed_token((tok - dims.base.vocab_lo) as u32, h, &mut seg[t * h..(t + 1) * h]);
+                qw.embed_token(
+                    (tok - dims.base.vocab_lo) as u32,
+                    h,
+                    &mut seg[t * h..(t + 1) * h],
+                );
             }
         }
         let envelope = tp_gather(ep, &seg, "embedding");
@@ -2254,17 +2602,50 @@ pub fn forward_nemochonk_tp(
         if need_shortcut {
             let moe_read = weight_f32(qw, &format!("{prefix}.hc_moe_read.weight"));
             let pre_exp_norm = weight_f32(qw, &format!("{prefix}.mlp.pre_exp_norm.weight"));
-            hc_read(&streams, &moe_read, &pre_exp_norm, eps, m, h, hc, &mut shortcut);
+            hc_read(
+                &streams,
+                &moe_read,
+                &pre_exp_norm,
+                eps,
+                m,
+                h,
+                hc,
+                &mut shortcut,
+            );
         }
         if is_recr {
             let deltanet = session
                 .deltanet_state
                 .as_mut()
                 .expect("nemochonk: deltanet state");
-            gdp_sublayer_tp(qw, nx, h, layer, dn_idx, &cur, m, deltanet, ep, dims, &mut mixer_out);
+            gdp_sublayer_tp(
+                qw,
+                nx,
+                h,
+                layer,
+                dn_idx,
+                &cur,
+                m,
+                deltanet,
+                ep,
+                dims,
+                &mut mixer_out,
+            );
             dn_idx += 1;
         } else {
-            mqa_sublayer_tp(qw, nx, cfg, layer, attn_idx, &cur, m, session, ep, dims, &mut mixer_out);
+            mqa_sublayer_tp(
+                qw,
+                nx,
+                cfg,
+                layer,
+                attn_idx,
+                &cur,
+                m,
+                session,
+                ep,
+                dims,
+                &mut mixer_out,
+            );
             attn_idx += 1;
         }
         let attn_mix = weight_f32(qw, &format!("{prefix}.hc_attn_mix.weight"));
@@ -2311,7 +2692,15 @@ pub fn forward_nemochonk_tp(
         }
     }
     if !lm_done {
-        qmm(qw, last, "lm_head.weight", &mut seg, 1, dims.base.vocab_loc, h);
+        qmm(
+            qw,
+            last,
+            "lm_head.weight",
+            &mut seg,
+            1,
+            dims.base.vocab_loc,
+            h,
+        );
     }
     let envelope = tp_gather(ep, &seg, "lm_head");
     let vocab_padded = world * dims.base.vocab_loc;
@@ -2358,7 +2747,10 @@ fn dump_last(name: &str, x: &[f32], m: usize, h: usize) {
     let row = &x[(m - 1) * h..m * h];
     let f = |v: f32| format!("{v:9.4}");
     let head: Vec<String> = row.iter().take(3).map(|v| f(*v)).collect();
-    let tail: Vec<String> = row[row.len().saturating_sub(3)..].iter().map(|v| f(*v)).collect();
+    let tail: Vec<String> = row[row.len().saturating_sub(3)..]
+        .iter()
+        .map(|v| f(*v))
+        .collect();
     eprintln!(
         "NEMO-LADDER {name}: [{}, ..., {}]",
         head.join(", "),
@@ -2485,7 +2877,10 @@ mod tests {
     }
 
     /// Every tensor the mono forward touches, f32, random.
-    fn nemo_tiny_weights(cfg: &ModelConfig, mut seed: u64) -> std::collections::HashMap<String, Vec<f32>> {
+    fn nemo_tiny_weights(
+        cfg: &ModelConfig,
+        mut seed: u64,
+    ) -> std::collections::HashMap<String, Vec<f32>> {
         use std::collections::HashMap;
         let mut w: HashMap<String, Vec<f32>> = HashMap::new();
         let h = cfg.hidden_size;
@@ -2506,7 +2901,11 @@ mod tests {
         let mut ins = |name: String, n: usize, s: &mut u64| {
             w.insert(name, rands(n, s));
         };
-        ins("model.embed_tokens.weight".into(), cfg.vocab_size * h, &mut seed);
+        ins(
+            "model.embed_tokens.weight".into(),
+            cfg.vocab_size * h,
+            &mut seed,
+        );
         ins("lm_head.weight".into(), cfg.vocab_size * h, &mut seed);
         ins("model.norm.weight".into(), h, &mut seed);
         ins("model.hc_head_read.weight".into(), hc, &mut seed);
@@ -2520,29 +2919,73 @@ mod tests {
             ins(format!("{p}.hc_attn_write.weight"), hc, &mut seed);
             ins(format!("{p}.hc_attn_mix.weight"), hc * hc, &mut seed);
             if is_mqa {
-                ins(format!("{p}.self_attn.q_proj.weight"), heads * hd * h, &mut seed);
+                ins(
+                    format!("{p}.self_attn.q_proj.weight"),
+                    heads * hd * h,
+                    &mut seed,
+                );
                 ins(format!("{p}.self_attn.k_proj.weight"), hd * h, &mut seed);
                 ins(format!("{p}.self_attn.v_proj.weight"), hd * h, &mut seed);
-                ins(format!("{p}.self_attn.indexer_attn_k.weight"), idx_dim * h, &mut seed);
-                ins(format!("{p}.self_attn.indexer_attn_q_b.weight"), n_h * idx_dim * h, &mut seed);
-                ins(format!("{p}.self_attn.indexer_proj.weight"), n_h * h, &mut seed);
-                ins(format!("{p}.self_attn.indexer_k_norm.weight"), idx_dim, &mut seed);
-                ins(format!("{p}.self_attn.indexer_k_norm.bias"), idx_dim, &mut seed);
+                ins(
+                    format!("{p}.self_attn.indexer_attn_k.weight"),
+                    idx_dim * h,
+                    &mut seed,
+                );
+                ins(
+                    format!("{p}.self_attn.indexer_attn_q_b.weight"),
+                    n_h * idx_dim * h,
+                    &mut seed,
+                );
+                ins(
+                    format!("{p}.self_attn.indexer_proj.weight"),
+                    n_h * h,
+                    &mut seed,
+                );
+                ins(
+                    format!("{p}.self_attn.indexer_k_norm.weight"),
+                    idx_dim,
+                    &mut seed,
+                );
+                ins(
+                    format!("{p}.self_attn.indexer_k_norm.bias"),
+                    idx_dim,
+                    &mut seed,
+                );
                 ins(format!("{p}.self_attn.indexer_q_norm.weight"), h, &mut seed);
                 ins(format!("{p}.self_attn.indexer_q_norm.bias"), h, &mut seed);
-                ins(format!("{p}.self_attn.o_proj.weight"), h * heads * hd, &mut seed);
+                ins(
+                    format!("{p}.self_attn.o_proj.weight"),
+                    h * heads * hd,
+                    &mut seed,
+                );
             } else {
                 ins(format!("{p}.self_attn.q_proj.weight"), g * d * h, &mut seed);
-                ins(format!("{p}.self_attn.k_proj.weight"), g * d * r * h, &mut seed);
-                ins(format!("{p}.self_attn.v_proj.weight"), g * vpw * r * h, &mut seed);
+                ins(
+                    format!("{p}.self_attn.k_proj.weight"),
+                    g * d * r * h,
+                    &mut seed,
+                );
+                ins(
+                    format!("{p}.self_attn.v_proj.weight"),
+                    g * vpw * r * h,
+                    &mut seed,
+                );
                 ins(format!("{p}.ssm.beta.weight"), g * r * h, &mut seed);
                 ins(format!("{p}.ssm.alpha.weight"), g * h, &mut seed);
                 ins(format!("{p}.ssm.dt_proj.bias"), g, &mut seed);
                 ins(format!("{p}.ssm.A_log.weight"), g, &mut seed);
-                ins(format!("{p}.ssm.conv1d.weight"), kconv * channels, &mut seed);
+                ins(
+                    format!("{p}.ssm.conv1d.weight"),
+                    kconv * channels,
+                    &mut seed,
+                );
                 ins(format!("{p}.ssm.gate_proj.weight"), g * vpw * h, &mut seed);
                 ins(format!("{p}.ssm.norm.weight"), g * vpw, &mut seed);
-                ins(format!("{p}.self_attn.o_proj.weight"), h * g * vpw, &mut seed);
+                ins(
+                    format!("{p}.self_attn.o_proj.weight"),
+                    h * g * vpw,
+                    &mut seed,
+                );
             }
             if f > 0 {
                 ins(format!("{p}.mlp.up_proj.weight"), f * h, &mut seed);
@@ -2556,11 +2999,27 @@ mod tests {
                 ins(format!("{p}.mlp.exp_probs_bias.weight"), e, &mut seed);
                 ins(format!("{p}.mlp.routed_norm.weight"), latent, &mut seed);
                 ins(format!("{p}.mlp.latent_up.weight"), h * latent, &mut seed);
-                ins(format!("{p}.mlp.shared_experts.up_proj.weight"), fe * h, &mut seed);
-                ins(format!("{p}.mlp.shared_experts.down_proj.weight"), h * fe, &mut seed);
+                ins(
+                    format!("{p}.mlp.shared_experts.up_proj.weight"),
+                    fe * h,
+                    &mut seed,
+                );
+                ins(
+                    format!("{p}.mlp.shared_experts.down_proj.weight"),
+                    h * fe,
+                    &mut seed,
+                );
                 for eid in 0..e {
-                    ins(format!("{p}.mlp.experts.{eid}.up_proj.weight"), fe * latent, &mut seed);
-                    ins(format!("{p}.mlp.experts.{eid}.down_proj.weight"), latent * fe, &mut seed);
+                    ins(
+                        format!("{p}.mlp.experts.{eid}.up_proj.weight"),
+                        fe * latent,
+                        &mut seed,
+                    );
+                    ins(
+                        format!("{p}.mlp.experts.{eid}.down_proj.weight"),
+                        latent * fe,
+                        &mut seed,
+                    );
                 }
             }
             if f > 0 || fe > 0 {
@@ -2643,7 +3102,9 @@ mod tests {
     #[test]
     fn test_nemochonk_tp_bit_exact_tiny() {
         use crate::ep::{EpExchange, EpRun};
-        use crate::tp::{local_config_nemo, stamp_rank_nemo, validate_nemochonk_composed_tp_ep, TpShard};
+        use crate::tp::{
+            local_config_nemo, stamp_rank_nemo, validate_nemochonk_composed_tp_ep, TpShard,
+        };
         use tp_ring::alltoall::MemA2aWorld;
 
         let cfg = nemo_tiny_tp_config();
@@ -2689,8 +3150,8 @@ mod tests {
                         let decode_tokens = &decode_tokens;
                         let base = base.clone();
                         s.spawn(move || {
-                            let dims = stamp_rank_nemo(base, cfg, TpShard::new(r as u32, world))
-                                .unwrap();
+                            let dims =
+                                stamp_rank_nemo(base, cfg, TpShard::new(r as u32, world)).unwrap();
                             let qw = QuantizedWeights::new_typed(
                                 Default::default(),
                                 nemo_tp_sliced(full, cfg, &dims),
@@ -2699,7 +3160,8 @@ mod tests {
                                 EpRun::new(wire, r as u32, world, n_experts, h, 16, 1024, 64);
                             let local = local_config_nemo(cfg, &dims);
                             let nx_local = local.nemochonk.as_ref().unwrap();
-                            let mut sess = InferenceSession::new(&local, crate::trace::TraceLevel::Off, 1);
+                            let mut sess =
+                                InferenceSession::new(&local, crate::trace::TraceLevel::Off, 1);
                             let mut out = Vec::new();
                             out.push(forward_nemochonk_tp(
                                 &qw, &local, nx_local, &mut sess, prompt, &mut ep, &dims,
@@ -2727,7 +3189,11 @@ mod tests {
             });
             for (r, (logits, dims, posted)) in results.iter().enumerate() {
                 for (step, lm) in logits.iter().enumerate() {
-                    assert_eq!(lm.len(), cfg.vocab_size, "tp logits shape rank {r} step {step}");
+                    assert_eq!(
+                        lm.len(),
+                        cfg.vocab_size,
+                        "tp logits shape rank {r} step {step}"
+                    );
                     assert!(
                         lm.iter().all(|v| v.is_finite()),
                         "TP rank {r} step {step}: NaN/Inf"

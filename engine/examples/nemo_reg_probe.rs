@@ -11,9 +11,7 @@ use std::ffi::CString;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let gguf = args
-        .get(1)
-        .expect("usage: nemo_reg_probe <model.gguf>");
+    let gguf = args.get(1).expect("usage: nemo_reg_probe <model.gguf>");
     let lib = unsafe {
         let name = CString::new("libcuda.so.1").unwrap();
         libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)
@@ -34,22 +32,28 @@ fn main() {
             found.expect("dlsym failed for all spellings")
         }};
     }
-    let host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 =
-        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
-              ["cuMemHostRegister_v2", "cuMemHostRegister"]);
-    let host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 =
-        sym2!(unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
-              ["cuMemHostUnregister", "cuMemHostUnregister_v2"]);
-    let get_dev_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 =
-        sym2!(unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
-              ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]);
-    let retain: unsafe extern "C" fn(*mut u64, i32) -> i32 =
-        sym2!(unsafe extern "C" fn(*mut u64, i32) -> i32,
-              ["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"]);
-    let setcur: unsafe extern "C" fn(u64) -> i32 =
-        sym2!(unsafe extern "C" fn(u64) -> i32,
-              ["cuCtxSetCurrent_v2", "cuCtxSetCurrent"]);
-    let cu_init: unsafe extern "C" fn(u32) -> i32 = sym2!(unsafe extern "C" fn(u32) -> i32, ["cuInit"]);
+    let host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32 = sym2!(
+        unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+        ["cuMemHostRegister_v2", "cuMemHostRegister"]
+    );
+    let host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 = sym2!(
+        unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+        ["cuMemHostUnregister", "cuMemHostUnregister_v2"]
+    );
+    let get_dev_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32 = sym2!(
+        unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+        ["cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"]
+    );
+    let retain: unsafe extern "C" fn(*mut u64, i32) -> i32 = sym2!(
+        unsafe extern "C" fn(*mut u64, i32) -> i32,
+        ["cuDevicePrimaryCtxRetain_v2", "cuDevicePrimaryCtxRetain"]
+    );
+    let setcur: unsafe extern "C" fn(u64) -> i32 = sym2!(
+        unsafe extern "C" fn(u64) -> i32,
+        ["cuCtxSetCurrent_v2", "cuCtxSetCurrent"]
+    );
+    let cu_init: unsafe extern "C" fn(u32) -> i32 =
+        sym2!(unsafe extern "C" fn(u32) -> i32, ["cuInit"]);
     let rc = unsafe { cu_init(0) };
     println!("cuInit rc={rc}");
     let mut ctx = 0u64;
@@ -82,11 +86,7 @@ fn main() {
     // -- the GGUF mmap ladder ------------------------------------------------
     let file = std::fs::File::open(&gguf).expect("open gguf");
     let len = file.metadata().unwrap().len() as usize;
-    let map = unsafe {
-        memmap2::MmapOptions::new()
-            .map(&file)
-            .expect("mmap gguf")
-    };
+    let map = unsafe { memmap2::MmapOptions::new().map(&file).expect("mmap gguf") };
     println!("gguf {len} bytes mmapped ({} GiB)", len >> 30);
     // touch a page to fault it in (tmpfs pages are present already)
     let data = &map[..];
@@ -97,7 +97,10 @@ fn main() {
         let start = (data.as_ptr() as usize & !(page - 1)) as *mut std::ffi::c_void;
         let reg_len = (want + page - 1) & !(page - 1);
         let rc = unsafe { host_register(start, reg_len, 0x2) };
-        println!("gguf mmap {reg_len} bytes ({:.1} GiB): rc={rc}", reg_len as f64 / (1 << 30) as f64);
+        println!(
+            "gguf mmap {reg_len} bytes ({:.1} GiB): rc={rc}",
+            reg_len as f64 / (1 << 30) as f64
+        );
         if rc == 0 {
             let mut dptr = 0u64;
             let r2 = unsafe { get_dev_ptr(&mut dptr, start, 0) };
@@ -120,9 +123,10 @@ fn main() {
     if rc == 0 && dptr != 0 {
         // read through the device VA with cuMemcpyDtoH -- if HMM works, the
         // bytes come back identical
-        let memcpy_dtoh: unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32 =
-            sym2!(unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32,
-                  ["cuMemcpyDtoH_v2", "cuMemcpyDtoH"]);
+        let memcpy_dtoh: unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32 = sym2!(
+            unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize) -> i32,
+            ["cuMemcpyDtoH_v2", "cuMemcpyDtoH"]
+        );
         let mut buf = vec![0u8; 4096];
         let t0 = std::time::Instant::now();
         let rc = unsafe { memcpy_dtoh(buf.as_mut_ptr() as *mut _, dptr, 4096) };

@@ -46,8 +46,8 @@ impl Eagle3Config {
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(dir.join("config.json"))
             .map_err(|e| format!("eagle: reading config.json: {e}"))?;
-        let v: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("eagle: parsing config.json: {e}"))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("eagle: parsing config.json: {e}"))?;
         let tlc = v
             .get("transformer_layer_config")
             .ok_or("eagle: config.json missing transformer_layer_config")?;
@@ -97,10 +97,7 @@ impl Eagle3Config {
     /// `fc` (official EAGLE-3: {2, n/2, n-3}).
     pub fn tap_layers(num_layers: usize) -> [usize; 3] {
         if let Ok(v) = std::env::var("TEMPURA_EAGLE_TAP_LAYERS") {
-            let idx: Vec<usize> = v
-                .split(',')
-                .filter_map(|s| s.trim().parse().ok())
-                .collect();
+            let idx: Vec<usize> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
             if idx.len() == 3 {
                 return [idx[0], idx[1], idx[2]];
             }
@@ -196,7 +193,10 @@ impl Eagle3Weights {
         for (field, name) in [
             ("input_layernorm", "layers.0.input_layernorm.weight"),
             ("hidden_norm", "layers.0.hidden_norm.weight"),
-            ("post_attention_layernorm", "layers.0.post_attention_layernorm.weight"),
+            (
+                "post_attention_layernorm",
+                "layers.0.post_attention_layernorm.weight",
+            ),
             ("norm", "norm.weight"),
         ] {
             norms.insert(field.to_string(), mat(name, h)?);
@@ -204,9 +204,7 @@ impl Eagle3Weights {
 
         // d2t: I64 [draft_vocab].  (t2d is not needed on the GPU path --
         // greedy proposals map draft->target only.)
-        let d2t_view = st
-            .tensor("d2t")
-            .map_err(|e| format!("eagle: d2t: {e}"))?;
+        let d2t_view = st.tensor("d2t").map_err(|e| format!("eagle: d2t: {e}"))?;
         let d2t: Vec<i64> = d2t_view
             .data()
             .chunks_exact(8)
@@ -380,8 +378,6 @@ mod tests {
                 max_err = max_err.max(err);
                 // The element's own quantization step is d * sc.
                 max_gate = max_gate.max(d * (scales[si] as i8 as f32));
-
-
             }
             // One step (plus rounding slack) per element.
             assert!(

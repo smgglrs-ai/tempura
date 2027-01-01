@@ -52,11 +52,11 @@
 // Run: cargo build -p tempura-bench-gpu --release --bin q4k-mma16-partial-tile-repro
 //      (fishtank or a GB10; the q4k oxide PTX builds natively on both)
 
-use std::sync::Arc;
 use cuda_core::Stream;
 use cutile::api;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
+use std::sync::Arc;
 use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
 
 struct Rng(u64);
@@ -117,10 +117,7 @@ fn build_block(rng: &mut Rng, out: &mut [u32]) {
     }
 }
 
-fn upload<T: cutile::DType + Default + Clone>(
-    host: &[T],
-    stream: &Arc<Stream>,
-) -> Arc<Tensor<T>> {
+fn upload<T: cutile::DType + Default + Clone>(host: &[T], stream: &Arc<Stream>) -> Arc<Tensor<T>> {
     api::copy_host_vec_to_device(&Arc::new(host.to_vec()))
         .sync_on(stream)
         .expect("host->device upload")
@@ -189,9 +186,7 @@ fn launch_into(
     out: &Arc<Tensor<f32>>,
 ) -> tempura_kernels::Result<()> {
     match kind {
-        Kind::Mma16 => {
-            oxide.forward_mma_batch_d2d_into(x, packed, m, n, k_blocks, x_qs, x_ds, out)
-        }
+        Kind::Mma16 => oxide.forward_mma_batch_d2d_into(x, packed, m, n, k_blocks, x_qs, x_ds, out),
         Kind::Streamk => {
             oxide.forward_streamk_batch_d2d_into(x, packed, m, n, k_blocks, x_qs, x_ds, out)
         }
@@ -277,7 +272,10 @@ fn main() {
         .expect("stream");
     let oxide = OxideQ4kGemv::try_load(stream.clone()).expect("oxide q4k load");
     assert!(oxide.has_mma_batch(), "q4k_mma_batch_sm120 not loaded");
-    assert!(oxide.has_streamk_batch(), "q4k_streamk_batch_sm120 not loaded");
+    assert!(
+        oxide.has_streamk_batch(),
+        "q4k_streamk_batch_sm120 not loaded"
+    );
     let mut fails = 0usize;
 
     // n=260 is the partial-tile shape (the q6k down_inject ignition
@@ -341,8 +339,10 @@ fn main() {
                             .sync_on(&stream)
                             .expect("out2 alloc"),
                     );
-                    launch_into(&oxide, kind, &x, &packed, m, n, k_blocks, &x_qs2, &x_ds2, &out2)
-                        .unwrap_or_else(|e| panic!("{tag} into launch: {e}"));
+                    launch_into(
+                        &oxide, kind, &x, &packed, m, n, k_blocks, &x_qs2, &x_ds2, &out2,
+                    )
+                    .unwrap_or_else(|e| panic!("{tag} into launch: {e}"));
                     got2 = Some(out2.to_host_vec().sync_on(&stream).expect("out2 dl"));
                     qs2_h = x_qs2.to_host_vec().sync_on(&stream).expect("qs2 dl");
                     ds2_h = x_ds2.to_host_vec().sync_on(&stream).expect("ds2 dl");

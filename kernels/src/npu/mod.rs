@@ -1,3 +1,2 @@
 #[cfg(feature = "npu-intel")]
-pub mod intel
-;
+pub mod intel;

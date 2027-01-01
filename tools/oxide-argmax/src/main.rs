@@ -28,9 +28,7 @@
 
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU64};
-use cuda_device::{
-    SharedArray, kernel, launch_bounds, launch_contract, thread, verify, warp,
-};
+use cuda_device::{kernel, launch_bounds, launch_contract, thread, verify, warp, SharedArray};
 use cuda_host::cuda_module;
 
 /// Threads per block (256 threads = 8 warps of 32 lanes).
@@ -166,7 +164,9 @@ fn run_case(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let n = logits_host.len();
     let d_logits = DeviceBuffer::from_host(stream, logits_host)?;
-    let grid = n.div_ceil((BLOCK_SIZE * ELEMS_PER_THREAD as u32) as usize).max(1) as u32;
+    let grid = n
+        .div_ceil((BLOCK_SIZE * ELEMS_PER_THREAD as u32) as usize)
+        .max(1) as u32;
     let cfg = LaunchConfig1D::new(grid, BLOCK_SIZE, 0);
 
     // Run twice into a freshly-zeroed slot: the result must be identical
@@ -204,7 +204,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // values on both sides of zero so the ordered-key mapping is exercised).
     let mut rng: u64 = 0x243F_6A88_85A3_08D3;
     let mut next_f32 = || {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         // 24 random mantissa bits around 1.0, random sign.
         let bits = (0x3F80_0000u32 | (rng >> 40) as u32) | ((rng >> 63) as u32) * 0x8000_0000;
         f32::from_bits(bits)

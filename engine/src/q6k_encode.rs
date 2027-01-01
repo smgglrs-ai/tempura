@@ -112,7 +112,11 @@ pub fn encode_q6k_packed(
             for &v in vals.iter() {
                 amax = amax.max(v.abs());
             }
-            let d = if amax > 0.0 { amax / (31.0 * 127.0) } else { 0.0 };
+            let d = if amax > 0.0 {
+                amax / (31.0 * 127.0)
+            } else {
+                0.0
+            };
             for g in 0..16usize {
                 let mut gmax = 0.0f32;
                 for l in 0..16usize {
@@ -286,7 +290,9 @@ mod tests {
 
     /// Deterministic LCG (no test-dep on rand).
     fn lcg(seed: &mut u64) -> u64 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *seed >> 33
     }
     fn rand_f32(seed: &mut u64, scale: f32) -> f32 {

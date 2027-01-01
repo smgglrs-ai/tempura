@@ -232,8 +232,7 @@ impl BlobRuntime {
         for &(k, v) in &self.past {
             for i in [k, v] {
                 let a = &self.bufs[i];
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(a.ptr as *const u8, a.size) };
+                let bytes = unsafe { std::slice::from_raw_parts(a.ptr as *const u8, a.size) };
                 state.extend_from_slice(bytes);
             }
         }
@@ -328,15 +327,11 @@ impl BlobRuntime {
                 let mut k = 0usize;
                 for i in self.input_order() {
                     let a = &self.bufs[i];
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(a.ptr as *const u8, a.size)
-                    };
+                    let bytes = unsafe { std::slice::from_raw_parts(a.ptr as *const u8, a.size) };
                     let _ = std::fs::write(format!("{dir}/input{k}.bin"), bytes);
                     k += 1;
                 }
-                eprintln!(
-                    "  [npu] dumped {k} input buffers at position {position} to {dir}"
-                );
+                eprintln!("  [npu] dumped {k} input buffers at position {position} to {dir}");
             }
         }
 

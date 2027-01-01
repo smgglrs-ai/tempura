@@ -32,12 +32,15 @@
  *                sc_45 (8-11, steps 4-5), sc_67 (12-15, steps 6-7).
  */
 
-use cuda_device::{DisjointSlice, DynamicSharedArray, SharedArray, kernel, launch_bounds, launch_contract, thread, verify, warp};
-use cuda_host::cuda_module;
-use cuda_core::{CudaContext, DeviceBuffer};
 use cuda_core::LaunchConfig;
 use cuda_core::LaunchConfig1D;
 use cuda_core::LaunchConfig2D;
+use cuda_core::{CudaContext, DeviceBuffer};
+use cuda_device::{
+    kernel, launch_bounds, launch_contract, thread, verify, warp, DisjointSlice,
+    DynamicSharedArray, SharedArray,
+};
+use cuda_host::cuda_module;
 
 const WARPS_PER_BLOCK: u32 = 4;
 const WARPS_PER_BLOCK_KPAR: u32 = 8;
@@ -60,11 +63,11 @@ mod kernels {
         n: u32,
         k_blocks: u32,
     ) {
-        let tid     = thread::threadIdx_x();
-        let bid     = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
-        let n_out   = bid * WARPS_PER_BLOCK + warp_id;
+        let lane = tid % 32;
+        let n_out = bid * WARPS_PER_BLOCK + warp_id;
 
         if n_out >= n {
             return;
@@ -75,16 +78,16 @@ mod kernels {
 
         let mut elem = lane;
         while elem < k {
-            let blk    = elem / 256;
+            let blk = elem / 256;
             let within = elem % 256;
 
             let base = (n_out * k_blocks + blk) * 53;
 
             let d = f32::from_bits(packed[base as usize]);
 
-            let half  = within / 128;
-            let sub   = (within % 128) / 32;
-            let l     = within % 32;
+            let half = within / 128;
+            let sub = (within % 128) / 32;
+            let l = within % 32;
             let group = within / 16;
 
             let sc_byte = (packed[(base + 1 + group / 4) as usize] >> ((group % 4) * 8)) & 0xFF;
@@ -133,11 +136,11 @@ mod kernels {
         n: u32,
         k_blocks: u32,
     ) {
-        let tid     = thread::threadIdx_x();
-        let bid     = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
-        let n_out   = bid * WARPS_PER_BLOCK + warp_id;
+        let lane = tid % 32;
+        let n_out = bid * WARPS_PER_BLOCK + warp_id;
 
         if n_out >= n {
             return;
@@ -169,7 +172,7 @@ mod kernels {
             // ql_c = ql[lane+64]: u32[21 + lane/4], steps 4 (lo) and 6 (hi)
             // ql_d = ql[lane+96]: u32[29 + lane/4], steps 5 (lo) and 7 (hi)
             // qh_1 = qh[lane+32]: u32[45 + lane/4], steps 4..7
-            let ql_a = (packed[(base + 5  + lane / 4) as usize] >> byte_shift) & 0xFF;
+            let ql_a = (packed[(base + 5 + lane / 4) as usize] >> byte_shift) & 0xFF;
             let ql_b = (packed[(base + 13 + lane / 4) as usize] >> byte_shift) & 0xFF;
             let qh_0 = (packed[(base + 37 + lane / 4) as usize] >> byte_shift) & 0xFF;
             let ql_c = (packed[(base + 21 + lane / 4) as usize] >> byte_shift) & 0xFF;
@@ -297,10 +300,10 @@ mod kernels {
         n: u32,
         k_blocks: u32,
     ) {
-        let tid     = thread::threadIdx_x();
-        let row     = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
+        let row = thread::blockIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         if row >= n {
             return;
@@ -325,7 +328,7 @@ mod kernels {
             let sc_67 = packed[(base + 4) as usize];
 
             // Cache ql and qh per lane -- same 6-load pattern as v2.
-            let ql_a = (packed[(base + 5  + lane / 4) as usize] >> byte_shift) & 0xFF;
+            let ql_a = (packed[(base + 5 + lane / 4) as usize] >> byte_shift) & 0xFF;
             let ql_b = (packed[(base + 13 + lane / 4) as usize] >> byte_shift) & 0xFF;
             let qh_0 = (packed[(base + 37 + lane / 4) as usize] >> byte_shift) & 0xFF;
             let ql_c = (packed[(base + 21 + lane / 4) as usize] >> byte_shift) & 0xFF;
@@ -430,7 +433,9 @@ mod kernels {
         // Cross-warp reduce: lane 0 of each warp writes to smem, warp 0 reduces.
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
         if lane == 0 {
-            unsafe { *smem.add(warp_id as usize) = acc; }
+            unsafe {
+                *smem.add(warp_id as usize) = acc;
+            }
         }
         thread::sync_threads();
 
@@ -447,7 +452,9 @@ mod kernels {
                 delta /= 2;
             }
             if lane == 0 {
-                unsafe { *out.get_unchecked_mut(row as usize) = acc; }
+                unsafe {
+                    *out.get_unchecked_mut(row as usize) = acc;
+                }
             }
         }
     }
@@ -978,7 +985,8 @@ mod kernels {
                     let (fb0, fb1, fb2, fb3, fb4, fb5, fb6, fb7) = unpack_f5!(rb, pb);
                     let mut r: u32 = 0;
                     while r < m {
-                        let xb = ((r as u64) * (k_blocks as u64) + blk_b as u64) * 256 + lane as u64;
+                        let xb =
+                            ((r as u64) * (k_blocks as u64) + blk_b as u64) * 256 + lane as u64;
                         let mut a = LACC[lslot + r as usize];
                         a = fb0.mul_add(x[xb as usize], a);
                         a = fb1.mul_add(x[(xb + 32) as usize], a);
@@ -1566,9 +1574,9 @@ fn main() {
         }
     }
 
-    let x_dev        = DeviceBuffer::from_host(&stream, &x_host).expect("upload x");
-    let mut p_dev    = DeviceBuffer::from_host(&stream, &packed_host).expect("upload packed");
-    let mut out_dev  = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc out");
+    let x_dev = DeviceBuffer::from_host(&stream, &x_host).expect("upload x");
+    let mut p_dev = DeviceBuffer::from_host(&stream, &packed_host).expect("upload packed");
+    let mut out_dev = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc out");
     let mut out_dev2 = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc out2");
 
     // SAFETY: this module's embedded artifact is the PTX compiled from this
@@ -1579,14 +1587,14 @@ fn main() {
     let wpb = WARPS_PER_BLOCK as usize;
     let grid_x = (n + wpb - 1) / wpb;
     let cfg = LaunchConfig {
-        grid_dim:  (grid_x as u32, 1, 1),
+        grid_dim: (grid_x as u32, 1, 1),
         block_dim: (WARPS_PER_BLOCK * 32, 1, 1),
         shared_mem_bytes: 0,
     };
 
     // kpar: one block per output row, 8 warps/block, 32 bytes smem.
     let cfg_kpar = LaunchConfig {
-        grid_dim:  (n as u32, 1, 1),
+        grid_dim: (n as u32, 1, 1),
         block_dim: (WARPS_PER_BLOCK_KPAR * 32, 1, 1),
         shared_mem_bytes: WARPS_PER_BLOCK_KPAR * 4,
     };
@@ -1596,61 +1604,120 @@ fn main() {
     // -- Test 1: q_full=32 -> weight=0.0 ----------------------------------------
     unsafe {
         module.q6k_gemv_dp4a_base(
-            stream.as_ref(), cfg, &mut out_dev, &x_dev, &p_dev, n as u32, k_blocks as u32,
+            stream.as_ref(),
+            cfg,
+            &mut out_dev,
+            &x_dev,
+            &p_dev,
+            n as u32,
+            k_blocks as u32,
         )
-    }.expect("v1 launch");
+    }
+    .expect("v1 launch");
 
     unsafe {
         module.q6k_gemv_dp4a(
-            stream.as_ref(), cfg, &mut out_dev2, &x_dev, &p_dev, n as u32, k_blocks as u32,
+            stream.as_ref(),
+            cfg,
+            &mut out_dev2,
+            &x_dev,
+            &p_dev,
+            n as u32,
+            k_blocks as u32,
         )
-    }.expect("v2 launch");
+    }
+    .expect("v2 launch");
 
     unsafe {
         module.q6k_gemv_dp4a_kpar8(
-            stream.as_ref(), cfg_kpar, &mut out_dev_kpar, &x_dev, &p_dev, n as u32, k_blocks as u32,
+            stream.as_ref(),
+            cfg_kpar,
+            &mut out_dev_kpar,
+            &x_dev,
+            &p_dev,
+            n as u32,
+            k_blocks as u32,
         )
-    }.expect("v3_kpar launch");
+    }
+    .expect("v3_kpar launch");
 
-    let result1    = out_dev.to_host_vec(&stream).expect("download v1");
-    let result2    = out_dev2.to_host_vec(&stream).expect("download v2");
+    let result1 = out_dev.to_host_vec(&stream).expect("download v1");
+    let result2 = out_dev2.to_host_vec(&stream).expect("download v2");
     let result_kpar = out_dev_kpar.to_host_vec(&stream).expect("download kpar");
 
-    let max_err1    = result1.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-    let max_err2    = result2.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    let max_err1 = result1.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    let max_err2 = result2.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
     let max_err_kpar = result_kpar.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
 
     if max_err1 < 1e-4 {
-        println!("oxide-gemv-q6k v1 test 1 (q_full=32->weight=0): PASSED (max_err={:.2e})", max_err1);
+        println!(
+            "oxide-gemv-q6k v1 test 1 (q_full=32->weight=0): PASSED (max_err={:.2e})",
+            max_err1
+        );
     } else {
-        eprintln!("oxide-gemv-q6k v1 test 1 FAILED (max_err={:.4}, result[0]={})", max_err1, result1[0]);
+        eprintln!(
+            "oxide-gemv-q6k v1 test 1 FAILED (max_err={:.4}, result[0]={})",
+            max_err1, result1[0]
+        );
         std::process::exit(1);
     }
     if max_err2 < 1e-4 {
-        println!("oxide-gemv-q6k v2 test 1 (q_full=32->weight=0): PASSED (max_err={:.2e})", max_err2);
+        println!(
+            "oxide-gemv-q6k v2 test 1 (q_full=32->weight=0): PASSED (max_err={:.2e})",
+            max_err2
+        );
     } else {
-        eprintln!("oxide-gemv-q6k v2 test 1 FAILED (max_err={:.4}, result[0]={})", max_err2, result2[0]);
+        eprintln!(
+            "oxide-gemv-q6k v2 test 1 FAILED (max_err={:.4}, result[0]={})",
+            max_err2, result2[0]
+        );
         std::process::exit(1);
     }
     if max_err_kpar < 1e-4 {
-        println!("oxide-gemv-q6k v3_kpar test 1 (q_full=32->weight=0): PASSED (max_err={:.2e})", max_err_kpar);
+        println!(
+            "oxide-gemv-q6k v3_kpar test 1 (q_full=32->weight=0): PASSED (max_err={:.2e})",
+            max_err_kpar
+        );
     } else {
-        eprintln!("oxide-gemv-q6k v3_kpar test 1 FAILED (max_err={:.4}, result[0]={})", max_err_kpar, result_kpar[0]);
+        eprintln!(
+            "oxide-gemv-q6k v3_kpar test 1 FAILED (max_err={:.4}, result[0]={})",
+            max_err_kpar, result_kpar[0]
+        );
         std::process::exit(1);
     }
 
-    let diff12 = result1.iter().zip(result2.iter()).map(|(a,b)| (a-b).abs()).fold(0.0_f32, f32::max);
+    let diff12 = result1
+        .iter()
+        .zip(result2.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
     if diff12 < 1e-4 {
-        println!("oxide-gemv-q6k v1/v2 test 1 agreement: PASSED (max_diff={:.2e})", diff12);
+        println!(
+            "oxide-gemv-q6k v1/v2 test 1 agreement: PASSED (max_diff={:.2e})",
+            diff12
+        );
     } else {
-        eprintln!("oxide-gemv-q6k v1/v2 test 1 DISAGREEMENT (max_diff={:.4})", diff12);
+        eprintln!(
+            "oxide-gemv-q6k v1/v2 test 1 DISAGREEMENT (max_diff={:.4})",
+            diff12
+        );
         std::process::exit(1);
     }
-    let diff_kpar1 = result2.iter().zip(result_kpar.iter()).map(|(a,b)| (a-b).abs()).fold(0.0_f32, f32::max);
+    let diff_kpar1 = result2
+        .iter()
+        .zip(result_kpar.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
     if diff_kpar1 < 1e-4 {
-        println!("oxide-gemv-q6k v2/kpar test 1 agreement: PASSED (max_diff={:.2e})", diff_kpar1);
+        println!(
+            "oxide-gemv-q6k v2/kpar test 1 agreement: PASSED (max_diff={:.2e})",
+            diff_kpar1
+        );
     } else {
-        eprintln!("oxide-gemv-q6k v2/kpar test 1 DISAGREEMENT (max_diff={:.4})", diff_kpar1);
+        eprintln!(
+            "oxide-gemv-q6k v2/kpar test 1 DISAGREEMENT (max_diff={:.4})",
+            diff_kpar1
+        );
         std::process::exit(1);
     }
 
@@ -1677,39 +1744,73 @@ fn main() {
             }
         }
     }
-    p_dev.copy_from_host(&stream, &packed_host2).expect("re-upload");
+    p_dev
+        .copy_from_host(&stream, &packed_host2)
+        .expect("re-upload");
 
     let zeros = vec![0.0_f32; n];
     out_dev.copy_from_host(&stream, &zeros).expect("zero out");
     out_dev2.copy_from_host(&stream, &zeros).expect("zero out2");
-    out_dev_kpar.copy_from_host(&stream, &zeros).expect("zero out_kpar");
+    out_dev_kpar
+        .copy_from_host(&stream, &zeros)
+        .expect("zero out_kpar");
 
     unsafe {
         module.q6k_gemv_dp4a_base(
-            stream.as_ref(), cfg, &mut out_dev, &x_dev, &p_dev, n as u32, k_blocks as u32,
+            stream.as_ref(),
+            cfg,
+            &mut out_dev,
+            &x_dev,
+            &p_dev,
+            n as u32,
+            k_blocks as u32,
         )
-    }.expect("v1 launch 2");
+    }
+    .expect("v1 launch 2");
 
     unsafe {
         module.q6k_gemv_dp4a(
-            stream.as_ref(), cfg, &mut out_dev2, &x_dev, &p_dev, n as u32, k_blocks as u32,
+            stream.as_ref(),
+            cfg,
+            &mut out_dev2,
+            &x_dev,
+            &p_dev,
+            n as u32,
+            k_blocks as u32,
         )
-    }.expect("v2 launch 2");
+    }
+    .expect("v2 launch 2");
 
     unsafe {
         module.q6k_gemv_dp4a_kpar8(
-            stream.as_ref(), cfg_kpar, &mut out_dev_kpar, &x_dev, &p_dev, n as u32, k_blocks as u32,
+            stream.as_ref(),
+            cfg_kpar,
+            &mut out_dev_kpar,
+            &x_dev,
+            &p_dev,
+            n as u32,
+            k_blocks as u32,
         )
-    }.expect("v3_kpar launch 2");
+    }
+    .expect("v3_kpar launch 2");
 
-    let result1b    = out_dev.to_host_vec(&stream).expect("download v1 t2");
-    let result2b    = out_dev2.to_host_vec(&stream).expect("download v2 t2");
+    let result1b = out_dev.to_host_vec(&stream).expect("download v1 t2");
+    let result2b = out_dev2.to_host_vec(&stream).expect("download v2 t2");
     let result_kparb = out_dev_kpar.to_host_vec(&stream).expect("download kpar t2");
-    let expected2   = 512.0_f32;
+    let expected2 = 512.0_f32;
 
-    let max_err1b    = result1b.iter().map(|v| (v - expected2).abs()).fold(0.0_f32, f32::max);
-    let max_err2b    = result2b.iter().map(|v| (v - expected2).abs()).fold(0.0_f32, f32::max);
-    let max_err_kparb = result_kparb.iter().map(|v| (v - expected2).abs()).fold(0.0_f32, f32::max);
+    let max_err1b = result1b
+        .iter()
+        .map(|v| (v - expected2).abs())
+        .fold(0.0_f32, f32::max);
+    let max_err2b = result2b
+        .iter()
+        .map(|v| (v - expected2).abs())
+        .fold(0.0_f32, f32::max);
+    let max_err_kparb = result_kparb
+        .iter()
+        .map(|v| (v - expected2).abs())
+        .fold(0.0_f32, f32::max);
 
     if max_err1b < 1.0 {
         println!(
@@ -1748,18 +1849,38 @@ fn main() {
         std::process::exit(1);
     }
 
-    let diff12b = result1b.iter().zip(result2b.iter()).map(|(a,b)| (a-b).abs()).fold(0.0_f32, f32::max);
+    let diff12b = result1b
+        .iter()
+        .zip(result2b.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
     if diff12b < 1.0 {
-        println!("oxide-gemv-q6k v1/v2 test 2 agreement: PASSED (max_diff={:.2e})", diff12b);
+        println!(
+            "oxide-gemv-q6k v1/v2 test 2 agreement: PASSED (max_diff={:.2e})",
+            diff12b
+        );
     } else {
-        eprintln!("oxide-gemv-q6k v1/v2 test 2 DISAGREEMENT (max_diff={:.4})", diff12b);
+        eprintln!(
+            "oxide-gemv-q6k v1/v2 test 2 DISAGREEMENT (max_diff={:.4})",
+            diff12b
+        );
         std::process::exit(1);
     }
-    let diff_kpar2 = result2b.iter().zip(result_kparb.iter()).map(|(a,b)| (a-b).abs()).fold(0.0_f32, f32::max);
+    let diff_kpar2 = result2b
+        .iter()
+        .zip(result_kparb.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
     if diff_kpar2 < 1.0 {
-        println!("oxide-gemv-q6k v2/kpar test 2 agreement: PASSED (max_diff={:.2e})", diff_kpar2);
+        println!(
+            "oxide-gemv-q6k v2/kpar test 2 agreement: PASSED (max_diff={:.2e})",
+            diff_kpar2
+        );
     } else {
-        eprintln!("oxide-gemv-q6k v2/kpar test 2 DISAGREEMENT (max_diff={:.4})", diff_kpar2);
+        eprintln!(
+            "oxide-gemv-q6k v2/kpar test 2 DISAGREEMENT (max_diff={:.4})",
+            diff_kpar2
+        );
         std::process::exit(1);
     }
 
@@ -1776,44 +1897,74 @@ fn main() {
             for blk in 0..kb3 {
                 let base = (row * kb3 + blk) * 53;
                 packed3_host[base] = 1.0_f32.to_bits();
-                for w in 0..4usize { packed3_host[base + 1 + w] = 0x82828282_u32; }
-                for w in 0..32usize { packed3_host[base + 5 + w] = 0x11111111_u32; }
-                for w in 0..16usize { packed3_host[base + 37 + w] = 0xAAAAAAAA_u32; }
+                for w in 0..4usize {
+                    packed3_host[base + 1 + w] = 0x82828282_u32;
+                }
+                for w in 0..32usize {
+                    packed3_host[base + 5 + w] = 0x11111111_u32;
+                }
+                for w in 0..16usize {
+                    packed3_host[base + 37 + w] = 0xAAAAAAAA_u32;
+                }
             }
         }
-        let x3_dev   = DeviceBuffer::from_host(&stream, &x3_host).expect("upload x3");
-        let p3_dev   = DeviceBuffer::from_host(&stream, &packed3_host).expect("upload packed3");
-        let mut o3_v2   = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc o3_v2");
+        let x3_dev = DeviceBuffer::from_host(&stream, &x3_host).expect("upload x3");
+        let p3_dev = DeviceBuffer::from_host(&stream, &packed3_host).expect("upload packed3");
+        let mut o3_v2 = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc o3_v2");
         let mut o3_kpar = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc o3_kpar");
 
         let cfg3 = LaunchConfig {
-            grid_dim:  (((n + WARPS_PER_BLOCK as usize - 1) / WARPS_PER_BLOCK as usize) as u32, 1, 1),
+            grid_dim: (
+                ((n + WARPS_PER_BLOCK as usize - 1) / WARPS_PER_BLOCK as usize) as u32,
+                1,
+                1,
+            ),
             block_dim: (WARPS_PER_BLOCK * 32, 1, 1),
             shared_mem_bytes: 0,
         };
         let cfg3_kpar = LaunchConfig {
-            grid_dim:  (n as u32, 1, 1),
+            grid_dim: (n as u32, 1, 1),
             block_dim: (WARPS_PER_BLOCK_KPAR * 32, 1, 1),
             shared_mem_bytes: WARPS_PER_BLOCK_KPAR * 4,
         };
 
         unsafe {
             module.q6k_gemv_dp4a(
-                stream.as_ref(), cfg3, &mut o3_v2, &x3_dev, &p3_dev, n as u32, kb3 as u32,
+                stream.as_ref(),
+                cfg3,
+                &mut o3_v2,
+                &x3_dev,
+                &p3_dev,
+                n as u32,
+                kb3 as u32,
             )
-        }.expect("v2 launch t3");
+        }
+        .expect("v2 launch t3");
         unsafe {
             module.q6k_gemv_dp4a_kpar8(
-                stream.as_ref(), cfg3_kpar, &mut o3_kpar, &x3_dev, &p3_dev, n as u32, kb3 as u32,
+                stream.as_ref(),
+                cfg3_kpar,
+                &mut o3_kpar,
+                &x3_dev,
+                &p3_dev,
+                n as u32,
+                kb3 as u32,
             )
-        }.expect("v3_kpar launch t3");
+        }
+        .expect("v3_kpar launch t3");
 
-        let r3_v2   = o3_v2.to_host_vec(&stream).expect("download v2 t3");
+        let r3_v2 = o3_v2.to_host_vec(&stream).expect("download v2 t3");
         let r3_kpar = o3_kpar.to_host_vec(&stream).expect("download kpar t3");
         let expected3 = 8192.0_f32;
 
-        let max_err3_v2   = r3_v2.iter().map(|v| (v - expected3).abs()).fold(0.0_f32, f32::max);
-        let max_err3_kpar = r3_kpar.iter().map(|v| (v - expected3).abs()).fold(0.0_f32, f32::max);
+        let max_err3_v2 = r3_v2
+            .iter()
+            .map(|v| (v - expected3).abs())
+            .fold(0.0_f32, f32::max);
+        let max_err3_kpar = r3_kpar
+            .iter()
+            .map(|v| (v - expected3).abs())
+            .fold(0.0_f32, f32::max);
 
         if max_err3_v2 < 1.0 {
             println!(
@@ -1839,11 +1990,21 @@ fn main() {
             );
             std::process::exit(1);
         }
-        let diff3 = r3_v2.iter().zip(r3_kpar.iter()).map(|(a,b)| (a-b).abs()).fold(0.0_f32, f32::max);
+        let diff3 = r3_v2
+            .iter()
+            .zip(r3_kpar.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
         if diff3 < 1.0 {
-            println!("oxide-gemv-q6k v2/kpar test 3 agreement (k_blocks=16): PASSED (max_diff={:.2e})", diff3);
+            println!(
+                "oxide-gemv-q6k v2/kpar test 3 agreement (k_blocks=16): PASSED (max_diff={:.2e})",
+                diff3
+            );
         } else {
-            eprintln!("oxide-gemv-q6k v2/kpar test 3 DISAGREEMENT (max_diff={:.4})", diff3);
+            eprintln!(
+                "oxide-gemv-q6k v2/kpar test 3 DISAGREEMENT (max_diff={:.4})",
+                diff3
+            );
             std::process::exit(1);
         }
     }
@@ -1854,7 +2015,9 @@ fn main() {
     {
         let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next_u32 = || {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (rng >> 32) as u32
         };
         let oracle = |x: &[f32], packed: &[u32], n: usize, k_blocks: usize| -> Vec<f32> {
@@ -1896,7 +2059,8 @@ fn main() {
                                     let v = (q6 as f32) - 32.0;
                                     let f5 = d * sc;
                                     let f5 = f5 * v;
-                                    lane_acc[lane] = f5.mul_add(x[blk * 256 + within], lane_acc[lane]);
+                                    lane_acc[lane] =
+                                        f5.mul_add(x[blk * 256 + within], lane_acc[lane]);
                                 }
                             }
                         }
@@ -1957,7 +2121,9 @@ fn main() {
             let mut o4 = DeviceBuffer::<f32>::zeroed(&stream, n4).expect("alloc o4");
 
             let cfg4 = LaunchConfig1D::new(n4 as u32, 256, 0);
-            let prep4 = module.prepare_q6k_gemv_kpar8_db_verified(cfg4).expect("prepare t4");
+            let prep4 = module
+                .prepare_q6k_gemv_kpar8_db_verified(cfg4)
+                .expect("prepare t4");
             module
                 .q6k_gemv_kpar8_db_verified(
                     stream.as_ref(),
@@ -1977,7 +2143,13 @@ fn main() {
                 if g.to_bits() != e.to_bits() {
                     mismatches += 1;
                     if mismatches == 1 {
-                        first = format!("row {i}: got {} ({:08x}) expected {} ({:08x})", g, g.to_bits(), e, e.to_bits());
+                        first = format!(
+                            "row {i}: got {} ({:08x}) expected {} ({:08x})",
+                            g,
+                            g.to_bits(),
+                            e,
+                            e.to_bits()
+                        );
                     }
                 }
             }
@@ -2031,7 +2203,9 @@ fn main() {
             let mut o5_ref = DeviceBuffer::<f32>::zeroed(&stream, n5).expect("alloc o5_ref");
 
             let cfg5 = LaunchConfig1D::new(n5 as u32, 256, 0);
-            let prep5 = module.prepare_q6k_gemv_kpar8_db_mbar(cfg5).expect("prepare t5");
+            let prep5 = module
+                .prepare_q6k_gemv_kpar8_db_mbar(cfg5)
+                .expect("prepare t5");
             let prep5_ref = module
                 .prepare_q6k_gemv_kpar8_db_verified(cfg5)
                 .expect("prepare t5 ref");
@@ -2124,8 +2298,12 @@ fn main() {
                         }
                     }
                 }
-                x5_dev.copy_from_host(&stream, &x_s).expect("stress x upload");
-                p5_dev.copy_from_host(&stream, &stress_packed).expect("stress packed upload");
+                x5_dev
+                    .copy_from_host(&stream, &x_s)
+                    .expect("stress x upload");
+                p5_dev
+                    .copy_from_host(&stream, &stress_packed)
+                    .expect("stress packed upload");
                 module
                     .q6k_gemv_kpar8_db_mbar(
                         stream.as_ref(),
@@ -2198,8 +2376,7 @@ fn main() {
                     let p6_dev = DeviceBuffer::from_host(&stream, &packed6).expect("upload p6");
                     // 16-row-padded out (the twin's linear out contract:
                     // out.len >= 16*n; rows >= m stay zero).
-                    let mut o6 = DeviceBuffer::<f32>::zeroed(&stream, 16 * n6)
-                        .expect("alloc o6");
+                    let mut o6 = DeviceBuffer::<f32>::zeroed(&stream, 16 * n6).expect("alloc o6");
 
                     let cfg6 = LaunchConfig1D::new(n6 as u32, 256, 0);
                     let prep6 = module

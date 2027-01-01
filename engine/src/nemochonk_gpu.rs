@@ -402,7 +402,10 @@ static NEMO_GPU: OnceLock<Arc<NemoGpuModel>> = OnceLock::new();
 /// Initialize the GPU bridge for this process. Fails loudly (returns Err)
 /// when the GPU path was requested but cannot be built -- the harness
 /// decides whether that is fatal (gate arms fail closed).
-pub fn init_nemo_gpu(qw: &QuantizedWeights, cfg: &ModelConfig) -> Result<Arc<NemoGpuModel>, String> {
+pub fn init_nemo_gpu(
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+) -> Result<Arc<NemoGpuModel>, String> {
     init_nemo_gpu_tp(qw, cfg, None)
 }
 
@@ -509,8 +512,10 @@ impl NemoGpuModel {
             }
             let f = nx.ffn_exp_len[layer];
             let up_name = format!("model.layers.{layer}.mlp.experts.{e_first}.up_proj.weight");
-            let up_last =
-                format!("model.layers.{layer}.mlp.experts.{}.up_proj.weight", e_first + e_count - 1);
+            let up_last = format!(
+                "model.layers.{layer}.mlp.experts.{}.up_proj.weight",
+                e_first + e_count - 1
+            );
             let down_name = format!("model.layers.{layer}.mlp.experts.{e_first}.down_proj.weight");
             let down_last = format!(
                 "model.layers.{layer}.mlp.experts.{}.down_proj.weight",
@@ -528,10 +533,8 @@ impl NemoGpuModel {
             let (_, downn) = qw
                 .get_typed(&down_last)
                 .ok_or_else(|| format!("nemo_gpu: missing {down_last}"))?;
-            if !matches!(
-                up_dtype,
-                tempura_kernels::ggml::GgmlType::MXFP4
-            ) || !matches!(down_dtype, tempura_kernels::ggml::GgmlType::MXFP4)
+            if !matches!(up_dtype, tempura_kernels::ggml::GgmlType::MXFP4)
+                || !matches!(down_dtype, tempura_kernels::ggml::GgmlType::MXFP4)
             {
                 return Err(format!(
                     "nemo_gpu: {up_name} is {up_dtype:?}, expected MXFP4 (the GPU expert path is MXFP4-native)"
@@ -553,9 +556,7 @@ impl NemoGpuModel {
             // contiguity: the last expert starts exactly (E-1)*part after
             // the first -- the per-expert views must tile ONE fused tensor
             if (upn.as_ptr() as usize - up0.as_ptr() as usize) != up_ebytes * (e_count - 1) {
-                return Err(format!(
-                    "nemo_gpu: layer {layer} up experts not contiguous"
-                ));
+                return Err(format!("nemo_gpu: layer {layer} up experts not contiguous"));
             }
             if (downn.as_ptr() as usize - down0.as_ptr() as usize) != down_ebytes * (e_count - 1) {
                 return Err(format!(
@@ -563,7 +564,13 @@ impl NemoGpuModel {
                 ));
             }
             blob_meta.push((up0.as_ptr(), up_ebytes * e_count, latent / 32, f, e_count));
-            blob_meta.push((down0.as_ptr(), down_ebytes * e_count, f / 32, latent, e_count));
+            blob_meta.push((
+                down0.as_ptr(),
+                down_ebytes * e_count,
+                f / 32,
+                latent,
+                e_count,
+            ));
             moe_layers.push(layer);
         }
 
@@ -613,11 +620,8 @@ impl NemoGpuModel {
         }
         let mut dev_base = 0u64;
         unsafe {
-            let rc = (api.host_get_device_ptr)(
-                &mut dev_base,
-                staging_base as *mut std::ffi::c_void,
-                0,
-            );
+            let rc =
+                (api.host_get_device_ptr)(&mut dev_base, staging_base as *mut std::ffi::c_void, 0);
             if rc != 0 {
                 return Err(format!("nemo_gpu: cuMemHostGetDevicePointer rc={rc}"));
             }
@@ -672,15 +676,14 @@ impl NemoGpuModel {
                 // GLOBAL expert id (e_first + row) -- beyond the block the
                 // probe set falls off (skip, the same way a missing name
                 // skips) and the block's LAST row joins the set.
-                let mut probes: Vec<usize> =
-                    [0usize, 1, 7, 144, 313, 511].into_iter().filter(|&p| p < e_count).collect();
+                let mut probes: Vec<usize> = [0usize, 1, 7, 144, 313, 511]
+                    .into_iter()
+                    .filter(|&p| p < e_count)
+                    .collect();
                 if e_count > 0 && !probes.contains(&(e_count - 1)) {
                     probes.push(e_count - 1);
                 }
-                for (proj, kb, n_rows) in [
-                    ("up", latent / 32, f),
-                    ("down", f / 32, latent),
-                ] {
+                for (proj, kb, n_rows) in [("up", latent / 32, f), ("down", f / 32, latent)] {
                     for &e_probe in &probes {
                         let name = format!(
                             "model.layers.{layer}.mlp.experts.{}.{proj}_proj.weight",
@@ -739,7 +742,9 @@ impl NemoGpuModel {
                 "[nemo-gpu] layout ground-truth check: {checked} probes, {mismatches} mismatches"
             );
             if mismatches > 0 {
-                return Err("nemo_gpu: staged layout diverges from the loader's expert views".into());
+                return Err(
+                    "nemo_gpu: staged layout diverges from the loader's expert views".into(),
+                );
             }
         }
         let range = RegisteredRange {
@@ -1052,12 +1057,7 @@ impl NemoGpuModel {
             ] {
                 let w = weight_f32(qw, &name);
                 if w.len() != rows * h {
-                    return Err(format!(
-                        "gdp {name}: len {} != {}x{}",
-                        w.len(),
-                        rows,
-                        h
-                    ));
+                    return Err(format!("gdp {name}: len {} != {}x{}", w.len(), rows, h));
                 }
                 concat.extend_from_slice(&w);
             }
@@ -1116,10 +1116,9 @@ impl NemoGpuModel {
             if o_w.len() != h * o_k {
                 return Err(format!("gdp o_proj: len {} != {}x{}", o_w.len(), h, o_k));
             }
-            let o_packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
-                &o_w, h, o_k, o_k,
-            )
-            .map_err(|e| format!("gdp layer {layer} o encode: {e:?}"))?;
+            let o_packed =
+                crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&o_w, h, o_k, o_k)
+                    .map_err(|e| format!("gdp layer {layer} o encode: {e:?}"))?;
             let o_proj: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(o_packed))
                 .sync_on(stream)
                 .map_err(|e| format!("gdp o upload: {e}"))?
@@ -1339,13 +1338,21 @@ impl NemoGpuModel {
             // #50 R7g: the probe rows FILTER to the matrix (the GDP
             // build's mono-tuned-row lesson — a smaller model or a
             // windowed build would index out of bounds).
-            let mut pre_probes: Vec<usize> =
-                [0usize, 1, 511, 512, 900].into_iter().filter(|&p| p < e + latent).collect();
+            let mut pre_probes: Vec<usize> = [0usize, 1, 511, 512, 900]
+                .into_iter()
+                .filter(|&p| p < e + latent)
+                .collect();
             if !pre_probes.contains(&((e + latent) - 1)) {
                 pre_probes.push((e + latent) - 1);
             }
             for row in &pre_probes {
-                Self::q6k_layout_probe(&packed, &concat, kb_pre, *row, &format!("moe {layer} pre"))?;
+                Self::q6k_layout_probe(
+                    &packed,
+                    &concat,
+                    kb_pre,
+                    *row,
+                    &format!("moe {layer} pre"),
+                )?;
             }
             let upload = |packed: Vec<u32>| -> Result<Arc<Tensor<u32>>, String> {
                 api::copy_host_vec_to_device(&Arc::new(packed))
@@ -1355,23 +1362,28 @@ impl NemoGpuModel {
             };
             let pre = upload(packed)?;
             // shared_up [f, h] / shared_down [h, f] / latent_up [h, latent]
-            let mut build = |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
-                let w = weight_f32(qw, &name);
-                if w.len() != rows * k {
-                    return Err(format!("moe-host {name}: len {} != {rows}x{k}", w.len()));
-                }
-                let packed =
-                    crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&w, rows, k, k)
-                        .map_err(|err| format!("moe-host {name} encode: {err:?}"))?;
-                let kb = k / 256;
-                for row in [0usize, rows / 2, rows - 1] {
-                    Self::q6k_layout_probe(&packed, &w, kb, row, &format!("moe {name}"))?;
-                }
-                upload(packed)
-            };
+            let mut build =
+                |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
+                    let w = weight_f32(qw, &name);
+                    if w.len() != rows * k {
+                        return Err(format!("moe-host {name}: len {} != {rows}x{k}", w.len()));
+                    }
+                    let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                        &w, rows, k, k,
+                    )
+                    .map_err(|err| format!("moe-host {name} encode: {err:?}"))?;
+                    let kb = k / 256;
+                    for row in [0usize, rows / 2, rows - 1] {
+                        Self::q6k_layout_probe(&packed, &w, kb, row, &format!("moe {name}"))?;
+                    }
+                    upload(packed)
+                };
             let shared_up = build(format!("{prefix}.mlp.shared_experts.up_proj.weight"), f, h)?;
-            let shared_down =
-                build(format!("{prefix}.mlp.shared_experts.down_proj.weight"), h, f)?;
+            let shared_down = build(
+                format!("{prefix}.mlp.shared_experts.down_proj.weight"),
+                h,
+                f,
+            )?;
             let latent_up = build(format!("{prefix}.mlp.latent_up.weight"), h, latent)?;
             out.push(NemoMoeHostLayer {
                 pre,
@@ -1455,10 +1467,7 @@ impl NemoGpuModel {
                 (format!("{prefix}.self_attn.q_proj.weight"), qd),
                 (format!("{prefix}.self_attn.k_proj.weight"), hd),
                 (format!("{prefix}.self_attn.v_proj.weight"), hd),
-                (
-                    format!("{prefix}.self_attn.indexer_attn_k.weight"),
-                    idx_dim,
-                ),
+                (format!("{prefix}.self_attn.indexer_attn_k.weight"), idx_dim),
             ] {
                 let w = weight_f32(qw, &name);
                 if w.len() != rows * h {
@@ -1485,20 +1494,22 @@ impl NemoGpuModel {
                     .map(|t| t.into())
             };
             let qkv = upload(packed)?;
-            let mut build = |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
-                let w = weight_f32(qw, &name);
-                if w.len() != rows * k {
-                    return Err(format!("mqa {name}: len {} != {rows}x{k}", w.len()));
-                }
-                let packed =
-                    crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&w, rows, k, k)
-                        .map_err(|err| format!("mqa {name} encode: {err:?}"))?;
-                let kb = k / 256;
-                for row in [0usize, rows / 2, rows - 1] {
-                    Self::q6k_layout_probe(&packed, &w, kb, row, &format!("mqa {name}"))?;
-                }
-                upload(packed)
-            };
+            let mut build =
+                |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
+                    let w = weight_f32(qw, &name);
+                    if w.len() != rows * k {
+                        return Err(format!("mqa {name}: len {} != {rows}x{k}", w.len()));
+                    }
+                    let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                        &w, rows, k, k,
+                    )
+                    .map_err(|err| format!("mqa {name} encode: {err:?}"))?;
+                    let kb = k / 256;
+                    for row in [0usize, rows / 2, rows - 1] {
+                        Self::q6k_layout_probe(&packed, &w, kb, row, &format!("mqa {name}"))?;
+                    }
+                    upload(packed)
+                };
             // o_proj: the GLOBAL q width on a shard (replicated
             // full-width), the local qd on mono (== the global width).
             let o_k = match dims {
@@ -1538,23 +1549,25 @@ impl NemoGpuModel {
                 continue;
             }
             let prefix = format!("model.layers.{layer}");
-            let mut build = |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
-                let w = weight_f32(qw, &name);
-                if w.len() != rows * k {
-                    return Err(format!("dense {name}: len {} != {rows}x{k}", w.len()));
-                }
-                let packed =
-                    crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(&w, rows, k, k)
-                        .map_err(|err| format!("dense {name} encode: {err:?}"))?;
-                let kb = k / 256;
-                for row in [0usize, rows / 2, rows - 1] {
-                    Self::q6k_layout_probe(&packed, &w, kb, row, &format!("dense {name}"))?;
-                }
-                api::copy_host_vec_to_device(&Arc::new(packed))
-                    .sync_on(stream)
-                    .map_err(|err| format!("dense upload: {err}"))
-                    .map(|t| t.into())
-            };
+            let mut build =
+                |name: String, rows: usize, k: usize| -> Result<Arc<Tensor<u32>>, String> {
+                    let w = weight_f32(qw, &name);
+                    if w.len() != rows * k {
+                        return Err(format!("dense {name}: len {} != {rows}x{k}", w.len()));
+                    }
+                    let packed = crate::cutile_gpu_forward::CutileGpuModel::encode_q6k_padded(
+                        &w, rows, k, k,
+                    )
+                    .map_err(|err| format!("dense {name} encode: {err:?}"))?;
+                    let kb = k / 256;
+                    for row in [0usize, rows / 2, rows - 1] {
+                        Self::q6k_layout_probe(&packed, &w, kb, row, &format!("dense {name}"))?;
+                    }
+                    api::copy_host_vec_to_device(&Arc::new(packed))
+                        .sync_on(stream)
+                        .map_err(|err| format!("dense upload: {err}"))
+                        .map(|t| t.into())
+                };
             let up = build(format!("{prefix}.mlp.up_proj.weight"), f, h)?;
             let down = build(format!("{prefix}.mlp.down_proj.weight"), h, f)?;
             out.push(NemoDenseLayer { up, down });
@@ -1618,7 +1631,8 @@ impl NemoGpuModel {
         // -- the state epoch: session token + host_dirty upload --------
         // (ptr, generation): the generation kills the ABA case where a
         // fresh session's dn_state lands at a freed session's address
-        let token = (dn_state as *const _ as usize) ^ (dn_state.generation as usize).wrapping_mul(0x9E3779B97F4A7C15);
+        let token = (dn_state as *const _ as usize)
+            ^ (dn_state.generation as usize).wrapping_mul(0x9E3779B97F4A7C15);
         if token != self.gdp_session.get() {
             // a new session's dn_state: the old device state is abandoned
             // (single-session v1 -- the eval drops per-chunk sessions)
@@ -1653,8 +1667,9 @@ impl NemoGpuModel {
                     ] {
                         let mut staged = vec![0.0f32; hist_rows * cols];
                         for r in 0..hist_rows {
-                            staged[r * cols..(r + 1) * cols]
-                                .copy_from_slice(&cs[r * channels + off..r * channels + off + cols]);
+                            staged[r * cols..(r + 1) * cols].copy_from_slice(
+                                &cs[r * channels + off..r * channels + off + cols],
+                            );
                         }
                         unsafe {
                             cuda_core::memcpy_htod_async::<f32>(
@@ -1698,10 +1713,8 @@ impl NemoGpuModel {
         {
             let mut px = self.pinned_gdp_x.borrow_mut();
             if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
-                *px = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
-                        .expect("gdp pinned x"),
-                );
+                *px =
+                    Some(cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("gdp pinned x"));
             }
             let buf = px.as_mut().unwrap();
             buf.as_mut_slice()[..h].copy_from_slice(&x[..h]);
@@ -1813,17 +1826,8 @@ impl NemoGpuModel {
                     vec![1],
                 )
             };
-            gdg.hist_update_part(
-                stream,
-                hist_out_v,
-                &src_v,
-                &hist_in,
-                m,
-                pc,
-                C,
-                hist_rows,
-            )
-            .expect("gdp hist");
+            gdg.hist_update_part(stream, hist_out_v, &src_v, &hist_in, m, pc, C, hist_rows)
+                .expect("gdp hist");
         }
         L.hist_cur.set(1 - cur);
 
@@ -1831,36 +1835,14 @@ impl NemoGpuModel {
         {
             let conv_q_arc = gdg.conv_q_arc(stream, m * qd).expect("conv_q arc");
             let q_n = gdg.q_n(stream, m * qd).expect("q_n");
-            gdg.l2norm(
-                stream,
-                q_n,
-                &conv_q_arc,
-                1e-6,
-                m,
-                g,
-                1,
-                qd,
-                0,
-                d,
-            )
-            .expect("gdp l2norm q");
+            gdg.l2norm(stream, q_n, &conv_q_arc, 1e-6, m, g, 1, qd, 0, d)
+                .expect("gdp l2norm q");
         }
         {
             let conv_k_arc = gdg.conv_k_arc(stream, m * kd).expect("conv_k arc");
             let k_n = gdg.k_n(stream, m * kd).expect("k_n");
-            gdg.l2norm(
-                stream,
-                k_n,
-                &conv_k_arc,
-                1e-6,
-                m,
-                g,
-                r,
-                kd,
-                qd,
-                d,
-            )
-            .expect("gdp l2norm k");
+            gdg.l2norm(stream, k_n, &conv_k_arc, 1e-6, m, g, r, kd, qd, d)
+                .expect("gdp l2norm k");
         }
 
         // -- 5. the Householder recurrence -----------------------------
@@ -1997,8 +1979,7 @@ impl NemoGpuModel {
             let mut po = self.pinned_gdp_out.borrow_mut();
             if po.as_ref().map(|b| b.len() < h).unwrap_or(true) {
                 *po = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
-                        .expect("gdp pinned out"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("gdp pinned out"),
                 );
             }
             let buf = po.as_mut().unwrap();
@@ -2048,8 +2029,7 @@ impl NemoGpuModel {
             let mut po = self.pinned_gdp_out.borrow_mut();
             if po.as_ref().map(|b| b.len() < inner).unwrap_or(true) {
                 *po = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, inner)
-                        .expect("gdp pinned out"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, inner).expect("gdp pinned out"),
                 );
             }
             let buf = po.as_mut().unwrap();
@@ -2080,13 +2060,7 @@ impl NemoGpuModel {
     /// rank's window cells are mono's corresponding cells), so the
     /// GEMV bits match mono-GPU's. m==1 only; TEMPURA_NO_GDP_GPU
     /// bisects the whole GDP arm.
-    pub fn gdp_o_gpu(
-        &self,
-        dn_idx: usize,
-        full: &[f32],
-        m: usize,
-        h: usize,
-    ) -> Option<Vec<f32>> {
+    pub fn gdp_o_gpu(&self, dn_idx: usize, full: &[f32], m: usize, h: usize) -> Option<Vec<f32>> {
         if std::env::var("TEMPURA_NO_GDP_GPU").is_ok() || m != 1 {
             return None;
         }
@@ -2114,10 +2088,8 @@ impl NemoGpuModel {
         {
             let mut px = self.pinned_gdp_x.borrow_mut();
             if px.as_ref().map(|b| b.len() < k).unwrap_or(true) {
-                *px = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, k)
-                        .expect("gdp pinned x"),
-                );
+                *px =
+                    Some(cuda_core::PinnedHostBuffer::zeroed(&self.ctx, k).expect("gdp pinned x"));
             }
             let buf = px.as_mut().unwrap();
             buf.as_mut_slice()[..k].copy_from_slice(&full[..k]);
@@ -2169,8 +2141,7 @@ impl NemoGpuModel {
             let mut po = self.pinned_gdp_out.borrow_mut();
             if po.as_ref().map(|b| b.len() < h).unwrap_or(true) {
                 *po = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
-                        .expect("gdp pinned out"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("gdp pinned out"),
                 );
             }
             let buf = po.as_mut().unwrap();
@@ -2213,7 +2184,8 @@ impl NemoGpuModel {
         let kd = g * d * r;
         let vd = g * vpw * r;
         let channels = g * (d + r * (d + vpw));
-        let token = (dn_state as *const _ as usize) ^ (dn_state.generation as usize).wrapping_mul(0x9E3779B97F4A7C15);
+        let token = (dn_state as *const _ as usize)
+            ^ (dn_state.generation as usize).wrapping_mul(0x9E3779B97F4A7C15);
         if token != self.gdp_session.get() {
             // a different session owns the device state; nothing to sync
             // back (the old session was abandoned at the token change)
@@ -2315,8 +2287,7 @@ impl NemoGpuModel {
             let mut px = self.pinned_lm_x.borrow_mut();
             if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
                 *px = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
-                        .expect("lm_head pinned x"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("lm_head pinned x"),
                 );
             }
             let buf = px.as_mut().unwrap();
@@ -2436,10 +2407,8 @@ impl NemoGpuModel {
         {
             let mut px = self.pinned_moe_x.borrow_mut();
             if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
-                *px = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
-                        .expect("moe pinned x"),
-                );
+                *px =
+                    Some(cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("moe pinned x"));
             }
             let buf = px.as_mut().unwrap();
             buf.as_mut_slice()[..h].copy_from_slice(routed);
@@ -2464,8 +2433,15 @@ impl NemoGpuModel {
                 )
             };
             unsafe {
-                q6k.submit_kpar_d2d_into_on(&x_dev, &l.pre, out_v, n_out, h / 256, stream.cu_stream())
-                    .expect("moe pre kpar")
+                q6k.submit_kpar_d2d_into_on(
+                    &x_dev,
+                    &l.pre,
+                    out_v,
+                    n_out,
+                    h / 256,
+                    stream.cu_stream(),
+                )
+                .expect("moe pre kpar")
             };
         }
         let (logits, lat) = {
@@ -2488,14 +2464,10 @@ impl NemoGpuModel {
                 stream.synchronize().expect("moe pre sync");
             }
             let all = buf.as_slice();
-            (
-                all[..e].to_vec(),
-                all[e..e + latent].to_vec(),
-            )
+            (all[..e].to_vec(), all[e..e + latent].to_vec())
         };
-        self.moe_pre_micros.set(
-            self.moe_pre_micros.get() + t0.elapsed().as_micros() as u64,
-        );
+        self.moe_pre_micros
+            .set(self.moe_pre_micros.get() + t0.elapsed().as_micros() as u64);
         self.moe_pre_steps.set(self.moe_pre_steps.get() + 1);
         Some((logits, lat))
     }
@@ -2533,8 +2505,7 @@ impl NemoGpuModel {
             let mut pl = self.pinned_moe_lat.borrow_mut();
             if pl.as_ref().map(|b| b.len() < latent).unwrap_or(true) {
                 *pl = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, latent)
-                        .expect("moe pinned lat"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, latent).expect("moe pinned lat"),
                 );
             }
             let buf = pl.as_mut().unwrap();
@@ -2553,10 +2524,8 @@ impl NemoGpuModel {
         {
             let mut px = self.pinned_moe_x.borrow_mut();
             if px.as_ref().map(|b| b.len() < h).unwrap_or(true) {
-                *px = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
-                        .expect("moe pinned x"),
-                );
+                *px =
+                    Some(cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("moe pinned x"));
             }
             let buf = px.as_mut().unwrap();
             buf.as_mut_slice()[..h].copy_from_slice(x);
@@ -2605,8 +2574,15 @@ impl NemoGpuModel {
                 )
             };
             unsafe {
-                q6k.submit_kpar_d2d_into_on(&x_dev, &l.shared_up, out_v, f, h / 256, stream.cu_stream())
-                    .expect("moe shared_up kpar")
+                q6k.submit_kpar_d2d_into_on(
+                    &x_dev,
+                    &l.shared_up,
+                    out_v,
+                    f,
+                    h / 256,
+                    stream.cu_stream(),
+                )
+                .expect("moe shared_up kpar")
             };
         }
         self.mxfp4
@@ -2638,8 +2614,7 @@ impl NemoGpuModel {
             let mut po = self.pinned_moe_out.borrow_mut();
             if po.as_ref().map(|b| b.len() < 2 * h).unwrap_or(true) {
                 *po = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, 2 * h)
-                        .expect("moe pinned out"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, 2 * h).expect("moe pinned out"),
                 );
             }
             let buf = po.as_mut().unwrap();
@@ -2659,9 +2634,8 @@ impl NemoGpuModel {
                 .map(|(&a, &b)| a + b)
                 .collect::<Vec<f32>>()
         };
-        self.moe_post_micros.set(
-            self.moe_post_micros.get() + t0.elapsed().as_micros() as u64,
-        );
+        self.moe_post_micros
+            .set(self.moe_post_micros.get() + t0.elapsed().as_micros() as u64);
         self.moe_post_steps.set(self.moe_post_steps.get() + 1);
         Some(out)
     }
@@ -2728,8 +2702,7 @@ impl NemoGpuModel {
         let mut po = self.pinned_mqa_out.borrow_mut();
         if po.as_ref().map(|b| b.len() < n_out).unwrap_or(true) {
             *po = Some(
-                cuda_core::PinnedHostBuffer::zeroed(&self.ctx, n_out)
-                    .expect("mqa pinned out"),
+                cuda_core::PinnedHostBuffer::zeroed(&self.ctx, n_out).expect("mqa pinned out"),
             );
         }
         let buf = po.as_mut().unwrap();
@@ -2871,7 +2844,9 @@ impl NemoGpuModel {
         // the session mirror (fresh session -> empty slots -> full upload)
         if session_kv.is_none() {
             *session_kv = Some(NemoSessionKv {
-                slots: (0..self.mqa_layers.len()).map(|_| NemoKvSlot::empty()).collect(),
+                slots: (0..self.mqa_layers.len())
+                    .map(|_| NemoKvSlot::empty())
+                    .collect(),
             });
         }
         let dev = session_kv.as_mut().unwrap();
@@ -2882,12 +2857,8 @@ impl NemoGpuModel {
         let mut full = slot.cap < n_kv;
         if full {
             let new_cap = (n_kv.max(slot.cap.saturating_mul(2)) + 255) & !255;
-            let k_new = api::zeros::<f32>(&[new_cap * hd])
-                .sync_on(stream)
-                .ok()?;
-            let v_new = api::zeros::<f32>(&[new_cap * hd])
-                .sync_on(stream)
-                .ok()?;
+            let k_new = api::zeros::<f32>(&[new_cap * hd]).sync_on(stream).ok()?;
+            let v_new = api::zeros::<f32>(&[new_cap * hd]).sync_on(stream).ok()?;
             slot.k = Some(k_new.into());
             slot.v = Some(v_new.into());
             slot.cap = new_cap;
@@ -3142,16 +3113,22 @@ impl NemoGpuModel {
                 )
             };
             unsafe {
-                q6k.submit_kpar_d2d_into_on(&s_up_dev, &l.down, out_v, h, f / 256, stream.cu_stream())
-                    .expect("dense down kpar")
+                q6k.submit_kpar_d2d_into_on(
+                    &s_up_dev,
+                    &l.down,
+                    out_v,
+                    h,
+                    f / 256,
+                    stream.cu_stream(),
+                )
+                .expect("dense down kpar")
             };
         }
         let out = {
             let mut po = self.pinned_dense_out.borrow_mut();
             if po.as_ref().map(|b| b.len() < h).unwrap_or(true) {
                 *po = Some(
-                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h)
-                        .expect("dense pinned out"),
+                    cuda_core::PinnedHostBuffer::zeroed(&self.ctx, h).expect("dense pinned out"),
                 );
             }
             let buf = po.as_mut().unwrap();
@@ -3213,7 +3190,17 @@ impl NemoGpuModel {
         let slot_idx: Vec<usize> = (0..r).collect();
         let slot_expert: Vec<u32> = experts_per_tok.iter().flatten().copied().collect();
         let slot_w: Vec<f32> = weights_per_tok.iter().flatten().copied().collect();
-        let rows = self.moe_gemm_rows(blob, lat, &slot_idx, &slot_expert, m, topk, latent, f, relu_clamp)?;
+        let rows = self.moe_gemm_rows(
+            blob,
+            lat,
+            &slot_idx,
+            &slot_expert,
+            m,
+            topk,
+            latent,
+            f,
+            relu_clamp,
+        )?;
         // mono's fold: ascending slot, slot-0 SET — the D2H'd row i is
         // slot i (the identity map)
         let mut out = vec![0.0f32; m * latent];
@@ -3297,19 +3284,23 @@ impl NemoGpuModel {
             // the dense table's owned cells are zeros by construction
             return Some(Vec::new());
         }
-        let rows =
-            self.moe_gemm_rows(blob, lat, &slot_idx, &slot_expert, m, topk, latent, f, relu_clamp)?;
+        let rows = self.moe_gemm_rows(
+            blob,
+            lat,
+            &slot_idx,
+            &slot_expert,
+            m,
+            topk,
+            latent,
+            f,
+            relu_clamp,
+        )?;
         Some(
             slot_idx
                 .into_iter()
                 .zip(slot_w)
                 .zip(rows.chunks(latent))
-                .map(|((slot, wv), row)| {
-                    (
-                        slot,
-                        row.iter().map(|&v| wv * v).collect::<Vec<f32>>(),
-                    )
-                })
+                .map(|((slot, wv), row)| (slot, row.iter().map(|&v| wv * v).collect::<Vec<f32>>()))
                 .collect(),
         )
     }
@@ -3400,7 +3391,8 @@ impl NemoGpuModel {
             ($cell:ident) => {
                 if prof {
                     stream.synchronize().expect("bridge prof sync");
-                    self.$cell.set(self.$cell.get() + t_prof.elapsed().as_micros() as u64);
+                    self.$cell
+                        .set(self.$cell.get() + t_prof.elapsed().as_micros() as u64);
                     t_prof = std::time::Instant::now();
                 }
             };
@@ -3487,9 +3479,7 @@ impl NemoGpuModel {
 
         // typed views over the packed/scale pools for the mma args (the
         // bytes are identical; the element type is the mma operand's)
-        let typed = |t: &Arc<Tensor<u8>>,
-                     cols: usize|
-         -> Arc<Tensor<cuda_core::f4e2m1fnx2>> {
+        let typed = |t: &Arc<Tensor<u8>>, cols: usize| -> Arc<Tensor<cuda_core::f4e2m1fnx2>> {
             Arc::new(unsafe {
                 Tensor::<cuda_core::f4e2m1fnx2>::borrow_raw_parts(
                     t.device_pointer().cu_deviceptr(),
@@ -3499,9 +3489,7 @@ impl NemoGpuModel {
                 )
             })
         };
-        let typed_s = |t: &Arc<Tensor<u8>>,
-                       cols: usize|
-         -> Arc<Tensor<cuda_core::f8e8m0fnu>> {
+        let typed_s = |t: &Arc<Tensor<u8>>, cols: usize| -> Arc<Tensor<cuda_core::f8e8m0fnu>> {
             Arc::new(unsafe {
                 Tensor::<cuda_core::f8e8m0fnu>::borrow_raw_parts(
                     t.device_pointer().cu_deviceptr(),
@@ -3523,7 +3511,10 @@ impl NemoGpuModel {
                 .map(|v| format!("{v:.5}"))
                 .collect();
             eprintln!("NEMO-BRIDGE lat-3: [{}]", lat0.join(","));
-            eprintln!("NEMO-BRIDGE ids-3: {:?}", &slot_expert[..slot_expert.len().min(4)]);
+            eprintln!(
+                "NEMO-BRIDGE ids-3: {:?}",
+                &slot_expert[..slot_expert.len().min(4)]
+            );
         }
         // -- quantize + up mma + clamp --------------------------------------
         // #50 rung 5 lever 2: the ROW-SELECTIVE quantizers — the g16
@@ -3546,7 +3537,14 @@ impl NemoGpuModel {
         if rowsel {
             self.mxfp4
                 .quantize_rows_sel_async(
-                    &x_f32, &x_packed, &x_scales, &row_src_dev, r, g16, latent, qtb,
+                    &x_f32,
+                    &x_packed,
+                    &x_scales,
+                    &row_src_dev,
+                    r,
+                    g16,
+                    latent,
+                    qtb,
                 )
                 .expect("nemo-gpu: x quantize sel");
         } else {
@@ -3671,7 +3669,15 @@ impl NemoGpuModel {
             // for the valid rows; the standalone clamp launch is gone)
             self.mxfp4
                 .relu_clamp_sq_quantize_rows_sel_async(
-                    &act_pad, &act_packed, &act_scales, &row_src_dev, r, g16, f, relu_clamp, qtb,
+                    &act_pad,
+                    &act_packed,
+                    &act_scales,
+                    &row_src_dev,
+                    r,
+                    g16,
+                    f,
+                    relu_clamp,
+                    qtb,
                 )
                 .expect("nemo-gpu: fused clamp quantize sel");
             prof_step!(bx_qa);
@@ -3741,7 +3747,8 @@ impl NemoGpuModel {
         };
         if prof {
             // the D2H + the sync (the tail crossing) — timed to the fold
-            self.bx_d2h.set(self.bx_d2h.get() + t_prof.elapsed().as_micros() as u64);
+            self.bx_d2h
+                .set(self.bx_d2h.get() + t_prof.elapsed().as_micros() as u64);
             self.bx_steps.set(self.bx_steps.get() + 1);
             t_prof = std::time::Instant::now();
         }
@@ -4027,13 +4034,7 @@ impl NemoGpuModel {
         Some(routed_host)
     }
 
-    fn ensure_mma_scratch(
-        &self,
-        g16: usize,
-        r: usize,
-        latent: usize,
-        f: usize,
-    ) -> Option<()> {
+    fn ensure_mma_scratch(&self, g16: usize, r: usize, latent: usize, f: usize) -> Option<()> {
         let mut cap = self.r_capacity.borrow_mut();
         if *cap >= g16 {
             return Some(());

@@ -93,10 +93,10 @@
 //!   the word is 8-byte aligned and written with a single aligned store,
 //!   so a read observes either the old or the new value (never a tear).
 
-
 use crate::net_transfer::{
-    arena_bytes_for_slot, parse_framed_partial, session_stream_bytes, session_stream_bytes_with_state, Arrived, SeqOutcome, SeqTracker,
-    SessionHeader, ShippedPage, TransferEndpoint, TransferError,
+    arena_bytes_for_slot, parse_framed_partial, session_stream_bytes,
+    session_stream_bytes_with_state, Arrived, SeqOutcome, SeqTracker, SessionHeader, ShippedPage,
+    TransferEndpoint, TransferError,
 };
 use nixl_sys::{
     Agent, Backend, MemType, NixlDescriptor, NotificationMap, OptArgs, XferDescList, XferOp,
@@ -664,8 +664,7 @@ impl MdExchange {
         // + 8 (gen)
         if bytes.len() == base + 33 {
             let md = bytes[4..base].to_vec();
-            let arena_addr =
-                u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
+            let arena_addr = u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
             let arena_len =
                 u64::from_le_bytes(bytes[base + 8..base + 16].try_into().ok()?) as usize;
             let ack_addr =
@@ -689,8 +688,7 @@ impl MdExchange {
         // — no epoch; gen 0
         if bytes.len() == base + 25 {
             let md = bytes[4..base].to_vec();
-            let arena_addr =
-                u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
+            let arena_addr = u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
             let arena_len =
                 u64::from_le_bytes(bytes[base + 8..base + 16].try_into().ok()?) as usize;
             let ack_addr =
@@ -713,8 +711,7 @@ impl MdExchange {
         // DRAM arena whose ack word is embedded at the tail
         if bytes.len() == base + 16 {
             let md = bytes[4..base].to_vec();
-            let arena_addr =
-                u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
+            let arena_addr = u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
             let arena_len =
                 u64::from_le_bytes(bytes[base + 8..base + 16].try_into().ok()?) as usize;
             let (_, ack_off) = arena_layout(arena_len);
@@ -828,9 +825,7 @@ impl MdExchange {
                             std::thread::sleep(Duration::from_millis(500));
                         }
                         Err(e) => {
-                            return Err(TransferError::Backend(format!(
-                                "sidecar bind {bind}: {e}"
-                            )))
+                            return Err(TransferError::Backend(format!("sidecar bind {bind}: {e}")))
                         }
                     }
                 };
@@ -865,10 +860,7 @@ impl MdExchange {
         }
     }
 
-    fn serve_tcp(
-        mut stream: std::net::TcpStream,
-        payload: &[u8],
-    ) -> Result<(), TransferError> {
+    fn serve_tcp(mut stream: std::net::TcpStream, payload: &[u8]) -> Result<(), TransferError> {
         use std::io::Write;
         stream
             .write_all(payload)
@@ -924,10 +916,7 @@ impl MdExchange {
                     // receiver has not bound yet. Every accepted
                     // connection is granted the next epoch generation by
                     // the receiver's accept loop.
-                    match std::net::TcpStream::connect_timeout(
-                        peer,
-                        Duration::from_millis(500),
-                    ) {
+                    match std::net::TcpStream::connect_timeout(peer, Duration::from_millis(500)) {
                         Ok(mut stream) => {
                             use std::io::Read;
                             let mut buf = Vec::new();
@@ -1213,7 +1202,8 @@ impl TransferEndpoint for NixlReceiver {
                 self.reset_epoch(g);
             }
         }
-        let mut notifs = NotificationMap::new().map_err(|e| TransferError::Backend(e.to_string()))?;
+        let mut notifs =
+            NotificationMap::new().map_err(|e| TransferError::Backend(e.to_string()))?;
         self.agent
             .get_notifications(&mut notifs, None)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
@@ -1250,7 +1240,8 @@ impl TransferEndpoint for NixlReceiver {
                 if stream_len > self.slot_bytes {
                     return Err(TransferError::Backend(
                         "stream longer than arena slot (receiver arena too small — \
-                         see TEMPURA_NIXL_ARENA_MAX_MB / TEMPURA_NIXL_ARENA_MB)".into(),
+                         see TEMPURA_NIXL_ARENA_MAX_MB / TEMPURA_NIXL_ARENA_MB)"
+                            .into(),
                     ));
                 }
                 if self.tracker.is_stale(seq) {
@@ -1279,9 +1270,9 @@ impl TransferEndpoint for NixlReceiver {
                 // session can be isolated instead of poisoning the
                 // stream for every other session.
                 let slot_bytes = match &self.arena {
-                    ArrivalArena::Dram(arena) => parse_framed_partial(
-                        &arena.data[base..base + stream_len],
-                    ),
+                    ArrivalArena::Dram(arena) => {
+                        parse_framed_partial(&arena.data[base..base + stream_len])
+                    }
                     #[cfg(feature = "nixl-vram")]
                     ArrivalArena::Vram(arena) => match arena.read_range(base, stream_len) {
                         Ok(host) => parse_framed_partial(&host),
@@ -1522,7 +1513,11 @@ fn reconnect_ack_timeout() -> Duration {
 }
 
 impl NixlSender {
-    pub fn new(name: &str, receiver_name: &str, exchange: &MdExchange) -> Result<Self, TransferError> {
+    pub fn new(
+        name: &str,
+        receiver_name: &str,
+        exchange: &MdExchange,
+    ) -> Result<Self, TransferError> {
         Self::new_with_staging(name, receiver_name, exchange, StagingMem::Dram)
     }
 
@@ -1579,7 +1574,10 @@ impl NixlSender {
             ack_word: 0,
             ack_buf,
         };
-        if std::env::var("TEMPURA_NIXL_ZC").map(|v| v == "1").unwrap_or(false) {
+        if std::env::var("TEMPURA_NIXL_ZC")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
             sender.enable_zc()?;
         }
         Ok(sender)
@@ -1711,13 +1709,7 @@ impl NixlSender {
             .ok_or_else(|| TransferError::Backend("zero-copy path not armed".into()))?;
         let o = zc.hdr.len();
         zc.hdr.resize(o + crate::net_transfer::PAGE_HEAD_BYTES, 0);
-        crate::net_transfer::write_page_frame_head(
-            &mut zc.hdr[o..],
-            id,
-            valid_tokens,
-            half,
-            half,
-        );
+        crate::net_transfer::write_page_frame_head(&mut zc.hdr[o..], id, valid_tokens, half, half);
         zc.parts.push(ZcPart::Hdr {
             len: crate::net_transfer::PAGE_HEAD_BYTES,
         });
@@ -2020,8 +2012,8 @@ impl NixlSender {
                     addr
                 }
             };
-            let mut local = XferDescList::new(local_mem)
-                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            let mut local =
+                XferDescList::new(local_mem).map_err(|e| TransferError::Backend(e.to_string()))?;
             local.add_desc(local_addr, stream_len, 0);
             // round 11: the remote descriptor list's MemType follows the
             // announced arena (Dram default; Vram receivers are written
@@ -2121,8 +2113,8 @@ impl NixlSender {
             #[cfg(feature = "nixl-vram")]
             SenderOut::Host(_) => unreachable!("diag uses the DRAM staging path"),
         };
-        let mut local = XferDescList::new(MemType::Dram)
-            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        let mut local =
+            XferDescList::new(MemType::Dram).map_err(|e| TransferError::Backend(e.to_string()))?;
         local.add_desc(local_addr, bytes.len(), 0);
         let mut remote = XferDescList::new(self.remote_mem.mem_type())
             .map_err(|e| TransferError::Backend(e.to_string()))?;
@@ -2327,7 +2319,9 @@ mod tests {
     };
 
     fn nixl_enabled() -> bool {
-        std::env::var("TEMPURA_NIXL_TESTS").map(|v| v == "1").unwrap_or(false)
+        std::env::var("TEMPURA_NIXL_TESTS")
+            .map(|v| v == "1")
+            .unwrap_or(false)
     }
 
     #[test]
@@ -2380,8 +2374,14 @@ mod tests {
 
     #[test]
     fn flush_notif_codec_roundtrip_and_legacy() {
-        assert_eq!(decode_flush_notif(&encode_flush_notif(3, 12, 4096)), Some((3, 12, 4096)));
-        assert_eq!(decode_flush_notif(&encode_flush_notif(0, 1, 8)), Some((0, 1, 8)));
+        assert_eq!(
+            decode_flush_notif(&encode_flush_notif(3, 12, 4096)),
+            Some((3, 12, 4096))
+        );
+        assert_eq!(
+            decode_flush_notif(&encode_flush_notif(0, 1, 8)),
+            Some((0, 1, 8))
+        );
         // legacy 2-part form decodes as gen 0
         assert_eq!(decode_flush_notif("12:4096"), Some((0, 12, 4096)));
         // seq 0 is invalid in any form
@@ -2578,8 +2578,16 @@ mod tests {
         let mut k_data = Vec::new();
         let mut v_data = Vec::new();
         for layer in 0..num_layers {
-            k_data.push((0..seq_len * stride).map(|i| (i + layer * 100 + off) as f32).collect());
-            v_data.push((0..seq_len * stride).map(|i| -((i + layer * 100 + off) as f32)).collect());
+            k_data.push(
+                (0..seq_len * stride)
+                    .map(|i| (i + layer * 100 + off) as f32)
+                    .collect(),
+            );
+            v_data.push(
+                (0..seq_len * stride)
+                    .map(|i| -((i + layer * 100 + off) as f32))
+                    .collect(),
+            );
         }
         crate::session::SessionTransfer {
             cache: crate::kv_cache::KvCacheTransfer {
@@ -2703,13 +2711,15 @@ mod tests {
                     Ok(events) => {
                         for ev in events {
                             match ev {
-                                Arrived::Header(h) => eprintln!(
-                                    "DIAG header sid={} seq={}",
-                                    h.session_id, h.seq_len
-                                ),
+                                Arrived::Header(h) => {
+                                    eprintln!("DIAG header sid={} seq={}", h.session_id, h.seq_len)
+                                }
                                 Arrived::Page(p) => eprintln!(
                                     "DIAG page {:?} valid={} k={} v={}",
-                                    p.id, p.valid_tokens, p.k.len(), p.v.len()
+                                    p.id,
+                                    p.valid_tokens,
+                                    p.k.len(),
+                                    p.v.len()
                                 ),
                             }
                         }
@@ -2752,8 +2762,8 @@ mod tests {
         }
         for (arm, ship) in [("fused", 0u8), ("single", 1u8)] {
             let exchange = MdExchange::shared();
-            let receiver = NixlReceiver::new(format!("tempura_rx_zc{arm}").as_str(), &exchange)
-                .unwrap();
+            let receiver =
+                NixlReceiver::new(format!("tempura_rx_zc{arm}").as_str(), &exchange).unwrap();
             let mut sender = NixlSender::new(
                 format!("tempura_tx_zc{arm}").as_str(),
                 format!("tempura_rx_zc{arm}").as_str(),
@@ -2782,8 +2792,7 @@ mod tests {
                         let mut spans: Vec<(usize, usize, usize)> = Vec::new(); // (start, len_fl, valid_tokens)
                         for b in 0..blocks {
                             let s = b * block_size * stride;
-                            let e =
-                                ((b + 1) * block_size).min(transfer.cache.seq_len) * stride;
+                            let e = ((b + 1) * block_size).min(transfer.cache.seq_len) * stride;
                             let start = pool.len();
                             pool.extend_from_slice(&k[s..e]);
                             pool.extend_from_slice(&v[s..e]);
@@ -2871,8 +2880,7 @@ mod tests {
         }
         let exchange = MdExchange::shared();
         let receiver = NixlReceiver::new("tempura_rx", &exchange).unwrap();
-        let mut sender =
-            NixlSender::new("tempura_tx", "tempura_rx", &exchange).unwrap();
+        let mut sender = NixlSender::new("tempura_tx", "tempura_rx", &exchange).unwrap();
 
         let transfer = demo_transfer(0);
         let header = header_from_session(&transfer, 4, 0);
@@ -2916,8 +2924,7 @@ mod tests {
         const N_SESSIONS: usize = 6;
         let exchange = MdExchange::shared();
         let receiver = NixlReceiver::new("tempura_rx_mf", &exchange).unwrap();
-        let mut sender =
-            NixlSender::new("tempura_tx_mf", "tempura_rx_mf", &exchange).unwrap();
+        let mut sender = NixlSender::new("tempura_tx_mf", "tempura_rx_mf", &exchange).unwrap();
 
         let reference: Vec<_> = (0..N_SESSIONS).map(demo_transfer).collect();
 
@@ -3187,8 +3194,14 @@ mod tests {
         assert_eq!(got.seed, want.seed, "{ctx} seed");
         assert_eq!(got.last_logits, want.last_logits, "{ctx} logits");
         for layer in 0..want.cache.num_layers {
-            assert_eq!(got.cache.k_data[layer], want.cache.k_data[layer], "{ctx} layer {layer} K");
-            assert_eq!(got.cache.v_data[layer], want.cache.v_data[layer], "{ctx} layer {layer} V");
+            assert_eq!(
+                got.cache.k_data[layer], want.cache.k_data[layer],
+                "{ctx} layer {layer} K"
+            );
+            assert_eq!(
+                got.cache.v_data[layer], want.cache.v_data[layer],
+                "{ctx} layer {layer} V"
+            );
         }
     }
 
@@ -3436,9 +3449,9 @@ mod tests {
             a.send_pages(session_to_pages(t, 4)).unwrap();
             a.flush().unwrap();
         }
-        two_rx.recv_timeout(Duration::from_secs(30)).expect(
-            "the receiver consumed sender A's two good sessions before the tear",
-        );
+        two_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the receiver consumed sender A's two good sessions before the tear");
         let mut torn = vec![0xFFu8];
         torn.extend_from_slice(&header_from_session(&reference[2], 4, 0).to_bytes());
         torn.push(0x00);
@@ -3449,7 +3462,8 @@ mod tests {
         // sender B reconnects and re-ships session 2 (the client-retry
         // recovery path)
         let mut b = NixlSender::new("tempura_tx_rctorn", "tempura_rx_rctorn", &exchange).unwrap();
-        b.send_header(&header_from_session(&reference[2], 4, 0)).unwrap();
+        b.send_header(&header_from_session(&reference[2], 4, 0))
+            .unwrap();
         b.send_pages(session_to_pages(&reference[2], 4)).unwrap();
         b.flush().unwrap();
         drop(b);
@@ -3468,7 +3482,11 @@ mod tests {
         // event), but its pages never parsed — only the RE-SHIPPED
         // session 2 completes. So: sessions 0, 1 from A + session 2
         // from B, with possibly a stranded header that never assembles.
-        assert_eq!(sessions.len(), 3, "sessions 0, 1 (A) and the re-shipped 2 (B)");
+        assert_eq!(
+            sessions.len(),
+            3,
+            "sessions 0, 1 (A) and the re-shipped 2 (B)"
+        );
         assert_session_bit_exact(&sessions[0], &reference[0], "session 0");
         assert_session_bit_exact(&sessions[1], &reference[1], "session 1");
         assert_session_bit_exact(&sessions[2], &reference[2], "re-shipped session 2");

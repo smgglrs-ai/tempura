@@ -447,9 +447,7 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
         f64,
         Option<String>,
         Option<(String, String)>,
-    ) = if engine
-        == "llama"
-    {
+    ) = if engine == "llama" {
         let bin = llama_bin();
         if !Path::new(&bin).exists() {
             die(&format!(

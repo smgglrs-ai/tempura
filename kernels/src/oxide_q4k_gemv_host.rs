@@ -360,7 +360,9 @@ fn quantize_geometry_probe(
              production-class artifact.",
             qs.len(),
             ds.len(),
-            first_zero.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+            first_zero
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "-".into()),
         ));
     }
     Ok(format!(
@@ -394,9 +396,7 @@ impl OxideQ4kGemv {
             // whole-window arms passes). FAIL-CLOSED here too: a stale or
             // stale-class embed must never run, never fall back quietly.
             if let Err(reason) = crate::oxide_ptx_fingerprint::verify_q4k_embed(OXIDE_Q4K_PTX) {
-                panic!(
-                    "oxide-gemv-q4k: refusing to load a stale PTX embed -- {reason}"
-                );
+                panic!("oxide-gemv-q4k: refusing to load a stale PTX embed -- {reason}");
             }
             let ptx_str = std::str::from_utf8(OXIDE_Q4K_PTX).ok()?;
             let c_ptx = CString::new(ptx_str).ok()?;
@@ -5233,10 +5233,8 @@ mod embed_probe_tests {
         let c_ptx = CString::new(ptx).expect("stale fixture has no NUL bytes");
         let cu_module = unsafe {
             let mut module = std::mem::MaybeUninit::uninit();
-            let ret = cuda_core::sys::cuModuleLoadData(
-                module.as_mut_ptr(),
-                c_ptx.as_ptr() as *const _,
-            );
+            let ret =
+                cuda_core::sys::cuModuleLoadData(module.as_mut_ptr(), c_ptx.as_ptr() as *const _);
             assert_eq!(ret, 0, "stale fixture module load (JIT on this device)");
             module.assume_init()
         };

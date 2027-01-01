@@ -22,11 +22,10 @@ pub mod lora;
 pub mod mla;
 pub mod model;
 pub mod moe;
-pub mod qwen4;
+pub mod multi_token;
 pub mod nemochonk;
 #[cfg(feature = "cutile")]
 pub mod nemochonk_gpu;
-pub mod multi_token;
 pub mod net_transfer;
 #[cfg(feature = "nixl")]
 pub mod nixl_backend;
@@ -35,6 +34,7 @@ pub mod npu;
 pub mod pipeline;
 pub mod prefix_cache;
 pub mod q6k_encode;
+pub mod qwen4;
 pub mod schema;
 pub mod session;
 pub mod speculative;

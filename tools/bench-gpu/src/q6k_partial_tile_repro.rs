@@ -36,13 +36,13 @@
 // Run: cargo build -p tempura-bench-gpu --release --bin q6k-partial-tile-repro
 //      (fishtank; needs the oxide PTX in place like every q6k arm)
 
-use std::sync::Arc;
 use cuda_core::Stream;
 use cutile::api;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
-use tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv;
+use std::sync::Arc;
 use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
+use tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv;
 
 struct Rng(u64);
 impl Rng {
@@ -79,10 +79,7 @@ fn f16_to_f32_bits(h: u16) -> f32 {
     tempura_kernels::ggml::helpers::f16_to_f32(h)
 }
 
-fn upload<T: cutile::DType + Default + Clone>(
-    host: &[T],
-    stream: &Arc<Stream>,
-) -> Arc<Tensor<T>> {
+fn upload<T: cutile::DType + Default + Clone>(host: &[T], stream: &Arc<Stream>) -> Arc<Tensor<T>> {
     api::copy_host_vec_to_device(&Arc::new(host.to_vec()))
         .sync_on(stream)
         .expect("host->device upload")
@@ -169,7 +166,10 @@ fn main() {
         .expect("stream");
     let oxide = OxideQ6kGemv::try_load(stream.clone()).expect("oxide q6k load");
     let oxide4 = OxideQ4kGemv::try_load(stream.clone()).expect("oxide q4k load (quantize)");
-    assert!(oxide.has_mma128_batch(), "q6k_mma128_batch_sm120 not loaded");
+    assert!(
+        oxide.has_mma128_batch(),
+        "q6k_mma128_batch_sm120 not loaded"
+    );
     let mut fails = 0usize;
 
     // n=260 is the production down_inject shape (the ignition site);
@@ -282,15 +282,13 @@ fn main() {
                 // Only the single-launch arm's reference is valid (qs/ds
                 // hold the last quantized window; m<=128 means that window
                 // starts at row 0).
-                let row_samples: Vec<usize> =
-                    vec![0, 1, 2, 15, 16, 17, 64, 127];
+                let row_samples: Vec<usize> = vec![0, 1, 2, 15, 16, 17, 64, 127];
                 for &r in &row_samples {
                     if r == 0 || r >= m {
                         continue; // row 0 is never aliased (nothing before it)
                     }
                     for c in 0..4usize {
-                        let (ref_v, abssum) =
-                            ref_value(&packed_host, &qs_h, &ds_h, r, c, k_blocks);
+                        let (ref_v, abssum) = ref_value(&packed_host, &qs_h, &ds_h, r, c, k_blocks);
                         let got = reps[0][r * n + c] as f64;
                         let rel = (got - ref_v).abs() / (1e-5 * abssum + 1e-6);
                         if rel > 1.0 {

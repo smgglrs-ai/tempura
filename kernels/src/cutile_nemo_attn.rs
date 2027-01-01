@@ -62,11 +62,7 @@ pub mod kernels {
         let s = pid % splits;
         let chunk = (n_kv + splits - 1) / splits;
         let c0 = s * chunk;
-        let c1 = if c0 + chunk < n_kv {
-            c0 + chunk
-        } else {
-            n_kv
-        };
+        let c1 = if c0 + chunk < n_kv { c0 + chunk } else { n_kv };
         let q_tile: Tile<f32, { [HD] }> = q.partition(shape![HD]).load([h]);
         let part_k = k.partition(shape![HD]);
         let part_v = v.partition(shape![HD]);
@@ -189,7 +185,8 @@ impl NemoAttn {
         stream: &Arc<Stream>,
     ) -> Result<()> {
         let n = self.n_heads * self.hd;
-        if q.size() < n || k.size() < n_kv * self.hd || v.size() < n_kv * self.hd || out.size() < n {
+        if q.size() < n || k.size() < n_kv * self.hd || v.size() < n_kv * self.hd || out.size() < n
+        {
             return Err(KernelError::DimensionMismatch {
                 expected: n,
                 got: q.size(),
@@ -282,7 +279,9 @@ mod tests {
             // scale: q/k ~ N(0,1)-ish dots, v ~ [-1,1])
             let mut state = 0x853c49e6748fea9bu64 ^ (n_kv as u64);
             let mut rnd = || {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((state >> 33) as i32) as f32 / (i32::MAX as f32) * 2.0 - 1.0
             };
             let q: Vec<f32> = (0..n_heads * hd).map(|_| rnd() * 2.0).collect();
@@ -294,7 +293,19 @@ mod tests {
             let mask = vec![0.0f32; n_kv];
             let mut cpu = vec![0.0f32; n_heads * hd];
             crate::attention::naive_attention_masked(
-                &q, &k, &v, &mut cpu, 1, 1, n_kv, n_heads, 1, hd, scale, Some(&mask), None,
+                &q,
+                &k,
+                &v,
+                &mut cpu,
+                1,
+                1,
+                n_kv,
+                n_heads,
+                1,
+                hd,
+                scale,
+                Some(&mask),
+                None,
                 None,
             )
             .unwrap();
@@ -341,8 +352,10 @@ mod tests {
                 .sync_on(&stream)
                 .unwrap()
                 .into();
-            let out_dev: Arc<Tensor<f32>> =
-                api::zeros::<f32>(&[n_heads * hd]).sync_on(&stream).unwrap().into();
+            let out_dev: Arc<Tensor<f32>> = api::zeros::<f32>(&[n_heads * hd])
+                .sync_on(&stream)
+                .unwrap()
+                .into();
             attn.attn_into_async(&out_dev, &q_dev, &k_dev, &v_dev, n_kv, scale, &stream)
                 .unwrap();
             use cutile::prelude::ToHostVec;

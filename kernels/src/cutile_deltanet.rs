@@ -722,8 +722,7 @@ pub mod kernels {
             }
             let dot0: Tile<f32, { [] }> = reduce_sum(acc, 0i32);
             let dot: Tile<f32, { [1] }> = dot0.reshape(shape![1]);
-            let mask: Tile<bool, { [ROWS] }> =
-                eq_tile(row_sel, broadcast_scalar(r, shape![ROWS]));
+            let mask: Tile<bool, { [ROWS] }> = eq_tile(row_sel, broadcast_scalar(r, shape![ROWS]));
             assembled = select(mask, dot.broadcast(shape![ROWS]), assembled);
             r = r + 1;
         }
@@ -761,13 +760,10 @@ pub mod kernels {
             let xt: Tile<f32, { [C] }> = if src_t >= 0 {
                 x.partition(shape![C]).load([src_t * x_cpc + c])
             } else {
-                hist
-                    .partition(shape![C])
+                hist.partition(shape![C])
                     .load([(hist_rows + src_t) * cpc + c])
             };
-            let wt: Tile<f32, { [C] }> = w_t
-                .partition(shape![C])
-                .load([ki * w_cpc + w_off + c]);
+            let wt: Tile<f32, { [C] }> = w_t.partition(shape![C]).load([ki * w_cpc + w_off + c]);
             acc = acc + xt * wt;
             ki = ki + 1;
         }
@@ -821,18 +817,16 @@ pub mod kernels {
         let rem = pid % per_row;
         let j = rem / groups;
         let gi = rem % groups;
-        let x: Tile<f32, { [HD] }> =
-            src
-                .partition(shape![HD])
-                .load([t * src_stride + j * src_step_stride + gi]);
+        let x: Tile<f32, { [HD] }> = src
+            .partition(shape![HD])
+            .load([t * src_stride + j * src_step_stride + gi]);
         let sq0: Tile<f32, { [] }> = reduce_sum(x * x, 0i32);
         let sq: Tile<f32, { [1] }> = sq0.reshape(shape![1]);
         let s: Tile<f32, { [1] }> = max_tile(
             sqrt(sq, rounding::NearestEven, ftz::Disabled),
             broadcast_scalar(eps, shape![1]),
         );
-        let inv: Tile<f32, { [1] }> =
-            broadcast_scalar(1.0_f32, shape![1]) / s;
+        let inv: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]) / s;
         out.store(x * inv.broadcast(shape![HD]));
     }
 
@@ -882,22 +876,15 @@ pub mod kernels {
         let zero_f: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
         let mut t: i32 = 0;
         while t < m {
-            let a_t: Tile<f32, { [1] }> = alpha_raw
-                .partition(shape![1])
-                .load([t * groups + gi]);
+            let a_t: Tile<f32, { [1] }> = alpha_raw.partition(shape![1]).load([t * groups + gi]);
             let dtb: Tile<f32, { [1] }> = dt_b.partition(shape![1]).load([gi]);
             let al: Tile<f32, { [1] }> = a_log.partition(shape![1]).load([gi]);
             let dec_raw: Tile<f32, { [1] }> = log(one + exp(a_t + dtb)) * al;
-            let q_t: Tile<f32, { [HD] }> =
-                q.partition(shape![HD]).load([t * q_stride + gi]);
+            let q_t: Tile<f32, { [HD] }> = q.partition(shape![HD]).load([t * q_stride + gi]);
             let mut j: i32 = 0;
             while j < r {
                 let j_tile: Tile<i32, { [1] }> = broadcast_scalar(j, shape![1]);
-                let dec: Tile<f32, { [1] }> = select(
-                    eq_tile(j_tile, zero_i),
-                    exp(dec_raw),
-                    one,
-                );
+                let dec: Tile<f32, { [1] }> = select(eq_tile(j_tile, zero_i), exp(dec_raw), one);
                 let k_t: Tile<f32, { [HD] }> = k
                     .partition(shape![HD])
                     .load([t * k_stride + j * k_step_stride + gi]);
@@ -919,11 +906,9 @@ pub mod kernels {
                 let o0: Tile<f32, { [] }> = reduce_sum(s * q_t, 0i32);
                 let o: Tile<f32, { [1] }> =
                     o0.reshape(shape![1]) * broadcast_scalar(scale, shape![1]);
-                let o_sel: Tile<f32, { [1] }> =
-                    select(eq_tile(j_tile, rm1_i), o, zero_f);
+                let o_sel: Tile<f32, { [1] }> = select(eq_tile(j_tile, rm1_i), o, zero_f);
                 let idx: Tile<i32, { [M] }> = iota(shape![M]);
-                let mask: Tile<bool, { [M] }> =
-                    eq_tile(idx, broadcast_scalar(t, shape![M]));
+                let mask: Tile<bool, { [M] }> = eq_tile(idx, broadcast_scalar(t, shape![M]));
                 acc = select(mask, o_sel.broadcast(shape![M]), acc);
                 j = j + 1;
             }
@@ -983,9 +968,7 @@ pub mod kernels {
         let sc: Tile<f32, { [1] }> =
             broadcast_scalar(1.0_f32, shape![1]) / sqrt(me, rounding::NearestEven, ftz::Disabled);
         let w: Tile<f32, { [VPW] }> = norm_w.partition(shape![VPW]).load([gi]);
-        out.store(
-            g * broadcast_scalar(tile_to_scalar(reduce_sum(sc, 0i32)), shape![VPW]) * w,
-        );
+        out.store(g * broadcast_scalar(tile_to_scalar(reduce_sum(sc, 0i32)), shape![VPW]) * w);
     }
 
     /// #50 rung 3 rung 1 — the GB10 load-path ceiling probes. The v1
@@ -1251,12 +1234,7 @@ impl CutileDeltaNet {
     #[track_caller]
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         let class = n.next_power_of_two();
-        let (owner, kind) = match self
-            .bufs
-            .borrow_mut()
-            .get_mut(&class)
-            .and_then(|v| v.pop())
-        {
+        let (owner, kind) = match self.bufs.borrow_mut().get_mut(&class).and_then(|v| v.pop()) {
             Some(t) => {
                 let p = t.device_pointer().cu_deviceptr() as usize;
                 if self.in_use.borrow().contains_key(&p) {
@@ -1304,12 +1282,7 @@ impl CutileDeltaNet {
         let ptr = owner.device_pointer().cu_deviceptr();
         crate::pool_poison::poison_fill("gdn", kind, n, ptr, stream);
         let view = unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                ptr,
-                owner.context().clone(),
-                vec![n as i32],
-                vec![1],
-            )
+            Tensor::<f32>::borrow_raw_parts(ptr, owner.context().clone(), vec![n as i32], vec![1])
         };
         {
             let mut iu = self.in_use.borrow_mut();
@@ -1331,13 +1304,7 @@ impl CutileDeltaNet {
             }
             iu.insert(ptr as usize, owner);
         }
-        crate::pool_dbg::log(
-            "gdn",
-            kind,
-            ptr as usize,
-            n,
-            std::panic::Location::caller(),
-        );
+        crate::pool_dbg::log("gdn", kind, ptr as usize, n, std::panic::Location::caller());
         Ok(view)
     }
 
@@ -1361,11 +1328,7 @@ impl CutileDeltaNet {
                 debug_assert!(owner.size() >= n);
                 crate::pool_dbg::log("gdn", "put-hit (owner recovered+pooled)", ptr, n, at);
                 let class = owner.size();
-                self.bufs
-                    .borrow_mut()
-                    .entry(class)
-                    .or_default()
-                    .push(owner);
+                self.bufs.borrow_mut().entry(class).or_default().push(owner);
             }
             None => {
                 crate::pool_dbg::log(
@@ -1836,12 +1799,7 @@ impl CutileGdp {
     fn view_of(owner: &Arc<Tensor<f32>>, n: usize) -> Tensor<f32> {
         let ptr = owner.device_pointer().cu_deviceptr();
         unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                ptr,
-                owner.context().clone(),
-                vec![n as i32],
-                vec![1],
-            )
+            Tensor::<f32>::borrow_raw_parts(ptr, owner.context().clone(), vec![n as i32], vec![1])
         }
     }
 
@@ -2026,34 +1984,33 @@ impl CutileGdp {
         let qd = groups * hd;
         let kd = groups * hd * r;
         let vd = groups * vpw * r;
-        let (state_part, out_part, _q, _k, _v, _a, _b, _d, _l, _, _, _, _, _, _, _, _, _, _, _) =
-            unsafe {
-                kernels::gdp_recurrent(
-                    state_view.partition([hd]),
-                    out_t_view.partition([m_pad]),
-                    q.clone(),
-                    k.clone(),
-                    v.clone(),
-                    alpha_raw.clone(),
-                    beta_raw.clone(),
-                    dt_b.clone(),
-                    a_log.clone(),
-                    m as i32,
-                    groups as i32,
-                    r as i32,
-                    vpw as i32,
-                    (qd / hd) as i32,
-                    (kd / hd) as i32,
-                    (qd / hd) as i32,
-                    vd as i32,
-                    (groups * vpw) as i32,
-                    vpw as i32,
-                    scale,
-                )
-                .generics(vec![hd.to_string(), m_pad.to_string()])
-                .async_on(stream)
-                .map_err(err)?
-            };
+        let (state_part, out_part, _q, _k, _v, _a, _b, _d, _l, _, _, _, _, _, _, _, _, _, _, _) = unsafe {
+            kernels::gdp_recurrent(
+                state_view.partition([hd]),
+                out_t_view.partition([m_pad]),
+                q.clone(),
+                k.clone(),
+                v.clone(),
+                alpha_raw.clone(),
+                beta_raw.clone(),
+                dt_b.clone(),
+                a_log.clone(),
+                m as i32,
+                groups as i32,
+                r as i32,
+                vpw as i32,
+                (qd / hd) as i32,
+                (kd / hd) as i32,
+                (qd / hd) as i32,
+                vd as i32,
+                (groups * vpw) as i32,
+                vpw as i32,
+                scale,
+            )
+            .generics(vec![hd.to_string(), m_pad.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
         drop(state_part.unpartition());
         drop(out_part.unpartition());
         Ok(())
@@ -2624,7 +2581,9 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 33) as i32
         };
-        let w_data: Vec<i8> = (0..n * kb * 32).map(|_| (rnd() % 256 - 128) as i8).collect();
+        let w_data: Vec<i8> = (0..n * kb * 32)
+            .map(|_| (rnd() % 256 - 128) as i8)
+            .collect();
         let w_scales: Vec<f32> = (0..n * kb)
             .map(|_| {
                 let e = rnd() % 12 - 6;
@@ -2649,7 +2608,10 @@ mod tests {
             c,
         )
         .unwrap();
-        let got = down(&stream, &Arc::new(Arc::try_unwrap(gd.proj_out.take().unwrap()).unwrap()));
+        let got = down(
+            &stream,
+            &Arc::new(Arc::try_unwrap(gd.proj_out.take().unwrap()).unwrap()),
+        );
         for row in 0..n {
             let want = gdp_proj_gemm_ref(&x, &w_data, &w_scales, row, k);
             let got_row = got[row];
@@ -2728,17 +2690,7 @@ mod tests {
                 _ => gd.conv_v(&stream, m * pc).unwrap(),
             };
             gd.conv_part(
-                &stream,
-                conv_v,
-                &x_p,
-                &w_t_t,
-                &hist_in_t,
-                m,
-                pc,
-                c,
-                channels,
-                offs[pi],
-                hist_rows,
+                &stream, conv_v, &x_p, &w_t_t, &hist_in_t, m, pc, c, channels, offs[pi], hist_rows,
                 ks,
             )
             .unwrap();
@@ -2876,8 +2828,22 @@ mod tests {
         let mut cpu_state = vec![0.0f32; groups * hd * hd];
         let mut cpu_out_t = vec![0.0f32; gd_dim * m_pad];
         gdp_recurrent_ref(
-            &q, &k, &v, &alpha_raw, &beta_raw, &dt_b, &a_log, &mut cpu_state,
-            &mut cpu_out_t, m, groups, r, hd, vpw, m_pad, scale,
+            &q,
+            &k,
+            &v,
+            &alpha_raw,
+            &beta_raw,
+            &dt_b,
+            &a_log,
+            &mut cpu_state,
+            &mut cpu_out_t,
+            m,
+            groups,
+            r,
+            hd,
+            vpw,
+            m_pad,
+            scale,
         );
         let got_state = down(&stream, &state);
         let got_out_t = down(&stream, &out_t);
@@ -2928,9 +2894,7 @@ mod tests {
         .unwrap();
         let normed_owner = gd.normed.take().unwrap();
         let got = down(&stream, &normed_owner);
-        let want = gdp_norm_z_ref(
-            &dn_out_t, &z, &norm_w, m, groups, hd, vpw, m_pad, eps,
-        );
+        let want = gdp_norm_z_ref(&dn_out_t, &z, &norm_w, m, groups, hd, vpw, m_pad, eps);
         for (g, r) in zip2(&got, &want) {
             assert!((g - r).abs() < 1e-5, "norm_z gpu={g} cpu={r}");
         }

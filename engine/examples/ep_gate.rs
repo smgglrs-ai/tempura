@@ -40,9 +40,7 @@ fn fnv1a_f32_bits(v: &[f32]) -> u64 {
 fn pseudo_tokens(n: usize, vocab: u32) -> Vec<u32> {
     (0..n)
         .map(|i| {
-            let mut s = (i as u64)
-                .wrapping_mul(0x9E3779B97F4A7C15)
-                ^ 0x5EED_2029;
+            let mut s = (i as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ 0x5EED_2029;
             s ^= s >> 30;
             s = s.wrapping_mul(0xBF58476D1CE4E5B9);
             (s as u32) % vocab.max(1)
@@ -142,13 +140,21 @@ fn vm_hwm_kib() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
-            return rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            return rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap_or(0);
         }
     }
     0
 }
 
-fn load_config(model: &str, max_seq: usize) -> (ModelConfig, tempura_engine::weights::QuantizedWeights) {
+fn load_config(
+    model: &str,
+    max_seq: usize,
+) -> (ModelConfig, tempura_engine::weights::QuantizedWeights) {
     // split-GGUF (`-NNNNN-of-MMMMM`) inputs: the canonical Qwen4-35B-A3B
     // form — from_path_quantized reads all shards (RAM-merged). The EP
     // rank arm gets a SINGLE exported shard file (not split-named).
@@ -239,7 +245,8 @@ fn main() {
             let mut input = vec![0f32; m * h];
             for t in 0..m {
                 for j in 0..h {
-                    input[t * h + j] = tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
+                    input[t * h + j] =
+                        tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
                 }
             }
             // reference: contributions in (rank, expert asc) order — the
@@ -252,7 +259,8 @@ fn main() {
                         // expert — any deterministic function works; the
                         // ORDER is what is gated.
                         let salt = tp_ring::schedule::prng_f32(e as u64 * 77 + 3, t as u32, j);
-                        let base = tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
+                        let base =
+                            tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
                         base * 0.001 + salt - 0.5
                     })
                     .collect()
@@ -280,33 +288,33 @@ fn main() {
                         (0..k).map(|i| (t * 7 + i * 5) % n_experts).collect()
                     })
                     .collect();
-            let input_i: Vec<f32> = (tok0..tok0 + m_i)
-                .flat_map(|t| {
-                    (0..h).map(move |j| {
-                        tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j)
-                    })
-                })
-                .collect();
-            let mut rows = vec![0f32; m_i * h];
-            ep.dispatch(&input_i, m_i, n_experts, &selected, &mut rows)
-                .unwrap();
-            // dispatch integrity: received rows are the home's bytes
-            for t in 0..m_i {
-                let expect: Vec<f32> = (0..h)
-                    .map(|j| {
-                        tp_ring::schedule::prng_f32(
-                            0xC0FFEE + a.world as u64,
-                            (t + tok0) as u32,
-                            j,
-                        )
+                let input_i: Vec<f32> = (tok0..tok0 + m_i)
+                    .flat_map(|t| {
+                        (0..h).map(move |j| {
+                            tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j)
+                        })
                     })
                     .collect();
-                assert_eq!(
-                    &rows[t * h..(t + 1) * h],
-                    &expect[..],
-                    "selftest dispatch must deliver the home row bytes (iter {it})"
-                );
-            }
+                let mut rows = vec![0f32; m_i * h];
+                ep.dispatch(&input_i, m_i, n_experts, &selected, &mut rows)
+                    .unwrap();
+                // dispatch integrity: received rows are the home's bytes
+                for t in 0..m_i {
+                    let expect: Vec<f32> = (0..h)
+                        .map(|j| {
+                            tp_ring::schedule::prng_f32(
+                                0xC0FFEE + a.world as u64,
+                                (t + tok0) as u32,
+                                j,
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        &rows[t * h..(t + 1) * h],
+                        &expect[..],
+                        "selftest dispatch must deliver the home row bytes (iter {it})"
+                    );
+                }
                 // items for THIS iteration's selection
                 let mut mine: Vec<(usize, Vec<f32>)> = Vec::new();
                 {
@@ -382,13 +390,7 @@ fn main() {
     let (blo, bhi) = tp_ring::alltoall::expert_block(n_experts, a.rank, a.world);
     println!(
         "model: layers={} h={} vocab={} experts={} k={} | EP world {} rank {} block [{blo},{bhi})",
-        config.num_layers,
-        h,
-        config.vocab_size,
-        n_experts,
-        config.n_experts_used,
-        a.world,
-        a.rank
+        config.num_layers, h, config.vocab_size, n_experts, config.n_experts_used, a.world, a.rank
     );
 
     match a.mode.as_str() {
@@ -400,8 +402,7 @@ fn main() {
             let gpu_model = if a.gpu {
                 Some(
                     tempura_engine::cutile_gpu_forward::CutileGpuModel::from_quantized(
-                        &mut qw,
-                        &config,
+                        &mut qw, &config,
                     )
                     .unwrap_or_else(|e| panic!("mono GPU model: {e}")),
                 )
@@ -410,24 +411,27 @@ fn main() {
             };
             #[cfg(feature = "cutile")]
             let fwd = |session: &mut tempura_engine::session::InferenceSession,
-                       toks: &[u32]| -> Vec<f32> {
+                       toks: &[u32]|
+             -> Vec<f32> {
                 match &gpu_model {
-                    Some(g) => {
-                        tempura_engine::qwen4::forward_qwen4_on_gpu(g, &qw, &config, &q4, session, toks)
-                    }
-                    None => {
-                        tempura_engine::qwen4::forward_qwen4(&qw, &config, &q4, session, toks)
-                    }
+                    Some(g) => tempura_engine::qwen4::forward_qwen4_on_gpu(
+                        g, &qw, &config, &q4, session, toks,
+                    ),
+                    None => tempura_engine::qwen4::forward_qwen4(&qw, &config, &q4, session, toks),
                 }
             };
             #[cfg(not(feature = "cutile"))]
             let fwd = |session: &mut tempura_engine::session::InferenceSession,
-                       toks: &[u32]| -> Vec<f32> {
+                       toks: &[u32]|
+             -> Vec<f32> {
                 assert!(!a.gpu, "--gpu requires the cutile feature");
                 tempura_engine::qwen4::forward_qwen4(&qw, &config, &q4, session, toks)
             };
-            let mut session =
-                tempura_engine::session::InferenceSession::new(&config, tempura_engine::trace::TraceLevel::Off, 3);
+            let mut session = tempura_engine::session::InferenceSession::new(
+                &config,
+                tempura_engine::trace::TraceLevel::Off,
+                3,
+            );
             let t0 = Instant::now();
             let logits = fwd(&mut session, &tokens);
             let argmax = report("MONO", &logits, t0.elapsed(), "");
@@ -442,7 +446,10 @@ fn main() {
                         last = i as u32;
                     }
                 }
-                println!("EP-GATE DECODE-MONO t={:.4}s tok={last}", t1.elapsed().as_secs_f32());
+                println!(
+                    "EP-GATE DECODE-MONO t={:.4}s tok={last}",
+                    t1.elapsed().as_secs_f32()
+                );
             }
             println!("EP-GATE VmHWM mono {} KiB", vm_hwm_kib());
             if a.bench > 0 {
@@ -514,17 +521,22 @@ fn main() {
                     a.rank, p.data, p.stage, p.a2a_stage_fwd, p.a2a_stage_rev, p.a2a_send_fwd, p.a2a_send_rev, p.ring_bytes
                 );
             }
-            let mut ep: EpRun<_> =
-                EpRun::new(wire, a.rank, a.world, n_experts, h, max_rows, a.seg_bytes, a.slots);
+            let mut ep: EpRun<_> = EpRun::new(
+                wire,
+                a.rank,
+                a.world,
+                n_experts,
+                h,
+                max_rows,
+                a.seg_bytes,
+                a.slots,
+            );
             // ROUND 30 — the composed arm: validate the qwen4 config for
             // TP+EP, stamp this rank's window, run the windowed heads on
             // the LOCAL session config.
             let (tp_dims, fwd_cfg) = if a.tp {
-                let base = tempura_engine::tp::validate_qwen4_composed_tp_ep(
-                    &config,
-                    a.world,
-                )
-                .unwrap_or_else(|e| panic!("composed validation: {e}"));
+                let base = tempura_engine::tp::validate_qwen4_composed_tp_ep(&config, a.world)
+                    .unwrap_or_else(|e| panic!("composed validation: {e}"));
                 let dims = tempura_engine::tp::stamp_rank_composed(
                     base,
                     &config,
@@ -565,11 +577,13 @@ fn main() {
             // on ranks is the composed (--tp) arm.
             #[cfg(feature = "cutile")]
             let gpu_model = if a.gpu {
-                assert!(a.tp && tp_dims.is_some(), "--gpu rank arm is the composed (--tp) arm in v1");
+                assert!(
+                    a.tp && tp_dims.is_some(),
+                    "--gpu rank arm is the composed (--tp) arm in v1"
+                );
                 Some(
                     tempura_engine::cutile_gpu_forward::CutileGpuModel::from_quantized(
-                        &mut qw,
-                        &fwd_cfg,
+                        &mut qw, &fwd_cfg,
                     )
                     .unwrap_or_else(|e| panic!("rank {} GPU model: {e}", a.rank)),
                 )
@@ -579,7 +593,8 @@ fn main() {
             #[cfg(feature = "cutile")]
             let fwd = |session: &mut tempura_engine::session::InferenceSession,
                        ep: &mut EpRun<tp_ring::uvwire::UvWire>,
-                       toks: &[u32]| -> Vec<f32> {
+                       toks: &[u32]|
+             -> Vec<f32> {
                 if let (Some(g), Some(dims)) = (&gpu_model, tp_dims.as_ref()) {
                     tempura_engine::qwen4::forward_qwen4_ep_tp_on_gpu(
                         g, &qw, &fwd_cfg, &q4, session, toks, ep, dims,
@@ -589,24 +604,21 @@ fn main() {
                         &qw, &fwd_cfg, &q4, session, toks, ep, dims,
                     )
                 } else {
-                    tempura_engine::qwen4::forward_qwen4_ep(
-                        &qw, &fwd_cfg, &q4, session, toks, ep,
-                    )
+                    tempura_engine::qwen4::forward_qwen4_ep(&qw, &fwd_cfg, &q4, session, toks, ep)
                 }
             };
             #[cfg(not(feature = "cutile"))]
             let fwd = |session: &mut tempura_engine::session::InferenceSession,
                        ep: &mut EpRun<tp_ring::uvwire::UvWire>,
-                       toks: &[u32]| -> Vec<f32> {
+                       toks: &[u32]|
+             -> Vec<f32> {
                 assert!(!a.gpu, "--gpu requires the cutile feature");
                 if let Some(dims) = tp_dims.as_ref() {
                     tempura_engine::qwen4::forward_qwen4_ep_tp(
                         &qw, &fwd_cfg, &q4, session, toks, ep, dims,
                     )
                 } else {
-                    tempura_engine::qwen4::forward_qwen4_ep(
-                        &qw, &fwd_cfg, &q4, session, toks, ep,
-                    )
+                    tempura_engine::qwen4::forward_qwen4_ep(&qw, &fwd_cfg, &q4, session, toks, ep)
                 }
             };
             let t0 = Instant::now();

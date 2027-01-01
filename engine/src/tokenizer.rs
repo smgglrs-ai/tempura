@@ -197,10 +197,8 @@ fn map_message(m: &ChatMessageInput) -> hf_chat_template::Message {
         msg.tool_calls = mapped;
     }
     if let Some(id) = &m.tool_call_id {
-        msg.extra.insert(
-            "tool_call_id".into(),
-            serde_json::Value::String(id.clone()),
-        );
+        msg.extra
+            .insert("tool_call_id".into(), serde_json::Value::String(id.clone()));
     }
     if let Some(reasoning) = &m.reasoning_content {
         msg.extra.insert(
@@ -361,9 +359,7 @@ impl Tokenizer {
                 .vocab_and_merges(vocab, merge_pairs)
                 .byte_fallback(true)
                 .build()
-                .map_err(|e| {
-                    TokenizerError::Load(format!("failed to build BPE from GGUF: {e}"))
-                })?;
+                .map_err(|e| TokenizerError::Load(format!("failed to build BPE from GGUF: {e}")))?;
 
             Some(tokenizers::Tokenizer::new(bpe))
         };
@@ -646,7 +642,7 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "Hello".to_string(),
-        ..Default::default()
+            ..Default::default()
         }];
         let result = tmpl.apply(&messages, true).unwrap();
         assert!(result.contains("<|im_start|>user"));
@@ -661,22 +657,22 @@ mod tests {
             ChatMessageInput {
                 role: "system".to_string(),
                 content: "You are helpful.".to_string(),
-            ..Default::default()
+                ..Default::default()
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "Hi".to_string(),
-            ..Default::default()
+                ..Default::default()
             },
             ChatMessageInput {
                 role: "assistant".to_string(),
                 content: "Hello!".to_string(),
-            ..Default::default()
+                ..Default::default()
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "How are you?".to_string(),
-            ..Default::default()
+                ..Default::default()
             },
         ];
         let result = tmpl.apply(&messages, true).unwrap();
@@ -692,7 +688,7 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "Hello".to_string(),
-        ..Default::default()
+            ..Default::default()
         }];
         let result = tmpl.apply(&messages, false).unwrap();
         assert!(!result.ends_with("<|im_start|>assistant\n"));
@@ -727,12 +723,12 @@ mod tests {
             ChatMessageInput {
                 role: "system".to_string(),
                 content: "Be concise.".to_string(),
-            ..Default::default()
+                ..Default::default()
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "Hello".to_string(),
-            ..Default::default()
+                ..Default::default()
             },
         ];
         let result = tmpl.apply(&messages, true).unwrap();
@@ -752,7 +748,7 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "test".to_string(),
-        ..Default::default()
+            ..Default::default()
         }];
         let result = tmpl.apply(&messages, false).unwrap();
         assert_eq!(result, "<s>test</s>");
@@ -868,14 +864,8 @@ mod tests {
                 .get("tools")
                 .and_then(|v| v.as_array().cloned())
                 .unwrap_or_default();
-            let enable_thinking = case
-                .kwargs
-                .get("enable_thinking")
-                .and_then(|v| v.as_bool());
-            let reasoning_effort = case
-                .kwargs
-                .get("reasoning_effort")
-                .and_then(|v| v.as_str());
+            let enable_thinking = case.kwargs.get("enable_thinking").and_then(|v| v.as_bool());
+            let reasoning_effort = case.kwargs.get("reasoning_effort").and_then(|v| v.as_str());
 
             let rendered = tmpl
                 .apply_with_opts(
@@ -983,14 +973,20 @@ mod tests {
             GgufValue::String("qwen4exp".to_string()),
         );
         let tok = Tokenizer::from_gguf_metadata(&metadata).unwrap();
-        assert!(tok.chat_template().source().contains("Reasoning effort is set to"));
+        assert!(tok
+            .chat_template()
+            .source()
+            .contains("Reasoning effort is set to"));
         // non-qwen4 archs keep the ChatML fallback
         metadata.insert(
             "general.architecture".to_string(),
             GgufValue::String("llama".to_string()),
         );
         let tok = Tokenizer::from_gguf_metadata(&metadata).unwrap();
-        assert!(!tok.chat_template().source().contains("Reasoning effort is set to"));
+        assert!(!tok
+            .chat_template()
+            .source()
+            .contains("Reasoning effort is set to"));
     }
 
     /// Property tests (issue #38 class E6): the golden tests above pin one
@@ -1130,8 +1126,7 @@ mod tests {
         }
 
         fn arb_string(max: usize) -> impl Strategy<Value = String> {
-            prop::collection::vec(any::<char>(), 0..max)
-                .prop_map(|cs| cs.into_iter().collect())
+            prop::collection::vec(any::<char>(), 0..max).prop_map(|cs| cs.into_iter().collect())
         }
 
         /// Arbitrary text that must not contain a registered special
@@ -1478,7 +1473,11 @@ mod tests {
             let spm = spm_fixture();
             for text in ["abc mz", "é x", "\u{16a0} a"] {
                 let ids = spm.tokenize_text(text);
-                assert_eq!(spm.decode(&ids), spm.decode_keep_special(&ids), "in {text:?}");
+                assert_eq!(
+                    spm.decode(&ids),
+                    spm.decode_keep_special(&ids),
+                    "in {text:?}"
+                );
             }
         }
 
@@ -1535,7 +1534,10 @@ mod tests {
                 "tokenizer.ggml.token_type".to_string(),
                 GgufValue::Array(types),
             );
-            md.insert("tokenizer.ggml.scores".to_string(), GgufValue::Array(scores));
+            md.insert(
+                "tokenizer.ggml.scores".to_string(),
+                GgufValue::Array(scores),
+            );
             md.insert(
                 "tokenizer.ggml.model".to_string(),
                 GgufValue::String("llama".to_string()),

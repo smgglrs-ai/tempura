@@ -35,9 +35,9 @@
 //! - weights: the UNBIASED scores in selection order; wsum accumulated
 //!   sequentially; weights_norm w /= wsum when wsum > 0; then w *= scale
 
-use cuda_device::{SharedArray, kernel, thread, warp, float};
-use cuda_host::cuda_module;
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
+use cuda_device::{float, kernel, thread, warp, SharedArray};
+use cuda_host::cuda_module;
 
 /// Max experts (same as the PTX host: n_experts <= 2048).
 const MAX_EXPERTS: usize = 2048;
@@ -367,7 +367,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for &sigmoid in &[true, false] {
                 for &has_bias in &[false, true] {
                     for &wnorm in &[false, true] {
-                        run_case(&module, &stream, e, n_used, sigmoid, has_bias, wnorm, &mut rng)?;
+                        run_case(
+                            &module, &stream, e, n_used, sigmoid, has_bias, wnorm, &mut rng,
+                        )?;
                     }
                 }
             }

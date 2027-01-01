@@ -56,7 +56,16 @@ fn main() {
         let hidden = vec![0.01f32; h];
         // warmup
         for &l in &attn_layers {
-            attn_sublayer(&qw, &config, l, &hidden, 1, &[0], &mut session, &mut sub_out);
+            attn_sublayer(
+                &qw,
+                &config,
+                l,
+                &hidden,
+                1,
+                &[0],
+                &mut session,
+                &mut sub_out,
+            );
         }
         let mut per_layer: Vec<(usize, f64)> = Vec::new();
         let t0 = Instant::now();
@@ -78,11 +87,11 @@ fn main() {
             }
         }
         let total = t0.elapsed().as_secs_f64();
+        println!("\nDecode (m=1, {steps} steps, kv grows to {}):", steps + 1);
         println!(
-            "\nDecode (m=1, {steps} steps, kv grows to {}):",
-            steps + 1
+            "  total: {total:.3}s  -> {:.3} ms/token (all attn layers)",
+            total * 1e3 / steps as f64
         );
-        println!("  total: {total:.3}s  -> {:.3} ms/token (all attn layers)", total * 1e3 / steps as f64);
         let mut worst: Vec<(usize, f64, f64)> = attn_layers
             .iter()
             .map(|&l| {
@@ -115,15 +124,36 @@ fn main() {
         // warmup (one full pass, fresh session each iter like the bench)
         let t0 = Instant::now();
         for &l in &attn_layers {
-            attn_sublayer(&qw, &config, l, &hidden, m, &positions, &mut session, &mut sub_out);
+            attn_sublayer(
+                &qw,
+                &config,
+                l,
+                &hidden,
+                m,
+                &positions,
+                &mut session,
+                &mut sub_out,
+            );
         }
-        println!("\nPrefill (m={m}) warmup pass: {:.3}s", t0.elapsed().as_secs_f64());
+        println!(
+            "\nPrefill (m={m}) warmup pass: {:.3}s",
+            t0.elapsed().as_secs_f64()
+        );
         let mut times: Vec<f64> = Vec::new();
         for _ in 0..3 {
             let mut session = InferenceSession::new(&config, TraceLevel::Off, 0);
             let t0 = Instant::now();
             for &l in &attn_layers {
-                attn_sublayer(&qw, &config, l, &hidden, m, &positions, &mut session, &mut sub_out);
+                attn_sublayer(
+                    &qw,
+                    &config,
+                    l,
+                    &hidden,
+                    m,
+                    &positions,
+                    &mut session,
+                    &mut sub_out,
+                );
             }
             times.push(t0.elapsed().as_secs_f64());
         }

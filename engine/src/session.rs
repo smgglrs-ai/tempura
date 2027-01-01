@@ -81,7 +81,8 @@ pub struct InferenceSession {
 }
 
 impl InferenceSession {
-    pub fn new(config: &ModelConfig, trace_level: TraceLevel, seed: u64) -> Self {        let deltanet_state = if config.num_deltanet_layers() > 0 {
+    pub fn new(config: &ModelConfig, trace_level: TraceLevel, seed: u64) -> Self {
+        let deltanet_state = if config.num_deltanet_layers() > 0 {
             Some(DeltaNetState::new(config))
         } else {
             None
@@ -735,7 +736,8 @@ pub fn extra_state_wire_words(config: &ModelConfig) -> Option<usize> {
     }
     let mut words = 2usize; // version + flags
     if let Some(q) = &config.qwen4 {
-        let n_attn = config            .layer_kinds
+        let n_attn = config
+            .layer_kinds
             .as_ref()
             .map(|k| {
                 k.iter()
@@ -761,15 +763,15 @@ pub fn extra_state_wire_words(config: &ModelConfig) -> Option<usize> {
             .map(|p| p.conv_kernel.saturating_sub(1))
             .unwrap_or(7);
         let hc_dim = config.hidden_size.checked_mul(q.hc)?;
-        words = words.checked_add(1)?.checked_add(ple_rows.checked_mul(hc_dim)?)?;
+        words = words
+            .checked_add(1)?
+            .checked_add(ple_rows.checked_mul(hc_dim)?)?;
         // tokens: one u32 word per position
         words = words.checked_add(1)?.checked_add(seq)?;
     }
     let n_dn = config.num_deltanet_layers();
     if n_dn > 0 {
-        let heads = config
-            .deltanet_num_heads
-            .unwrap_or(config.num_kv_heads);
+        let heads = config.deltanet_num_heads.unwrap_or(config.num_kv_heads);
         let hd = config.deltanet_head_dim.unwrap_or(config.head_dim);
         let state = heads.checked_mul(hd)?.checked_mul(hd)?;
         // conv history bound: history rows x conv_dim — conv_dim is
@@ -860,7 +862,10 @@ mod tests {
         let q = back.qwen4.unwrap();
         let w = extra.qwen4.unwrap();
         assert!(bits_eq(&q.idx_raw, &w.idx_raw), "idx_raw bit-exact");
-        assert!(bits_eq(&q.idx_pooled, &w.idx_pooled), "idx_pooled bit-exact");
+        assert!(
+            bits_eq(&q.idx_pooled, &w.idx_pooled),
+            "idx_pooled bit-exact"
+        );
         assert_eq!(q.ple_hist.len(), w.ple_hist.len());
         assert!(q
             .ple_hist
@@ -893,11 +898,9 @@ mod tests {
         // empty
         assert!(ExtraSessionState::from_wire_words(&[]).is_none());
         // no sections flagged
-        assert!(ExtraSessionState::from_wire_words(&[
-            f32::from_bits(1),
-            f32::from_bits(0)
-        ])
-        .is_none());
+        assert!(
+            ExtraSessionState::from_wire_words(&[f32::from_bits(1), f32::from_bits(0)]).is_none()
+        );
     }
 
     #[test]
@@ -935,7 +938,11 @@ mod tests {
         // config can actually hold at max_seq_len (generous bounds — an
         // overestimate only costs arena bytes)
         let cfg = ModelConfig::tiny_test();
-        assert_eq!(extra_state_wire_words(&cfg), Some(0), "plain model: no state page");
+        assert_eq!(
+            extra_state_wire_words(&cfg),
+            Some(0),
+            "plain model: no state page"
+        );
         // qwen4 tiny config: derive from model.rs's shape
         let mut cfg = ModelConfig::tiny_test();
         cfg.layer_kinds = Some(vec![
@@ -963,6 +970,9 @@ mod tests {
         let seq = cfg.max_seq_len;
         let actual_q4 = 2 + 1 + 1 + (seq + seq.div_ceil(2)) * 4 + 1 + seq;
         let actual_dn = 2 + 1 + 2 * 4 * 4 + 2 * (2 * 4 * 4) * 3 + 2 * 2 + 1;
-        assert!(bound >= actual_q4 + actual_dn - 2, "bound covers the real state");
+        assert!(
+            bound >= actual_q4 + actual_dn - 2,
+            "bound covers the real state"
+        );
     }
 }

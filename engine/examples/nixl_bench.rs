@@ -101,7 +101,10 @@ fn parse_args(args: &[String]) -> Opts {
     while i < args.len() {
         match args[i].as_str() {
             "--sizes" => {
-                o.sizes = args[i + 1].split(',').filter_map(|s| s.parse().ok()).collect();
+                o.sizes = args[i + 1]
+                    .split(',')
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
                 i += 2;
             }
             "--iters" => {
@@ -122,7 +125,10 @@ fn parse_args(args: &[String]) -> Opts {
             }
             "--zc-mode" => {
                 let m = args[i + 1].clone();
-                assert!(matches!(m.as_str(), "multi" | "fused" | "single"), "unknown zc-mode {m:?}");
+                assert!(
+                    matches!(m.as_str(), "multi" | "fused" | "single"),
+                    "unknown zc-mode {m:?}"
+                );
                 o.zc_mode = Some(m);
                 i += 2;
             }
@@ -230,7 +236,14 @@ struct SizeResult {
 fn print_table(results: &[SizeResult]) {
     println!(
         "{:>6} {:>10} {:>9} {:>9} {:>9} {:>12} {:>14} {:>9}",
-        "MiB", "stream B", "framing", "flush", "e2e", "flush ms/iter", "single-flush ms", "rx lag ms"
+        "MiB",
+        "stream B",
+        "framing",
+        "flush",
+        "e2e",
+        "flush ms/iter",
+        "single-flush ms",
+        "rx lag ms"
     );
     println!(
         "{:>6} {:>10} {:>9} {:>9} {:>9} {:>12} {:>14} {:>9}",
@@ -348,8 +361,10 @@ fn run_sweep(
             match zm {
                 "multi" => {
                     for p in &template {
-                        tx.zc_register(p.k.as_ptr() as usize, p.k.len() * 4).unwrap();
-                        tx.zc_register(p.v.as_ptr() as usize, p.v.len() * 4).unwrap();
+                        tx.zc_register(p.k.as_ptr() as usize, p.k.len() * 4)
+                            .unwrap();
+                        tx.zc_register(p.v.as_ptr() as usize, p.v.len() * 4)
+                            .unwrap();
                     }
                 }
                 "fused" => {
@@ -378,38 +393,37 @@ fn run_sweep(
                         );
                     }
                     debug_assert_eq!(prebuilt.len(), stream);
-                    tx.zc_register(prebuilt.as_ptr() as usize, prebuilt.len()).unwrap();
+                    tx.zc_register(prebuilt.as_ptr() as usize, prebuilt.len())
+                        .unwrap();
                 }
                 other => panic!("unknown zc-mode {other:?}"),
             }
         }
         // the per-size send closure: slice-serialized staging (the
         // round-15 production path) or zero-copy descs
-        let send_all = |tx: &mut NixlSender, pages: &[ShippedPage]| {
-            match zc_mode {
-                Some("multi") => {
-                    for p in pages {
-                        tx.send_page_zc(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
-                    }
+        let send_all = |tx: &mut NixlSender, pages: &[ShippedPage]| match zc_mode {
+            Some("multi") => {
+                for p in pages {
+                    tx.send_page_zc(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
                 }
-                Some("fused") => {
-                    let pf2 = page_floats * 2;
-                    for (i, p) in pages.iter().enumerate() {
-                        tx.send_page_zc_fused(
-                            p.id,
-                            p.valid_tokens,
-                            &fused_pool[i * pf2..(i + 1) * pf2],
-                        )
-                        .unwrap();
-                    }
+            }
+            Some("fused") => {
+                let pf2 = page_floats * 2;
+                for (i, p) in pages.iter().enumerate() {
+                    tx.send_page_zc_fused(
+                        p.id,
+                        p.valid_tokens,
+                        &fused_pool[i * pf2..(i + 1) * pf2],
+                    )
+                    .unwrap();
                 }
-                Some("single") => {
-                    tx.send_prebuilt_stream_zc(&prebuilt).unwrap();
-                }
-                _ => {
-                    for p in pages {
-                        tx.send_page(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
-                    }
+            }
+            Some("single") => {
+                tx.send_prebuilt_stream_zc(&prebuilt).unwrap();
+            }
+            _ => {
+                for p in pages {
+                    tx.send_page(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
                 }
             }
         };
@@ -510,8 +524,14 @@ fn main() {
             // actual stream bytes of the largest size (page count rounds
             // up past the MiB target — the arena must cover the real
             // stream, not the nominal size)
-            let max_stream = stream_len(&build_pages(mib(*o.sizes.last().unwrap_or(&1)), o.page_floats));
-            let zc_mode = o.zc_mode.as_deref().or(if o.zc { Some("multi") } else { None });
+            let max_stream = stream_len(&build_pages(
+                mib(*o.sizes.last().unwrap_or(&1)),
+                o.page_floats,
+            ));
+            let zc_mode = o
+                .zc_mode
+                .as_deref()
+                .or(if o.zc { Some("multi") } else { None });
             println!(
                 "tempura nixl_bench local: mode={} sizes={:?} MiB iters={} zc={:?} page_floats={}",
                 o.mode, o.sizes, o.iters, zc_mode, o.page_floats
@@ -580,7 +600,10 @@ fn main() {
             );
         }
         "rx" => {
-            let bind: String = rest.first().cloned().unwrap_or_else(|| "0.0.0.0:9771".into());
+            let bind: String = rest
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "0.0.0.0:9771".into());
             let o = parse_args(&rest[1..]);
             let addr: std::net::SocketAddr = {
                 use std::net::ToSocketAddrs;
@@ -656,7 +679,9 @@ fn main() {
                 None,
                 None,
                 None,
-                o.zc_mode.as_deref().or(if o.zc { Some("multi") } else { None }),
+                o.zc_mode
+                    .as_deref()
+                    .or(if o.zc { Some("multi") } else { None }),
                 o.page_floats,
             );
         }

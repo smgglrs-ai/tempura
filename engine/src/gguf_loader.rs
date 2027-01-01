@@ -388,7 +388,6 @@ fn dequant_q4_0(data: &[u8], num_elements: usize) -> Vec<f32> {
     out
 }
 
-
 fn dequant_q4_1(data: &[u8], num_elements: usize) -> Vec<f32> {
     // Split-half nibble order (see dequant_q4_0).
     let num_blocks = num_elements / 32;
@@ -438,9 +437,9 @@ fn dequant_q5_0(data: &[u8], num_elements: usize) -> Vec<f32> {
         for j in 0..16 {
             let byte = data[bs + 6 + j];
             let lo = (((byte & 0x0F) as i32) | ((((high_bits >> j) & 1) as i32) << 4)) - 16;
-            let hi =
-                ((((byte >> 4) & 0x0F) as i32) | ((((high_bits >> (j + 16)) & 1) as i32) << 4))
-                    - 16;
+            let hi = ((((byte >> 4) & 0x0F) as i32)
+                | ((((high_bits >> (j + 16)) & 1) as i32) << 4))
+                - 16;
             out[b * 32 + j] = lo as f32 * scale;
             out[b * 32 + j + 16] = hi as f32 * scale;
         }
@@ -646,8 +645,7 @@ pub fn dequant_table_row(
                 return false;
             }
             for i in 0..num_elements {
-                output[i] =
-                    f16_to_f32(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]));
+                output[i] = f16_to_f32(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]));
             }
             true
         }
@@ -848,7 +846,8 @@ fn check_q2_0_layout(
     })
 }
 
-fn tensor_data_size(dtype: GgmlType, num_elements: u64, _dims: &[u64]) -> u64 {    match dtype {
+fn tensor_data_size(dtype: GgmlType, num_elements: u64, _dims: &[u64]) -> u64 {
+    match dtype {
         GgmlType::F32 => num_elements * 4,
         GgmlType::F16 | GgmlType::BF16 => num_elements * 2,
         GgmlType::Q4_0 => (num_elements / 32) * 18,
@@ -954,11 +953,7 @@ fn split_fused_qkv(
     Some(vec![
         part("attn_q.weight", q_dim, 0),
         part("attn_k.weight", kv_dim, q_dim * row_bytes),
-        part(
-            "attn_v.weight",
-            kv_dim,
-            (q_dim + kv_dim) * row_bytes,
-        ),
+        part("attn_v.weight", kv_dim, (q_dim + kv_dim) * row_bytes),
     ])
 }
 
@@ -986,7 +981,7 @@ fn split_fused_gate_up_exps(
     } else {
         dims
     };
-if dims.len() != 3 {
+    if dims.len() != 3 {
         return None;
     }
     let name = gguf_name.strip_suffix(".weight")?;
@@ -1037,7 +1032,7 @@ fn split_fused_deepseek_exps(
     } else {
         dims
     };
-if dims.len() != 3 {
+    if dims.len() != 3 {
         return None;
     }
     let (blk_n, proj, n_expert) = {
@@ -1048,7 +1043,11 @@ if dims.len() != 3 {
         let suffix = &rest[dot + 1..];
         // fused: "ffn_gate_exps"; pre-split view: "ffn_gate_exps.3" (skip)
         let (proj, e) = suffix.split_once("_exps")?;
-        let e = if e.is_empty() { "" } else { e.strip_prefix('.')? };
+        let e = if e.is_empty() {
+            ""
+        } else {
+            e.strip_prefix('.')?
+        };
         if !e.is_empty() {
             return None;
         }
@@ -1582,11 +1581,18 @@ fn build_hadamard_runtime(
         .get("prism.hadamard.sign_mode")
         .and_then(|v| v.as_str())
         .unwrap_or("identity");
-    assert_eq!(transform, "normalized-sylvester-walsh-hadamard",
-        "unsupported prism.hadamard.transform: {transform}");
-    assert_eq!(axis, "input-last-dimension",
-        "unsupported prism.hadamard.axis: {axis}");
-    assert!(block_size.is_power_of_two(), "bad prism.hadamard.block_size");
+    assert_eq!(
+        transform, "normalized-sylvester-walsh-hadamard",
+        "unsupported prism.hadamard.transform: {transform}"
+    );
+    assert_eq!(
+        axis, "input-last-dimension",
+        "unsupported prism.hadamard.axis: {axis}"
+    );
+    assert!(
+        block_size.is_power_of_two(),
+        "bad prism.hadamard.block_size"
+    );
 
     let mut signs = std::collections::HashMap::new();
     if sign_mode == "explicit" {
@@ -1602,10 +1608,7 @@ fn build_hadamard_runtime(
         for &w in &widths {
             let w = w as usize;
             assert!(off + w <= values.len(), "prism.hadamard sign overflow");
-            let vec: Vec<f32> = values[off..off + w]
-                .iter()
-                .map(|&v| v as f32)
-                .collect();
+            let vec: Vec<f32> = values[off..off + w].iter().map(|&v| v as f32).collect();
             signs.insert(w, vec);
             off += w;
         }
@@ -1617,10 +1620,7 @@ fn build_hadamard_runtime(
         .unwrap_or_default();
     let folded: std::collections::HashSet<String> = weight_names
         .iter()
-        .map(|n| {
-            map_gguf_name(n, arch)
-                .unwrap_or_else(|| (*n).to_string())
-        })
+        .map(|n| map_gguf_name(n, arch).unwrap_or_else(|| (*n).to_string()))
         .collect();
 
     let inverse = metadata
@@ -1628,10 +1628,7 @@ fn build_hadamard_runtime(
         .and_then(|v| v.as_string_array())
         .unwrap_or_default()
         .iter()
-        .map(|n| {
-            map_gguf_name(n, arch)
-                .unwrap_or_else(|| (*n).to_string())
-        })
+        .map(|n| map_gguf_name(n, arch).unwrap_or_else(|| (*n).to_string()))
         .collect();
 
     // GDN v-head permutation geometry: hd = ssm.state_size,
@@ -1721,11 +1718,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         .map(|arr| arr.into_iter().map(|v| v as usize).collect());
 
     let intermediate_size = get_usize("feed_forward_length")
-        .or_else(|| {
-            gemma4_ffn_sizes
-                .as_ref()
-                .and_then(|a| a.first().copied())
-        })
+        .or_else(|| gemma4_ffn_sizes.as_ref().and_then(|a| a.first().copied()))
         // nemochonk ships feed_forward_length as a per-block ARRAY (dense
         // blocks 12288, others 0) — take the first nonzero (informational
         // only; the forward reads the per-block sizes from NemoChonkExtras)
@@ -2201,9 +2194,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             .and_then(|v| v.as_u32_array())
             .map(|a| a.iter().map(|v| *v as usize).collect())
             .ok_or_else(|| {
-                LoadError::GgufParse(
-                    "missing nemochonk.expert_feed_forward_length array".into(),
-                )
+                LoadError::GgufParse("missing nemochonk.expert_feed_forward_length array".into())
             })?;
         let kv_heads: Vec<u32> = metadata
             .get(&format!("{arch}.attention.head_count_kv"))
@@ -2216,9 +2207,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         let bias_space = metadata
             .get(&format!("{arch}.router_bias_space"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                LoadError::GgufParse("missing nemochonk.router_bias_space".into())
-            })?;
+            .ok_or_else(|| LoadError::GgufParse("missing nemochonk.router_bias_space".into()))?;
         if bias_space != "score" && bias_space != "logit" {
             return Err(LoadError::GgufParse(format!(
                 "unsupported nemochonk.router_bias_space: {bias_space}"
@@ -2226,18 +2215,14 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         }
         Some(crate::config::NemoChonkExtras {
             hc: get_usize("hyper_connection.count").unwrap_or(3),
-            gdp_groups: get_usize("ssm.group_count").ok_or_else(|| {
-                LoadError::GgufParse("missing nemochonk.ssm.group_count".into())
-            })?,
-            gdp_state: get_usize("ssm.state_size").ok_or_else(|| {
-                LoadError::GgufParse("missing nemochonk.ssm.state_size".into())
-            })?,
-            gdp_inner: get_usize("ssm.inner_size").ok_or_else(|| {
-                LoadError::GgufParse("missing nemochonk.ssm.inner_size".into())
-            })?,
-            gdp_conv: get_usize("ssm.conv_kernel").ok_or_else(|| {
-                LoadError::GgufParse("missing nemochonk.ssm.conv_kernel".into())
-            })?,
+            gdp_groups: get_usize("ssm.group_count")
+                .ok_or_else(|| LoadError::GgufParse("missing nemochonk.ssm.group_count".into()))?,
+            gdp_state: get_usize("ssm.state_size")
+                .ok_or_else(|| LoadError::GgufParse("missing nemochonk.ssm.state_size".into()))?,
+            gdp_inner: get_usize("ssm.inner_size")
+                .ok_or_else(|| LoadError::GgufParse("missing nemochonk.ssm.inner_size".into()))?,
+            gdp_conv: get_usize("ssm.conv_kernel")
+                .ok_or_else(|| LoadError::GgufParse("missing nemochonk.ssm.conv_kernel".into()))?,
             gdp_householder: 3,
             gdp_dt_rank: get_usize("ssm.time_step_rank").unwrap_or(0),
             mqa_heads: get_usize("attention.head_count").ok_or_else(|| {
@@ -2250,12 +2235,9 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             idx_head_dim: get_usize("attention.indexer.key_length").unwrap_or(0),
             idx_top_k: get_usize("attention.indexer.top_k").unwrap_or(0),
             norm_eps: get_f32("attention.layer_norm_epsilon").unwrap_or(1e-5),
-            rms_eps: get_f32("attention.layer_norm_rms_epsilon")
-                .ok_or_else(|| {
-                    LoadError::GgufParse(
-                        "missing nemochonk.attention.layer_norm_rms_epsilon".into(),
-                    )
-                })?,
+            rms_eps: get_f32("attention.layer_norm_rms_epsilon").ok_or_else(|| {
+                LoadError::GgufParse("missing nemochonk.attention.layer_norm_rms_epsilon".into())
+            })?,
             n_experts: get_usize("expert_count").unwrap_or(0),
             n_experts_used: get_usize("expert_used_count").unwrap_or(0),
             n_experts_shared: get_usize("expert_shared_count").unwrap_or(0),
@@ -2276,13 +2258,26 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         .map(|nx| {
             // llama.cpp validation invariants (load_arch_hparams), fail-closed
             let _ = &kv_heads;
-            assert_eq!(nx.gdp_dt_rank, nx.gdp_groups, "nemochonk: ssm.time_step_rank must equal group_count");
-            assert_eq!(nx.gdp_inner, 64 * nx.gdp_groups, "nemochonk: ssm.inner_size must be 64*group_count");
+            assert_eq!(
+                nx.gdp_dt_rank, nx.gdp_groups,
+                "nemochonk: ssm.time_step_rank must equal group_count"
+            );
+            assert_eq!(
+                nx.gdp_inner,
+                64 * nx.gdp_groups,
+                "nemochonk: ssm.inner_size must be 64*group_count"
+            );
             assert_eq!(nx.gdp_conv, 4, "nemochonk: ssm.conv_kernel must be 4");
             assert_eq!(nx.hc, 3, "nemochonk: hyper_connection.count must be 3");
-            assert_eq!(nx.n_experts_shared, 1, "nemochonk: expert_shared_count must be 1");
+            assert_eq!(
+                nx.n_experts_shared, 1,
+                "nemochonk: expert_shared_count must be 1"
+            );
             assert!(nx.idx_top_k > 0, "nemochonk: indexer.top_k must be nonzero");
-            assert!(nx.moe_latent > 0, "nemochonk: moe_latent_size must be nonzero");
+            assert!(
+                nx.moe_latent > 0,
+                "nemochonk: moe_latent_size must be nonzero"
+            );
             nx
         })
     } else {
@@ -2412,19 +2407,11 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         deltanet_num_heads: qwen4
             .as_ref()
             .map(|_| get_usize("ssm.time_step_rank").unwrap_or(num_kv_heads))
-            .or_else(|| {
-                nemochonk
-                    .as_ref()
-                    .map(|nx| nx.gdp_groups)
-            }),
+            .or_else(|| nemochonk.as_ref().map(|nx| nx.gdp_groups)),
         deltanet_head_dim: qwen4
             .as_ref()
             .map(|_| get_usize("ssm.state_size").unwrap_or(head_dim))
-            .or_else(|| {
-                nemochonk
-                    .as_ref()
-                    .map(|nx| nx.gdp_state)
-            }),
+            .or_else(|| nemochonk.as_ref().map(|nx| nx.gdp_state)),
         ssm_a: None,
         dt_bias: None,
         rope_attn_factor: metadata
@@ -2964,9 +2951,11 @@ impl GgufLoader {
             // the adjacent-offset robustness; a SHORT file keeps adjacent
             // (the bounds check catches it).
             let num_elements: u64 = tensor_infos[idx].dims.iter().product();
-            let type_len =
-                tensor_data_size(tensor_infos[idx].dtype, num_elements, &tensor_infos[idx].dims)
-                    as usize;
+            let type_len = tensor_data_size(
+                tensor_infos[idx].dtype,
+                num_elements,
+                &tensor_infos[idx].dims,
+            ) as usize;
             tensor_byte_sizes_nonq[idx] = if type_len > 0 && adjacent > type_len {
                 type_len
             } else {
@@ -3043,13 +3032,10 @@ impl GgufLoader {
 
             let tensor_data = &data[abs_offset..abs_offset + byte_size];
             let ne = num_elements as usize;
-            check_q2_0_layout(tv.dtype, &tv.name, byte_size, ne)
-                .map_err(LoadError::GgufParse)?;
-            let mapped_name =
-                map_gguf_name(&tv.name, arch).unwrap_or_else(|| tv.name.clone());
+            check_q2_0_layout(tv.dtype, &tv.name, byte_size, ne).map_err(LoadError::GgufParse)?;
+            let mapped_name = map_gguf_name(&tv.name, arch).unwrap_or_else(|| tv.name.clone());
 
-            let is_quantized =
-                !matches!(tv.dtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let is_quantized = !matches!(tv.dtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
             // Types WITHOUT a typed consume path (Q4K/Q6K/TQ1_0/TQ2_0/Q2_0
             // have one; everything else -- Q5K, Q5_0/Q5_1, Q4_0/Q4_1, Q8_0,
             // Q2K/Q3K, IQ*) must dequantize to f32. The catch-all in
@@ -3103,8 +3089,8 @@ impl GgufLoader {
                     | GgmlType::Q5_0
             );
             // I2S/TL1 keep their special dequant routes below.
-            let force_dequant = !has_typed_path
-                && !matches!(tv.dtype, GgmlType::I2S | GgmlType::TL1);
+            let force_dequant =
+                !has_typed_path && !matches!(tv.dtype, GgmlType::I2S | GgmlType::TL1);
             let is_ple_table = mapped_name == "model.per_layer_token_embd.weight";
             if is_ple_table && has_mmap {
                 // Qwen4's n-gram table is tens of GB (160M rows x 128): keep
@@ -3281,9 +3267,7 @@ impl GgufLoader {
             // stamps `tempura.tp.embedding_sliced`) must NOT clobber the
             // verbatim vocab_size metadata — the slice's row count is
             // vocab/world, not vocab.
-            let tp_embedding_sliced = metadata
-                .get("tempura.tp.embedding_sliced")
-                .is_some();
+            let tp_embedding_sliced = metadata.get("tempura.tp.embedding_sliced").is_some();
             if let Some(vs) = vocab_size_from_embed {
                 if vs > 0 && !tp_embedding_sliced {
                     config.vocab_size = vs;
@@ -3299,12 +3283,8 @@ impl GgufLoader {
             // embedding_sliced stamp above). Unstamped files (the full
             // models) are untouched.
             if arch == "nemochonk" {
-                let tp_rank = metadata
-                    .get("tempura.tp.rank")
-                    .and_then(|v| v.as_u32());
-                let tp_world = metadata
-                    .get("tempura.tp.world")
-                    .and_then(|v| v.as_u32());
+                let tp_rank = metadata.get("tempura.tp.rank").and_then(|v| v.as_u32());
+                let tp_world = metadata.get("tempura.tp.world").and_then(|v| v.as_u32());
                 if let (Some(rank), Some(world)) = (tp_rank, tp_world) {
                     let dims = crate::tp::validate_nemochonk_composed_tp_ep(&config, world)
                         .map_err(|e| LoadError::GgufParse(e.0))?;
@@ -3317,8 +3297,9 @@ impl GgufLoader {
             }
         }
         if need_config {
-            config.use_qk_norm = (0..config.num_layers)
-                .any(|l| tensors.contains_key(&format!("model.layers.{l}.self_attn.q_norm.weight")));
+            config.use_qk_norm = (0..config.num_layers).any(|l| {
+                tensors.contains_key(&format!("model.layers.{l}.self_attn.q_norm.weight"))
+            });
 
             // Gemma-4: the rope_freqs tensor [head_dim_full/2] carries 1.0 for
             // rotating NEOX pairs and 1e30 for frozen ones (llama.cpp's
@@ -3335,9 +3316,11 @@ impl GgufLoader {
             // Detect ternary/BitNet attention weights: if Q uses Q2_0/TQ2_0,
             // the converter did NOT permute Q/K -> need NeoX RoPE even for qwen35.
             let has_ternary_attn = tensor_dtypes.iter().any(|(name, dtype)| {
-                name.contains("self_attn.q_proj") && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
+                name.contains("self_attn.q_proj")
+                    && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
             }) || mmap_ranges.iter().any(|(name, &(_, _, dtype))| {
-                name.contains("self_attn.q_proj") && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
+                name.contains("self_attn.q_proj")
+                    && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
             });
             if has_ternary_attn && config.rope_type == crate::config::RopeType::Norm {
                 config.rope_type = crate::config::RopeType::Neox;
@@ -3538,20 +3521,15 @@ impl GgufLoader {
                 }
             };
 
-            let mapped_name =
-                map_gguf_name(&info.name, arch).unwrap_or_else(|| info.name.clone());
+            let mapped_name = map_gguf_name(&info.name, arch).unwrap_or_else(|| info.name.clone());
             // deepseek2 fused 3D expert tensors: also register per-expert
             // slices (contiguous in both the raw blob and the dequanted
             // floats -- the dequant kernels are elementwise-sequential).
             if let Some(parts) = split_fused_deepseek_exps(&info.name, &info.dims, byte_size) {
                 let part_elems = ne / parts.len();
                 for (name, _dims, off, len) in parts {
-                    let mapped =
-                        map_gguf_name(&name, arch).unwrap_or_else(|| name.clone());
-                    raw_tensors.insert(
-                        mapped.clone(),
-                        tensor_data[off..off + len].to_vec(),
-                    );
+                    let mapped = map_gguf_name(&name, arch).unwrap_or_else(|| name.clone());
+                    raw_tensors.insert(mapped.clone(), tensor_data[off..off + len].to_vec());
                     tensor_dtypes.insert(mapped.clone(), info.dtype);
                     let fo = off * ne / byte_size;
                     tensors.insert(mapped, floats[fo..fo + part_elems].to_vec());
@@ -3568,9 +3546,7 @@ impl GgufLoader {
         });
 
         let mut config = extract_config(&metadata)?;
-        let tp_embedding_sliced = metadata
-            .get("tempura.tp.embedding_sliced")
-            .is_some();
+        let tp_embedding_sliced = metadata.get("tempura.tp.embedding_sliced").is_some();
         if let Some(vs) = vocab_size_from_embed {
             if vs > 0 && !tp_embedding_sliced {
                 config.vocab_size = vs;
@@ -3589,8 +3565,7 @@ impl GgufLoader {
         // f32-dequant arms of ONE TQ2_0 GGUF disagreed end-to-end,
         // 2026-12-10).
         if tensor_dtypes.iter().any(|(name, dtype)| {
-            name.contains("self_attn.q_proj")
-                && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
+            name.contains("self_attn.q_proj") && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
         }) && config.rope_type == crate::config::RopeType::Norm
         {
             config.rope_type = crate::config::RopeType::Neox;
@@ -4030,24 +4005,15 @@ mod tests {
     #[test]
     fn test_type39_bitnet_vs_upstream() {
         // bitnet.cpp producers declare arch "bitnet"
-        assert_eq!(
-            GgmlType::from_u32(39, "bitnet").unwrap(),
-            GgmlType::I2S
-        );
+        assert_eq!(GgmlType::from_u32(39, "bitnet").unwrap(), GgmlType::I2S);
         // the 36 alias stays I2S for bitnet files
-        assert_eq!(
-            GgmlType::from_u32(36, "bitnet").unwrap(),
-            GgmlType::I2S
-        );
+        assert_eq!(GgmlType::from_u32(36, "bitnet").unwrap(), GgmlType::I2S);
         // upstream archs: 39 = MXFP4 (nemochonk's experts)
         assert_eq!(
             GgmlType::from_u32(39, "nemochonk").unwrap(),
             GgmlType::Mxfp4
         );
-        assert_eq!(
-            GgmlType::from_u32(39, "llama").unwrap(),
-            GgmlType::Mxfp4
-        );
+        assert_eq!(GgmlType::from_u32(39, "llama").unwrap(), GgmlType::Mxfp4);
         // MXFP4 size math: 32 elems per 17-byte block
         assert_eq!(tensor_data_size(GgmlType::Mxfp4, 32 * 96, &[]), 17 * 96);
         // the kernels-side mapping round-trips
@@ -4069,7 +4035,10 @@ mod tests {
         assert!(check_q2_0_layout(GgmlType::Q2_0, "t", 80, 256).is_ok());
         // A short buffer that is NOT the gen-1 shape: corrupt-layout error.
         let corrupt = check_q2_0_layout(GgmlType::Q2_0, "t", 60, 256).unwrap_err();
-        assert!(corrupt.contains("corrupt or unknown layout"), "got: {corrupt}");
+        assert!(
+            corrupt.contains("corrupt or unknown layout"),
+            "got: {corrupt}"
+        );
         // Other dtypes pass through untouched.
         assert!(check_q2_0_layout(GgmlType::Q8_0, "t", 60, 256).is_ok());
     }
@@ -4089,7 +4058,11 @@ mod tests {
         let put = |md: &mut HashMap<String, GgufValue>, k: &str, v: GgufValue| {
             md.insert(k.to_string(), v);
         };
-        put(&mut md, "general.architecture", GgufValue::String("gemma4".into()));
+        put(
+            &mut md,
+            "general.architecture",
+            GgufValue::String("gemma4".into()),
+        );
         put(&mut md, "gemma4.embedding_length", GgufValue::U32(1536));
         put(
             &mut md,
@@ -4107,23 +4080,62 @@ mod tests {
         put(&mut md, "gemma4.vocab_size", GgufValue::U32(1000));
         put(&mut md, "gemma4.context_length", GgufValue::U32(4096));
         put(&mut md, "gemma4.rope.freq_base", GgufValue::F32(1000000.0));
-        put(&mut md, "gemma4.attention.layer_norm_rms_epsilon", GgufValue::F32(1e-6));
+        put(
+            &mut md,
+            "gemma4.attention.layer_norm_rms_epsilon",
+            GgufValue::F32(1e-6),
+        );
         put(&mut md, "gemma4.attention.key_length", GgufValue::U32(512));
-        put(&mut md, "gemma4.attention.value_length", GgufValue::U32(512));
-        put(&mut md, "gemma4.attention.key_length_swa", GgufValue::U32(256));
-        put(&mut md, "gemma4.attention.value_length_swa", GgufValue::U32(256));
-        put(&mut md, "gemma4.attention.sliding_window", GgufValue::U32(512));
-        put(&mut md, "gemma4.attention.shared_kv_layers", GgufValue::U32(2));
-        put(&mut md, "gemma4.embedding_length_per_layer_input", GgufValue::U32(256));
+        put(
+            &mut md,
+            "gemma4.attention.value_length",
+            GgufValue::U32(512),
+        );
+        put(
+            &mut md,
+            "gemma4.attention.key_length_swa",
+            GgufValue::U32(256),
+        );
+        put(
+            &mut md,
+            "gemma4.attention.value_length_swa",
+            GgufValue::U32(256),
+        );
+        put(
+            &mut md,
+            "gemma4.attention.sliding_window",
+            GgufValue::U32(512),
+        );
+        put(
+            &mut md,
+            "gemma4.attention.shared_kv_layers",
+            GgufValue::U32(2),
+        );
+        put(
+            &mut md,
+            "gemma4.embedding_length_per_layer_input",
+            GgufValue::U32(256),
+        );
         put(
             &mut md,
             "gemma4.attention.sliding_window_pattern",
             GgufValue::Array(
-                [1u32, 1, 1, 1, 0].iter().map(|v| GgufValue::U32(*v)).collect(),
+                [1u32, 1, 1, 1, 0]
+                    .iter()
+                    .map(|v| GgufValue::U32(*v))
+                    .collect(),
             ),
         );
-        put(&mut md, "gemma4.final_logit_softcapping", GgufValue::F32(30.0));
-        put(&mut md, "gemma4.rope.freq_base_swa", GgufValue::F32(10000.0));
+        put(
+            &mut md,
+            "gemma4.final_logit_softcapping",
+            GgufValue::F32(30.0),
+        );
+        put(
+            &mut md,
+            "gemma4.rope.freq_base_swa",
+            GgufValue::F32(10000.0),
+        );
 
         let c = extract_config(&md).unwrap();
         let g = c.gemma4.as_ref().expect("gemma4 extras");
@@ -4177,15 +4189,16 @@ mod tests {
         let mut ref_out = vec![0.0f32; BLOCKS * 256];
         tempura_kernels::ggml::dequantize::dequantize_row_q5_k(&blocks, &mut ref_out);
         let ours = dequant_q5k(&bytes, BLOCKS * 256);
-        assert_eq!(ours, ref_out, "gguf_loader Q5_K dequant must be bit-exact vs the ggml reference");
+        assert_eq!(
+            ours, ref_out,
+            "gguf_loader Q5_K dequant must be bit-exact vs the ggml reference"
+        );
     }
     #[test]
     fn test_legacy_dequants_match_ggml_reference() {
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
-        use tempura_kernels::ggml::blocks::{
-            BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1,
-        };
+        use tempura_kernels::ggml::blocks::{BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1};
         let mut rng = StdRng::seed_from_u64(20261128);
         // Finite f16 only: NaN scales would make assert_eq fail on
         // NaN != NaN even when both sides match.
@@ -4366,7 +4379,9 @@ mod tests {
         assert_eq!(parts[0].3, 32 * 64 * 2);
         // 2D tensors and per-expert views are NOT split
         assert!(split_fused_deepseek_exps("blk.1.ffn_gate.weight", &[64, 32], 128).is_none());
-        assert!(split_fused_deepseek_exps("blk.1.ffn_gate_exps.0.weight", &[64, 32, 4], 128).is_none());
+        assert!(
+            split_fused_deepseek_exps("blk.1.ffn_gate_exps.0.weight", &[64, 32, 4], 128).is_none()
+        );
     }
 
     #[test]
@@ -4624,10 +4639,18 @@ mod tests {
         let p1 = dir.join("tempura-test-split-00001-of-00002.gguf");
         let p2 = dir.join("tempura-test-split-00002-of-00002.gguf");
         // shard 1: full metadata + one tensor
-        let s1 = build_minimal_gguf(&metadata, &[("token_embd.weight", [4u64].as_slice(), 0u32, 0u64)], &tbytes);
+        let s1 = build_minimal_gguf(
+            &metadata,
+            &[("token_embd.weight", [4u64].as_slice(), 0u32, 0u64)],
+            &tbytes,
+        );
         std::fs::write(&p1, &s1).unwrap();
         // shard 2: NO metadata, second tensor
-        let s2 = build_minimal_gguf(&[], &[("output.weight", [4u64].as_slice(), 0u32, 0u64)], &tbytes);
+        let s2 = build_minimal_gguf(
+            &[],
+            &[("output.weight", [4u64].as_slice(), 0u32, 0u64)],
+            &tbytes,
+        );
         std::fs::write(&p2, &s2).unwrap();
 
         let loader = GgufLoader::from_path_quantized(&p1)
@@ -5009,7 +5032,10 @@ mod tests {
     fn test_extract_config_deepseek2() {
         let mut meta: HashMap<String, GgufValue> = HashMap::new();
         let mut kv = |k: &str, v: GgufValue| meta.insert(k.into(), v);
-        kv("general.architecture", GgufValue::String("deepseek2".into()));
+        kv(
+            "general.architecture",
+            GgufValue::String("deepseek2".into()),
+        );
         kv("deepseek2.embedding_length", GgufValue::U32(2048));
         kv("deepseek2.feed_forward_length", GgufValue::U32(2048));
         kv("deepseek2.attention.head_count", GgufValue::U32(16));
@@ -5044,7 +5070,10 @@ mod tests {
         assert_eq!(mla.v_head_dim, 128);
         assert_eq!(mla.q_head_dim, 192);
         assert_eq!(mla.q_lora_rank, 0, "lite: no q_lora key");
-        assert!((mla.yarn_log_mul - 1.0).abs() < 1e-6, "0.1 GGUF / 0.1 cancel");
+        assert!(
+            (mla.yarn_log_mul - 1.0).abs() < 1e-6,
+            "0.1 GGUF / 0.1 cancel"
+        );
         let moe = cfg.deepseek_moe.expect("moe config");
         assert_eq!(moe.expert_intermediate_size, 1536);
         assert_eq!(moe.n_shared_experts, 2);
@@ -5337,13 +5366,55 @@ mod tq_gate_tests {
                 ne: [H as u64, 1],
                 data: norm.iter().flat_map(|v| v.to_le_bytes()).collect(),
             });
-            quant_matrix(&mut tensors, format!("{p}.self_attn.q_proj.weight"), Q_DIM, H, &mut row_seed);
-            quant_matrix(&mut tensors, format!("{p}.self_attn.k_proj.weight"), KV_DIM, H, &mut row_seed);
-            quant_matrix(&mut tensors, format!("{p}.self_attn.v_proj.weight"), KV_DIM, H, &mut row_seed);
-            quant_matrix(&mut tensors, format!("{p}.self_attn.o_proj.weight"), H, Q_DIM, &mut row_seed);
-            quant_matrix(&mut tensors, format!("{p}.mlp.gate_proj.weight"), INTER, H, &mut row_seed);
-            quant_matrix(&mut tensors, format!("{p}.mlp.up_proj.weight"), INTER, H, &mut row_seed);
-            quant_matrix(&mut tensors, format!("{p}.mlp.down_proj.weight"), H, INTER, &mut row_seed);
+            quant_matrix(
+                &mut tensors,
+                format!("{p}.self_attn.q_proj.weight"),
+                Q_DIM,
+                H,
+                &mut row_seed,
+            );
+            quant_matrix(
+                &mut tensors,
+                format!("{p}.self_attn.k_proj.weight"),
+                KV_DIM,
+                H,
+                &mut row_seed,
+            );
+            quant_matrix(
+                &mut tensors,
+                format!("{p}.self_attn.v_proj.weight"),
+                KV_DIM,
+                H,
+                &mut row_seed,
+            );
+            quant_matrix(
+                &mut tensors,
+                format!("{p}.self_attn.o_proj.weight"),
+                H,
+                Q_DIM,
+                &mut row_seed,
+            );
+            quant_matrix(
+                &mut tensors,
+                format!("{p}.mlp.gate_proj.weight"),
+                INTER,
+                H,
+                &mut row_seed,
+            );
+            quant_matrix(
+                &mut tensors,
+                format!("{p}.mlp.up_proj.weight"),
+                INTER,
+                H,
+                &mut row_seed,
+            );
+            quant_matrix(
+                &mut tensors,
+                format!("{p}.mlp.down_proj.weight"),
+                H,
+                INTER,
+                &mut row_seed,
+            );
         }
         tensors.push(TestTensor {
             name: "model.norm.weight".into(),
@@ -5351,7 +5422,13 @@ mod tq_gate_tests {
             ne: [H as u64, 1],
             data: norm.iter().flat_map(|v| v.to_le_bytes()).collect(),
         });
-        quant_matrix(&mut tensors, "lm_head.weight".into(), VOCAB, H, &mut row_seed);
+        quant_matrix(
+            &mut tensors,
+            "lm_head.weight".into(),
+            VOCAB,
+            H,
+            &mut row_seed,
+        );
         assert_eq!(
             tensors.len(),
             3 + (LAYERS as usize) * 9,
@@ -5366,10 +5443,7 @@ mod tq_gate_tests {
         d
     }
 
-    fn forward_quantized_route(
-        loader: &mut Option<GgufLoader>,
-        tokens: &[u32],
-    ) -> Vec<f32> {
+    fn forward_quantized_route(loader: &mut Option<GgufLoader>, tokens: &[u32]) -> Vec<f32> {
         let cfg = loader.as_ref().unwrap().config.clone();
         let qw = loader.take().unwrap().to_quantized_weights();
         // PROJECTION-LEVEL BAND (immune to layer amplification): the
@@ -5412,7 +5486,9 @@ mod tq_gate_tests {
             "model.layers.1.mlp.down_proj.weight",
             "lm_head.weight",
         ] {
-            let (dtype, w) = qw.get_typed(name).unwrap_or_else(|| panic!("{name} not typed"));
+            let (dtype, w) = qw
+                .get_typed(name)
+                .unwrap_or_else(|| panic!("{name} not typed"));
             assert!(
                 dtype == tempura_kernels::ggml::GgmlType::TQ1_0
                     || dtype == tempura_kernels::ggml::GgmlType::TQ2_0,
@@ -5435,10 +5511,7 @@ mod tq_gate_tests {
         model.forward(&mut session, tokens)
     }
 
-    fn forward_f32_route(
-        loader: &mut Option<GgufLoader>,
-        tokens: &[u32],
-    ) -> Vec<f32> {
+    fn forward_f32_route(loader: &mut Option<GgufLoader>, tokens: &[u32]) -> Vec<f32> {
         let cfg = loader.as_ref().unwrap().config.clone();
         let qw = loader.take().unwrap().to_quantized_weights();
         let mut model =
@@ -5453,7 +5526,11 @@ mod tq_gate_tests {
     /// cancelling small values where per-element rel explodes.
     fn class_band(a: &[f32], b: &[f32]) -> (f32, f32) {
         let max_ref = a.iter().chain(b).map(|x| x.abs()).fold(0.0f32, f32::max);
-        let mad = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        let mad = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
         (mad, mad / max_ref)
     }
 
@@ -5473,7 +5550,8 @@ mod tq_gate_tests {
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
         };
-        let bytes = |name: &str| -> Vec<u8> { std::fs::read(ws.join("tests-ggml").join(name)).unwrap() };
+        let bytes =
+            |name: &str| -> Vec<u8> { std::fs::read(ws.join("tests-ggml").join(name)).unwrap() };
 
         let tq2_src = src("tq2_0_src.bin");
         let tq2_enc = quantize_row_tq2_0_ref(&tq2_src);
@@ -5503,11 +5581,10 @@ mod tq_gate_tests {
         build_tq_gguf(&file, tq, 3);
 
         // Route 1: the production mmap-quantized loader (typed registry)
-        let qloader =
-            GgufLoader::from_path_quantized(&file).expect("quantized loader must accept the TQ GGUF");
+        let qloader = GgufLoader::from_path_quantized(&file)
+            .expect("quantized loader must accept the TQ GGUF");
         // Route 2: the f32 loader (dequant_tq{1,2} -> exact f32)
-        let floader =
-            GgufLoader::from_path(&file).expect("f32 loader must accept the TQ GGUF");
+        let floader = GgufLoader::from_path(&file).expect("f32 loader must accept the TQ GGUF");
         assert_eq!(qloader.config.vocab_size, VOCAB);
         assert_eq!(qloader.config.hidden_size, H);
         assert_eq!(qloader.config.num_layers as usize, LAYERS);
@@ -5525,7 +5602,10 @@ mod tq_gate_tests {
             GgufLoader::from_path_quantized(&file).expect("reload for determinism check");
         let mut q_opt2 = Some(qloader2);
         let logits_q2 = forward_quantized_route(&mut q_opt2, &tokens);
-        assert_eq!(logits_q, logits_q2, "typed TQ route must be bit-deterministic");
+        assert_eq!(
+            logits_q, logits_q2,
+            "typed TQ route must be bit-deterministic"
+        );
 
         let mut f_opt = Some(floader);
         let logits_f = forward_f32_route(&mut f_opt, &tokens);

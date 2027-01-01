@@ -2081,8 +2081,8 @@ pub unsafe fn vec_dot_iq4_xs_q8_k_avx2(n: usize, x: &[BlockIQ4XS], y: &[BlockQ8K
             // promotion and this form agree on bits 4-5).
             let ls1 = ((((x[ibl].scales_l[ib / 2] & 0xf) as i32) | (((sh as i32) << 4) & 0x30))
                 - 32) as i16;
-            let ls2 = ((((x[ibl].scales_l[ib / 2] >> 4) as i32) | (((sh as i32) << 2) & 0x30))
-                - 32) as i16;
+            let ls2 = ((((x[ibl].scales_l[ib / 2] >> 4) as i32) | (((sh as i32) << 2) & 0x30)) - 32)
+                as i16;
             sh >>= 4;
             let p_1 = _mm256_madd_epi16(p16_1, _mm256_set1_epi16(ls1));
             let p_2 = _mm256_madd_epi16(p16_2, _mm256_set1_epi16(ls2));
@@ -2548,11 +2548,7 @@ mod tests {
         );
     }
 
-    fn iq4_band_check(
-        scalar: f32,
-        avx2: f32,
-        tag: &str,
-    ) {
+    fn iq4_band_check(scalar: f32, avx2: f32, tag: &str) {
         let rel_err = if scalar.abs() > 1e-6 {
             (scalar - avx2).abs() / scalar.abs()
         } else {
@@ -2606,8 +2602,12 @@ mod tests {
                 .map(|b| {
                     let d = f32_to_f16(0.01 + ((b * 41) % 97) as f32 / 200.0);
                     let scales_h = ((b * 131 + 17) & 0xFFFF) as u16;
-                    let scales_l =
-                        [(b * 29 + 3) as u8, (b * 43 + 11) as u8, (b * 17 + 1) as u8, 0];
+                    let scales_l = [
+                        (b * 29 + 3) as u8,
+                        (b * 43 + 11) as u8,
+                        (b * 17 + 1) as u8,
+                        0,
+                    ];
                     let qs = std::array::from_fn(|j| (b * 251 + j * 5 + 3) as u8);
                     BlockIQ4XS {
                         d,
@@ -2927,17 +2927,26 @@ mod tests {
                 scales: std::array::from_fn(|_| rng.random::<u8>() as i8),
             })
             .collect();
-        let src: Vec<f32> = (0..2048)
-            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-            .collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+        let mut y = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            8
+        ];
         quantize_row_q8_k(&src, &mut y);
 
         let scalar = vec_dot::vec_dot_q6_k_q8_k(2048, &x, &y);
         let avx2 = unsafe { vec_dot_q6_k_q8_k_avx2(2048, &x, &y) };
 
         let mad = (scalar - avx2).abs();
-        let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+        let rel = if scalar.abs() > 1e-6 {
+            mad / scalar.abs()
+        } else {
+            mad
+        };
         assert!(
             rel <= 1e-4,
             "q6_k avx2 vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
@@ -2952,7 +2961,11 @@ mod tests {
         {
             let vnni = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &x, &y) };
             let mad = (scalar - vnni).abs();
-            let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+            let rel = if scalar.abs() > 1e-6 {
+                mad / scalar.abs()
+            } else {
+                mad
+            };
             assert!(
                 rel <= 1e-4,
                 "q6_k vnni vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
@@ -3030,7 +3043,10 @@ mod tests {
         let scalar = vec_dot::vec_dot_q6_k_q8_k(512, &x, &y);
         let vnni = unsafe { vec_dot_q6_k_q8_k_vnni(512, &x, &y) };
 
-        assert_eq!(scalar, 0.0, "scalar arm: lanes 0/1 carry the magnitude; block B absorbed");
+        assert_eq!(
+            scalar, 0.0,
+            "scalar arm: lanes 0/1 carry the magnitude; block B absorbed"
+        );
         assert_eq!(vnni, 1.0, "vnni arm: sequential chain keeps block B's 1.0");
         assert_eq!(
             vnni.to_bits(),
@@ -3080,15 +3096,32 @@ mod tests {
             let mut bsums = [0i16; 16];
             bsums[0] = bsum;
             (
-                BlockQ6K { d: f16(1.0), ql, qh, scales: sc },
-                BlockQ8K { d: 1.0, qs: act, bsums },
+                BlockQ6K {
+                    d: f16(1.0),
+                    ql,
+                    qh,
+                    scales: sc,
+                },
+                BlockQ8K {
+                    d: 1.0,
+                    qs: act,
+                    bsums,
+                },
             )
         };
         for v in [28.0f32, 1.0, -24.0] {
             let (w, a) = mk(v);
-            let (p0, p1) =
-                unsafe { vec_dot_q6_k_q8_k_vnni_pair(256, std::slice::from_ref(&w), std::slice::from_ref(&w), std::slice::from_ref(&a)) };
-            let s = unsafe { vec_dot_q6_k_q8_k_vnni(256, std::slice::from_ref(&w), std::slice::from_ref(&a)) };
+            let (p0, p1) = unsafe {
+                vec_dot_q6_k_q8_k_vnni_pair(
+                    256,
+                    std::slice::from_ref(&w),
+                    std::slice::from_ref(&w),
+                    std::slice::from_ref(&a),
+                )
+            };
+            let s = unsafe {
+                vec_dot_q6_k_q8_k_vnni(256, std::slice::from_ref(&w), std::slice::from_ref(&a))
+            };
             assert_eq!(p0.to_bits(), s.to_bits(), "pair x0 mismatch at v={v}");
             assert_eq!(p1.to_bits(), s.to_bits(), "pair x1 mismatch at v={v}");
         }
@@ -3101,22 +3134,40 @@ mod tests {
                     let ql: [u8; 128] = std::array::from_fn(|_| rng.random::<u8>());
                     let qh: [u8; 64] = std::array::from_fn(|_| rng.random::<u8>());
                     let scales: [i8; 16] = std::array::from_fn(|_| rng.random::<u8>() as i8);
-                    BlockQ6K { d: f16(0.01 + rng.random::<f32>() * 0.5), ql, qh, scales }
+                    BlockQ6K {
+                        d: f16(0.01 + rng.random::<f32>() * 0.5),
+                        ql,
+                        qh,
+                        scales,
+                    }
                 })
                 .collect()
         };
         let x0 = gen();
         let x1 = gen();
-        let src: Vec<f32> = (0..2048)
-            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-            .collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+        let mut y = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            8
+        ];
         quantize_row_q8_k(&src, &mut y);
         let (p0, p1) = unsafe { vec_dot_q6_k_q8_k_vnni_pair(2048, &x0, &x1, &y) };
         let s0 = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &x0, &y) };
         let s1 = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &x1, &y) };
-        assert_eq!(p0.to_bits(), s0.to_bits(), "pair x0 mismatch on the fixture");
-        assert_eq!(p1.to_bits(), s1.to_bits(), "pair x1 mismatch on the fixture");
+        assert_eq!(
+            p0.to_bits(),
+            s0.to_bits(),
+            "pair x0 mismatch on the fixture"
+        );
+        assert_eq!(
+            p1.to_bits(),
+            s1.to_bits(),
+            "pair x1 mismatch on the fixture"
+        );
     }
 
     // -- The Q4_K CONSTRUCTED COUNTEREXAMPLES + identity gates (wave-1
@@ -3160,10 +3211,7 @@ mod tests {
         }
         let mut bsums = [0i16; 16];
         for g in 0..16 {
-            let s: i32 = a_act[g * 16..g * 16 + 16]
-                .iter()
-                .map(|&v| v as i32)
-                .sum();
+            let s: i32 = a_act[g * 16..g * 16 + 16].iter().map(|&v| v as i32).sum();
             bsums[g] = s as i16;
         }
         BlockQ8K {
@@ -3440,10 +3488,15 @@ mod tests {
                 qs: std::array::from_fn(|_| rng.random::<u8>()),
             })
             .collect();
-        let src: Vec<f32> = (0..2048)
-            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-            .collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+        let mut y = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            8
+        ];
         quantize_row_q8_k(&src, &mut y);
 
         let t = unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(2048, &x, &y) };
@@ -3520,10 +3573,15 @@ mod tests {
         let w0 = gen();
         let w1 = gen();
         let mut mk_act = || -> Vec<BlockQ8K> {
-            let src: Vec<f32> = (0..2048)
-                .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-                .collect();
-            let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+            let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+            let mut y = vec![
+                BlockQ8K {
+                    d: 0.0,
+                    qs: [0i8; 256],
+                    bsums: [0i16; 16]
+                };
+                8
+            ];
             quantize_row_q8_k(&src, &mut y);
             y
         };
@@ -3559,8 +3617,7 @@ mod tests {
         let wts = [&w0, &w1, &w1, &w0];
         for (rr, row) in d44.iter().enumerate() {
             for (ww, got) in row.iter().enumerate() {
-                let single =
-                    unsafe { vec_dot_q4_k_q8_k_vnni(2048, wts[ww], acts[rr]) };
+                let single = unsafe { vec_dot_q4_k_q8_k_vnni(2048, wts[ww], acts[rr]) };
                 assert_eq!(
                     got.to_bits(),
                     single.to_bits(),
@@ -3618,10 +3675,15 @@ mod tests {
                 })
                 .collect();
             let mk_act = |rng: &mut rand::rngs::StdRng| -> Vec<BlockQ8K> {
-                let src: Vec<f32> = (0..2048)
-                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-                    .collect();
-                let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+                let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+                let mut y = vec![
+                    BlockQ8K {
+                        d: 0.0,
+                        qs: [0i8; 256],
+                        bsums: [0i16; 16]
+                    };
+                    8
+                ];
                 quantize_row_q8_k(&src, &mut y);
                 y
             };
@@ -3692,10 +3754,15 @@ mod tests {
                 qs: std::array::from_fn(|_| rng.random::<u8>()),
             })
             .collect();
-        let src: Vec<f32> = (0..2048)
-            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
-            .collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        let src: Vec<f32> = (0..2048).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+        let mut y = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            8
+        ];
         quantize_row_q8_k(&src, &mut y);
 
         for k in [256, 1024, 2048] {
@@ -3703,7 +3770,11 @@ mod tests {
             let scalar = vec_dot::vec_dot_q4_k_q8_k(k, &x[..nb], &y[..nb]);
             let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(k, &x[..nb], &y[..nb]) };
             let mad = (scalar - vnni).abs();
-            let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+            let rel = if scalar.abs() > 1e-6 {
+                mad / scalar.abs()
+            } else {
+                mad
+            };
             assert!(
                 rel <= 1e-4,
                 "q4_k vnni vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
@@ -3711,7 +3782,6 @@ mod tests {
             eprintln!("q4_k vnni fixture k={k}: rel={rel:.3e}");
         }
     }
-
 
     #[test]
     fn avx2_quantize_q8_0_matches_scalar() {
@@ -4182,7 +4252,14 @@ mod tests {
         }
 
         fn zero_act_row(nb: usize) -> Vec<BlockQ8K> {
-            vec![BlockQ8K { d: 1.0, qs: [0i8; 256], bsums: [0i16; 16] }; nb]
+            vec![
+                BlockQ8K {
+                    d: 1.0,
+                    qs: [0i8; 256],
+                    bsums: [0i16; 16]
+                };
+                nb
+            ]
         }
 
         /// One CE evaluated on every arm: scalar twin, avx2 twin,
@@ -4229,7 +4306,9 @@ mod tests {
             let w = [x.to_vec(), z.clone(), z.clone(), z.clone()];
             let a = [y.to_vec(), za.clone(), za.clone(), za.clone()];
             let a44 = unsafe {
-                vec_dot_q4k_q8k_avx512_4x4(n, &w[0], &w[1], &w[2], &w[3], &a[0], &a[1], &a[2], &a[3])
+                vec_dot_q4k_q8k_avx512_4x4(
+                    n, &w[0], &w[1], &w[2], &w[3], &a[0], &a[1], &a[2], &a[3],
+                )
             };
             let d44 = vec_dot_q4k_q8k_dispatch_4x4(
                 n, &w[0], &w[1], &w[2], &w[3], &a[0], &a[1], &a[2], &a[3],

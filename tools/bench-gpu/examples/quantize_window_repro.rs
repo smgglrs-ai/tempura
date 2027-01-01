@@ -94,10 +94,7 @@ fn build_block(rng: &mut Rng, out: &mut [u32]) {
     }
 }
 
-fn upload<T: cutile::DType + Default + Clone>(
-    host: &[T],
-    stream: &Arc<Stream>,
-) -> Arc<Tensor<T>> {
+fn upload<T: cutile::DType + Default + Clone>(host: &[T], stream: &Arc<Stream>) -> Arc<Tensor<T>> {
     api::copy_host_vec_to_device(&Arc::new(host.to_vec()))
         .sync_on(stream)
         .expect("host->device upload")
@@ -136,20 +133,42 @@ fn main() {
         .new_stream()
         .expect("stream");
     let oxide = OxideQ4kGemv::try_load(stream.clone()).expect("oxide q4k load");
-    println!("quantize_window_repro: sm120_kpar={} mma128={}",
-        oxide.has_sm120_kpar(), oxide.has_mma128_batch());
+    println!(
+        "quantize_window_repro: sm120_kpar={} mma128={}",
+        oxide.has_sm120_kpar(),
+        oxide.has_mma128_batch()
+    );
 
     // --- Part 1: quantize_q8_1_window coverage on a FRESH zeroed scratch ---
     // x = 1.0 everywhere: every written qs word is nonzero (8 packed q8
     // bytes of +-1/d8), so a zero word = a block the launch never covered.
     println!("\n[coverage] quantize_q8_1_window(x=1.0) on fresh zeroed scratch:");
-    println!("  {:>10} {:>14} {:>14} {:>14} {:>14}", "(m, k)", "qs words", "qs ZERO", "first-zero", "ds ZERO");
+    println!(
+        "  {:>10} {:>14} {:>14} {:>14} {:>14}",
+        "(m, k)", "qs words", "qs ZERO", "first-zero", "ds ZERO"
+    );
     let mut coverage_fail = false;
-    for &(m, k) in &[(1usize, 4096usize), (16, 4096), (17, 4096), (32, 4096), (64, 4096), (64, 256), (128, 4096)] {
+    for &(m, k) in &[
+        (1usize, 4096usize),
+        (16, 4096),
+        (17, 4096),
+        (32, 4096),
+        (64, 4096),
+        (64, 256),
+        (128, 4096),
+    ] {
         let x_host = vec![1.0f32; m * k];
         let x = upload(&x_host, &stream);
-        let x_qs = Arc::new(api::zeros::<u32>(&[m * k / 4]).sync_on(&stream).expect("qs"));
-        let x_ds = Arc::new(api::zeros::<u32>(&[m * k.div_ceil(32)]).sync_on(&stream).expect("ds"));
+        let x_qs = Arc::new(
+            api::zeros::<u32>(&[m * k / 4])
+                .sync_on(&stream)
+                .expect("qs"),
+        );
+        let x_ds = Arc::new(
+            api::zeros::<u32>(&[m * k.div_ceil(32)])
+                .sync_on(&stream)
+                .expect("ds"),
+        );
         oxide
             .quantize_q8_1_window(&x, 0, &x_qs, &x_ds, m, k)
             .expect("quantize_q8_1_window");
@@ -164,7 +183,9 @@ fn main() {
             format!("({m},{k})"),
             qs.len(),
             qs_zero,
-            first_zero.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+            first_zero
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "-".into()),
             ds_zero,
         );
         if qs_zero != 0 || ds_zero != 0 {
@@ -194,8 +215,16 @@ fn main() {
     for &m in &[16usize, 17, 64, 128] {
         let x_host = vec![1.0f32; m * k];
         let x = upload(&x_host, &stream);
-        let x_qs = Arc::new(api::zeros::<u32>(&[m * k / 4]).sync_on(&stream).expect("qs"));
-        let x_ds = Arc::new(api::zeros::<u32>(&[m * k.div_ceil(32)]).sync_on(&stream).expect("ds"));
+        let x_qs = Arc::new(
+            api::zeros::<u32>(&[m * k / 4])
+                .sync_on(&stream)
+                .expect("qs"),
+        );
+        let x_ds = Arc::new(
+            api::zeros::<u32>(&[m * k.div_ceil(32)])
+                .sync_on(&stream)
+                .expect("ds"),
+        );
         let out = Arc::new(api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out"));
         oxide
             .forward_mma128_batch_d2d_rows(&x, 0, &packed, &out, 0, m, n, k_blocks, &x_qs, &x_ds)
@@ -204,10 +233,18 @@ fn main() {
         let zero_rows: Vec<usize> = (0..m)
             .filter(|&r| got[r * n..(r + 1) * n].iter().all(|v| v.to_bits() == 0))
             .collect();
-        let status = if zero_rows.is_empty() { "OK" } else { "ZERO-ROWS" };
+        let status = if zero_rows.is_empty() {
+            "OK"
+        } else {
+            "ZERO-ROWS"
+        };
         println!(
             "  m={m:>3}: {status} (all-zero rows: {} of {m})",
-            if zero_rows.is_empty() { "none".into() } else { row_ranges(&zero_rows) }
+            if zero_rows.is_empty() {
+                "none".into()
+            } else {
+                row_ranges(&zero_rows)
+            }
         );
         if !zero_rows.is_empty() {
             gemm_fail = true;

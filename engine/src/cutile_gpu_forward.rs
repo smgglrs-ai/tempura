@@ -81,6 +81,7 @@ use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
+use crate::session::InferenceSession;
 use cuda_core::sys::CUdeviceptr;
 use cuda_core::Stream;
 use cutile::api;
@@ -91,19 +92,18 @@ use tempura_kernels::cutile_elementwise::CutileElementwise;
 use tempura_kernels::cutile_flash_attention::{CutileFlashAttention, PrefillAttnScratch};
 use tempura_kernels::cutile_matmul::CutileMatMul;
 use tempura_kernels::cutile_quantized_gemm::{
-    CutileQ2Gemv, CutileQ4Gemv, CutileQ6kGemv, Q2_0_PACKED_U32S, Q2_0_QK,
-    Q4K_PACKED_U32S, Q6K_PACKED_U32S, Q6K_QK,
+    CutileQ2Gemv, CutileQ4Gemv, CutileQ6kGemv, Q2_0_PACKED_U32S, Q2_0_QK, Q4K_PACKED_U32S,
+    Q6K_PACKED_U32S, Q6K_QK,
 };
 use tempura_kernels::cutile_rmsnorm::{CutileRmsNorm, RmsnormScratch};
-use crate::session::InferenceSession;
 use tempura_kernels::cutile_rope::{CutileRoPE, RopeScratch};
 use tempura_kernels::kv_scatter_write::KvScatterWrite;
+use tempura_kernels::moe_route_ptx::MoeRoutePtx;
 use tempura_kernels::mxfp4_dispatch::MxfpGemm;
 use tempura_kernels::oxide_decode_attn_host::OxideDecodeAttn;
 use tempura_kernels::oxide_q2_gemv_host::OxideQ2Gemv;
 use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
 use tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv;
-use tempura_kernels::moe_route_ptx::MoeRoutePtx;
 use tempura_kernels::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE};
 
 use crate::config::ModelConfig;
@@ -159,7 +159,10 @@ struct PrefillGraph {
 
 impl Drop for PrefillGraph {
     fn drop(&mut self) {
-        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        let _ = self
+            .device
+            .primary_context()
+            .and_then(|c| c.bind_to_thread());
         if !self.cu_exec.is_null() {
             let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(self.cu_exec) };
         }
@@ -175,7 +178,10 @@ unsafe impl Sync for PrefillGraph {}
 
 impl Drop for DecodeGraph {
     fn drop(&mut self) {
-        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        let _ = self
+            .device
+            .primary_context()
+            .and_then(|c| c.bind_to_thread());
         if !self.cu_exec.is_null() {
             let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(self.cu_exec) };
         }
@@ -233,7 +239,10 @@ struct MlaDecodeGraph {
 
 impl Drop for MlaDecodeGraph {
     fn drop(&mut self) {
-        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        let _ = self
+            .device
+            .primary_context()
+            .and_then(|c| c.bind_to_thread());
         if !self.cu_exec.is_null() {
             let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(self.cu_exec) };
         }
@@ -288,7 +297,10 @@ struct HybridDecodeGraph {
 
 impl Drop for HybridDecodeGraph {
     fn drop(&mut self) {
-        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        let _ = self
+            .device
+            .primary_context()
+            .and_then(|c| c.bind_to_thread());
         if !self.cu_exec.is_null() {
             let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(self.cu_exec) };
         }
@@ -313,10 +325,7 @@ enum Q4Break {
     /// pool_scores (plain launch) + host top-k + cells H2D. `qi_r` is
     /// the layer's roped indexer query -- the replay's plain
     /// pool_scores launch reads it, so the graph set keeps it alive.
-    Qsa {
-        gi: usize,
-        qi_r: Arc<Tensor<f32>>,
-    },
+    Qsa { gi: usize, qi_r: Arc<Tensor<f32>> },
 }
 
 /// One captured segment of the qwen4 m=1 decode step + the host break
@@ -371,7 +380,10 @@ impl Drop for Qwen4DecodeGraph {
                 Q4_LIVE_GRAPHS.load(std::sync::atomic::Ordering::Relaxed)
             );
         }
-        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        let _ = self
+            .device
+            .primary_context()
+            .and_then(|c| c.bind_to_thread());
         for seg in &self.segs {
             if !seg.cu_exec.is_null() {
                 let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(seg.cu_exec) };
@@ -391,8 +403,7 @@ unsafe impl Sync for Qwen4DecodeGraph {}
 /// Number of live qwen4 decode graphs (instrumentation:
 /// TEMPURA_Q4_POOL_STATS — the per-session capture supply scales with
 /// this, and the retention curve is the OOM signature).
-static Q4_LIVE_GRAPHS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static Q4_LIVE_GRAPHS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Output of one qwen4 m=1 step: the full logits row (sampled sessions,
 /// host sampling) or the on-device greedy-argmax token (pure-greedy
@@ -998,7 +1009,10 @@ struct F32DequantEntry {
 
 impl F32DequantCache {
     fn new(budget: u64) -> Self {
-        F32DequantCache { budget, ..Default::default() }
+        F32DequantCache {
+            budget,
+            ..Default::default()
+        }
     }
 }
 
@@ -1041,11 +1055,9 @@ fn dequant_q4k_rows(
                     let p4 = byte(ps1, i);
                     let p8 = byte(ps2, i);
                     sc_arr[i as usize] = (p0 & 0x3F) as u8;
-                    sc_arr[4 + i as usize] =
-                        (((p8 & 0x0F) | ((p0 >> 6) << 4)) & 0x3F) as u8;
+                    sc_arr[4 + i as usize] = (((p8 & 0x0F) | ((p0 >> 6) << 4)) & 0x3F) as u8;
                     m_arr[i as usize] = (p4 & 0x3F) as u8;
-                    m_arr[4 + i as usize] =
-                        (((p8 >> 4) | ((p4 >> 6) << 4)) & 0x3F) as u8;
+                    m_arr[4 + i as usize] = (((p8 >> 4) | ((p4 >> 6) << 4)) & 0x3F) as u8;
                 }
                 (d_v, dmin_v, sc_arr, m_arr)
             } else {
@@ -1064,7 +1076,11 @@ fn dequant_q4k_rows(
                 }
                 (d_v, dmin_v, sc_arr, m_arr)
             };
-            let nibble_base = if u32s_per_block == 36 { base + 4 } else { base + 10 };
+            let nibble_base = if u32s_per_block == 36 {
+                base + 4
+            } else {
+                base + 10
+            };
             for j in 0..4usize {
                 let sc_lo = sc[2 * j] as f32;
                 let sc_hi = sc[2 * j + 1] as f32;
@@ -1776,12 +1792,7 @@ impl Qwen4ResGpu {
         let arc = self.block_cell_arc(stream, h);
         let ptr = arc.device_pointer().cu_deviceptr();
         unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                ptr,
-                stream.context().clone(),
-                vec![h as i32],
-                vec![1],
-            )
+            Tensor::<f32>::borrow_raw_parts(ptr, stream.context().clone(), vec![h as i32], vec![1])
         }
     }
 }
@@ -2107,8 +2118,7 @@ pub struct CutileGpuModel {
     /// h != h_pad models (Qwen2.5: rmsnorm emits h_pad=4096-strided rows,
     /// weights are native k=3584 -- the GEMM needs contiguous k). Keyed by
     /// (m_pad, k); grow-once per chunk shape.
-    mxfp4_compact_scratch:
-        RefCell<std::collections::HashMap<(usize, usize), Arc<Tensor<f32>>>>,
+    mxfp4_compact_scratch: RefCell<std::collections::HashMap<(usize, usize), Arc<Tensor<f32>>>>,
     /// [m, h_pad] pad buffers for the decode path's o_proj / down_proj
     /// residual-add operands (h != h_pad models, e.g. Qwen2.5 h=3584 ->
     /// h_pad=4096). Two separate maps: the add kernels read both buffers
@@ -2496,7 +2506,10 @@ struct BatchDecodeGraph {
 
 impl Drop for BatchDecodeGraph {
     fn drop(&mut self) {
-        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        let _ = self
+            .device
+            .primary_context()
+            .and_then(|c| c.bind_to_thread());
         if !self.cu_exec.is_null() {
             let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(self.cu_exec) };
         }
@@ -2714,7 +2727,10 @@ impl CutileGpuModel {
             .into();
 
         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-            eprintln!("[upload] f32 {name}: n={n} k={k_raw} bytes={}", n * k_pad * 4);
+            eprintln!(
+                "[upload] f32 {name}: n={n} k={k_raw} bytes={}",
+                n * k_pad * 4
+            );
         }
         device_weights.insert(
             name.to_string(),
@@ -2849,9 +2865,7 @@ impl CutileGpuModel {
         n: usize,
         k: usize,
     ) -> Result<(), tempura_kernels::KernelError> {
-        use tempura_kernels::gpu_block_layout::{
-            Q2_0_BLOCK_BYTES, Q2_0_PACKED_U32S, Q2_0_QK,
-        };
+        use tempura_kernels::gpu_block_layout::{Q2_0_BLOCK_BYTES, Q2_0_PACKED_U32S, Q2_0_QK};
         debug_assert!(
             k % Q2_0_QK == 0,
             "k={k} must be a multiple of Q2_0_QK={Q2_0_QK}"
@@ -2962,7 +2976,10 @@ impl CutileGpuModel {
             .into();
 
         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-            eprintln!("[upload] q6k {name}: n={n} k_blocks={k_blocks} bytes={}", total_u32s * 4);
+            eprintln!(
+                "[upload] q6k {name}: n={n} k_blocks={k_blocks} bytes={}",
+                total_u32s * 4
+            );
         }
         device_weights_q6k.insert(
             name.to_string(),
@@ -3009,13 +3026,12 @@ impl CutileGpuModel {
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            let tensor: Arc<Tensor<u32>> =
-                api::copy_host_vec_to_device(&Arc::new(raw_u32))
-                    .sync_on(stream)
-                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
-                    .reshape(&[n * k_blocks * 36])
-                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
-                    .into();
+            let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(raw_u32))
+                .sync_on(stream)
+                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                .reshape(&[n * k_blocks * 36])
+                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                .into();
             device_weights_q4k.insert(
                 name.to_string(),
                 DeviceWeightQ4K {
@@ -3074,7 +3090,10 @@ impl CutileGpuModel {
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-            eprintln!("[upload] q4k-bytes {name}: n={n} k={k} bytes={}", total_u32s * 4);
+            eprintln!(
+                "[upload] q4k-bytes {name}: n={n} k={k} bytes={}",
+                total_u32s * 4
+            );
         }
         device_weights_q4k.insert(
             name.to_string(),
@@ -3146,7 +3165,10 @@ impl CutileGpuModel {
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-            eprintln!("[upload] q6k-requant {name}: n={n} k={k} k_store={k_store} bytes={}", total_u32s * 4);
+            eprintln!(
+                "[upload] q6k-requant {name}: n={n} k={k} k_store={k_store} bytes={}",
+                total_u32s * 4
+            );
         }
         device_weights_q6k.insert(
             name.to_string(),
@@ -3255,7 +3277,10 @@ impl CutileGpuModel {
             .into();
 
         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-            eprintln!("[upload] q4k {name}: n={n} k_blocks={k_blocks} bytes={}", total_u32s * 4);
+            eprintln!(
+                "[upload] q4k {name}: n={n} k_blocks={k_blocks} bytes={}",
+                total_u32s * 4
+            );
         }
         device_weights_q4k.insert(
             name.to_string(),
@@ -3333,7 +3358,10 @@ impl CutileGpuModel {
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-            eprintln!("[upload] q4k-raw {name}: n={n} k_blocks={k_blocks} bytes={}", n * k_blocks * 144);
+            eprintln!(
+                "[upload] q4k-raw {name}: n={n} k_blocks={k_blocks} bytes={}",
+                n * k_blocks * 144
+            );
         }
         device_weights_q4k.insert(
             name.to_string(),
@@ -3804,10 +3832,7 @@ impl CutileGpuModel {
             if let Some(b) = Self::dequantize(qw, &format!("{p}.ssm.conv1d.bias"), conv_dim) {
                 small.insert(format!("{p}.ssm.conv1d.bias"), upl(b)?);
             } else {
-                small.insert(
-                    format!("{p}.ssm.conv1d.bias"),
-                    upl(vec![0.0f32; conv_dim])?,
-                );
+                small.insert(format!("{p}.ssm.conv1d.bias"), upl(vec![0.0f32; conv_dim])?);
             }
             match Self::dequantize(qw, &format!("{p}.ssm.norm.weight"), hd) {
                 Some(w) => {
@@ -3846,19 +3871,65 @@ impl CutileGpuModel {
                     || dw_q2.contains_key(name)
             }
             if has_in_proj {
-                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &in_proj_name, 4 * dn_dim, h)?;
+                Self::try_upload_proj_std(
+                    matmul,
+                    dw,
+                    dw_q4k,
+                    dw_q6k,
+                    dw_q2,
+                    qw,
+                    &in_proj_name,
+                    4 * dn_dim,
+                    h,
+                )?;
             } else {
-                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &qkv_name, qkv_cols, h)?;
-                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &gate_name, dn_dim, h)?;
+                Self::try_upload_proj_std(
+                    matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &qkv_name, qkv_cols, h,
+                )?;
+                Self::try_upload_proj_std(
+                    matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &gate_name, dn_dim, h,
+                )?;
             }
             let has_ba = proj_cols(&ba_name).is_some();
             if has_ba {
-                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &ba_name, 2 * heads, h)?;
+                Self::try_upload_proj_std(
+                    matmul,
+                    dw,
+                    dw_q4k,
+                    dw_q6k,
+                    dw_q2,
+                    qw,
+                    &ba_name,
+                    2 * heads,
+                    h,
+                )?;
             } else {
-                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &alpha_name, heads, h)?;
-                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &beta_name, heads, h)?;
+                Self::try_upload_proj_std(
+                    matmul,
+                    dw,
+                    dw_q4k,
+                    dw_q6k,
+                    dw_q2,
+                    qw,
+                    &alpha_name,
+                    heads,
+                    h,
+                )?;
+                Self::try_upload_proj_std(
+                    matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &beta_name, heads, h,
+                )?;
             }
-            Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &out_proj_name, h, dn_dim)?;
+            Self::try_upload_proj_std(
+                matmul,
+                dw,
+                dw_q4k,
+                dw_q6k,
+                dw_q2,
+                qw,
+                &out_proj_name,
+                h,
+                dn_dim,
+            )?;
 
             // Every projection must have landed (a missing one means the
             // host bridge is the only correct path).
@@ -3866,10 +3937,14 @@ impl CutileGpuModel {
             if has_in_proj {
                 ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &in_proj_name);
             } else {
-                ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &qkv_name) && landed(dw, dw_q4k, dw_q6k, dw_q2, &gate_name);
+                ok = ok
+                    && landed(dw, dw_q4k, dw_q6k, dw_q2, &qkv_name)
+                    && landed(dw, dw_q4k, dw_q6k, dw_q2, &gate_name);
             }
             if !has_ba {
-                ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &alpha_name) && landed(dw, dw_q4k, dw_q6k, dw_q2, &beta_name);
+                ok = ok
+                    && landed(dw, dw_q4k, dw_q6k, dw_q2, &alpha_name)
+                    && landed(dw, dw_q4k, dw_q6k, dw_q2, &beta_name);
             } else {
                 ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &ba_name);
             }
@@ -3926,12 +4001,7 @@ impl CutileGpuModel {
                 .map(|_| zeros(state_n).map(Some))
                 .collect::<Result<Vec<_>, _>>()?,
             hist: (0..dn_layers)
-                .map(|i| {
-                    Ok([
-                        Some(zeros(hist_n[i])?),
-                        Some(zeros(hist_n[i])?),
-                    ])
-                })
+                .map(|i| Ok([Some(zeros(hist_n[i])?), Some(zeros(hist_n[i])?)]))
                 .collect::<Result<Vec<_>, _>>()?,
             hist_cur: vec![0; dn_layers],
             state_n,
@@ -4087,13 +4157,11 @@ impl CutileGpuModel {
              kv_heads={n_kv_heads}, hd={head_dim}, rope_dim={rope_dim}, fused_q={})",
             q_cols.iter().any(|&c| c == 2 * q_dim)
         );
-        let q_bias_zeros: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(vec![
-            0.0f32;
-            n_heads * head_dim
-        ]))
-        .sync_on(stream)
-        .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
-        .into();
+        let q_bias_zeros: Arc<Tensor<f32>> =
+            api::copy_host_vec_to_device(&Arc::new(vec![0.0f32; n_heads * head_dim]))
+                .sync_on(stream)
+                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                .into();
         Ok(Some(HybridAttnState {
             q_cols,
             q_bias_zeros,
@@ -4189,8 +4257,7 @@ impl CutileGpuModel {
                         .sync_on(stream)
                         .expect("warmup: bias dummy alloc failed"),
                 );
-                let dummy_tensor =
-                    Arc::try_unwrap(dummy).expect("warmup dummy uniquely owned");
+                let dummy_tensor = Arc::try_unwrap(dummy).expect("warmup dummy uniquely owned");
                 let part = dummy_tensor.partition([b]);
                 let (part, _) = unsafe {
                     tempura_kernels::cutile_elementwise::kernels::cutile_bias_add_rows_tiled(
@@ -4224,8 +4291,8 @@ impl CutileGpuModel {
             };
             let dummy_x = mk(self.config.head_dim);
             let dummy_cs = mk(half);
-            let z_tensor = Arc::try_unwrap(mk(self.config.head_dim))
-                .expect("warmup rope z uniquely owned");
+            let z_tensor =
+                Arc::try_unwrap(mk(self.config.head_dim)).expect("warmup rope z uniquely owned");
             let (z_out, _x, _c, _s, _pos) = unsafe {
                 tempura_kernels::cutile_rope::kernels::cutile_rope_table_tiled(
                     z_tensor.partition([b]),
@@ -4305,9 +4372,12 @@ impl CutileGpuModel {
                     }
                     let x = mk_x(w.k_blocks * Q4K_BLOCK_SIZE);
                     if let Err(e) = self.q4k_gemv.forward_d2d(&x, &w.tensor, w.n, w.k_blocks) {
-                        panic!("warmup: cuTile Q4K GEMV (k_blocks={}) failed: {e} -- this \
+                        panic!(
+                            "warmup: cuTile Q4K GEMV (k_blocks={}) failed: {e} -- this \
                                 fallback path is broken for this model and would fail at \
-                                first dispatch on hosts without the oxide PTX", w.k_blocks);
+                                first dispatch on hosts without the oxide PTX",
+                            w.k_blocks
+                        );
                     }
                 }
             }
@@ -4318,9 +4388,12 @@ impl CutileGpuModel {
                     self.q6k_gemv
                         .forward_d2d(&x, &w.tensor, w.n, w.k_blocks)
                         .unwrap_or_else(|e| {
-                            panic!("warmup: cuTile Q6K GEMV (k_blocks={}) failed: {e} -- this \
+                            panic!(
+                                "warmup: cuTile Q6K GEMV (k_blocks={}) failed: {e} -- this \
                                     fallback path is broken for this model and would fail at \
-                                    first dispatch on hosts without the oxide PTX", w.k_blocks)
+                                    first dispatch on hosts without the oxide PTX",
+                                w.k_blocks
+                            )
                         });
                 }
             }
@@ -4331,9 +4404,12 @@ impl CutileGpuModel {
                     self.q2_gemv
                         .forward_d2d(&x, &w.tensor, w.n, w.k_blocks)
                         .unwrap_or_else(|e| {
-                            panic!("warmup: cuTile Q2_0 GEMV (k_blocks={}) failed: {e} -- this \
+                            panic!(
+                                "warmup: cuTile Q2_0 GEMV (k_blocks={}) failed: {e} -- this \
                                     fallback path is broken for this model and would fail at \
-                                    first dispatch on hosts without the oxide PTX", w.k_blocks)
+                                    first dispatch on hosts without the oxide PTX",
+                                w.k_blocks
+                            )
                         });
                 }
             }
@@ -4363,16 +4439,14 @@ impl CutileGpuModel {
     /// - MLA / gemma-4: prefill + m=1 steps through [`Self::forward`]
     ///   (the production dispatch, incl. the MLA decode graph).
     /// TEMPURA_NO_JIT_WARMUP=1 (checked by the caller) bisects off.
-    pub fn warmup_family_forwards(
-        &self,
-        qw: &QuantizedWeights,
-        gpu_kv_cache: &mut CutileKvCache,
-    ) {
+    pub fn warmup_family_forwards(&self, qw: &QuantizedWeights, gpu_kv_cache: &mut CutileKvCache) {
         let t0 = std::time::Instant::now();
         let cfg = &self.config;
         let vocab_floor = (cfg.vocab_size.saturating_sub(2)).max(1) as u32;
         let tokens = |m: usize| -> Vec<u32> {
-            (0..m).map(|i| ((i as u32 * 7 + 1) % vocab_floor) + 1).collect()
+            (0..m)
+                .map(|i| ((i as u32 * 7 + 1) % vocab_floor) + 1)
+                .collect()
         };
         let mk_session = || InferenceSession::new(cfg, crate::TraceLevel::Off, 99);
         let mut warmed_any = false;
@@ -4652,26 +4726,25 @@ impl CutileGpuModel {
                 ] {
                     let name = format!("{p}.{suffix}.weight");
                     if let Some(w) = qw.get_f32(&name) {
-                        Self::upload_norm_weight(
-                            matmul.stream(),
-                            &mut nw,
-                            &name,
-                            w,
-                            len,
-                            pad,
-                        )?;
+                        Self::upload_norm_weight(matmul.stream(), &mut nw, &name, w, len, pad)?;
                     }
                 }
             }
             if g4x.ple_dim > 0 {
                 let ple_total = g4x.ple_dim * config.num_layers;
-                try_proj("model.per_layer_model_proj.weight".to_string(), ple_total, h)?;
+                try_proj(
+                    "model.per_layer_model_proj.weight".to_string(),
+                    ple_total,
+                    h,
+                )?;
                 // The PLE projection norm, with the CPU path's folded
                 // 1/sqrt(2) constant premultiplied into the weights (the
                 // GPU block-rmsnorm applies x*inv*w).
                 if let Some(w) = qw.get_f32("model.per_layer_proj_norm.weight") {
-                    let folded: Vec<f32> =
-                        w.iter().map(|v| v * std::f32::consts::FRAC_1_SQRT_2).collect();
+                    let folded: Vec<f32> = w
+                        .iter()
+                        .map(|v| v * std::f32::consts::FRAC_1_SQRT_2)
+                        .collect();
                     Self::upload_norm_weight(
                         matmul.stream(),
                         &mut nw,
@@ -4719,8 +4792,9 @@ impl CutileGpuModel {
             let q_dim_m = n_heads * q_head_d;
             let vo_dim = n_heads * v_head_d;
             let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
-            let s_inter =
-                ds.map(|d| d.n_shared_experts * d.expert_intermediate_size).unwrap_or(0);
+            let s_inter = ds
+                .map(|d| d.n_shared_experts * d.expert_intermediate_size)
+                .unwrap_or(0);
             // Q6K-padded K for the expert down-projections (k=1408 ->
             // 1536 on V2-Lite: Q4K/Q6K blocks are 256-wide).
             let e_inter_q6k = e_inter.div_ceil(Q6K_QK) * Q6K_QK;
@@ -4743,7 +4817,11 @@ impl CutileGpuModel {
 
                 // -- attention projections ------------------------------------
                 if mlax.q_lora_rank > 0 {
-                    try_proj(format!("{p}.self_attn.q_a_proj.weight"), mlax.q_lora_rank, h)?;
+                    try_proj(
+                        format!("{p}.self_attn.q_a_proj.weight"),
+                        mlax.q_lora_rank,
+                        h,
+                    )?;
                     try_proj(
                         format!("{p}.self_attn.q_b_proj.weight"),
                         q_dim_m,
@@ -4752,14 +4830,17 @@ impl CutileGpuModel {
                 } else {
                     try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim_m, h)?;
                 }
-                try_proj(format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), cache_d, h)?;
+                try_proj(
+                    format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                    cache_d,
+                    h,
+                )?;
                 try_proj(format!("{p}.self_attn.o_proj.weight"), h, vo_dim)?;
 
                 // k_b per head: Q5_0 (ne0=nope is not QK4K-divisible) or
                 // f32 -> f32 dequant, [kv_lora][nope] matmul_bt per head.
                 let kb_name = format!("{p}.self_attn.k_b_proj.weight");
-                let kb_f32: Option<Vec<f32>> = if let Some((dtype, bytes)) =
-                    qw.get_typed(&kb_name)
+                let kb_f32: Option<Vec<f32>> = if let Some((dtype, bytes)) = qw.get_typed(&kb_name)
                 {
                     Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
                         dtype,
@@ -4798,22 +4879,22 @@ impl CutileGpuModel {
                 // native f32 -- whichever serves it).
                 let vb_name = format!("{p}.self_attn.v_b_proj.weight");
                 let vb_q4k = qw.get_q4k(&vb_name).map(|b| b.to_vec());
-                let vb_f32: Option<Vec<f32>> =
-                    if let Some((dtype, bytes)) = qw.get_typed(&vb_name) {
-                        Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                            dtype,
-                            bytes,
-                            n_heads * v_head_d * kv_lora,
-                        ))
-                    } else if let Some(bytes) = &vb_q4k {
-                        Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                            tempura_kernels::ggml::GgmlType::Q4K,
-                            bytes,
-                            n_heads * v_head_d * kv_lora,
-                        ))
-                    } else {
-                        qw.get_f32(&vb_name).map(|w| w.to_vec())
-                    };
+                let vb_f32: Option<Vec<f32>> = if let Some((dtype, bytes)) = qw.get_typed(&vb_name)
+                {
+                    Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        dtype,
+                        bytes,
+                        n_heads * v_head_d * kv_lora,
+                    ))
+                } else if let Some(bytes) = &vb_q4k {
+                    Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        tempura_kernels::ggml::GgmlType::Q4K,
+                        bytes,
+                        n_heads * v_head_d * kv_lora,
+                    ))
+                } else {
+                    qw.get_f32(&vb_name).map(|w| w.to_vec())
+                };
                 if let Some(bytes) = &vb_q4k {
                     let hb = bytes.len() / n_heads;
                     for hd in 0..n_heads {
@@ -4857,14 +4938,7 @@ impl CutileGpuModel {
                 ] {
                     let name = format!("{p}.{suffix}.weight");
                     if let Some(w) = qw.get_f32(&name) {
-                        Self::upload_norm_weight(
-                            matmul.stream(),
-                            &mut nw,
-                            &name,
-                            w,
-                            len,
-                            pad,
-                        )?;
+                        Self::upload_norm_weight(matmul.stream(), &mut nw, &name, w, len, pad)?;
                     }
                 }
 
@@ -4876,20 +4950,22 @@ impl CutileGpuModel {
                     // V2-Lite: 10944 % 256 != 0) -> f32 dequant.
                     let down = format!("{p}.mlp.down_proj.weight");
                     if qw.get_q4k(&down).is_none() {
-                        let w: Option<Vec<f32>> =
-                            if let Some((dtype, bytes)) = qw.get_typed(&down) {
-                                Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                                    dtype, bytes, h * inter,
-                                ))
-                            } else {
-                                qw.get_f32(&down).map(|w| w.to_vec())
-                            };
+                        let w: Option<Vec<f32>> = if let Some((dtype, bytes)) = qw.get_typed(&down)
+                        {
+                            Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                dtype,
+                                bytes,
+                                h * inter,
+                            ))
+                        } else {
+                            qw.get_f32(&down).map(|w| w.to_vec())
+                        };
                         match w {
                             Some(w) => pend_f32.push((down, w, h, inter)),
                             None => {
-                                return Err(tempura_kernels::KernelError::InvalidConfig(
-                                    format!("MLA upload: {down} not found"),
-                                ));
+                                return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                                    "MLA upload: {down} not found"
+                                )));
                             }
                         }
                     } else {
@@ -4918,15 +4994,15 @@ impl CutileGpuModel {
                     // -- the blob substitutes the 64 uploads instead of
                     // duplicating them (~zero net VRAM; duplicating both
                     // OOM'd the 8-chunk ppl at chunk 3).
-                    let blob_bytes_per_expert =
-                        e_inter * (h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
+                    let blob_bytes_per_expert = e_inter * (h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
                     let moe_blob_ok = upload_raw_q4k
                         && e_inter > 0
                         && h % Q4K_BLOCK_SIZE == 0
                         && (0..config.n_experts).all(|e| {
                             qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
                                 .map_or(false, |b| b.len() == blob_bytes_per_expert)
-                                && qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                && qw
+                                    .get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
                                     .map_or(false, |b| b.len() == blob_bytes_per_expert)
                         });
                     // Grouped Q6K DOWN blob (mla-fast4): when EVERY
@@ -4975,8 +5051,7 @@ impl CutileGpuModel {
                         // as-is.
                         let down = format!("{ep}.down_proj.weight");
                         if let Some(bytes) = qw.get_q4k(&down) {
-                            let k_from_bytes =
-                                bytes.len() / (h * Q4K_BLOCK_BYTES) * Q4K_BLOCK_SIZE;
+                            let k_from_bytes = bytes.len() / (h * Q4K_BLOCK_BYTES) * Q4K_BLOCK_SIZE;
                             pend_q4k.push((down, bytes.to_vec(), h, k_from_bytes));
                         } else {
                             let w: Option<Vec<f32>> =
@@ -5000,7 +5075,10 @@ impl CutileGpuModel {
                                         // IDENTICAL, so the per-slot math
                                         // is bit-identical either way.
                                         moe_blob_down.extend(Self::encode_q6k_padded(
-                                            &w, h, e_inter, e_inter_q6k,
+                                            &w,
+                                            h,
+                                            e_inter,
+                                            e_inter_q6k,
                                         )?);
                                     } else {
                                         pend_q6k.push((down, w, h, e_inter, e_inter_q6k));
@@ -5018,18 +5096,8 @@ impl CutileGpuModel {
                         let n_blob = config.n_experts * e_inter;
                         // Deferred through pend_q4k: the try_proj closure
                         // still holds the dw_q4k borrow here.
-                        pend_q4k.push((
-                            format!("{p}.mlp.moe_blob.gate"),
-                            moe_blob_gate,
-                            n_blob,
-                            h,
-                        ));
-                        pend_q4k.push((
-                            format!("{p}.mlp.moe_blob.up"),
-                            moe_blob_up,
-                            n_blob,
-                            h,
-                        ));
+                        pend_q4k.push((format!("{p}.mlp.moe_blob.gate"), moe_blob_gate, n_blob, h));
+                        pend_q4k.push((format!("{p}.mlp.moe_blob.up"), moe_blob_up, n_blob, h));
                         for e in 0..config.n_experts {
                             let ep = format!("{p}.mlp.experts.{e}");
                             moe_blob_views.push((
@@ -5057,11 +5125,7 @@ impl CutileGpuModel {
                             s_inter,
                             h,
                         )?;
-                        try_proj(
-                            format!("{p}.mlp.shared_experts.up_proj.weight"),
-                            s_inter,
-                            h,
-                        )?;
+                        try_proj(format!("{p}.mlp.shared_experts.up_proj.weight"), s_inter, h)?;
                         try_proj(
                             format!("{p}.mlp.shared_experts.down_proj.weight"),
                             h,
@@ -5138,12 +5202,13 @@ impl CutileGpuModel {
                 let dbn = format!("{p}.mlp.moe_blob.down");
                 let kb = e_inter_q6k / Q6K_QK;
                 let n_blob = config.n_experts * h;
-                let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(moe_blob_down))
-                    .sync_on(matmul.stream())
-                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
-                    .reshape(&[n_blob * kb * Q6K_PACKED_U32S])
-                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
-                    .into();
+                let tensor: Arc<Tensor<u32>> =
+                    api::copy_host_vec_to_device(&Arc::new(moe_blob_down))
+                        .sync_on(matmul.stream())
+                        .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                        .reshape(&[n_blob * kb * Q6K_PACKED_U32S])
+                        .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                        .into();
                 if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
                     eprintln!(
                         "[upload] q6k moe down blob {dbn}: experts={} n={h} k_store={e_inter_q6k} bytes={}",
@@ -5153,7 +5218,8 @@ impl CutileGpuModel {
                 }
                 for e in 0..config.n_experts {
                     let dptr = tensor.device_pointer().cu_deviceptr()
-                        + ((e * h * kb * Q6K_PACKED_U32S) as u64 * std::mem::size_of::<u32>() as u64);
+                        + ((e * h * kb * Q6K_PACKED_U32S) as u64
+                            * std::mem::size_of::<u32>() as u64);
                     // SAFETY: the view aliases the blob's storage at a
                     // 4-byte aligned offset (212 B per Q6K block); the
                     // blob tensor is kept alive by the same dw_q6k map
@@ -5340,7 +5406,11 @@ impl CutileGpuModel {
                             h,
                         ));
                         jobs.push((sh_up, s_inter, h));
-                        jobs.push((format!("{p}.mlp.shared_experts.down_proj.weight"), h, s_inter));
+                        jobs.push((
+                            format!("{p}.mlp.shared_experts.down_proj.weight"),
+                            h,
+                            s_inter,
+                        ));
                         jobs.push((format!("{p}.mlp.gate_inp_shexp.weight"), 1, h));
                     }
                 }
@@ -5441,14 +5511,10 @@ impl CutileGpuModel {
                     // mmap_q4k/mmap_q6k).
                     let e_inter_l = out_cols(&e0g, h)
                         .or_else(|| {
-                            qw.get_q4k(&e0g).map(|b| {
-                                b.len() / ((h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES)
-                            })
+                            qw.get_q4k(&e0g)
+                                .map(|b| b.len() / ((h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES))
                         })
-                        .or_else(|| {
-                            qw.get_q6k(&e0g)
-                                .map(|b| b.len() / ((h / Q6K_QK) * 210))
-                        });
+                        .or_else(|| qw.get_q6k(&e0g).map(|b| b.len() / ((h / Q6K_QK) * 210)));
                     let Some(e_inter_l) = e_inter_l else {
                         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
                             let mut mlp: Vec<String> = Vec::new();
@@ -5480,7 +5546,8 @@ impl CutileGpuModel {
                         && (0..n_experts).all(|e| {
                             qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
                                 .map_or(false, |b| b.len() == gu_bytes)
-                                && qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                && qw
+                                    .get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
                                     .map_or(false, |b| b.len() == gu_bytes)
                         });
                     let gu_q6k = !gu_q4k
@@ -5528,8 +5595,7 @@ impl CutileGpuModel {
                             let dn = format!("{p}.mlp.experts.{e}.down_proj.weight");
                             dw_q4k.contains_key(&dn)
                                 && qw.get_q4k(&dn).map_or(false, |b| {
-                                    b.len()
-                                        == h * (e_inter_l / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES
+                                    b.len() == h * (e_inter_l / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES
                                 })
                         });
                     let down_q6k = !down_q4k
@@ -5614,27 +5680,23 @@ impl CutileGpuModel {
                         for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
                             let mut blob: Vec<u32> = Vec::new();
                             for e in 0..n_experts {
-                                let name =
-                                    format!("{p}.mlp.experts.{e}.{kind}.weight");
+                                let name = format!("{p}.mlp.experts.{e}.{kind}.weight");
                                 let data = Self::dequantize(qw, &name, e_inter_l * h)
                                     .expect("qwen4 moe gu blob: dequantize failed");
                                 blob.extend(Self::encode_q6k_padded(
-                                    &data,
-                                    e_inter_l,
-                                    h,
-                                    k_store_gu,
+                                    &data, e_inter_l, h, k_store_gu,
                                 )?);
                             }
                             let tensor: Arc<Tensor<u32>> =
                                 api::copy_host_vec_to_device(&Arc::new(blob))
                                     .sync_on(matmul.stream())
-                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
-                                        e.to_string(),
-                                    ))?
+                                    .map_err(|e| {
+                                        tempura_kernels::KernelError::InvalidConfig(e.to_string())
+                                    })?
                                     .reshape(&[n_blob_gu * kb * Q6K_PACKED_U32S])
-                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
-                                        e.to_string(),
-                                    ))?
+                                    .map_err(|e| {
+                                        tempura_kernels::KernelError::InvalidConfig(e.to_string())
+                                    })?
                                     .into();
                             dw_q6k.insert(
                                 format!("{p}.mlp.moe_blob.{blob_name}"),
@@ -5727,13 +5789,13 @@ impl CutileGpuModel {
                         let tensor: Arc<Tensor<u32>> =
                             api::copy_host_vec_to_device(&Arc::new(blob_down))
                                 .sync_on(matmul.stream())
-                                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
-                                    e.to_string(),
-                                ))?
+                                .map_err(|e| {
+                                    tempura_kernels::KernelError::InvalidConfig(e.to_string())
+                                })?
                                 .reshape(&[n_experts * h * kb * Q6K_PACKED_U32S])
-                                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
-                                    e.to_string(),
-                                ))?
+                                .map_err(|e| {
+                                    tempura_kernels::KernelError::InvalidConfig(e.to_string())
+                                })?
                                 .into();
                         dw_q6k.insert(
                             format!("{p}.mlp.moe_blob.down"),
@@ -5812,69 +5874,53 @@ impl CutileGpuModel {
         } else
         // -- standard (Llama-shaped) upload loop -----------------------------
         {
-        for layer in 0..config.num_layers {
-            let p = format!("model.layers.{layer}");
+            for layer in 0..config.num_layers {
+                let p = format!("model.layers.{layer}");
 
-            // Hybrid (v1): the attention sublayers run on the HOST — their
-            // Q/K/V/O weights stay CPU/mmap-resident (NOT uploaded, NOT
-            // freed; see the keep-list in CutileInferenceWrapper::
-            // load_quantized). The GPU carries the FFNs + lm_head only.
-            let attn_on_gpu = config.layer_kinds.is_none();
+                // Hybrid (v1): the attention sublayers run on the HOST — their
+                // Q/K/V/O weights stay CPU/mmap-resident (NOT uploaded, NOT
+                // freed; see the keep-list in CutileInferenceWrapper::
+                // load_quantized). The GPU carries the FFNs + lm_head only.
+                let attn_on_gpu = config.layer_kinds.is_none();
 
-            // Q / K / V projections: [q_dim/kv_dim, h]
-            if attn_on_gpu {
-                try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim, h)?;
-                try_proj(format!("{p}.self_attn.k_proj.weight"), kv_dim, h)?;
-                try_proj(format!("{p}.self_attn.v_proj.weight"), kv_dim, h)?;
-
-                // O projection: [h, q_dim]
-                try_proj(format!("{p}.self_attn.o_proj.weight"), h, q_dim)?;
-            }
-
-            // FFN projections: gate/up [inter, h], down [h, inter]
-            try_proj(format!("{p}.mlp.gate_proj.weight"), inter, h)?;
-            try_proj(format!("{p}.mlp.up_proj.weight"), inter, h)?;
-            try_proj(format!("{p}.mlp.down_proj.weight"), h, inter)?;
-
-            // MXFP4 tiled upload: dequant Q4K -> f32 -> MXFP4 tiled format for sm_120a.
-            // Best-effort; silently skips if shape is incompatible or Q4K data absent.
-            if !mxfp4_tiling_disabled {
-                let mut mxfp4_candidates: Vec<(String, usize, usize)> = vec![
-                    (format!("{p}.mlp.gate_proj.weight"), inter, h),
-                    (format!("{p}.mlp.up_proj.weight"), inter, h),
-                    (format!("{p}.mlp.down_proj.weight"), h, inter),
-                ];
+                // Q / K / V projections: [q_dim/kv_dim, h]
                 if attn_on_gpu {
-                    mxfp4_candidates.extend([
-                        (format!("{p}.self_attn.q_proj.weight"), q_dim, h),
-                        (format!("{p}.self_attn.k_proj.weight"), kv_dim, h),
-                        (format!("{p}.self_attn.v_proj.weight"), kv_dim, h),
-                        (format!("{p}.self_attn.o_proj.weight"), h, q_dim),
-                    ]);
+                    try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim, h)?;
+                    try_proj(format!("{p}.self_attn.k_proj.weight"), kv_dim, h)?;
+                    try_proj(format!("{p}.self_attn.v_proj.weight"), kv_dim, h)?;
+
+                    // O projection: [h, q_dim]
+                    try_proj(format!("{p}.self_attn.o_proj.weight"), h, q_dim)?;
                 }
-                for (wname, n_dim, k_dim) in mxfp4_candidates {
-                    // Try Q4K first (quantized GGUF), then BF16 (full-precision
-                    // GGUF), then Q6K (lossy double-quantization -- see
-                    // maybe_upload_mxfp4_tiled_from_q6k; Q4_K_M down_proj).
-                    // Only one will succeed; the others return false without
-                    // touching GPU state.
-                    let q4k_ok = match Self::maybe_upload_mxfp4_tiled_from_q4k(
-                        matmul.stream(),
-                        &mut dw_mxfp4_tiled,
-                        qw,
-                        &wname,
-                        n_dim,
-                        k_dim,
-                    ) {
-                        Ok(ok) => ok,
-                        Err(e) => {
-                            eprintln!("[mxfp4] tiled q4k {wname}: {e}");
-                            false
-                        }
-                    };
-                    let mut uploaded = q4k_ok;
-                    if !uploaded {
-                        uploaded = match Self::maybe_upload_mxfp4_tiled_from_bf16(
+
+                // FFN projections: gate/up [inter, h], down [h, inter]
+                try_proj(format!("{p}.mlp.gate_proj.weight"), inter, h)?;
+                try_proj(format!("{p}.mlp.up_proj.weight"), inter, h)?;
+                try_proj(format!("{p}.mlp.down_proj.weight"), h, inter)?;
+
+                // MXFP4 tiled upload: dequant Q4K -> f32 -> MXFP4 tiled format for sm_120a.
+                // Best-effort; silently skips if shape is incompatible or Q4K data absent.
+                if !mxfp4_tiling_disabled {
+                    let mut mxfp4_candidates: Vec<(String, usize, usize)> = vec![
+                        (format!("{p}.mlp.gate_proj.weight"), inter, h),
+                        (format!("{p}.mlp.up_proj.weight"), inter, h),
+                        (format!("{p}.mlp.down_proj.weight"), h, inter),
+                    ];
+                    if attn_on_gpu {
+                        mxfp4_candidates.extend([
+                            (format!("{p}.self_attn.q_proj.weight"), q_dim, h),
+                            (format!("{p}.self_attn.k_proj.weight"), kv_dim, h),
+                            (format!("{p}.self_attn.v_proj.weight"), kv_dim, h),
+                            (format!("{p}.self_attn.o_proj.weight"), h, q_dim),
+                        ]);
+                    }
+                    for (wname, n_dim, k_dim) in mxfp4_candidates {
+                        // Try Q4K first (quantized GGUF), then BF16 (full-precision
+                        // GGUF), then Q6K (lossy double-quantization -- see
+                        // maybe_upload_mxfp4_tiled_from_q6k; Q4_K_M down_proj).
+                        // Only one will succeed; the others return false without
+                        // touching GPU state.
+                        let q4k_ok = match Self::maybe_upload_mxfp4_tiled_from_q4k(
                             matmul.stream(),
                             &mut dw_mxfp4_tiled,
                             qw,
@@ -5884,70 +5930,86 @@ impl CutileGpuModel {
                         ) {
                             Ok(ok) => ok,
                             Err(e) => {
-                                eprintln!("[mxfp4] tiled bf16 {wname}: {e}");
+                                eprintln!("[mxfp4] tiled q4k {wname}: {e}");
                                 false
                             }
                         };
-                    }
-                    if !uploaded {
-                        if let Err(e) = Self::maybe_upload_mxfp4_tiled_from_q6k(
-                            matmul.stream(),
-                            &mut dw_mxfp4_tiled,
-                            qw,
-                            &wname,
-                            n_dim,
-                            k_dim,
-                        ) {
-                            eprintln!("[mxfp4] tiled q6k {wname}: {e}");
+                        let mut uploaded = q4k_ok;
+                        if !uploaded {
+                            uploaded = match Self::maybe_upload_mxfp4_tiled_from_bf16(
+                                matmul.stream(),
+                                &mut dw_mxfp4_tiled,
+                                qw,
+                                &wname,
+                                n_dim,
+                                k_dim,
+                            ) {
+                                Ok(ok) => ok,
+                                Err(e) => {
+                                    eprintln!("[mxfp4] tiled bf16 {wname}: {e}");
+                                    false
+                                }
+                            };
+                        }
+                        if !uploaded {
+                            if let Err(e) = Self::maybe_upload_mxfp4_tiled_from_q6k(
+                                matmul.stream(),
+                                &mut dw_mxfp4_tiled,
+                                qw,
+                                &wname,
+                                n_dim,
+                                k_dim,
+                            ) {
+                                eprintln!("[mxfp4] tiled q6k {wname}: {e}");
+                            }
                         }
                     }
                 }
-            }
 
-            // RMSNorm weights -- pre-upload so forward_device never copies them per token.
-            if let Some(w) = qw.get_f32(&format!("{p}.input_layernorm.weight")) {
-                Self::upload_norm_weight(
-                    matmul.stream(),
-                    &mut nw,
-                    &format!("{p}.input_layernorm.weight"),
-                    w,
-                    h,
-                    h_pad,
-                )?;
+                // RMSNorm weights -- pre-upload so forward_device never copies them per token.
+                if let Some(w) = qw.get_f32(&format!("{p}.input_layernorm.weight")) {
+                    Self::upload_norm_weight(
+                        matmul.stream(),
+                        &mut nw,
+                        &format!("{p}.input_layernorm.weight"),
+                        w,
+                        h,
+                        h_pad,
+                    )?;
+                }
+                if let Some(w) = qw.get_f32(&format!("{p}.post_attention_layernorm.weight")) {
+                    Self::upload_norm_weight(
+                        matmul.stream(),
+                        &mut nw,
+                        &format!("{p}.post_attention_layernorm.weight"),
+                        w,
+                        h,
+                        h_pad,
+                    )?;
+                }
+                // Gemma-2 output norms (attn / FFN outputs before the residual
+                // adds; GGUF post_attention_norm / post_ffw_norm).
+                if let Some(w) = qw.get_f32(&format!("{p}.self_attn.post_attention_norm.weight")) {
+                    Self::upload_norm_weight(
+                        matmul.stream(),
+                        &mut nw,
+                        &format!("{p}.self_attn.post_attention_norm.weight"),
+                        w,
+                        h,
+                        h_pad,
+                    )?;
+                }
+                if let Some(w) = qw.get_f32(&format!("{p}.mlp.post_ffw_norm.weight")) {
+                    Self::upload_norm_weight(
+                        matmul.stream(),
+                        &mut nw,
+                        &format!("{p}.mlp.post_ffw_norm.weight"),
+                        w,
+                        h,
+                        h_pad,
+                    )?;
+                }
             }
-            if let Some(w) = qw.get_f32(&format!("{p}.post_attention_layernorm.weight")) {
-                Self::upload_norm_weight(
-                    matmul.stream(),
-                    &mut nw,
-                    &format!("{p}.post_attention_layernorm.weight"),
-                    w,
-                    h,
-                    h_pad,
-                )?;
-            }
-            // Gemma-2 output norms (attn / FFN outputs before the residual
-            // adds; GGUF post_attention_norm / post_ffw_norm).
-            if let Some(w) = qw.get_f32(&format!("{p}.self_attn.post_attention_norm.weight")) {
-                Self::upload_norm_weight(
-                    matmul.stream(),
-                    &mut nw,
-                    &format!("{p}.self_attn.post_attention_norm.weight"),
-                    w,
-                    h,
-                    h_pad,
-                )?;
-            }
-            if let Some(w) = qw.get_f32(&format!("{p}.mlp.post_ffw_norm.weight")) {
-                Self::upload_norm_weight(
-                    matmul.stream(),
-                    &mut nw,
-                    &format!("{p}.mlp.post_ffw_norm.weight"),
-                    w,
-                    h,
-                    h_pad,
-                )?;
-            }
-        }
         } // end standard (non-gemma-4) upload
 
         // Final norm weight.
@@ -5963,7 +6025,15 @@ impl CutileGpuModel {
         let gdn_state: Option<GdnGpuState> = if config.layer_kinds.is_some()
             && std::env::var("TEMPURA_NO_GDN_GPU").as_deref() != Ok("1")
         {
-            match Self::upload_gdn(&matmul, qw, config, &mut dw, &mut dw_q4k, &mut dw_q6k, &mut dw_q2) {
+            match Self::upload_gdn(
+                &matmul,
+                qw,
+                config,
+                &mut dw,
+                &mut dw_q4k,
+                &mut dw_q6k,
+                &mut dw_q2,
+            ) {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("[gdn-gpu] upload failed, host bridge covers: {e}");
@@ -5981,8 +6051,7 @@ impl CutileGpuModel {
         let hybrid_attn_state: Option<HybridAttnState> = if config.layer_kinds.is_some()
             && std::env::var("TEMPURA_NO_ATTN_GPU").as_deref() != Ok("1")
         {
-            match Self::upload_hybrid_attn(&matmul, qw, config, &mut dw, &mut nw, &mut qkv_biases)
-            {
+            match Self::upload_hybrid_attn(&matmul, qw, config, &mut dw, &mut nw, &mut qkv_biases) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("[hybrid-attn-gpu] upload failed, host bridge covers: {e}");
@@ -6536,13 +6605,10 @@ impl CutileGpuModel {
         // The batched absorb/v_b kernels' whole-blob f32 weights.
         if let Some(ms) = mla.as_ref() {
             for (kind, name, w) in mla_blobs {
-                let tensor: Arc<Tensor<f32>> =
-                    api::copy_host_vec_to_device(&Arc::new(w))
-                        .sync_on(matmul.stream())
-                        .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
-                            e.to_string(),
-                        ))?
-                        .into();
+                let tensor: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(w))
+                    .sync_on(matmul.stream())
+                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                    .into();
                 let mut bufs = if kind == 0 {
                     ms.kb_blobs.borrow_mut()
                 } else {
@@ -6573,22 +6639,13 @@ impl CutileGpuModel {
         };
         // Stage-3 resident-path state (small tensors + GDN geometry);
         // TEMPURA_NO_Q4_RES=1 keeps it off (the stage-1 bridge covers).
-        let q4_res_state = if config.qwen4.is_some()
-            && std::env::var("TEMPURA_NO_Q4_RES").is_err()
+        let q4_res_state = if config.qwen4.is_some() && std::env::var("TEMPURA_NO_Q4_RES").is_err()
         {
-            Self::upload_qwen4_res(
-                matmul.stream(),
-                qw,
-                config,
-                &dw,
-                &dw_q4k,
-                &dw_q6k,
-                &dw_q2,
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("[q4-res] upload failed ({e}) -- stage-1 bridge covers");
-                None
-            })
+            Self::upload_qwen4_res(matmul.stream(), qw, config, &dw, &dw_q4k, &dw_q6k, &dw_q2)
+                .unwrap_or_else(|e| {
+                    eprintln!("[q4-res] upload failed ({e}) -- stage-1 bridge covers");
+                    None
+                })
         } else {
             None
         };
@@ -6639,9 +6696,7 @@ impl CutileGpuModel {
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
             d2h_staging: RefCell::new(None),
-            pageable_d2h: Cell::new(
-                std::env::var("TEMPURA_PAGEABLE_D2H").as_deref() == Ok("1"),
-            ),
+            pageable_d2h: Cell::new(std::env::var("TEMPURA_PAGEABLE_D2H").as_deref() == Ok("1")),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: dw_mxfp4_tiled,
             mxfp4_gemm,
@@ -6696,9 +6751,7 @@ impl CutileGpuModel {
             prefill_scratch: RefCell::new(std::array::from_fn(|_| None)),
             prefill_mxfp4_packed: RefCell::new(None),
             prefill_mxfp4_scales: RefCell::new(None),
-            f32_dequant_cache: RefCell::new(F32DequantCache::new(
-                f32_dequant_cache_budget(),
-            )),
+            f32_dequant_cache: RefCell::new(F32DequantCache::new(f32_dequant_cache_budget())),
             d_embed,
             d_kv_len,
             kv_len_stage,
@@ -6915,19 +6968,19 @@ impl CutileGpuModel {
             None
         } else {
             match OxideDecodeAttn::new(matmul.stream().clone()) {
-            Ok(oda) => {
-                eprintln!(
-                    "[cutile] oxide decode-attn loaded (batch={}, splitk={})",
-                    oda.has_batch(),
-                    oda.has_splitk()
-                );
-                Some(oda)
+                Ok(oda) => {
+                    eprintln!(
+                        "[cutile] oxide decode-attn loaded (batch={}, splitk={})",
+                        oda.has_batch(),
+                        oda.has_splitk()
+                    );
+                    Some(oda)
+                }
+                Err(e) => {
+                    eprintln!("[cutile] oxide decode-attn unavailable: {e}");
+                    None
+                }
             }
-            Err(e) => {
-                eprintln!("[cutile] oxide decode-attn unavailable: {e}");
-                None
-            }
-        }
         };
         // Split-K decode attention scratch: one stable-address buffer for the
         // CUDA graph's lifetime (pointer baked in at capture, never reallocated).
@@ -7152,9 +7205,7 @@ impl CutileGpuModel {
             q4_moe_pf_test_off: Cell::new(false),
             q4_moe_pf_calls: std::sync::atomic::AtomicU64::new(0),
             d2h_staging: RefCell::new(None),
-            pageable_d2h: Cell::new(
-                std::env::var("TEMPURA_PAGEABLE_D2H").as_deref() == Ok("1"),
-            ),
+            pageable_d2h: Cell::new(std::env::var("TEMPURA_PAGEABLE_D2H").as_deref() == Ok("1")),
             is_hybrid: false,
             layer_kinds: None,
             hadamard: None,
@@ -7220,9 +7271,7 @@ impl CutileGpuModel {
             prefill_scratch: RefCell::new(std::array::from_fn(|_| None)),
             prefill_mxfp4_packed: RefCell::new(None),
             prefill_mxfp4_scales: RefCell::new(None),
-            f32_dequant_cache: RefCell::new(F32DequantCache::new(
-                f32_dequant_cache_budget(),
-            )),
+            f32_dequant_cache: RefCell::new(F32DequantCache::new(f32_dequant_cache_budget())),
             d_embed,
             d_kv_len,
             kv_len_stage,
@@ -7349,11 +7398,13 @@ impl CutileGpuModel {
         self.gdn.borrow().is_some()
     }
 
-    pub fn free_vram_bytes(&self) -> usize {        let device = self.matmul.stream().context().device();
+    pub fn free_vram_bytes(&self) -> usize {
+        let device = self.matmul.stream().context().device();
         let _ = device.primary_context().and_then(|c| c.bind_to_thread());
         let mut free: usize = 0;
         let mut total: usize = 0;
-        let rc = unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free as *mut _, &mut total as *mut _) };
+        let rc =
+            unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free as *mut _, &mut total as *mut _) };
         if rc != 0 {
             eprintln!("[cutile] cuMemGetInfo_v2 failed (rc={rc}); assuming 0 free VRAM");
             return 0;
@@ -7729,7 +7780,8 @@ impl CutileGpuModel {
             let host = self.download_device_tensor(t);
             return host[(m - 1) * valid..].to_vec();
         }
-        let src = t.device_pointer().cu_deviceptr() + (((m - 1) * pad) * std::mem::size_of::<f32>()) as u64;
+        let src = t.device_pointer().cu_deviceptr()
+            + (((m - 1) * pad) * std::mem::size_of::<f32>()) as u64;
         if self.pageable_d2h.get() {
             let mut out = vec![0.0f32; valid];
             unsafe {
@@ -7781,12 +7833,7 @@ impl CutileGpuModel {
         if self.pageable_d2h.get() {
             let mut out = vec![0.0f32; n];
             unsafe {
-                cuda_core::memcpy_dtoh_async::<f32>(
-                    out.as_mut_ptr(),
-                    src,
-                    n,
-                    self.matmul.stream(),
-                )
+                cuda_core::memcpy_dtoh_async::<f32>(out.as_mut_ptr(), src, n, self.matmul.stream())
             }
             .expect("download_range: D->H copy failed");
             self.matmul
@@ -7803,10 +7850,7 @@ impl CutileGpuModel {
     /// monotonic map, so forward_greedy's GPU-side argmax needs no change.
     fn download_logits(&self, t: &Arc<Tensor<f32>>) -> Vec<f32> {
         let mut logits = self.download_device_tensor(t);
-        crate::model::apply_final_logit_softcap(
-            &mut logits,
-            self.config.final_logit_softcapping,
-        );
+        crate::model::apply_final_logit_softcap(&mut logits, self.config.final_logit_softcapping);
         logits
     }
 
@@ -7903,9 +7947,7 @@ impl CutileGpuModel {
                 Ok(tensor) if tensor.size() == n_pad => tensor
                     .reshape(&[n_pad])
                     .expect("add_device_scratch_rot: reshape failed"),
-                _ => panic!(
-                    "MLA graph: add rotation cell {n_pad}/{cell} missing at capture"
-                ),
+                _ => panic!("MLA graph: add rotation cell {n_pad}/{cell} missing at capture"),
             },
             None => panic!("MLA graph: add rotation cell {n_pad}/{cell} not pre-allocated"),
         };
@@ -8042,12 +8084,7 @@ impl CutileGpuModel {
                 .forward_gemv_coalesced_d2d_into(a, &dw.tensor, out_tensor, dw.n, dw.k_pad)
         } else {
             tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
-                stream,
-                a,
-                &dw.tensor,
-                out_tensor,
-                dw.n,
-                dw.k_pad,
+                stream, a, &dw.tensor, out_tensor, dw.n, dw.k_pad,
             )
             .map(Arc::new)
         };
@@ -8057,10 +8094,18 @@ impl CutileGpuModel {
                     let ref_out = self.gemm_d2d(a, weight_name, 1);
                     let r = self.download_device_tensor(&result);
                     let o = self.download_device_tensor(&ref_out);
-                    let md = r.iter().zip(o.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                    let md = r
+                        .iter()
+                        .zip(o.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
                     eprintln!(
                         "[hybrid-gemv-dbg] {}: n={} k_pad={} a={:?} maxdiff={:.3e}",
-                        weight_name, dw.n, dw.k_pad, a.shape(), md
+                        weight_name,
+                        dw.n,
+                        dw.k_pad,
+                        a.shape(),
+                        md
                     );
                 }
                 self.hybrid_gemv_bufs
@@ -8382,10 +8427,7 @@ impl CutileGpuModel {
     /// runs forward_decode_inner with h != h_pad (allocation during capture
     /// is DriverError 900 -- same class as ensure_attn_pad_buf).
     fn ensure_residual_pad_bufs(&self, m: usize) {
-        for bufs in [
-            &self.oproj_pad_scratch,
-            &self.down_pad_scratch,
-        ] {
+        for bufs in [&self.oproj_pad_scratch, &self.down_pad_scratch] {
             let mut bufs = bufs.borrow_mut();
             if !bufs.contains_key(&m) {
                 let stream = self.matmul.stream();
@@ -8565,11 +8607,7 @@ impl CutileGpuModel {
                 .map(|l| cfg.layer_ffn_size(l))
                 .max()
                 .unwrap_or(inter);
-            (
-                cfg.num_attention_heads * hd,
-                cfg.num_kv_heads * hd,
-                inter,
-            )
+            (cfg.num_attention_heads * hd, cfg.num_kv_heads * hd, inter)
         } else {
             (q_dim, kv_dim, inter)
         };
@@ -8639,13 +8677,11 @@ impl CutileGpuModel {
             if self.config.qwen4.is_some() && max_n > 0 {
                 let mut pool = self.scratch.borrow_mut();
                 if pool[SLOT_Q4_BRIDGE].is_none() {
-                    pool[SLOT_Q4_BRIDGE] = Some(
-                        Arc::new(
-                            api::zeros::<f32>(&[max_n])
-                                .sync_on(stream)
-                                .expect("preallocate_scratch: q4 bridge slot"),
-                        ),
-                    );
+                    pool[SLOT_Q4_BRIDGE] = Some(Arc::new(
+                        api::zeros::<f32>(&[max_n])
+                            .sync_on(stream)
+                            .expect("preallocate_scratch: q4 bridge slot"),
+                    ));
                 }
                 let mut cap = self.slot_capacity.borrow_mut();
                 cap[SLOT_Q4_BRIDGE] = cap[SLOT_Q4_BRIDGE].max(max_n);
@@ -9265,9 +9301,7 @@ impl CutileGpuModel {
             }
         }
         if had_tensor {
-            eprintln!(
-                "[slot-drain] q6k {weight_name}: slot {slot} submit failed, slot left empty"
-            );
+            eprintln!("[slot-drain] q6k {weight_name}: slot {slot} submit failed, slot left empty");
         }
 
         // Use oxide baseline if available (no kpar).
@@ -9445,9 +9479,7 @@ impl CutileGpuModel {
             }
         }
         if had_tensor {
-            eprintln!(
-                "[slot-drain] q4k {weight_name}: slot {slot} submit failed, slot left empty"
-            );
+            eprintln!("[slot-drain] q4k {weight_name}: slot {slot} submit failed, slot left empty");
         }
 
         // Use oxide f32 kernel if available.
@@ -9496,7 +9528,11 @@ impl CutileGpuModel {
                 bias_name.to_string()
             };
             let mut bufs = self.hybrid_gemv_bufs.borrow_mut();
-            if bufs.get(&wname).map(|p| Arc::ptr_eq(p, &x)).unwrap_or(false) {
+            if bufs
+                .get(&wname)
+                .map(|p| Arc::ptr_eq(p, &x))
+                .unwrap_or(false)
+            {
                 bufs.remove(&wname);
                 wname_park = Some(wname);
             }
@@ -9542,8 +9578,7 @@ impl CutileGpuModel {
                 let out_part = tensor.partition([b]);
                 let (out_part, _) = unsafe {
                     tempura_kernels::cutile_elementwise::kernels::cutile_bias_add_rows_tiled(
-                        out_part,
-                        bias,
+                        out_part, bias,
                     )
                     .generics(vec![b.to_string(), tpr.to_string()])
                     .async_on(self.matmul.stream())
@@ -9910,25 +9945,17 @@ impl CutileGpuModel {
         // while capturing, and memoize eager failures per key so the pool
         // stays warm across a graph's warm-up/capture passes.
         let stream_capturing = {
-            let mut status = std::mem::MaybeUninit::<
-                cuda_core::sys::CUstreamCaptureStatus,
-            >::uninit();
+            let mut status =
+                std::mem::MaybeUninit::<cuda_core::sys::CUstreamCaptureStatus>::uninit();
             let rc = unsafe {
-                cuda_core::sys::cuStreamIsCapturing(
-                    stream.cu_stream(),
-                    status.as_mut_ptr(),
-                )
+                cuda_core::sys::cuStreamIsCapturing(stream.cu_stream(), status.as_mut_ptr())
             };
             rc == cuda_core::sys::cudaError_enum_CUDA_SUCCESS
                 && unsafe { status.assume_init() }
                     == cuda_core::sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE
         };
         let f32_key = (slot, n, m);
-        let f32_rejected = self
-            .nograph
-            .borrow()
-            .gemm_f32_rejected
-            .contains(&f32_key);
+        let f32_rejected = self.nograph.borrow().gemm_f32_rejected.contains(&f32_key);
         if !is_q4k && !is_q6k && !is_q2 && m > 1 && !stream_capturing && !f32_rejected {
             let dw = self.device_weights.get(weight_name).unwrap();
             let pooled: Option<Tensor<f32>> = {
@@ -10150,23 +10177,55 @@ impl CutileGpuModel {
                 let use_rp = sel == "rp";
                 let res = if use_rp {
                     oxide.forward_sm120_kpar_batch_rp_d2d_rows(
-                        &act, row_start, &dw.tensor, &out, row_start, rows, n, dw.k_blocks,
-                        &x_qs, &x_ds,
+                        &act,
+                        row_start,
+                        &dw.tensor,
+                        &out,
+                        row_start,
+                        rows,
+                        n,
+                        dw.k_blocks,
+                        &x_qs,
+                        &x_ds,
                     )
                 } else if sel == "mma" {
                     oxide.forward_mma_batch_d2d_rows(
-                        &act, row_start, &dw.tensor, &out, row_start, rows, n, dw.k_blocks,
-                        &x_qs, &x_ds,
+                        &act,
+                        row_start,
+                        &dw.tensor,
+                        &out,
+                        row_start,
+                        rows,
+                        n,
+                        dw.k_blocks,
+                        &x_qs,
+                        &x_ds,
                     )
                 } else if sel == "streamk" {
                     oxide.forward_streamk_batch_d2d_rows(
-                        &act, row_start, &dw.tensor, &out, row_start, rows, n, dw.k_blocks,
-                        &x_qs, &x_ds,
+                        &act,
+                        row_start,
+                        &dw.tensor,
+                        &out,
+                        row_start,
+                        rows,
+                        n,
+                        dw.k_blocks,
+                        &x_qs,
+                        &x_ds,
                     )
                 } else {
                     oxide.forward_sm120_kpar_batch_d2d_rows(
-                        &act, row_start, &dw.tensor, &out, row_start, rows, n, dw.k_blocks,
-                        &x_qs, &x_ds,
+                        &act,
+                        row_start,
+                        &dw.tensor,
+                        &out,
+                        row_start,
+                        rows,
+                        n,
+                        dw.k_blocks,
+                        &x_qs,
+                        &x_ds,
                     )
                 };
                 res.unwrap_or_else(|e| {
@@ -10548,7 +10607,10 @@ impl CutileGpuModel {
             )
             .unwrap_or_else(|e| panic!("mxfp4 prefill quant {weight_name}: {e}"));
         if self.debug_nan_trace {
-            let ab: Vec<f32> = Arc::clone(&a_eff).to_host_vec().sync_on(stream).expect("dbg a");
+            let ab: Vec<f32> = Arc::clone(&a_eff)
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("dbg a");
             let pb: Vec<u8> = Arc::clone(&packed)
                 .to_host_vec()
                 .sync_on(stream)
@@ -10800,7 +10862,10 @@ impl CutileGpuModel {
             oxide4
                 .quantize_q8_1_window(a, row, &x_qs, &x_ds, rows, k)
                 .unwrap_or_else(|e| {
-                    panic!("q6k mma128 prefill quantize {weight_name} rows {row}..{}: {e}", row + rows)
+                    panic!(
+                        "q6k mma128 prefill quantize {weight_name} rows {row}..{}: {e}",
+                        row + rows
+                    )
                 });
             // 2026-11-20: the mmq-structured kernel (cp.async smem staging,
             // f16 (d*sc) pre-extraction -- the q4k mmq class ported to Q6K)
@@ -10855,12 +10920,32 @@ impl CutileGpuModel {
                                 .clone()
                         };
                         oxide6.forward_mmq_split_batch_d2d_rows(
-                            a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
-                            splits, &partials, j6,
+                            a,
+                            row,
+                            &dw.tensor,
+                            &out,
+                            row,
+                            rows,
+                            n,
+                            dw.k_blocks,
+                            &x_qs,
+                            &x_ds,
+                            splits,
+                            &partials,
+                            j6,
                         )
                     } else {
                         oxide6.forward_mmq_batch_d2d_rows(
-                            a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
+                            a,
+                            row,
+                            &dw.tensor,
+                            &out,
+                            row,
+                            rows,
+                            n,
+                            dw.k_blocks,
+                            &x_qs,
+                            &x_ds,
                             j6,
                         )
                     }
@@ -10874,7 +10959,16 @@ impl CutileGpuModel {
             } else {
                 oxide6
                     .forward_mma128_batch_d2d_rows(
-                        a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
+                        a,
+                        row,
+                        &dw.tensor,
+                        &out,
+                        row,
+                        rows,
+                        n,
+                        dw.k_blocks,
+                        &x_qs,
+                        &x_ds,
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -11031,10 +11125,7 @@ impl CutileGpuModel {
         // probe-gated variant for follow-up work. Sum-order-only divergence
         // from mma128 (sequential (kb,mw) accumulation -- NOT bitwise vs
         // mma16, <= 1e-5 vs kpar8).
-        let mma128w_ok = m > 16
-            && n % 64 == 0
-            && oxide.has_mma128w_batch()
-            && sel == "wide";
+        let mma128w_ok = m > 16 && n % 64 == 0 && oxide.has_mma128w_batch() && sel == "wide";
         let mma128_ok = m > 16 && oxide.has_mma128_batch();
         // MMQ-structured variant (TEMPURA_Q4K_PREFILL_KERNEL=mmq): 128
         // neurons x 32 tokens per CTA, smem-staged operands, f16 scale
@@ -11125,16 +11216,52 @@ impl CutileGpuModel {
             let rows = (m - row).min(chunk_rows);
             let res = match variant {
                 PrefillQ4kKernel::Kpar8 => oxide.forward_sm120_kpar_batch_d2d_rows(
-                    a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
+                    a,
+                    row,
+                    &dw.tensor,
+                    &out,
+                    row,
+                    rows,
+                    n,
+                    dw.k_blocks,
+                    &x_qs,
+                    &x_ds,
                 ),
                 PrefillQ4kKernel::Mma16 => oxide.forward_mma_batch_d2d_rows(
-                    a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
+                    a,
+                    row,
+                    &dw.tensor,
+                    &out,
+                    row,
+                    rows,
+                    n,
+                    dw.k_blocks,
+                    &x_qs,
+                    &x_ds,
                 ),
                 PrefillQ4kKernel::Mma128 => oxide.forward_mma128_batch_d2d_rows(
-                    a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
+                    a,
+                    row,
+                    &dw.tensor,
+                    &out,
+                    row,
+                    rows,
+                    n,
+                    dw.k_blocks,
+                    &x_qs,
+                    &x_ds,
                 ),
                 PrefillQ4kKernel::Mma128w => oxide.forward_mma128w_batch_d2d_rows(
-                    a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
+                    a,
+                    row,
+                    &dw.tensor,
+                    &out,
+                    row,
+                    rows,
+                    n,
+                    dw.k_blocks,
+                    &x_qs,
+                    &x_ds,
                 ),
                 PrefillQ4kKernel::Mmq => {
                     // 2026-11-22 differential round: J = tokens per CTA.
@@ -11191,22 +11318,16 @@ impl CutileGpuModel {
                     let share = self.quant_share_active.get()
                         && std::env::var("TEMPURA_NO_QUANT_SHARE").as_deref() != Ok("1");
                     let (qs_use, ds_use) = if share {
-                        let key = (
-                            a.device_pointer().cu_deviceptr() as usize,
-                            row,
-                            k,
-                        );
+                        let key = (a.device_pointer().cu_deviceptr() as usize, row, k);
                         let gen = self.quant_share_gen.get();
                         let dbg_qs = std::env::var("TEMPURA_DEBUG_QUANT_SHARE").is_ok();
                         let mut cache = self.quant_share_cache.borrow_mut();
-                        let entry = cache
-                            .entry(key)
-                            .or_insert_with(|| {
-                                if dbg_qs {
-                                    eprintln!("[qshare] ALLOC key={key:?} rows={rows} k={k}");
-                                }
-                                QuantShareEntry::new(rows, k, &stream)
-                            });
+                        let entry = cache.entry(key).or_insert_with(|| {
+                            if dbg_qs {
+                                eprintln!("[qshare] ALLOC key={key:?} rows={rows} k={k}");
+                            }
+                            QuantShareEntry::new(rows, k, &stream)
+                        });
                         if entry.qs.size() < rows * k / 4 || entry.ds.size() < rows * k.div_ceil(32)
                         {
                             if dbg_qs {
@@ -11216,7 +11337,9 @@ impl CutileGpuModel {
                         }
                         if entry.gen != gen {
                             if dbg_qs {
-                                eprintln!("[qshare] MISS key={key:?} gen={gen} rows={rows} {weight_name}");
+                                eprintln!(
+                                    "[qshare] MISS key={key:?} gen={gen} rows={rows} {weight_name}"
+                                );
                             }
                             oxide
                                 .quantize_q8_1_window(a, row, &entry.qs, &entry.ds, rows, k)
@@ -11255,18 +11378,47 @@ impl CutileGpuModel {
                                 .clone()
                         };
                         oxide.forward_mmq_split_batch_d2d_rows_prequant(
-                            a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &qs_use, &ds_use,
-                            splits, &partials, j,
+                            a,
+                            row,
+                            &dw.tensor,
+                            &out,
+                            row,
+                            rows,
+                            n,
+                            dw.k_blocks,
+                            &qs_use,
+                            &ds_use,
+                            splits,
+                            &partials,
+                            j,
                         )
                     } else {
                         oxide.forward_mmq_batch_d2d_rows_prequant(
-                            a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &qs_use, &ds_use,
+                            a,
+                            row,
+                            &dw.tensor,
+                            &out,
+                            row,
+                            rows,
+                            n,
+                            dw.k_blocks,
+                            &qs_use,
+                            &ds_use,
                             j,
                         )
                     }
                 }
                 PrefillQ4kKernel::Streamk => oxide.forward_streamk_batch_d2d_rows(
-                    a, row, &dw.tensor, &out, row, rows, n, dw.k_blocks, &x_qs, &x_ds,
+                    a,
+                    row,
+                    &dw.tensor,
+                    &out,
+                    row,
+                    rows,
+                    n,
+                    dw.k_blocks,
+                    &x_qs,
+                    &x_ds,
                 ),
             };
             res.unwrap_or_else(|e| {
@@ -11387,7 +11539,9 @@ impl CutileGpuModel {
                 let key = (a.device_pointer().cu_deviceptr() as usize, row, k);
                 let gen = self.quant_share_gen.get();
                 let mut cache = self.quant_share_cache.borrow_mut();
-                let entry = cache.entry(key).or_insert_with(|| QuantShareEntry::new(rows, k, &stream));
+                let entry = cache
+                    .entry(key)
+                    .or_insert_with(|| QuantShareEntry::new(rows, k, &stream));
                 if entry.qs.size() < rows * k / 4 || entry.ds.size() < rows * k.div_ceil(32) {
                     entry.grow(rows, k, &stream);
                 }
@@ -11429,8 +11583,21 @@ impl CutileGpuModel {
                     entry
                 };
                 oxide.forward_mmq_glu_batch_d2d_rows_prequant(
-                    a, row, &dwg.tensor, &dwu.tensor, &out, row, rows, n, dwg.k_blocks, &qs_use,
-                    &ds_use, splits, &pg, &pu, j,
+                    a,
+                    row,
+                    &dwg.tensor,
+                    &dwu.tensor,
+                    &out,
+                    row,
+                    rows,
+                    n,
+                    dwg.k_blocks,
+                    &qs_use,
+                    &ds_use,
+                    splits,
+                    &pg,
+                    &pu,
+                    j,
                 )
             } else {
                 // Unsplit still needs valid (unused) partial pointers.
@@ -11455,13 +11622,24 @@ impl CutileGpuModel {
                         .clone()
                 };
                 oxide.forward_mmq_glu_batch_d2d_rows_prequant(
-                    a, row, &dwg.tensor, &dwu.tensor, &out, row, rows, n, dwg.k_blocks, &qs_use,
-                    &ds_use, 1, &pg, &pu, j,
+                    a,
+                    row,
+                    &dwg.tensor,
+                    &dwu.tensor,
+                    &out,
+                    row,
+                    rows,
+                    n,
+                    dwg.k_blocks,
+                    &qs_use,
+                    &ds_use,
+                    1,
+                    &pg,
+                    &pu,
+                    j,
                 )
             };
-            res.unwrap_or_else(|e| {
-                panic!("q4k glu prefill batch rows {row}..{}: {e}", row + rows)
-            });
+            res.unwrap_or_else(|e| panic!("q4k glu prefill batch rows {row}..{}: {e}", row + rows));
             row += rows;
         }
         Some(out)
@@ -11506,8 +11684,7 @@ impl CutileGpuModel {
         let mut padded = vec![0.0f32; m * k_pad];
         for r in 0..m {
             let src = r * stride;
-            padded[r * k_pad..r * k_pad + k]
-                .copy_from_slice(&host[src..src + k]);
+            padded[r * k_pad..r * k_pad + k].copy_from_slice(&host[src..src + k]);
         }
         self.to_device(&padded, m, k_pad)
     }
@@ -11593,7 +11770,13 @@ impl CutileGpuModel {
         cache.bytes += bytes;
         cache.map.insert(
             weight_name.to_string(),
-            F32DequantEntry { w, n, k_pad, bytes, last: tick },
+            F32DequantEntry {
+                w,
+                n,
+                k_pad,
+                bytes,
+                last: tick,
+            },
         );
         if !no_retire
             && (cache.retire.len() >= F32_DEQUANT_RETIRE_CAP
@@ -11639,8 +11822,11 @@ impl CutileGpuModel {
             // would break batch-composition invariance). Default (unset)
             // keeps the exact per-row kpar GEMV.
             let sel = std::env::var("TEMPURA_Q4K_BATCH_KERNEL").unwrap_or_default();
-            let oxide_route = self.oxide_q4k_gemv.as_ref().filter(|o| o.uses_raw_gguf).filter(
-                |o| {
+            let oxide_route = self
+                .oxide_q4k_gemv
+                .as_ref()
+                .filter(|o| o.uses_raw_gguf)
+                .filter(|o| {
                     if sel == "mma" {
                         o.has_mma_batch()
                     } else if sel == "streamk" {
@@ -11648,8 +11834,7 @@ impl CutileGpuModel {
                     } else {
                         false
                     }
-                },
-            );
+                });
             if let Some(oxide) = oxide_route {
                 let dw = self.device_weights_q4k.get(weight_name).unwrap();
                 let k = dw.k_blocks * Q4K_BLOCK_SIZE;
@@ -11694,11 +11879,29 @@ impl CutileGpuModel {
                 };
                 let res = if sel == "mma" {
                     oxide.forward_mma_batch_d2d_rows(
-                        a, 0, &dw.tensor, &out, 0, 1, dw.n, dw.k_blocks, &x_qs, &x_ds,
+                        a,
+                        0,
+                        &dw.tensor,
+                        &out,
+                        0,
+                        1,
+                        dw.n,
+                        dw.k_blocks,
+                        &x_qs,
+                        &x_ds,
                     )
                 } else {
                     oxide.forward_streamk_batch_d2d_rows(
-                        a, 0, &dw.tensor, &out, 0, 1, dw.n, dw.k_blocks, &x_qs, &x_ds,
+                        a,
+                        0,
+                        &dw.tensor,
+                        &out,
+                        0,
+                        1,
+                        dw.n,
+                        dw.k_blocks,
+                        &x_qs,
+                        &x_ds,
                     )
                 };
                 res.unwrap_or_else(|e| {
@@ -11782,7 +11985,10 @@ impl CutileGpuModel {
                         .sync_on(self.matmul.stream())
                         .expect("Q4_K packed download failed")
                 } else {
-                    self.download_pinned(dw.tensor.device_pointer().cu_deviceptr(), dw.tensor.size())
+                    self.download_pinned(
+                        dw.tensor.device_pointer().cu_deviceptr(),
+                        dw.tensor.size(),
+                    )
                 };
                 // Detect format from block size: 42 u32 = packed, 36 u32 = raw GGUF.
                 let total_blocks = dw.n * dw.k_blocks;
@@ -11790,13 +11996,8 @@ impl CutileGpuModel {
                 // Row-parallel fill: element-independent arithmetic, so this
                 // is bit-identical to the previous serial loop while
                 // spreading the one-time dequant over the pinned cores.
-                let f32_weights = dequant_q4k_packed_parallel(
-                    &packed_host,
-                    u32s_per_block,
-                    dw.n,
-                    dw.k_blocks,
-                    k,
-                );
+                let f32_weights =
+                    dequant_q4k_packed_parallel(&packed_host, u32s_per_block, dw.n, dw.k_blocks, k);
                 let w_dev = self.to_device_padded(&f32_weights, dw.n, k, k_pad);
                 self.f32_dequant_put(weight_name, Arc::clone(&w_dev), dw.n, k_pad);
                 if std::env::var("TEMPURA_Q4_GEMM_STATS").is_ok() {
@@ -11957,7 +12158,10 @@ impl CutileGpuModel {
                         .sync_on(self.matmul.stream())
                         .expect("Q2_0 packed download failed")
                 } else {
-                    self.download_pinned(dw.tensor.device_pointer().cu_deviceptr(), dw.tensor.size())
+                    self.download_pinned(
+                        dw.tensor.device_pointer().cu_deviceptr(),
+                        dw.tensor.size(),
+                    )
                 };
                 let mut f32_weights = vec![0.0f32; dw.n * k];
                 for n in 0..dw.n {
@@ -12104,7 +12308,10 @@ impl CutileGpuModel {
                 dw.k_pad
             );
             if gemm_trace {
-                eprintln!("[q4-gemm-trace] f32 branch m={m} n={} k_pad={}", dw.n, dw.k_pad);
+                eprintln!(
+                    "[q4-gemm-trace] f32 branch m={m} n={} k_pad={}",
+                    dw.n, dw.k_pad
+                );
             }
             let a = self.to_device_padded(x, m, k, dw.k_pad);
             let out = self
@@ -12161,8 +12368,7 @@ impl CutileGpuModel {
         // Q4K GEMV self-healed again, the residual ~96 heals/step found on
         // the 2-chunk probe). TEMPURA_Q4_BRIDGE_DRAIN=1 restores the
         // stage-1 behavior (bisect).
-        let forced_drain =
-            m > 1 || std::env::var("TEMPURA_Q4_BRIDGE_DRAIN").as_deref() == Ok("1");
+        let forced_drain = m > 1 || std::env::var("TEMPURA_Q4_BRIDGE_DRAIN").as_deref() == Ok("1");
         if forced_drain {
             self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
         } else {
@@ -12216,9 +12422,11 @@ impl CutileGpuModel {
         if host.len() == m * n {
             return Some(host);
         }
-        Some((0..m)
-            .flat_map(|r| host[r * n..(r + 1) * n].iter().copied())
-            .collect())
+        Some(
+            (0..m)
+                .flat_map(|r| host[r * n..(r + 1) * n].iter().copied())
+                .collect(),
+        )
     }
 
     /// Grouped MoE decode arm (qwen4 stage-2 round 2, the mla-fast3/4
@@ -12331,8 +12539,7 @@ impl CutileGpuModel {
             .expect("q4 moe: input row H->D failed");
         }
         // -- 2. router GEMM, output KEPT ON DEVICE -------------------------
-        let logits_dev: Arc<Tensor<f32>> = if let Some(dw) = self.device_weights.get(&router_name)
-        {
+        let logits_dev: Arc<Tensor<f32>> = if let Some(dw) = self.device_weights.get(&router_name) {
             let a: Arc<Tensor<f32>> = unsafe {
                 Tensor::<f32>::borrow_raw_parts(
                     x.device_pointer().cu_deviceptr(),
@@ -12355,12 +12562,7 @@ impl CutileGpuModel {
                 )
             };
             let r = tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
-                stream,
-                &a,
-                &dw.tensor,
-                view,
-                dw.n,
-                dw.k_pad,
+                stream, &a, &dw.tensor, view, dw.n, dw.k_pad,
             )
             .ok()?;
             *st.router_out.borrow_mut() = Some(out_cell.clone());
@@ -12469,7 +12671,18 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, &qs, &ds,
+                &x,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_used,
+                e_inter,
+                bg.k_blocks,
+                0,
+                &qs,
+                &ds,
             )
             .ok()?;
             let bu = self
@@ -12477,7 +12690,18 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, &qs, &ds,
+                &x,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_used,
+                e_inter,
+                bu.k_blocks,
+                0,
+                &qs,
+                &ds,
             )
             .ok()?;
         } else {
@@ -12487,7 +12711,17 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, e_inter,
+                &x,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_used,
+                e_inter,
+                bg.k_blocks,
+                0,
+                e_inter,
             )
             .ok()?;
             let bu = self
@@ -12495,7 +12729,17 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, e_inter,
+                &x,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_used,
+                e_inter,
+                bu.k_blocks,
+                0,
+                e_inter,
             )
             .ok()?;
         }
@@ -12537,10 +12781,20 @@ impl CutileGpuModel {
                 .unwrap();
             // x_row_stride = e_inter: the kernel quantizes the n_used
             // CONTIGUOUS silu rows ([n_used, e_inter]) in one launch.
-            let (qs, ds) =
-                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
             ox.forward_moe_grouped_rows(
-                &act, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, e_inter, &qs, &ds,
+                &act,
+                0,
+                &bd.tensor,
+                &se,
+                &slots,
+                0,
+                n_used,
+                h,
+                bd.k_blocks,
+                e_inter,
+                &qs,
+                &ds,
             )
             .ok()?;
         } else {
@@ -12573,7 +12827,17 @@ impl CutileGpuModel {
                 stage
             };
             ox.forward_moe_grouped_rows(
-                &x_down, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, k_store, h,
+                &x_down,
+                0,
+                &bd.tensor,
+                &se,
+                &slots,
+                0,
+                n_used,
+                h,
+                bd.k_blocks,
+                k_store,
+                h,
             )
             .ok()?;
         }
@@ -12863,7 +13127,18 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, 1, &qs, &ds,
+                &xg,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_slots,
+                e_inter,
+                bg.k_blocks,
+                1,
+                &qs,
+                &ds,
             )
             .ok()?;
             let bu = self
@@ -12871,7 +13146,18 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, 1, &qs, &ds,
+                &xg,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_slots,
+                e_inter,
+                bu.k_blocks,
+                1,
+                &qs,
+                &ds,
             )
             .ok()?;
         } else {
@@ -12881,7 +13167,17 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, w_in, e_inter,
+                &xg,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_slots,
+                e_inter,
+                bg.k_blocks,
+                w_in,
+                e_inter,
             )
             .ok()?;
             let bu = self
@@ -12889,7 +13185,17 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, w_in, e_inter,
+                &xg,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_slots,
+                e_inter,
+                bu.k_blocks,
+                w_in,
+                e_inter,
             )
             .ok()?;
         }
@@ -12912,10 +13218,20 @@ impl CutileGpuModel {
                 .device_weights_q4k
                 .get(&format!("{p}.mlp.moe_blob.down"))
                 .unwrap();
-            let (qs, ds) =
-                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * e_inter, stream);
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * e_inter, stream);
             ox.forward_moe_grouped_rows(
-                &act, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, bd.k_blocks, 1, &qs, &ds,
+                &act,
+                0,
+                &bd.tensor,
+                &se,
+                &slots_out,
+                0,
+                n_slots,
+                h,
+                bd.k_blocks,
+                1,
+                &qs,
+                &ds,
             )
             .ok()?;
         } else {
@@ -12929,13 +13245,29 @@ impl CutileGpuModel {
             } else {
                 let cell = self.mla_take_buf(&st.prefill.down_stage, n_slots * down_k_store);
                 let out = tempura_kernels::cutile_elementwise::pad_rows_dev(
-                    &act, cell, n_slots, e_inter, down_k_store, c, stream,
+                    &act,
+                    cell,
+                    n_slots,
+                    e_inter,
+                    down_k_store,
+                    c,
+                    stream,
                 )
                 .ok()?;
                 out
             };
             ox.forward_moe_grouped_rows(
-                &x_down, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, kb_down, down_k_store, h,
+                &x_down,
+                0,
+                &bd.tensor,
+                &se,
+                &slots_out,
+                0,
+                n_slots,
+                h,
+                kb_down,
+                down_k_store,
+                h,
             )
             .ok()?;
             if down_k_store != e_inter {
@@ -13016,9 +13348,29 @@ impl CutileGpuModel {
         {
             return None;
         }
-        let info = match self.qwen4_moe.get(&layer) { Some(i) => i, None => { Self::q4_moe_pf_dbg("no info"); return None; } };
-        let n_slots = match m.checked_mul(n_used) { Some(n) => n, None => { Self::q4_moe_pf_dbg("n_slots overflow"); return None; } };
-        if !self.qwen4_moe_enabled.get() || m <= 1 || n_used == 0 || n_used > 16 || n_slots > 16384 || info.e_inter != e_inter || input.len() < m * h || router.len() < m * n_experts {
+        let info = match self.qwen4_moe.get(&layer) {
+            Some(i) => i,
+            None => {
+                Self::q4_moe_pf_dbg("no info");
+                return None;
+            }
+        };
+        let n_slots = match m.checked_mul(n_used) {
+            Some(n) => n,
+            None => {
+                Self::q4_moe_pf_dbg("n_slots overflow");
+                return None;
+            }
+        };
+        if !self.qwen4_moe_enabled.get()
+            || m <= 1
+            || n_used == 0
+            || n_used > 16
+            || n_slots > 16384
+            || info.e_inter != e_inter
+            || input.len() < m * h
+            || router.len() < m * n_experts
+        {
             Self::q4_moe_pf_dbg(&format!("front checks: enabled={} m={m} n_used={n_used} n_slots={n_slots} e_inter {} vs {} input {} router {}", self.qwen4_moe_enabled.get(), info.e_inter, e_inter, input.len(), router.len()));
             return None;
         }
@@ -13032,40 +13384,97 @@ impl CutileGpuModel {
             .as_ref()
             .map(|o| o.has_kpar_moe())
             .unwrap_or(false);
-        if (info.gu_q4k && !has_q4k_moe) || (!info.gu_q4k && !has_q6k_moe) || (info.down_q4k && !has_q4k_moe) || (!info.down_q4k && !has_q6k_moe) {
-            Self::q4_moe_pf_dbg(&format!("moe kernels: gu_q4k={} q4k={} q6k={}", info.gu_q4k, has_q4k_moe, has_q6k_moe));
+        if (info.gu_q4k && !has_q4k_moe)
+            || (!info.gu_q4k && !has_q6k_moe)
+            || (info.down_q4k && !has_q4k_moe)
+            || (!info.down_q4k && !has_q6k_moe)
+        {
+            Self::q4_moe_pf_dbg(&format!(
+                "moe kernels: gu_q4k={} q4k={} q6k={}",
+                info.gu_q4k, has_q4k_moe, has_q6k_moe
+            ));
             return None;
         }
         let prefix = format!("model.layers.{layer}");
         let st = self.qwen4s.borrow();
-        let st = match st.as_ref() { Some(st) => st, None => { Self::q4_moe_pf_dbg("no qwen4s"); return None; } };
+        let st = match st.as_ref() {
+            Some(st) => st,
+            None => {
+                Self::q4_moe_pf_dbg("no qwen4s");
+                return None;
+            }
+        };
         let (w_in, kb_down, down_k_store) = {
             let w_in = if info.gu_q4k {
-                let bg = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q4k gate blob"); return None; } };
+                let bg = match self
+                    .device_weights_q4k
+                    .get(&format!("{prefix}.mlp.moe_blob.gate"))
+                {
+                    Some(b) => b,
+                    None => {
+                        Self::q4_moe_pf_dbg("no q4k gate blob");
+                        return None;
+                    }
+                };
                 (bg.k_blocks * Q4K_BLOCK_SIZE)
             } else {
-                let bg = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q6k gate blob"); return None; } };
+                let bg = match self
+                    .device_weights_q6k
+                    .get(&format!("{prefix}.mlp.moe_blob.gate"))
+                {
+                    Some(b) => b,
+                    None => {
+                        Self::q4_moe_pf_dbg("no q6k gate blob");
+                        return None;
+                    }
+                };
                 (bg.k_blocks * Q6K_QK)
             };
             if info.down_q4k {
-                let bd = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q4k down blob"); return None; } };
+                let bd = match self
+                    .device_weights_q4k
+                    .get(&format!("{prefix}.mlp.moe_blob.down"))
+                {
+                    Some(b) => b,
+                    None => {
+                        Self::q4_moe_pf_dbg("no q4k down blob");
+                        return None;
+                    }
+                };
                 if bd.k_blocks * Q4K_BLOCK_SIZE != e_inter {
                     Self::q4_moe_pf_dbg("q4k down k != e_inter");
                     return None;
                 }
                 (w_in, bd.k_blocks, e_inter)
             } else {
-                let bd = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q6k down blob"); return None; } };
+                let bd = match self
+                    .device_weights_q6k
+                    .get(&format!("{prefix}.mlp.moe_blob.down"))
+                {
+                    Some(b) => b,
+                    None => {
+                        Self::q4_moe_pf_dbg("no q6k down blob");
+                        return None;
+                    }
+                };
                 (w_in, bd.k_blocks, info.down_k_store)
             }
         };
         let c = 64usize;
         if w_in < h || w_in % c != 0 || h % c != 0 || e_inter % c != 0 || down_k_store % c != 0 {
-            Self::q4_moe_pf_dbg("width check: w_in={w_in} h={h} e_inter={e_inter} dks={down_k_store}");
+            Self::q4_moe_pf_dbg(
+                "width check: w_in={w_in} h={h} e_inter={e_inter} dks={down_k_store}",
+            );
             return None;
         }
         // shared-expert weights must be on device (all-or-nothing arm)
-        let s_inter = match s_inter { Some(v) => v, None => { Self::q4_moe_pf_dbg("no s_inter"); return None; } };
+        let s_inter = match s_inter {
+            Some(v) => v,
+            None => {
+                Self::q4_moe_pf_dbg("no s_inter");
+                return None;
+            }
+        };
         if s_inter == 0 {
             return None;
         }
@@ -13154,7 +13563,13 @@ impl CutileGpuModel {
             let cell = self.mla_take_buf(&st.prefill.xin, m * w_in);
             match tempura_kernels::cutile_elementwise::pad_rows_dev(
                 &input_dev, cell, m, h, w_in, c, stream,
-            ) { Ok(v) => v, Err(e) => { Self::q4_moe_pf_dbg("pad_rows: {e}"); return None; } }
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    Self::q4_moe_pf_dbg("pad_rows: {e}");
+                    return None;
+                }
+            }
         };
         let upl_i32 = |v: &[i32], n: usize| -> Arc<Tensor<i32>> {
             Arc::new(
@@ -13177,7 +13592,13 @@ impl CutileGpuModel {
             let cell = self.mla_take_buf(&st.prefill.xg, n_slots * w_in);
             let out = match tempura_kernels::cutile_elementwise::gather_rows_dev(
                 &xin, cell, &idx_x, n_slots, w_in, c, stream,
-            ) { Ok(v) => v, Err(e) => { Self::q4_moe_pf_dbg("gather: {e}"); return None; } };
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    Self::q4_moe_pf_dbg("gather: {e}");
+                    return None;
+                }
+            };
             *st.prefill.xin.borrow_mut() = Some(xin);
             out
         };
@@ -13193,7 +13614,18 @@ impl CutileGpuModel {
                 .get(&format!("{prefix}.mlp.moe_blob.gate"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, 1, &qs, &ds,
+                &xg,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_slots,
+                e_inter,
+                bg.k_blocks,
+                1,
+                &qs,
+                &ds,
             )
             .ok()?;
             let bu = self
@@ -13201,7 +13633,18 @@ impl CutileGpuModel {
                 .get(&format!("{prefix}.mlp.moe_blob.up"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, 1, &qs, &ds,
+                &xg,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_slots,
+                e_inter,
+                bu.k_blocks,
+                1,
+                &qs,
+                &ds,
             )
             .ok()?;
         } else {
@@ -13211,7 +13654,17 @@ impl CutileGpuModel {
                 .get(&format!("{prefix}.mlp.moe_blob.gate"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, w_in, e_inter,
+                &xg,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_slots,
+                e_inter,
+                bg.k_blocks,
+                w_in,
+                e_inter,
             )
             .ok()?;
             let bu = self
@@ -13219,7 +13672,17 @@ impl CutileGpuModel {
                 .get(&format!("{prefix}.mlp.moe_blob.up"))
                 .unwrap();
             ox.forward_moe_grouped_rows(
-                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, w_in, e_inter,
+                &xg,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_slots,
+                e_inter,
+                bu.k_blocks,
+                w_in,
+                e_inter,
             )
             .ok()?;
         }
@@ -13243,10 +13706,20 @@ impl CutileGpuModel {
                 .device_weights_q4k
                 .get(&format!("{prefix}.mlp.moe_blob.down"))
                 .unwrap();
-            let (qs, ds) =
-                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * e_inter, stream);
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * e_inter, stream);
             ox.forward_moe_grouped_rows(
-                &act, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, bd.k_blocks, 1, &qs, &ds,
+                &act,
+                0,
+                &bd.tensor,
+                &se,
+                &slots_out,
+                0,
+                n_slots,
+                h,
+                bd.k_blocks,
+                1,
+                &qs,
+                &ds,
             )
             .ok()?;
         } else {
@@ -13260,12 +13733,28 @@ impl CutileGpuModel {
             } else {
                 let cell = self.mla_take_buf(&st.prefill.down_stage, n_slots * down_k_store);
                 tempura_kernels::cutile_elementwise::pad_rows_dev(
-                    &act, cell, n_slots, e_inter, down_k_store, c, stream,
+                    &act,
+                    cell,
+                    n_slots,
+                    e_inter,
+                    down_k_store,
+                    c,
+                    stream,
                 )
                 .ok()?
             };
             ox.forward_moe_grouped_rows(
-                &x_down, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, kb_down, down_k_store, h,
+                &x_down,
+                0,
+                &bd.tensor,
+                &se,
+                &slots_out,
+                0,
+                n_slots,
+                h,
+                kb_down,
+                down_k_store,
+                h,
             )
             .ok()?;
             if down_k_store != e_inter {
@@ -13330,8 +13819,7 @@ impl CutileGpuModel {
         // the [m, 1] gate GEMM's rows are packed at stride 1: the gate
         // column is the first m elements (a prefix view dodges the
         // shared_add reshape on a capacity-larger pooled buffer)
-        let gate_col =
-            tempura_kernels::cutile_qsa::CutileQsa::prefix_view(&shg, m);
+        let gate_col = tempura_kernels::cutile_qsa::CutileQsa::prefix_view(&shg, m);
         let s_out_exact = {
             let cell = self.mla_take_buf(&st.prefill.slots, m * h);
             unsafe {
@@ -13506,7 +13994,12 @@ impl CutileGpuModel {
             // (async D2H during stream capture is not).
             drop(graph_cache);
             let hidden_dev = self.d_embed.clone();
-            self.forward_decode_inner(hidden_dev, positions, gpu_kv_cache, DecodeInnerMode::Wrapper);
+            self.forward_decode_inner(
+                hidden_dev,
+                positions,
+                gpu_kv_cache,
+                DecodeInnerMode::Wrapper,
+            );
             unsafe {
                 stream.synchronize().expect("nan-trace stream sync failed");
             }
@@ -13525,7 +14018,9 @@ impl CutileGpuModel {
             let kv_ptrs_stale = match *graph_cache {
                 Some(ref dg) => {
                     (0..cfg.num_layers).any(|l| {
-                        let (k, v) = gpu_kv_cache.kv_device_tensors(l).expect("wrapper session cache is f32");
+                        let (k, v) = gpu_kv_cache
+                            .kv_device_tensors(l)
+                            .expect("wrapper session cache is f32");
                         k.device_pointer().cu_deviceptr() != dg.captured_k_ptrs[l]
                             || v.device_pointer().cu_deviceptr() != dg.captured_v_ptrs[l]
                     }) || gpu_kv_cache.capacity_gen() != dg.captured_capacity_gen
@@ -13586,7 +14081,12 @@ impl CutileGpuModel {
             }
 
             let hidden_dev = self.d_embed.clone();
-            self.forward_decode_inner(hidden_dev, positions, gpu_kv_cache, DecodeInnerMode::Wrapper);
+            self.forward_decode_inner(
+                hidden_dev,
+                positions,
+                gpu_kv_cache,
+                DecodeInnerMode::Wrapper,
+            );
 
             let cu_graph = unsafe { stream.end_capture().expect("cuStreamEndCapture failed") };
 
@@ -13612,7 +14112,7 @@ impl CutileGpuModel {
                 .map(|l| {
                     gpu_kv_cache
                         .kv_device_tensors(l)
-                            .expect("wrapper session cache is f32")
+                        .expect("wrapper session cache is f32")
                         .0
                         .device_pointer()
                         .cu_deviceptr()
@@ -13622,7 +14122,7 @@ impl CutileGpuModel {
                 .map(|l| {
                     gpu_kv_cache
                         .kv_device_tensors(l)
-                            .expect("wrapper session cache is f32")
+                        .expect("wrapper session cache is f32")
                         .1
                         .device_pointer()
                         .cu_deviceptr()
@@ -13782,8 +14282,7 @@ impl CutileGpuModel {
             self.ensure_attn_pad_buf(1);
             self.ensure_residual_pad_bufs(1);
             self.quiesce_retirement_before_capture(&stream);
-            let relaxed =
-                cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+            let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
             unsafe {
                 stream
                     .begin_capture(relaxed)
@@ -13967,7 +14466,12 @@ impl CutileGpuModel {
 
         // Upload embedding to a fresh device tensor (normal non-graph path).
         let hidden_dev = self.to_device_flat_padded(embedding, 1, h, self.h_pad);
-        self.forward_decode_inner(hidden_dev, positions, gpu_kv_cache, DecodeInnerMode::Wrapper);
+        self.forward_decode_inner(
+            hidden_dev,
+            positions,
+            gpu_kv_cache,
+            DecodeInnerMode::Wrapper,
+        );
 
         // Sync the stream and download logits from SLOT_LOGITS.
         let logits_arc = self.scratch.borrow()[SLOT_LOGITS]
@@ -14317,20 +14821,39 @@ impl CutileGpuModel {
                     let (k_base, v_base) = gpu_kv_cache.kv_device_base_ptrs(layer);
                     let res = if gpu_kv_cache.kv_f16() {
                         oda.forward_kpar_d2d_ptrs_f16(
-                            &out_tensor, &q_rot_dev, k_base, v_base, &self.d_kv_len,
-                            n_heads, n_kv_heads, head_dim, scale,
+                            &out_tensor,
+                            &q_rot_dev,
+                            k_base,
+                            v_base,
+                            &self.d_kv_len,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            scale,
                         )
-                    } else if gpu_kv_cache.kv_dtype()
-                        == crate::cutile_kv_cache::KvDtype::E4M3
-                    {
+                    } else if gpu_kv_cache.kv_dtype() == crate::cutile_kv_cache::KvDtype::E4M3 {
                         oda.forward_kpar_d2d_ptrs_e4m3(
-                            &out_tensor, &q_rot_dev, k_base, v_base, &self.d_kv_len,
-                            n_heads, n_kv_heads, head_dim, scale,
+                            &out_tensor,
+                            &q_rot_dev,
+                            k_base,
+                            v_base,
+                            &self.d_kv_len,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            scale,
                         )
                     } else {
                         oda.forward_kpar_d2d_ptrs(
-                            &out_tensor, &q_rot_dev, k_base, v_base, &self.d_kv_len,
-                            n_heads, n_kv_heads, head_dim, scale,
+                            &out_tensor,
+                            &q_rot_dev,
+                            k_base,
+                            v_base,
+                            &self.d_kv_len,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            scale,
                         )
                     };
                     res.expect("oxide decode attention kpar (pooled m=1) failed");
@@ -14921,7 +15444,12 @@ impl CutileGpuModel {
                 let summed = {
                     let mut bufs = g4s.add_bufs.borrow_mut();
                     let e = bufs.entry(seq_len * ple_total).or_insert(None);
-                    self.add_device_scratch(&Self::g4_flat(&normed), &tok_dev, seq_len * ple_total, e)
+                    self.add_device_scratch(
+                        &Self::g4_flat(&normed),
+                        &tok_dev,
+                        seq_len * ple_total,
+                        e,
+                    )
                 };
                 *g4s.ple_indevice.borrow_mut() = Some((token_ids.to_vec(), summed.clone()));
                 summed
@@ -14930,9 +15458,7 @@ impl CutileGpuModel {
             None
         };
 
-        let positions: Vec<u32> = (position..position + seq_len)
-            .map(|p| p as u32)
-            .collect();
+        let positions: Vec<u32> = (position..position + seq_len).map(|p| p as u32).collect();
         let attn_scale = cfg.layer_attn_scale(hdf);
 
         for layer in 0..n_layers {
@@ -14964,7 +15490,12 @@ impl CutileGpuModel {
 
             // -- Q + per-head q_norm -----------------------------------------
             let q_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
+                &self.g4_gemm_in(
+                    &normed_dev,
+                    h,
+                    seq_len,
+                    &format!("{p}.self_attn.q_proj.weight"),
+                ),
                 &format!("{p}.self_attn.q_proj.weight"),
                 seq_len,
                 SLOT_Q,
@@ -14987,7 +15518,12 @@ impl CutileGpuModel {
             let (k_final, v_final, q_rot) = if has_kv {
                 self.quant_share_active.set(true);
                 let k_dev = self.gemm_any_d2d_slot(
-                    &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.k_proj.weight")),
+                    &self.g4_gemm_in(
+                        &normed_dev,
+                        h,
+                        seq_len,
+                        &format!("{p}.self_attn.k_proj.weight"),
+                    ),
                     &format!("{p}.self_attn.k_proj.weight"),
                     seq_len,
                     SLOT_K,
@@ -15238,7 +15774,12 @@ impl CutileGpuModel {
 
             // -- o_proj + post norm + residual ---------------------------------
             let o_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&attn_compact, q_dim_l, seq_len, &format!("{p}.self_attn.o_proj.weight")),
+                &self.g4_gemm_in(
+                    &attn_compact,
+                    q_dim_l,
+                    seq_len,
+                    &format!("{p}.self_attn.o_proj.weight"),
+                ),
                 &format!("{p}.self_attn.o_proj.weight"),
                 seq_len,
                 SLOT_O,
@@ -15262,7 +15803,12 @@ impl CutileGpuModel {
             hidden_dev = {
                 let mut bufs = g4s.add_bufs.borrow_mut();
                 let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
-                self.add_device_scratch(&hidden_dev, &Self::g4_flat(&o_normed), seq_len * self.h_pad, e)
+                self.add_device_scratch(
+                    &hidden_dev,
+                    &Self::g4_flat(&o_normed),
+                    seq_len * self.h_pad,
+                    e,
+                )
             };
 
             // -- FFN (GeGLU, per-layer width) -----------------------------------
@@ -15283,7 +15829,12 @@ impl CutileGpuModel {
                 .expect("gemma-4 GPU: post-attention norm failed");
             self.quant_share_active.set(true);
             let gate_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&normed2_dev, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
+                &self.g4_gemm_in(
+                    &normed2_dev,
+                    h,
+                    seq_len,
+                    &format!("{p}.mlp.gate_proj.weight"),
+                ),
                 &format!("{p}.mlp.gate_proj.weight"),
                 seq_len,
                 SLOT_GATE,
@@ -15338,7 +15889,12 @@ impl CutileGpuModel {
             hidden_dev = {
                 let mut bufs = g4s.add_bufs.borrow_mut();
                 let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
-                self.add_device_scratch(&hidden_dev, &Self::g4_flat(&ffn_normed), seq_len * self.h_pad, e)
+                self.add_device_scratch(
+                    &hidden_dev,
+                    &Self::g4_flat(&ffn_normed),
+                    seq_len * self.h_pad,
+                    e,
+                )
             };
 
             // -- PLE per-layer block --------------------------------------------
@@ -15352,13 +15908,7 @@ impl CutileGpuModel {
                 let inp_slice = {
                     let buf = self.g4_take_buf(&g4s.ple_slice_buf, seq_len * ple);
                     let buf = tempura_kernels::cutile_elementwise::gather_cols_dev(
-                        ple_in,
-                        buf,
-                        seq_len,
-                        n_layers,
-                        layer,
-                        ple,
-                        stream,
+                        ple_in, buf, seq_len, n_layers, layer, ple, stream,
                     )
                     .expect("gemma-4 GPU: PLE slice gather failed");
                     *g4s.ple_slice_buf.borrow_mut() = Some(buf.clone());
@@ -15405,7 +15955,12 @@ impl CutileGpuModel {
                 hidden_dev = {
                     let mut bufs = g4s.add_bufs.borrow_mut();
                     let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
-                    self.add_device_scratch(&hidden_dev, &Self::g4_flat(&ple_normed), seq_len * self.h_pad, e)
+                    self.add_device_scratch(
+                        &hidden_dev,
+                        &Self::g4_flat(&ple_normed),
+                        seq_len * self.h_pad,
+                        e,
+                    )
                 };
             }
 
@@ -15554,7 +16109,8 @@ impl CutileGpuModel {
 
     /// Per-head RMSNorm over a flat [m * num_heads * head_dim] tensor via
     /// the fused block-rmsnorm (blocks = m*num_heads, B = head_dim).
-    fn g4_head_norm(        &self,
+    fn g4_head_norm(
+        &self,
         x: &Arc<Tensor<f32>>,
         weight_name: &str,
         m: usize,
@@ -15593,11 +16149,7 @@ impl CutileGpuModel {
 
     /// Reclaim a G4 staging buffer or allocate a fresh zeroed one of `n`
     /// elements (the down_proj_pad pattern).
-    fn g4_take_buf(
-        &self,
-        cell: &RefCell<Option<Arc<Tensor<f32>>>>,
-        n: usize,
-    ) -> Arc<Tensor<f32>> {
+    fn g4_take_buf(&self, cell: &RefCell<Option<Arc<Tensor<f32>>>>, n: usize) -> Arc<Tensor<f32>> {
         let stream = self.matmul.stream();
         cell.borrow_mut()
             .take()
@@ -15755,11 +16307,7 @@ impl CutileGpuModel {
 
     /// Reclaim an MLA staging buffer or allocate a fresh zeroed one of `n`
     /// elements (the g4_take_buf pattern, over MlaGpuState).
-    fn mla_take_buf(
-        &self,
-        cell: &RefCell<Option<Arc<Tensor<f32>>>>,
-        n: usize,
-    ) -> Arc<Tensor<f32>> {
+    fn mla_take_buf(&self, cell: &RefCell<Option<Arc<Tensor<f32>>>>, n: usize) -> Arc<Tensor<f32>> {
         let stream = self.matmul.stream();
         cell.borrow_mut()
             .take()
@@ -15840,7 +16388,7 @@ impl CutileGpuModel {
             if bufs.len() > 32 {
                 bufs.clear();
             }
-                        match bufs.get(&(m, pad_cols)) {
+            match bufs.get(&(m, pad_cols)) {
                 Some(buf) => buf.clone(),
                 None => {
                     let buf = Arc::new(
@@ -15901,13 +16449,13 @@ impl CutileGpuModel {
             let ms = self.mla.as_ref().unwrap();
             let padded: Arc<Tensor<f32>> = {
                 let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-            // Bounded: the (m, width) key grows one entry per distinct
-            // per-expert row count; evict the whole (Arc-valued) map when
-            // it outgrows the cap -- live tensors survive via their Arcs.
-            if bufs.len() > 32 {
-                bufs.clear();
-            }
-                            match bufs.get(&(1, cols)) {
+                // Bounded: the (m, width) key grows one entry per distinct
+                // per-expert row count; evict the whole (Arc-valued) map when
+                // it outgrows the cap -- live tensors survive via their Arcs.
+                if bufs.len() > 32 {
+                    bufs.clear();
+                }
+                match bufs.get(&(1, cols)) {
                     Some(buf) => buf.clone(),
                     None => {
                         let buf = Arc::new(
@@ -15958,7 +16506,7 @@ impl CutileGpuModel {
             if bufs.len() > 32 {
                 bufs.clear();
             }
-                        match bufs.get(&(m, width)) {
+            match bufs.get(&(m, width)) {
                 Some(buf) => buf.clone(),
                 None => {
                     // rank-2 [m, width]: the tiled GEMM requires a rank-2 x
@@ -15994,12 +16542,7 @@ impl CutileGpuModel {
     /// kernel, so bit-identical); quantized weights keep the shared-scratch
     /// kpar launches + the copy-out discipline (the scratch paths are
     /// capture-legal once pre-allocated by the graph setup).
-    fn mla_gemm_graph(
-        &self,
-        a: &Arc<Tensor<f32>>,
-        name: &str,
-        n_out: usize,
-    ) -> Arc<Tensor<f32>> {
+    fn mla_gemm_graph(&self, a: &Arc<Tensor<f32>>, name: &str, n_out: usize) -> Arc<Tensor<f32>> {
         let stream = self.matmul.stream();
         let ms = self.mla.as_ref().unwrap();
         let want = n_out;
@@ -16050,12 +16593,7 @@ impl CutileGpuModel {
                     .forward_gemv_coalesced_d2d_into(a, &dw.tensor, view, dw.n, dw.k_pad)
             } else {
                 tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
-                    stream,
-                    a,
-                    &dw.tensor,
-                    view,
-                    dw.n,
-                    dw.k_pad,
+                    stream, a, &dw.tensor, view, dw.n, dw.k_pad,
                 )
                 .map(Arc::new)
             };
@@ -16157,9 +16695,9 @@ impl CutileGpuModel {
         }
         let bufs = {
             let mut pads = ms.mla_silu_pad.borrow_mut();
-            pads.get(&n_pad)
-                .cloned()
-                .unwrap_or_else(|| panic!("MLA graph: silu pad staging n_pad={n_pad} missing at capture"))
+            pads.get(&n_pad).cloned().unwrap_or_else(|| {
+                panic!("MLA graph: silu pad staging n_pad={n_pad} missing at capture")
+            })
         };
         unsafe {
             cuda_core::memcpy_dtod_async::<f32>(
@@ -16254,7 +16792,10 @@ impl CutileGpuModel {
         let out = self.g4_gemm_ple(a, name, m);
         let want = m * n_out;
         if out.size() < want {
-            panic!("MLA GPU: GEMM {name} produced {} elements, need {want}", out.size());
+            panic!(
+                "MLA GPU: GEMM {name} produced {} elements, need {want}",
+                out.size()
+            );
         }
         let stream = self.matmul.stream();
         let ms = self.mla.as_ref().unwrap();
@@ -16326,7 +16867,10 @@ impl CutileGpuModel {
         let out = self.g4_gemm_ple(a, name, m);
         let want = m * n_out;
         if out.size() < want {
-            panic!("MLA GPU: GEMM {name} produced {} elements, need {want}", out.size());
+            panic!(
+                "MLA GPU: GEMM {name} produced {} elements, need {want}",
+                out.size()
+            );
         }
         let stream = self.matmul.stream();
         let ms = self.mla.as_ref().unwrap();
@@ -16492,9 +17036,7 @@ impl CutileGpuModel {
         assert!(!graph || seq_len == 1, "MLA graph: decode (m=1) only");
         let mut hidden_dev = hidden_dev;
 
-        let positions: Vec<u32> = (position..position + seq_len)
-            .map(|p| p as u32)
-            .collect();
+        let positions: Vec<u32> = (position..position + seq_len).map(|p| p as u32).collect();
         // The exact llama.cpp YaRN tables (mscale chain, corr dims) --
         // applied on the host by MlaRope::apply (the CPU reference).
         let rope_tab = crate::mla::MlaRope::new(cfg, mlax);
@@ -16504,19 +17046,16 @@ impl CutileGpuModel {
         let ds = cfg.deepseek_moe;
         let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
         let e_inter_q6k = e_inter.div_ceil(Q6K_QK) * Q6K_QK;
-        let s_inter = ds.map(|d| d.n_shared_experts * d.expert_intermediate_size).unwrap_or(0);
+        let s_inter = ds
+            .map(|d| d.n_shared_experts * d.expert_intermediate_size)
+            .unwrap_or(0);
 
         let silu = |gate: &Arc<Tensor<f32>>,
                     up: &Arc<Tensor<f32>>,
                     m: usize,
                     width: usize|
-         -> Arc<Tensor<f32>> {
-            self.mla_silu(gate, up, m, width)
-        };
-        let add = |a: &Arc<Tensor<f32>>,
-                   b: &Arc<Tensor<f32>>,
-                   n: usize|
-         -> Arc<Tensor<f32>> {
+         -> Arc<Tensor<f32>> { self.mla_silu(gate, up, m, width) };
+        let add = |a: &Arc<Tensor<f32>>, b: &Arc<Tensor<f32>>, n: usize| -> Arc<Tensor<f32>> {
             if self.mla_graph_capturing.get() {
                 return self.add_device_scratch_rot(a, b, n);
             }
@@ -16566,7 +17105,13 @@ impl CutileGpuModel {
             // -- q (lite: direct; q_lora: q_a -> norm -> q_b) ----------------
             let q_full = if mlax.q_lora_rank > 0 {
                 let qa = self.mla_gemm(
-                    &self.mla_gemm_in(&normed_h, h, h, seq_len, &format!("{p}.self_attn.q_a_proj.weight")),
+                    &self.mla_gemm_in(
+                        &normed_h,
+                        h,
+                        h,
+                        seq_len,
+                        &format!("{p}.self_attn.q_a_proj.weight"),
+                    ),
                     &format!("{p}.self_attn.q_a_proj.weight"),
                     seq_len,
                     mlax.q_lora_rank,
@@ -16579,14 +17124,26 @@ impl CutileGpuModel {
                     &ms.qa_norm,
                 );
                 self.mla_gemm(
-                    &self.mla_gemm_in(&qa_n, mlax.q_lora_rank, mlax.q_lora_rank, seq_len, &format!("{p}.self_attn.q_b_proj.weight")),
+                    &self.mla_gemm_in(
+                        &qa_n,
+                        mlax.q_lora_rank,
+                        mlax.q_lora_rank,
+                        seq_len,
+                        &format!("{p}.self_attn.q_b_proj.weight"),
+                    ),
                     &format!("{p}.self_attn.q_b_proj.weight"),
                     seq_len,
                     q_dim_m,
                 )
             } else {
                 self.mla_gemm(
-                    &self.mla_gemm_in(&normed_h, h, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
+                    &self.mla_gemm_in(
+                        &normed_h,
+                        h,
+                        h,
+                        seq_len,
+                        &format!("{p}.self_attn.q_proj.weight"),
+                    ),
                     &format!("{p}.self_attn.q_proj.weight"),
                     seq_len,
                     q_dim_m,
@@ -16596,7 +17153,13 @@ impl CutileGpuModel {
 
             // -- kv_a: latent + k_pe, latent normed, k_pe roped -------------
             let kv_a = self.mla_gemm(
-                &self.mla_gemm_in(&normed_h, h, h, seq_len, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight")),
+                &self.mla_gemm_in(
+                    &normed_h,
+                    h,
+                    h,
+                    seq_len,
+                    &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                ),
                 &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
                 seq_len,
                 cache_d,
@@ -16676,11 +17239,10 @@ impl CutileGpuModel {
             let rope_host = |dev: &Arc<Tensor<f32>>, heads: usize| -> Arc<Tensor<f32>> {
                 let mut h = self.download_device_tensor(dev);
                 rope_tab.apply(&mut h, heads, rope_d, 0, &positions);
-                let out: Arc<Tensor<f32>> =
-                    api::copy_host_vec_to_device(&Arc::new(h))
-                        .sync_on(stream)
-                        .expect("MLA GPU: rope upload failed")
-                        .into();
+                let out: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(h))
+                    .sync_on(stream)
+                    .expect("MLA GPU: rope upload failed")
+                    .into();
                 out
             };
             let rope_dev = |dev: &Arc<Tensor<f32>>,
@@ -16789,15 +17351,7 @@ impl CutileGpuModel {
                 let kb_blob = ms.kb_blobs.borrow().get(&kb_name).cloned().unwrap();
                 let buf = self.mla_take_buf(&ms.q_lat_buf, seq_len * n_heads * kv_lora);
                 let out = tempura_kernels::cutile_mla::mla_absorb_dev(
-                    &q_full,
-                    &kb_blob,
-                    buf,
-                    seq_len,
-                    n_heads,
-                    q_head_d,
-                    nope_d,
-                    kv_lora,
-                    stream,
+                    &q_full, &kb_blob, buf, seq_len, n_heads, q_head_d, nope_d, kv_lora, stream,
                 )
                 .expect("MLA GPU: batched absorb failed");
                 *ms.q_lat_buf.borrow_mut() = Some(out.clone());
@@ -16928,8 +17482,7 @@ impl CutileGpuModel {
                         for hd in 0..n_heads {
                             let src = (t * n_heads + hd) * pool_d;
                             let dst = (t * n_heads + hd) * cache_d;
-                            q[dst..dst + cache_d]
-                                .copy_from_slice(&q_attn_h[src..src + cache_d]);
+                            q[dst..dst + cache_d].copy_from_slice(&q_attn_h[src..src + cache_d]);
                         }
                     }
                     q
@@ -16940,7 +17493,10 @@ impl CutileGpuModel {
             if mla_trace && layer < 2 {
                 self.nan_report(&format!("mla L{layer} q_attn"), &q_attn);
                 self.nan_report(&format!("mla L{layer} k_pad"), &k_pad);
-                self.nan_report(&format!("mla L{layer} latent_n"), &Self::mla_flat(&latent_n));
+                self.nan_report(
+                    &format!("mla L{layer} latent_n"),
+                    &Self::mla_flat(&latent_n),
+                );
                 self.nan_report(&format!("mla L{layer} q_full"), &q_full);
             }
 
@@ -16956,9 +17512,11 @@ impl CutileGpuModel {
                     gpu_kv_cache.v_views_k(),
                     "MLA graph: requires the K-only latent pool"
                 );
-                let write_off = ms.mla_kv_write_off.borrow().clone().expect(
-                    "MLA graph: kv write-off scalar not pre-allocated (setup miss)",
-                );
+                let write_off = ms
+                    .mla_kv_write_off
+                    .borrow()
+                    .clone()
+                    .expect("MLA graph: kv write-off scalar not pre-allocated (setup miss)");
                 self.kv_scatter_write
                     .copy_with_device_offset(
                         Self::mla_flat(&k_pad).device_pointer().cu_deviceptr(),
@@ -17016,8 +17574,7 @@ impl CutileGpuModel {
                         } else {
                             1
                         };
-                        let buf =
-                            self.mla_take_buf(&ms.fa_out_buf, seq_len * n_heads * kv_lora);
+                        let buf = self.mla_take_buf(&ms.fa_out_buf, seq_len * n_heads * kv_lora);
                         let out = if splits > 1 {
                             let seq_pad = seq_len.div_ceil(fa_br) * fa_br;
                             let r_total = seq_pad * n_heads;
@@ -17103,14 +17660,7 @@ impl CutileGpuModel {
             if batched {
                 let vb_blob = ms.vb_blobs.borrow().get(&vb_name).cloned().unwrap();
                 let out = tempura_kernels::cutile_mla::mla_vproj_dev(
-                    &attn_flat,
-                    &vb_blob,
-                    attn_out,
-                    seq_len,
-                    n_heads,
-                    kv_lora,
-                    v_head_d,
-                    stream,
+                    &attn_flat, &vb_blob, attn_out, seq_len, n_heads, kv_lora, v_head_d, stream,
                 )
                 .expect("MLA GPU: batched v_b up-projection failed");
                 *ms.attn_out_buf.borrow_mut() = Some(out.clone());
@@ -17120,44 +17670,44 @@ impl CutileGpuModel {
                 }
             } else {
                 for hd in 0..n_heads {
-                let lat = {
-                    let buf = self.mla_take_buf(&ms.lat_buf, seq_len * kv_lora);
-                    let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
-                        &Self::mla_flat(&attn_flat),
-                        buf,
+                    let lat = {
+                        let buf = self.mla_take_buf(&ms.lat_buf, seq_len * kv_lora);
+                        let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
+                            &Self::mla_flat(&attn_flat),
+                            buf,
+                            seq_len,
+                            n_heads * pool_d,
+                            hd * pool_d,
+                            kv_lora,
+                            c,
+                            stream,
+                        )
+                        .expect("MLA GPU: attn latent gather failed");
+                        *ms.lat_buf.borrow_mut() = Some(buf.clone());
+                        buf
+                    };
+                    let vb_h = format!("{vb_name}.h{hd}");
+                    let v_h = self.mla_gemm(
+                        &self.mla_gemm_in(&lat, kv_lora, kv_lora, seq_len, &vb_h),
+                        &vb_h,
                         seq_len,
-                        n_heads * pool_d,
-                        hd * pool_d,
-                        kv_lora,
+                        v_head_d,
+                    );
+                    if mla_trace && layer == 0 {
+                        self.nan_report(&format!("mla L0 v_h head{hd}"), &Self::mla_flat(&v_h));
+                        self.nan_report(&format!("mla L0 lat head{hd}"), &lat);
+                    }
+                    attn_out = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                        &Self::mla_flat(&v_h),
+                        attn_out,
+                        seq_len,
+                        vo_dim,
+                        hd * v_head_d,
+                        v_head_d,
                         c,
                         stream,
                     )
-                    .expect("MLA GPU: attn latent gather failed");
-                    *ms.lat_buf.borrow_mut() = Some(buf.clone());
-                    buf
-                };
-                let vb_h = format!("{vb_name}.h{hd}");
-                let v_h = self.mla_gemm(
-                    &self.mla_gemm_in(&lat, kv_lora, kv_lora, seq_len, &vb_h),
-                    &vb_h,
-                    seq_len,
-                    v_head_d,
-                );
-                if mla_trace && layer == 0 {
-                    self.nan_report(&format!("mla L0 v_h head{hd}"), &Self::mla_flat(&v_h));
-                    self.nan_report(&format!("mla L0 lat head{hd}"), &lat);
-                }
-                attn_out = tempura_kernels::cutile_elementwise::scatter_off_dev(
-                    &Self::mla_flat(&v_h),
-                    attn_out,
-                    seq_len,
-                    vo_dim,
-                    hd * v_head_d,
-                    v_head_d,
-                    c,
-                    stream,
-                )
-                .expect("MLA GPU: v_b scatter failed");
+                    .expect("MLA GPU: v_b scatter failed");
                 }
                 *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
             }
@@ -17194,13 +17744,22 @@ impl CutileGpuModel {
                 eprintln!("[MLA GPU DUMP] attn tensors written");
             }
             if mla_trace && layer < 2 {
-                self.nan_report(&format!("mla L{layer} attn_flat"), &Self::mla_flat(&attn_flat));
+                self.nan_report(
+                    &format!("mla L{layer} attn_flat"),
+                    &Self::mla_flat(&attn_flat),
+                );
                 self.nan_report(&format!("mla L{layer} attn_out"), &attn_out);
             }
 
             // -- o_proj + residual --------------------------------------------
             let o_dev = self.mla_gemm(
-                &self.mla_gemm_in(&attn_out, vo_dim, vo_dim, seq_len, &format!("{p}.self_attn.o_proj.weight")),
+                &self.mla_gemm_in(
+                    &attn_out,
+                    vo_dim,
+                    vo_dim,
+                    seq_len,
+                    &format!("{p}.self_attn.o_proj.weight"),
+                ),
                 &format!("{p}.self_attn.o_proj.weight"),
                 seq_len,
                 h,
@@ -17222,24 +17781,50 @@ impl CutileGpuModel {
             let normed2_h = self.mla_pad_rows(&normed2, h_pad, h, seq_len);
             let dense_layer = ds.is_none()
                 || layer < ds.unwrap().leading_dense_layers
-                || self.device_weights.get(&format!("{p}.mlp.gate.weight")).is_none();
+                || self
+                    .device_weights
+                    .get(&format!("{p}.mlp.gate.weight"))
+                    .is_none();
 
             if dense_layer {
                 let gate = self.mla_gemm(
-                    &self.mla_gemm_in(&normed2_h, h, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
+                    &self.mla_gemm_in(
+                        &normed2_h,
+                        h,
+                        h,
+                        seq_len,
+                        &format!("{p}.mlp.gate_proj.weight"),
+                    ),
                     &format!("{p}.mlp.gate_proj.weight"),
                     seq_len,
                     cfg.intermediate_size,
                 );
                 let up = self.mla_gemm(
-                    &self.mla_gemm_in(&normed2_h, h, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
+                    &self.mla_gemm_in(
+                        &normed2_h,
+                        h,
+                        h,
+                        seq_len,
+                        &format!("{p}.mlp.up_proj.weight"),
+                    ),
                     &format!("{p}.mlp.up_proj.weight"),
                     seq_len,
                     cfg.intermediate_size,
                 );
-                let act = silu(&Self::mla_flat(&gate), &Self::mla_flat(&up), seq_len, cfg.intermediate_size);
+                let act = silu(
+                    &Self::mla_flat(&gate),
+                    &Self::mla_flat(&up),
+                    seq_len,
+                    cfg.intermediate_size,
+                );
                 let down = self.mla_gemm(
-                    &self.mla_gemm_in(&act, cfg.intermediate_size, cfg.intermediate_size, seq_len, &format!("{p}.mlp.down_proj.weight")),
+                    &self.mla_gemm_in(
+                        &act,
+                        cfg.intermediate_size,
+                        cfg.intermediate_size,
+                        seq_len,
+                        &format!("{p}.mlp.down_proj.weight"),
+                    ),
                     &format!("{p}.mlp.down_proj.weight"),
                     seq_len,
                     h,
@@ -17440,7 +18025,9 @@ impl CutileGpuModel {
                     || !self
                         .device_weights_q4k
                         .contains_key(&format!("{p}.mlp.moe_blob.up"))
-                    || !self.device_weights_q6k.contains_key(&format!("{p}.mlp.moe_blob.down"))
+                    || !self
+                        .device_weights_q6k
+                        .contains_key(&format!("{p}.mlp.moe_blob.down"))
                 {
                     return false;
                 }
@@ -17528,10 +18115,7 @@ impl CutileGpuModel {
         }
         if q4k_max_k > 0 {
             if let Some(ox) = self.oxide_q4k_gemv.as_ref() {
-                if ox
-                    .pre_allocate_q8_scratch(q4k_max_k, q4k_max_n)
-                    .is_err()
-                {
+                if ox.pre_allocate_q8_scratch(q4k_max_k, q4k_max_n).is_err() {
                     return false;
                 }
             }
@@ -17765,12 +18349,14 @@ impl CutileGpuModel {
                     .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_kv_len_dev_ptr)
                     .unwrap_or(true)
                 || gpu_kv_cache.capacity_gen() != dg.captured_capacity_gen
-                || ms.rope_cos
+                || ms
+                    .rope_cos
                     .borrow()
                     .as_ref()
                     .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_rope_cos_ptr)
                     .unwrap_or(true)
-                || ms.rope_sin
+                || ms
+                    .rope_sin
                     .borrow()
                     .as_ref()
                     .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_rope_sin_ptr)
@@ -17858,7 +18444,10 @@ impl CutileGpuModel {
             return None;
         }
         let cu_exec = unsafe { cu_exec_uninit.assume_init() };
-        eprintln!("[mla_graph] decode graph captured ({} layers)", cfg.num_layers);
+        eprintln!(
+            "[mla_graph] decode graph captured ({} layers)",
+            cfg.num_layers
+        );
         let rc_up = unsafe { cuda_core::sys::cuGraphUpload(cu_exec, cu_stream) };
         if rc_up != 0 {
             eprintln!("[mla_graph] cuGraphUpload rc={rc_up} (continuing; first launch uploads)");
@@ -18074,15 +18663,8 @@ impl CutileGpuModel {
         let moe_trace = std::env::var("TEMPURA_MLA_TRACE").is_ok() && layer == 1;
 
         if route_grouped {
-            route_sel = Some(self.mla_route_moe(
-                layer,
-                p,
-                &logits_dev,
-                n_experts,
-                n_used,
-                ds,
-                qweights,
-            ));
+            route_sel =
+                Some(self.mla_route_moe(layer, p, &logits_dev, n_experts, n_used, ds, qweights));
             router_logits = Vec::new();
             bias = None;
         } else {
@@ -18103,54 +18685,51 @@ impl CutileGpuModel {
         // Host routing: per token, the selected (expert, weight) list.
         if route_sel.is_none() {
             for t in 0..seq_len {
-            let logits = &router_logits[t * n_experts..(t + 1) * n_experts];
-            let scores: Vec<f32> = if ds.sigmoid_gating {
-                logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect()
-            } else {
-                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let exps: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
-                let sum: f32 = exps.iter().sum();
-                exps.iter().map(|e| e / sum).collect()
-            };
-            let mut indexed: Vec<(usize, f32)> =
-                scores.iter().copied().enumerate().collect();
-            if let Some(ref b) = bias {
-                for (i, s) in indexed.iter_mut().enumerate() {
-                    s.1 += b[i];
-                }
-            }
-            indexed.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            indexed.truncate(n_used);
-            let mut weights: Vec<f32> = indexed.iter().map(|(i, _)| scores[*i]).collect();
-            if ds.weights_norm {
-                let sum: f32 = weights.iter().sum();
-                if sum > 0.0 {
-                    for w in &mut weights {
-                        *w /= sum;
+                let logits = &router_logits[t * n_experts..(t + 1) * n_experts];
+                let scores: Vec<f32> = if ds.sigmoid_gating {
+                    logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect()
+                } else {
+                    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+                    let sum: f32 = exps.iter().sum();
+                    exps.iter().map(|e| e / sum).collect()
+                };
+                let mut indexed: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
+                if let Some(ref b) = bias {
+                    for (i, s) in indexed.iter_mut().enumerate() {
+                        s.1 += b[i];
                     }
                 }
-            }
-            if scale != 1.0 {
-                for w in &mut weights {
-                    *w *= scale;
+                indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                indexed.truncate(n_used);
+                let mut weights: Vec<f32> = indexed.iter().map(|(i, _)| scores[*i]).collect();
+                if ds.weights_norm {
+                    let sum: f32 = weights.iter().sum();
+                    if sum > 0.0 {
+                        for w in &mut weights {
+                            *w /= sum;
+                        }
+                    }
                 }
-            }
-            if moe_trace && t == seq_len - 1 {
-                eprintln!(
-                    "[MLA GPU L1 MoE] tok{t} top6={:?} w={:?}",
-                    indexed.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-                    weights.iter().copied().collect::<Vec<_>>()
+                if scale != 1.0 {
+                    for w in &mut weights {
+                        *w *= scale;
+                    }
+                }
+                if moe_trace && t == seq_len - 1 {
+                    eprintln!(
+                        "[MLA GPU L1 MoE] tok{t} top6={:?} w={:?}",
+                        indexed.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                        weights.iter().copied().collect::<Vec<_>>()
+                    );
+                }
+                selections.push(
+                    indexed
+                        .iter()
+                        .map(|(i, _)| *i)
+                        .zip(weights.iter().copied())
+                        .collect(),
                 );
-            }
-            selections.push(
-                indexed
-                    .iter()
-                    .map(|(i, _)| *i)
-                    .zip(weights.iter().copied())
-                    .collect(),
-            );
             }
         }
 
@@ -18170,20 +18749,43 @@ impl CutileGpuModel {
         let mut acc_slot = 0usize;
         let mut acc: Arc<Tensor<f32>> = if s_inter > 0 {
             let gate = self.mla_gemm(
-                &self.mla_gemm_in(normed2_h, h, h, seq_len, &format!("{p}.mlp.shared_experts.gate_proj.weight")),
+                &self.mla_gemm_in(
+                    normed2_h,
+                    h,
+                    h,
+                    seq_len,
+                    &format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                ),
                 &format!("{p}.mlp.shared_experts.gate_proj.weight"),
                 seq_len,
                 s_inter,
             );
             let up = self.mla_gemm(
-                &self.mla_gemm_in(normed2_h, h, h, seq_len, &format!("{p}.mlp.shared_experts.up_proj.weight")),
+                &self.mla_gemm_in(
+                    normed2_h,
+                    h,
+                    h,
+                    seq_len,
+                    &format!("{p}.mlp.shared_experts.up_proj.weight"),
+                ),
                 &format!("{p}.mlp.shared_experts.up_proj.weight"),
                 seq_len,
                 s_inter,
             );
-            let act = self.mla_silu(&Self::mla_flat(&gate), &Self::mla_flat(&up), seq_len, s_inter);
+            let act = self.mla_silu(
+                &Self::mla_flat(&gate),
+                &Self::mla_flat(&up),
+                seq_len,
+                s_inter,
+            );
             let down = self.mla_gemm(
-                &self.mla_gemm_in(&act, s_inter, s_inter, seq_len, &format!("{p}.mlp.shared_experts.down_proj.weight")),
+                &self.mla_gemm_in(
+                    &act,
+                    s_inter,
+                    s_inter,
+                    seq_len,
+                    &format!("{p}.mlp.shared_experts.down_proj.weight"),
+                ),
                 &format!("{p}.mlp.shared_experts.down_proj.weight"),
                 seq_len,
                 h,
@@ -18513,7 +19115,11 @@ impl CutileGpuModel {
             // (the per-expert bisect path; the sel_meta path reads the
             // shared routing-metadata tensors instead)
             let (idx_dev, inv_dev, w_dev) = if sel_meta {
-                (row_token_dev.clone(), sel_expert_dev.clone(), sel_weight_dev.clone())
+                (
+                    row_token_dev.clone(),
+                    sel_expert_dev.clone(),
+                    sel_weight_dev.clone(),
+                )
             } else {
                 let mut rows: Vec<usize> = Vec::with_capacity(n_e);
                 let mut wts: Vec<f32> = Vec::with_capacity(n_e);
@@ -18535,16 +19141,14 @@ impl CutileGpuModel {
                     inv[t] = r as i32;
                     w_row[t] = wts[r];
                 }
-                let inv_dev: Arc<Tensor<i32>> =
-                    api::copy_host_vec_to_device(&Arc::new(inv))
-                        .sync_on(stream)
-                        .expect("MLA GPU: moe inv upload failed")
-                        .into();
-                let w_dev: Arc<Tensor<f32>> =
-                    api::copy_host_vec_to_device(&Arc::new(w_row))
-                        .sync_on(stream)
-                        .expect("MLA GPU: moe w upload failed")
-                        .into();
+                let inv_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(inv))
+                    .sync_on(stream)
+                    .expect("MLA GPU: moe inv upload failed")
+                    .into();
+                let w_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(w_row))
+                    .sync_on(stream)
+                    .expect("MLA GPU: moe w upload failed")
+                    .into();
                 (idx_dev, inv_dev, w_dev)
             };
 
@@ -18570,12 +19174,25 @@ impl CutileGpuModel {
                     });
                 let buf = if sel_meta {
                     tempura_kernels::cutile_elementwise::gather_rows_off_dev(
-                        &normed2_pad, buf, &row_token_dev, starts[e] as usize, n_e, h_pad, c, stream,
+                        &normed2_pad,
+                        buf,
+                        &row_token_dev,
+                        starts[e] as usize,
+                        n_e,
+                        h_pad,
+                        c,
+                        stream,
                     )
                     .expect("MLA GPU: moe row gather failed")
                 } else {
                     tempura_kernels::cutile_elementwise::gather_rows_dev(
-                        &normed2_pad, buf, &idx_dev, n_e, h_pad, c, stream,
+                        &normed2_pad,
+                        buf,
+                        &idx_dev,
+                        n_e,
+                        h_pad,
+                        c,
+                        stream,
                     )
                     .expect("MLA GPU: moe row gather failed")
                 };
@@ -18583,7 +19200,11 @@ impl CutileGpuModel {
                 buf
             };
             let ep = format!("{p}.mlp.experts.{e}");
-            let trace_this = moe_trace && e == selections[seq_len - 1].first().map(|s| s.0).unwrap_or(usize::MAX);
+            let trace_this = moe_trace
+                && e == selections[seq_len - 1]
+                    .first()
+                    .map(|s| s.0)
+                    .unwrap_or(usize::MAX);
             let gate = self.mla_gemm_cell(
                 &self.mla_gemm_in(&x_e, h_pad, h_pad, n_e, &format!("{ep}.gate_proj.weight")),
                 &format!("{ep}.gate_proj.weight"),
@@ -18636,7 +19257,13 @@ impl CutileGpuModel {
             // Q8_0 sources, k_pad for f32) -- the padded tail is zero on
             // both sides, so the extra K contributes exact zeros.
             let down = self.mla_gemm_cell(
-                &self.mla_gemm_in(&act, e_inter, e_inter_q6k, n_e, &format!("{ep}.down_proj.weight")),
+                &self.mla_gemm_in(
+                    &act,
+                    e_inter,
+                    e_inter_q6k,
+                    n_e,
+                    &format!("{ep}.down_proj.weight"),
+                ),
                 &format!("{ep}.down_proj.weight"),
                 n_e,
                 h,
@@ -18709,15 +19336,7 @@ impl CutileGpuModel {
                 .expect("MLA GPU: moe scatter-accumulate failed")
             } else {
                 tempura_kernels::cutile_elementwise::moe_accum_dev(
-                    &acc,
-                    &down_pad,
-                    dst,
-                    &inv_dev,
-                    &w_dev,
-                    seq_len,
-                    h_pad,
-                    c,
-                    stream,
+                    &acc, &down_pad, dst, &inv_dev, &w_dev, seq_len, h_pad, c, stream,
                 )
                 .expect("MLA GPU: moe scatter-accumulate failed")
             };
@@ -18736,7 +19355,6 @@ impl CutileGpuModel {
         self.add_device_scratch(&hidden_dev, &acc, seq_len * h_pad, e)
     }
 
-
     /// prism.hadamard device-side prepare (the GPU twin of the CPU
     /// `HadamardRuntime::prepare`): signs + blockwise FWHT + 1/sqrt(B) over
     /// the activation rows feeding a FOLDED weight. Returns a clone when the
@@ -18747,12 +19365,7 @@ impl CutileGpuModel {
     /// pad tail is zero, and the padded weight columns are zero, so values in
     /// [0, k) are exact -- the tail blocks transform zeros among themselves.
     /// Signs are defined on [0, k) and padded with +1 beyond.
-    fn hd_prepare(
-        &self,
-        a: &Arc<Tensor<f32>>,
-        weight_name: &str,
-        m: usize,
-    ) -> Arc<Tensor<f32>> {
+    fn hd_prepare(&self, a: &Arc<Tensor<f32>>, weight_name: &str, m: usize) -> Arc<Tensor<f32>> {
         let rt = self.hadamard.as_ref().expect("hd_prepare: no runtime");
         if !rt.is_folded(weight_name) || !rt.knob_keep(weight_name) {
             return a.clone();
@@ -18769,7 +19382,10 @@ impl CutileGpuModel {
             (shape[0] as usize, shape[1] as usize)
         } else {
             let len = shape[0] as usize;
-            assert!(len % m == 0, "hd_prepare: rank-1 len {len} not divisible by m {m}");
+            assert!(
+                len % m == 0,
+                "hd_prepare: rank-1 len {len} not divisible by m {m}"
+            );
             (m, len / m)
         };
         assert_eq!(
@@ -18910,7 +19526,8 @@ impl CutileGpuModel {
             self.hd_clean.borrow_mut().insert(mm * w, view.clone());
             view
         };
-        if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
+        if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight")
+        {
             use std::io::Write;
             let host = self.download_device_tensor(&out);
             // [mm, w] row-strided: the first k elements of each row.
@@ -19036,14 +19653,12 @@ impl CutileGpuModel {
             .expect("gdn_sublayer_gpu: A_log");
         let (alpha_g, beta_g) = if geom.has_ba {
             let ba = gemm(&normed, &ba_name, SLOT_GDN_BA);
-            g.dn
-                .gates(stream, &ba, &ba, dtb, alog, m, heads, 2 * heads, heads, 0)
+            g.dn.gates(stream, &ba, &ba, dtb, alog, m, heads, 2 * heads, heads, 0)
                 .expect("gdn_sublayer_gpu: gates")
         } else {
             let a = gemm(&normed, &alpha_name, SLOT_GDN_ALPHA);
             let b = gemm(&normed, &beta_name, SLOT_GDN_BETA);
-            g.dn
-                .gates(stream, &a, &b, dtb, alog, m, heads, heads, 0, 0)
+            g.dn.gates(stream, &a, &b, dtb, alog, m, heads, heads, 0, 0)
                 .expect("gdn_sublayer_gpu: gates")
         };
 
@@ -19090,9 +19705,8 @@ impl CutileGpuModel {
                 )
                 .expect("gdn_sublayer_gpu: hist snapshot D2D failed");
             }
-            let conv_out = g
-                .dn
-                .conv(
+            let conv_out =
+                g.dn.conv(
                     stream,
                     &x_dev,
                     conv_w,
@@ -19104,11 +19718,10 @@ impl CutileGpuModel {
                     geom.kernel_size,
                 )
                 .expect("gdn_sublayer_gpu: conv");
-            let live_owned = Arc::try_unwrap(live)
-                .expect("gdn_sublayer_gpu: hist live uniquely owned (graph)");
-            let updated = g
-                .dn
-                .hist_update(
+            let live_owned =
+                Arc::try_unwrap(live).expect("gdn_sublayer_gpu: hist live uniquely owned (graph)");
+            let updated =
+                g.dn.hist_update(
                     stream,
                     live_owned,
                     &x_dev,
@@ -19123,8 +19736,7 @@ impl CutileGpuModel {
             // back in the other slot for the next replay.
             g.hist[dn_layer_idx][cur] = Some(updated);
             g.hist[dn_layer_idx][1 - cur] = Some(
-                Arc::try_unwrap(snap)
-                    .expect("gdn_sublayer_gpu: hist snap uniquely owned (graph)"),
+                Arc::try_unwrap(snap).expect("gdn_sublayer_gpu: hist snap uniquely owned (graph)"),
             );
             conv_out
         } else {
@@ -19133,9 +19745,8 @@ impl CutileGpuModel {
                     .take()
                     .expect("gdn_sublayer_gpu: hist cur"),
             );
-            let conv_out = g
-                .dn
-                .conv(
+            let conv_out =
+                g.dn.conv(
                     stream,
                     &x_dev,
                     conv_w,
@@ -19150,9 +19761,8 @@ impl CutileGpuModel {
             let hist_next_buf = g.hist[dn_layer_idx][1 - cur]
                 .take()
                 .expect("gdn_sublayer_gpu: hist next");
-            let hist_next = g
-                .dn
-                .hist_update(
+            let hist_next =
+                g.dn.hist_update(
                     stream,
                     hist_next_buf,
                     &x_dev,
@@ -19172,17 +19782,15 @@ impl CutileGpuModel {
         };
         stage_sync("conv+hist");
         // -- SiLU + split + L2, then the recurrence ------------------------
-        let (q, k, v) = g
-            .dn
-            .post_conv(stream, conv_out, m, heads, nk_heads, hd, geom.conv_dim, eps)
-            .expect("gdn_sublayer_gpu: post_conv");
+        let (q, k, v) =
+            g.dn.post_conv(stream, conv_out, m, heads, nk_heads, hd, geom.conv_dim, eps)
+                .expect("gdn_sublayer_gpu: post_conv");
         let state_t = g.state[dn_layer_idx]
             .take()
             .expect("gdn_sublayer_gpu: state");
-        let (state_t, out_t) = g
-            .dn
-            .recurrent(stream, state_t, q, k, v, alpha_g, beta_g, m, heads, hd)
-            .expect("gdn_sublayer_gpu: recurrent");
+        let (state_t, out_t) =
+            g.dn.recurrent(stream, state_t, q, k, v, alpha_g, beta_g, m, heads, hd)
+                .expect("gdn_sublayer_gpu: recurrent");
         g.state[dn_layer_idx] = Some(state_t);
 
         stage_sync("post_conv+recurrent");
@@ -19191,20 +19799,9 @@ impl CutileGpuModel {
             .small
             .get(&format!("{prefix}.ssm.norm.weight"))
             .expect("gdn_sublayer_gpu: ssm.norm");
-        let nz = g
-            .dn
-            .norm_z(
-                stream,
-                out_t,
-                &z_dev,
-                norm_w,
-                m,
-                heads,
-                hd,
-                eps,
-                g.v_perm.0,
-                g.v_perm.1,
-                z_cols,
+        let nz =
+            g.dn.norm_z(
+                stream, out_t, &z_dev, norm_w, m, heads, hd, eps, g.v_perm.0, g.v_perm.1, z_cols,
                 z_off,
             )
             .expect("gdn_sublayer_gpu: norm_z");
@@ -19454,34 +20051,20 @@ impl CutileGpuModel {
                 };
                 self.cutile_rope
                     .forward_device_scratch_partial_persistent(
-                        x,
-                        cos_t,
-                        sin_t,
-                        m,
-                        heads,
-                        head_dim,
-                        rope_dim,
-                        scratch,
-                        stream,
+                        x, cos_t, sin_t, m, heads, head_dim, rope_dim, scratch, stream,
                     )
                     .expect("attn_sublayer_gpu: partial rope (graph) failed")
             } else if rope_dim < head_dim {
                 self.cutile_rope
                     .forward_device_scratch_partial(
-                        x,
-                        positions,
-                        m,
-                        heads,
-                        head_dim,
-                        rope_dim,
-                        theta,
-                        scratch,
-                        stream,
+                        x, positions, m, heads, head_dim, rope_dim, theta, scratch, stream,
                     )
                     .expect("attn_sublayer_gpu: partial rope failed")
             } else {
                 self.cutile_rope
-                    .forward_device_scratch(x, positions, m, heads, head_dim, theta, scratch, stream)
+                    .forward_device_scratch(
+                        x, positions, m, heads, head_dim, theta, scratch, stream,
+                    )
                     .expect("attn_sublayer_gpu: rope failed")
             }
         };
@@ -19504,8 +20087,14 @@ impl CutileGpuModel {
             };
             let v_h = self.download_device_tensor(&v_dev);
             wr("v", &v_h[..(m * kv_dim).min(v_h.len())]);
-            wr("q_postnorm", &self.download_device_tensor(&q_flat)[..(m * q_dim).min(q_flat.size())]);
-            wr("k_postnorm", &self.download_device_tensor(&k_flat)[..(m * kv_dim).min(k_flat.size())]);
+            wr(
+                "q_postnorm",
+                &self.download_device_tensor(&q_flat)[..(m * q_dim).min(q_flat.size())],
+            );
+            wr(
+                "k_postnorm",
+                &self.download_device_tensor(&k_flat)[..(m * kv_dim).min(k_flat.size())],
+            );
             if let Some(g) = &gate_dev {
                 let g_h = self.download_device_tensor(g);
                 wr("qgate", &g_h[..(m * q_dim).min(g_h.len())]);
@@ -19522,8 +20111,14 @@ impl CutileGpuModel {
                     f.write_all(&v.to_le_bytes()).unwrap();
                 }
             };
-            wr("q_rot", &self.download_device_tensor(&q_rot)[..(m * q_dim).min(q_rot.size())]);
-            wr("k_rot", &self.download_device_tensor(&k_rot)[..(m * kv_dim).min(k_rot.size())]);
+            wr(
+                "q_rot",
+                &self.download_device_tensor(&q_rot)[..(m * q_dim).min(q_rot.size())],
+            );
+            wr(
+                "k_rot",
+                &self.download_device_tensor(&k_rot)[..(m * kv_dim).min(k_rot.size())],
+            );
         }
 
         // -- KV append + paged attention --------------------------------------
@@ -19756,8 +20351,15 @@ impl CutileGpuModel {
         // The residual stream: device-resident [seq_len, h_pad] for the
         // whole layer loop.  ONE upload per forward.
         let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
-        let logits_dev =
-            self.forward_hybrid_body(position, seq_len, hidden_dev, qw, session, gpu_kv_cache, false);
+        let logits_dev = self.forward_hybrid_body(
+            position,
+            seq_len,
+            hidden_dev,
+            qw,
+            session,
+            gpu_kv_cache,
+            false,
+        );
         // Advance the session KV counter (the host-bridged attention arm
         // appends at the CURRENT seq_len offset; append_kv does not bump it
         // -- the 2026-11-30 round-3 bug).
@@ -19788,14 +20390,11 @@ impl CutileGpuModel {
         let h = cfg.hidden_size;
         let stream = self.matmul.stream();
 
-        let positions: Vec<u32> = (position..position + seq_len)
-            .map(|p| p as u32)
-            .collect();
+        let positions: Vec<u32> = (position..position + seq_len).map(|p| p as u32).collect();
 
         let mut hidden_dev = hidden_dev_in;
-        let hidden_host_dump = |hd: &Arc<Tensor<f32>>| -> Vec<f32> {
-            self.download_rows_compact(hd, seq_len, h)
-        };
+        let hidden_host_dump =
+            |hd: &Arc<Tensor<f32>>| -> Vec<f32> { self.download_rows_compact(hd, seq_len, h) };
 
         let mut dn_layer_idx = 0usize;
         let mut attn_layer_idx = 0usize;
@@ -19944,27 +20543,47 @@ impl CutileGpuModel {
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    let mut f =
+                        std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
                 };
                 let n2 = self.download_rows_compact(&normed2_dev, seq_len, h);
                 wr("normed2", &n2);
             }
-            let gate_dev =
-                ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"), SLOT_GATE);
-            let up_dev =
-                ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"), SLOT_UP);
+            let gate_dev = ffn_gemm(
+                &normed2_dev,
+                &format!("{prefix}.mlp.gate_proj.weight"),
+                SLOT_GATE,
+            );
+            let up_dev = ffn_gemm(
+                &normed2_dev,
+                &format!("{prefix}.mlp.up_proj.weight"),
+                SLOT_UP,
+            );
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    let mut f =
+                        std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
                 };
                 let g_h = self.download_device_tensor(&gate_dev);
-                let g_flat: Vec<f32> = g_h.iter().take(seq_len * cfg.intermediate_size).copied().collect();
+                let g_flat: Vec<f32> = g_h
+                    .iter()
+                    .take(seq_len * cfg.intermediate_size)
+                    .copied()
+                    .collect();
                 wr("gate", &g_flat);
                 let u_h = self.download_device_tensor(&up_dev);
-                let u_flat: Vec<f32> = u_h.iter().take(seq_len * cfg.intermediate_size).copied().collect();
+                let u_flat: Vec<f32> = u_h
+                    .iter()
+                    .take(seq_len * cfg.intermediate_size)
+                    .copied()
+                    .collect();
                 wr("up", &u_flat);
             }
             let silu_dev = self
@@ -19996,8 +20615,11 @@ impl CutileGpuModel {
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    let mut f =
+                        std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
                 };
                 let d_h = self.download_rows_compact(&down_dev, seq_len, h);
                 wr("down", &d_h);
@@ -20037,21 +20659,21 @@ impl CutileGpuModel {
         // (the eager path used to D2H + re-upload it; a pure copy, so the
         // values are identical, but the round trip is per-step host work
         // and illegal inside CUDA-graph capture).
-        let last_dev: Arc<Tensor<f32>> = if seq_len == 1
-            && std::env::var("TEMPURA_HYBRID_DIRECT_LAST_OFF").is_err()
-        {
-            hidden_dev.clone()
-        } else {
-            let last = self.download_last_row_compact(&hidden_dev, seq_len, h);
-            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-                use std::io::Write;
-                let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
-                for &v in &last {
-                    f.write_all(&v.to_le_bytes()).unwrap();
+        let last_dev: Arc<Tensor<f32>> =
+            if seq_len == 1 && std::env::var("TEMPURA_HYBRID_DIRECT_LAST_OFF").is_err() {
+                hidden_dev.clone()
+            } else {
+                let last = self.download_last_row_compact(&hidden_dev, seq_len, h);
+                if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+                    use std::io::Write;
+                    let mut f =
+                        std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
+                    for &v in &last {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
                 }
-            }
-            self.to_device_flat_padded(&last, 1, h, self.h_pad)
-        };
+                self.to_device_flat_padded(&last, 1, h, self.h_pad)
+            };
         let final_w_dev = self
             .norm_weights
             .get("model.norm.weight")
@@ -20105,9 +20727,7 @@ impl CutileGpuModel {
     /// Index of `layer` within the DeltaNet subsequence (GdnGpuState's
     /// geom/state vectors are DeltaNet-indexed).
     fn dn_idx_of(cfg: &crate::config::ModelConfig, layer: usize) -> usize {
-        cfg.layer_kinds
-            .as_ref()
-            .unwrap()[..layer]
+        cfg.layer_kinds.as_ref().unwrap()[..layer]
             .iter()
             .filter(|k| **k == crate::config::LayerKind::DeltaNet)
             .count()
@@ -20416,9 +21036,13 @@ impl CutileGpuModel {
             let tables = tables.as_ref().expect("hybrid graph: rope tables missing");
             for t in tables {
                 let theta = cfg.layer_rope_theta(t.layer);
-                let (cq, sq) =
-                    self.cutile_rope
-                        .partial_cos_sin_host(position as u32, n_heads, head_dim, rope_dim, theta);
+                let (cq, sq) = self.cutile_rope.partial_cos_sin_host(
+                    position as u32,
+                    n_heads,
+                    head_dim,
+                    rope_dim,
+                    theta,
+                );
                 let (ck, sk) = self.cutile_rope.partial_cos_sin_host(
                     position as u32,
                     n_kv_heads,
@@ -20530,8 +21154,10 @@ impl CutileGpuModel {
                             let slot = cfg.cache_layer_map()[layer].unwrap();
                             let (k, v) = gpu_kv_cache.kv_device_tensors(slot).unwrap();
                             stale = stale
-                                || k.device_pointer().cu_deviceptr() != dg.captured_k_ptrs[attn_idx]
-                                || v.device_pointer().cu_deviceptr() != dg.captured_v_ptrs[attn_idx];
+                                || k.device_pointer().cu_deviceptr()
+                                    != dg.captured_k_ptrs[attn_idx]
+                                || v.device_pointer().cu_deviceptr()
+                                    != dg.captured_v_ptrs[attn_idx];
                             attn_idx += 1;
                         }
                         crate::config::LayerKind::DeltaNet => {
@@ -20620,8 +21246,15 @@ impl CutileGpuModel {
                 }
             }
             let hidden_dev = self.to_device_flat_padded(&hidden, 1, h, self.h_pad);
-            let logits_dev =
-                self.forward_hybrid_body(position, 1, hidden_dev, qweights, session, gpu_kv_cache, false);
+            let logits_dev = self.forward_hybrid_body(
+                position,
+                1,
+                hidden_dev,
+                qweights,
+                session,
+                gpu_kv_cache,
+                false,
+            );
             return Some(self.download_logits(&logits_dev));
         }
 
@@ -20639,7 +21272,15 @@ impl CutileGpuModel {
         self.hybrid_graph_capturing.set(true);
         let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let embed_dev = self.d_embed.clone();
-            self.forward_hybrid_body(position, 1, embed_dev, qweights, session, gpu_kv_cache, true)
+            self.forward_hybrid_body(
+                position,
+                1,
+                embed_dev,
+                qweights,
+                session,
+                gpu_kv_cache,
+                true,
+            )
         }));
         self.hybrid_graph_capturing.set(false);
         let logits_dev = match body {
@@ -20775,10 +21416,7 @@ impl CutileGpuModel {
         let inter = cfg.intermediate_size;
         let seq_len = token_ids.len();
         let stream = self.matmul.stream();
-        assert!(
-            self.is_hybrid,
-            "forward_hybrid on a non-hybrid model"
-        );
+        assert!(self.is_hybrid, "forward_hybrid on a non-hybrid model");
         assert_eq!(
             cfg.n_experts, 0,
             "forward_hybrid: MoE hybrids unsupported (v1)"
@@ -20789,9 +21427,7 @@ impl CutileGpuModel {
             "forward_hybrid: non-SiluGate FFN unsupported (v1)"
         );
 
-        let positions: Vec<u32> = (position..position + seq_len)
-            .map(|p| p as u32)
-            .collect();
+        let positions: Vec<u32> = (position..position + seq_len).map(|p| p as u32).collect();
 
         // -- embeddings (host; the latent table inverse runs inside) --------
         let mut hidden = vec![0.0f32; seq_len * h];
@@ -20869,7 +21505,16 @@ impl CutileGpuModel {
                     dn_layer_idx += 1;
                 }
                 crate::config::LayerKind::Attention => {
-                    attn_sublayer(qw, cfg, layer, &hidden, seq_len, &positions, session, &mut sub_out);
+                    attn_sublayer(
+                        qw,
+                        cfg,
+                        layer,
+                        &hidden,
+                        seq_len,
+                        &positions,
+                        session,
+                        &mut sub_out,
+                    );
                 }
             }
             for i in 0..seq_len * h {
@@ -20918,8 +21563,11 @@ impl CutileGpuModel {
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    let mut f =
+                        std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
                 };
                 let n2 = self.download_device_tensor(&normed2_dev);
                 let flat: Vec<f32> = (0..seq_len)
@@ -20932,8 +21580,11 @@ impl CutileGpuModel {
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    let mut f =
+                        std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
                 };
                 let g_h = self.download_device_tensor(&gate_dev);
                 let g_flat: Vec<f32> = g_h.iter().take(seq_len * inter).copied().collect();
@@ -20955,8 +21606,13 @@ impl CutileGpuModel {
                 .expect("forward_hybrid: GPU SiLU-mul failed");
             // Pad [m, inter] -> [m, inter_pad] for the f32 down GEMM
             // (free reshape when inter is a power of two).
-            let silu_padded =
-                self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
+            let silu_padded = self.pad_rows_device(
+                &silu_dev,
+                inter,
+                self.inter_pad,
+                seq_len,
+                &self.down_pad_scratch,
+            );
             let down_dev = self.gemm_any_d2d_slot(
                 &silu_padded,
                 &format!("{prefix}.mlp.down_proj.weight"),
@@ -20969,8 +21625,11 @@ impl CutileGpuModel {
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    let mut f =
+                        std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
                 };
                 let d_flat: Vec<f32> = down_host.iter().take(seq_len * h).copied().collect();
                 wr("down", &d_flat);
@@ -20991,8 +21650,7 @@ impl CutileGpuModel {
 
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
-            static FWD_IDX: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(0);
+            static FWD_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let fi = FWD_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(ref mut dn) = session.deltanet_state {
                 for idx in 0..dn.state_count() {
@@ -21057,7 +21715,11 @@ impl CutileGpuModel {
         let logits_dev = {
             let r = self.gemm_any_d2d_slot(&normed_last, "lm_head.weight", 1, SLOT_LOGITS);
             if std::env::var("TEMPURA_DEBUG_GEMV").is_ok() {
-                eprintln!("[gemv] lm_head RESULT size={} shape={:?}", r.size(), r.shape());
+                eprintln!(
+                    "[gemv] lm_head RESULT size={} shape={:?}",
+                    r.size(),
+                    r.shape()
+                );
             }
             r
         };
@@ -21078,14 +21740,12 @@ impl CutileGpuModel {
         self.download_logits(&logits_dev)
     }
 
-
     /// PLE GEMMs bypass the decode slot pool: their n (ple_total / ple)
     /// does not match any slot's design capacity, and the f32
     /// coalesced-into path requires an EXACTLY [n] out tensor -- a shared
     /// slot drains on every failed submit (found on the E2B decode path:
     /// per_layer_model_proj n=8960 vs SLOT_GATE 12288). m>1 never touches
     /// the slot pool (mmq/nograph or the allocating tiled GEMM).
-
 
     pub fn forward(
         &self,
@@ -21433,8 +22093,7 @@ impl CutileGpuModel {
                 self.quant_share_gen.set(self.quant_share_gen.get() + 1);
                 // QKV biases (Qwen2/Phi) -- this prefill path bypasses
                 // dispatch_qkv_multistream, so apply here (before rope).
-                let bias_of =
-                    |w: &str| format!("{}.bias", w.strip_suffix(".weight").unwrap_or(w));
+                let bias_of = |w: &str| format!("{}.bias", w.strip_suffix(".weight").unwrap_or(w));
                 let q_dev = self.apply_qkv_bias(q_dev, &bias_of(q_w_name), SLOT_Q);
                 let k_dev = self.apply_qkv_bias(k_dev, &bias_of(k_w_name), SLOT_K);
                 let v_dev = self.apply_qkv_bias(v_dev, &bias_of(v_w_name), SLOT_V);
@@ -21531,47 +22190,49 @@ impl CutileGpuModel {
                 // Falls back to the host-based path when:
                 //   - seq_len > 1 (prefill): GPU flash attention via forward_batched
                 //   - seq_len == 1 but kv_len > GPU_KV_MAX_SEQ_LEN: CPU GQA fallback
-                let attn_padded_dev = if seq_len == 1 && gpu_kv_cache.has_device_kv()
-                    && gpu_kv_cache.kv_f32()
-                {
-                    // GPU decode attention: Q on device, K/V from GPU-resident cache.
-                    // Use scratch variant to eliminate the per-call api::zeros.sync_on
-                    // allocation (a full stream sync + cudaMallocAsync) -- saves 28
-                    // blocking allocs per decode token across all layers.
-                    let (k_dev_full, v_dev_full) = gpu_kv_cache.kv_device_tensors(layer).expect("wrapper session cache is f32");
-                    let attn_out_dev = self
-                        .flash_attn
-                        .decode_attention_device_scratch(
-                            &q_rot_dev,
-                            &k_dev_full,
-                            &v_dev_full,
-                            kv_len,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            scale,
-                            self.matmul.stream(),
-                            &mut self.attn_out_scratch.borrow_mut(),
-                        )
-                        .expect("CutileGpuModel: GPU decode attention failed");
-                    // Pad [q_dim] -> [1, q_pad] for O projection via GPU D->D copy.
-                    self.attn_out_to_oproj_device(&attn_out_dev, q_dim, self.q_pad)
-                } else if prefill_device_attn {
-                    // Prefill: fully on-device attention over the GPU KV cache.
-                    // PAGED (p20): the K/V tiles are gathered straight from
-                    // the interleaved pool through the block table (kv_len
-                    // read on device) -- the 2x cutile_gather_heads + the
-                    // head-major K/V scratch are skipped.  TEMPURA_NO_PAGED_
-                    // ATTN=1 bisects back to the gather/scatter chain.
-                    // f16/e4m3 pools ALWAYS take the paged path (the gather
-                    // chain's cutile_gather_heads is f32-only).
-                    let use_paged = std::env::var("TEMPURA_NO_PAGED_ATTN").as_deref() != Ok("1")
-                        || !gpu_kv_cache.kv_f32();
-                    let attn_flat = if use_paged {
-                        let (views, block_table, kv_len_dev) = gpu_kv_cache
-                            .paged_attn_inputs(layer, head_dim, kv_len)
-                            .expect("CutileGpuModel: paged_attn_inputs failed");
-                        let attn_flat = match views {
+                let attn_padded_dev =
+                    if seq_len == 1 && gpu_kv_cache.has_device_kv() && gpu_kv_cache.kv_f32() {
+                        // GPU decode attention: Q on device, K/V from GPU-resident cache.
+                        // Use scratch variant to eliminate the per-call api::zeros.sync_on
+                        // allocation (a full stream sync + cudaMallocAsync) -- saves 28
+                        // blocking allocs per decode token across all layers.
+                        let (k_dev_full, v_dev_full) = gpu_kv_cache
+                            .kv_device_tensors(layer)
+                            .expect("wrapper session cache is f32");
+                        let attn_out_dev = self
+                            .flash_attn
+                            .decode_attention_device_scratch(
+                                &q_rot_dev,
+                                &k_dev_full,
+                                &v_dev_full,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                scale,
+                                self.matmul.stream(),
+                                &mut self.attn_out_scratch.borrow_mut(),
+                            )
+                            .expect("CutileGpuModel: GPU decode attention failed");
+                        // Pad [q_dim] -> [1, q_pad] for O projection via GPU D->D copy.
+                        self.attn_out_to_oproj_device(&attn_out_dev, q_dim, self.q_pad)
+                    } else if prefill_device_attn {
+                        // Prefill: fully on-device attention over the GPU KV cache.
+                        // PAGED (p20): the K/V tiles are gathered straight from
+                        // the interleaved pool through the block table (kv_len
+                        // read on device) -- the 2x cutile_gather_heads + the
+                        // head-major K/V scratch are skipped.  TEMPURA_NO_PAGED_
+                        // ATTN=1 bisects back to the gather/scatter chain.
+                        // f16/e4m3 pools ALWAYS take the paged path (the gather
+                        // chain's cutile_gather_heads is f32-only).
+                        let use_paged = std::env::var("TEMPURA_NO_PAGED_ATTN").as_deref()
+                            != Ok("1")
+                            || !gpu_kv_cache.kv_f32();
+                        let attn_flat = if use_paged {
+                            let (views, block_table, kv_len_dev) = gpu_kv_cache
+                                .paged_attn_inputs(layer, head_dim, kv_len)
+                                .expect("CutileGpuModel: paged_attn_inputs failed");
+                            let attn_flat = match views {
                             crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => {
                                 // Tensor-core FA (f16 operands, f32 acc --
                                 // llama.cpp's flash_attn_ext_f16 class) on
@@ -21599,7 +22260,9 @@ impl CutileGpuModel {
                                             &mut self.prefill_attn_scratch.borrow_mut(),
                                             None,
                                         )
-                                        .expect("CutileGpuModel: GPU TC paged prefill attention failed")
+                                        .expect(
+                                            "CutileGpuModel: GPU TC paged prefill attention failed",
+                                        )
                                 } else {
                                     self.flash_attn
                                         .prefill_attention_device_paged(
@@ -21618,7 +22281,9 @@ impl CutileGpuModel {
                                             &mut self.prefill_attn_scratch.borrow_mut(),
                                             None,
                                         )
-                                        .expect("CutileGpuModel: GPU paged prefill attention failed")
+                                        .expect(
+                                            "CutileGpuModel: GPU paged prefill attention failed",
+                                        )
                                 }
                             }
                             crate::cutile_kv_cache::PagedAttnViews::F16(k_pool, v_pool) => self
@@ -21658,101 +22323,103 @@ impl CutileGpuModel {
                                 )
                                 .expect("CutileGpuModel: GPU e4m3 paged prefill attention failed"),
                         };
-                        attn_flat
+                            attn_flat
+                        } else {
+                            // gather Q/K/V -> one multi-head flash-attn launch ->
+                            // scatter, all async on the stream; the O-proj input is
+                            // padded via D->D copy below.  Zero PCIe, zero host syncs.
+                            let (k_dev_full, v_dev_full) = gpu_kv_cache
+                                .kv_device_tensors(layer)
+                                .expect("wrapper session cache is f32");
+                            self.flash_attn
+                                .prefill_attention_device(
+                                    &q_rot_dev,
+                                    &k_dev_full,
+                                    &v_dev_full,
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    scale,
+                                    self.matmul.stream(),
+                                    &mut self.prefill_attn_scratch.borrow_mut(),
+                                )
+                                .expect("CutileGpuModel: GPU prefill attention failed")
+                        };
+                        self.attn_out_to_oproj_device_m(&attn_flat, q_dim, self.q_pad, seq_len)
                     } else {
-                        // gather Q/K/V -> one multi-head flash-attn launch ->
-                        // scatter, all async on the stream; the O-proj input is
-                        // padded via D->D copy below.  Zero PCIe, zero host syncs.
-                        let (k_dev_full, v_dev_full) = gpu_kv_cache.kv_device_tensors(layer).expect("wrapper session cache is f32");
-                        self.flash_attn
-                            .prefill_attention_device(
-                                &q_rot_dev,
-                                &k_dev_full,
-                                &v_dev_full,
-                                seq_len,
-                                kv_len,
-                                n_heads,
-                                n_kv_heads,
-                                head_dim,
-                                scale,
-                                self.matmul.stream(),
-                                &mut self.prefill_attn_scratch.borrow_mut(),
-                            )
-                            .expect("CutileGpuModel: GPU prefill attention failed")
-                    };
-                    self.attn_out_to_oproj_device_m(&attn_flat, q_dim, self.q_pad, seq_len)
-                } else {
-                    // Host-based path: prefill (GPU flash attn) or long-context fallback.
-                    let q_rot_host = self.download_device_tensor(&q_rot_dev);
-                    let (k_slice, v_slice) = gpu_kv_cache.get_kv_host_slices(layer, kv_len);
-                    let mut attn_output = vec![0.0f32; seq_len * n_heads * head_dim];
+                        // Host-based path: prefill (GPU flash attn) or long-context fallback.
+                        let q_rot_host = self.download_device_tensor(&q_rot_dev);
+                        let (k_slice, v_slice) = gpu_kv_cache.get_kv_host_slices(layer, kv_len);
+                        let mut attn_output = vec![0.0f32; seq_len * n_heads * head_dim];
 
-                    if seq_len == 1 {
-                        // CPU GQA fallback for kv_len > GPU_KV_MAX_SEQ_LEN.
-                        let heads_per_group = n_heads / n_kv_heads;
-                        let mut scores = vec![0.0f32; kv_len];
-                        for h in 0..n_heads {
-                            let kv_h = h / heads_per_group;
-                            let q_head = &q_rot_host[h * head_dim..(h + 1) * head_dim];
-                            let kv_k = &k_slice[kv_h * head_dim..];
-                            let kv_v = &v_slice[kv_h * head_dim..];
+                        if seq_len == 1 {
+                            // CPU GQA fallback for kv_len > GPU_KV_MAX_SEQ_LEN.
+                            let heads_per_group = n_heads / n_kv_heads;
+                            let mut scores = vec![0.0f32; kv_len];
+                            for h in 0..n_heads {
+                                let kv_h = h / heads_per_group;
+                                let q_head = &q_rot_host[h * head_dim..(h + 1) * head_dim];
+                                let kv_k = &k_slice[kv_h * head_dim..];
+                                let kv_v = &v_slice[kv_h * head_dim..];
 
-                            for t in 0..kv_len {
-                                let k_tok = &kv_k[t * n_kv_heads * head_dim
-                                    ..t * n_kv_heads * head_dim + head_dim];
-                                scores[t] =
-                                    q_head.iter().zip(k_tok).map(|(a, b)| a * b).sum::<f32>()
-                                        * scale;
-                            }
+                                for t in 0..kv_len {
+                                    let k_tok = &kv_k[t * n_kv_heads * head_dim
+                                        ..t * n_kv_heads * head_dim + head_dim];
+                                    scores[t] =
+                                        q_head.iter().zip(k_tok).map(|(a, b)| a * b).sum::<f32>()
+                                            * scale;
+                                }
 
-                            let max_s = scores[..kv_len]
-                                .iter()
-                                .cloned()
-                                .fold(f32::NEG_INFINITY, f32::max);
-                            let sum: f32 = scores[..kv_len]
-                                .iter_mut()
-                                .map(|s| {
-                                    *s = (*s - max_s).exp();
-                                    *s
-                                })
-                                .sum();
-                            for s in &mut scores[..kv_len] {
-                                *s /= sum;
-                            }
+                                let max_s = scores[..kv_len]
+                                    .iter()
+                                    .cloned()
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                                let sum: f32 = scores[..kv_len]
+                                    .iter_mut()
+                                    .map(|s| {
+                                        *s = (*s - max_s).exp();
+                                        *s
+                                    })
+                                    .sum();
+                                for s in &mut scores[..kv_len] {
+                                    *s /= sum;
+                                }
 
-                            let out_head = &mut attn_output[h * head_dim..(h + 1) * head_dim];
-                            for v_d in 0..head_dim {
-                                out_head[v_d] = 0.0;
-                            }
-                            for t in 0..kv_len {
-                                let v_tok = &kv_v[t * n_kv_heads * head_dim
-                                    ..t * n_kv_heads * head_dim + head_dim];
-                                for d in 0..head_dim {
-                                    out_head[d] += scores[t] * v_tok[d];
+                                let out_head = &mut attn_output[h * head_dim..(h + 1) * head_dim];
+                                for v_d in 0..head_dim {
+                                    out_head[v_d] = 0.0;
+                                }
+                                for t in 0..kv_len {
+                                    let v_tok = &kv_v[t * n_kv_heads * head_dim
+                                        ..t * n_kv_heads * head_dim + head_dim];
+                                    for d in 0..head_dim {
+                                        out_head[d] += scores[t] * v_tok[d];
+                                    }
                                 }
                             }
+                        } else {
+                            // Prefill: GPU flash attention (amortises CUDA overhead over many rows).
+                            self.flash_attn
+                                .forward_batched(
+                                    &q_rot_host,
+                                    k_slice,
+                                    v_slice,
+                                    &mut attn_output,
+                                    1,
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    scale,
+                                )
+                                .expect("CutileGpuModel: flash attention failed");
                         }
-                    } else {
-                        // Prefill: GPU flash attention (amortises CUDA overhead over many rows).
-                        self.flash_attn
-                            .forward_batched(
-                                &q_rot_host,
-                                k_slice,
-                                v_slice,
-                                &mut attn_output,
-                                1,
-                                seq_len,
-                                kv_len,
-                                n_heads,
-                                n_kv_heads,
-                                head_dim,
-                                scale,
-                            )
-                            .expect("CutileGpuModel: flash attention failed");
-                    }
 
-                    self.to_device_padded(&attn_output, seq_len, q_dim, self.q_pad)
-                };
+                        self.to_device_padded(&attn_output, seq_len, q_dim, self.q_pad)
+                    };
 
                 // -- 2f. O projection -- device-to-device --------------------------
                 let o_dev = self.gemm_any_d2d_slot(&attn_padded_dev, o_w_name, seq_len, SLOT_O);
@@ -21871,12 +22538,9 @@ impl CutileGpuModel {
                 // On the fused path `gate_dev` holds the SILU OUTPUT (the
                 // only post-gate tensor that exists) -- the nan-trace and
                 // DN_DUMP labels are approximate there.
-                let want_glu =
-                    seq_len > 1 && cfg.hidden_act != crate::config::HiddenAct::GeGLU;
+                let want_glu = seq_len > 1 && cfg.hidden_act != crate::config::HiddenAct::GeGLU;
                 let glu_fused = if want_glu {
-                    self.gemm_q4k_prefill_glu_batch(
-                        &normed2_dev, gate_w_name, up_w_name, seq_len,
-                    )
+                    self.gemm_q4k_prefill_glu_batch(&normed2_dev, gate_w_name, up_w_name, seq_len)
                 } else {
                     None
                 };
@@ -21886,9 +22550,7 @@ impl CutileGpuModel {
                 };
                 let (gate_silu_n_dev, up_dev_dbg) = if let Some(act) = glu_fused {
                     (act, None)
-                } else if seq_len > 1
-                    && cfg.hidden_act != crate::config::HiddenAct::GeGLU
-                {
+                } else if seq_len > 1 && cfg.hidden_act != crate::config::HiddenAct::GeGLU {
                     match self.gemm_mxfp4_prefill_ep(
                         &normed2_dev,
                         up_w_name,
@@ -22038,9 +22700,10 @@ impl CutileGpuModel {
                             seq_len,
                             &self.down_pad_scratch,
                         );
-                        let down_padded = match self.norm_weights.get(
-                            &down_w_name.replace("down_proj.weight", "post_ffw_norm.weight"),
-                        ) {
+                        let down_padded = match self
+                            .norm_weights
+                            .get(&down_w_name.replace("down_proj.weight", "post_ffw_norm.weight"))
+                        {
                             Some(w) => self
                                 .cutile_rmsnorm
                                 .forward_device_fused_scratch(
@@ -22120,7 +22783,7 @@ impl CutileGpuModel {
                 .map(|l| {
                     gpu_kv_cache
                         .kv_device_tensors(l)
-                            .expect("wrapper session cache is f32")
+                        .expect("wrapper session cache is f32")
                         .0
                         .device_pointer()
                         .cu_deviceptr()
@@ -22130,7 +22793,7 @@ impl CutileGpuModel {
                 .map(|l| {
                     gpu_kv_cache
                         .kv_device_tensors(l)
-                            .expect("wrapper session cache is f32")
+                        .expect("wrapper session cache is f32")
                         .1
                         .device_pointer()
                         .cu_deviceptr()
@@ -22321,7 +22984,19 @@ impl CutileGpuModel {
             .quantize_q8_1_window(a, 0, &x_qs, &x_ds, 1, k)
             .expect("lm_head mmq: Q8_1 quantize failed");
         oxide6
-            .forward_mmq_batch_d2d_rows(a, 0, &dw.tensor, &out, 0, 1, n, dw.k_blocks, &x_qs, &x_ds, 64)
+            .forward_mmq_batch_d2d_rows(
+                a,
+                0,
+                &dw.tensor,
+                &out,
+                0,
+                1,
+                n,
+                dw.k_blocks,
+                &x_qs,
+                &x_ds,
+                64,
+            )
             .expect("lm_head mmq: kernel launch failed");
         Some(out)
     }
@@ -23545,11 +24220,10 @@ impl CutileGpuModel {
                         !(0..cfg.num_layers).all(|l| {
                             (0..m).all(|r| {
                                 let (k, v) = kv_caches[r].kv_device_base_ptrs(l);
-                                k == dg.captured_k_ptrs[l][r]
-                                    && v == dg.captured_v_ptrs[l][r]
+                                k == dg.captured_k_ptrs[l][r] && v == dg.captured_v_ptrs[l][r]
                             })
-                        }) || (0..m).any(|r| kv_caches[r].capacity_gen()
-                            != dg.captured_capacity_gens[r])
+                        }) || (0..m)
+                            .any(|r| kv_caches[r].capacity_gen() != dg.captured_capacity_gens[r])
                     }
                 }
                 None => false,
@@ -23577,14 +24251,10 @@ impl CutileGpuModel {
             if self.batch_attn_all_k_ptrs != 0 {
                 for l in 0..cfg.num_layers {
                     let k_ptrs: Vec<u64> = (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).0
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).0)
                         .collect();
                     let v_ptrs: Vec<u64> = (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).1
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).1)
                         .collect();
                     unsafe {
                         cuda_core::sys::cuMemcpyHtoD_v2(
@@ -23674,18 +24344,14 @@ impl CutileGpuModel {
             let captured_k_ptrs: Vec<Vec<u64>> = (0..cfg.num_layers)
                 .map(|l| {
                     (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).0
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).0)
                         .collect()
                 })
                 .collect();
             let captured_v_ptrs: Vec<Vec<u64>> = (0..cfg.num_layers)
                 .map(|l| {
                     (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).1
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).1)
                         .collect()
                 })
                 .collect();
@@ -23880,11 +24546,10 @@ impl CutileGpuModel {
                         !(0..cfg.num_layers).all(|l| {
                             (0..m).all(|r| {
                                 let (k, v) = kv_caches[r].kv_device_base_ptrs(l);
-                                k == dg.captured_k_ptrs[l][r]
-                                    && v == dg.captured_v_ptrs[l][r]
+                                k == dg.captured_k_ptrs[l][r] && v == dg.captured_v_ptrs[l][r]
                             })
-                        }) || (0..m).any(|r| kv_caches[r].capacity_gen()
-                            != dg.captured_capacity_gens[r])
+                        }) || (0..m)
+                            .any(|r| kv_caches[r].capacity_gen() != dg.captured_capacity_gens[r])
                     }
                 }
                 None => false,
@@ -23915,14 +24580,10 @@ impl CutileGpuModel {
             if self.batch_attn_all_k_ptrs != 0 {
                 for l in 0..cfg.num_layers {
                     let k_ptrs: Vec<u64> = (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).0
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).0)
                         .collect();
                     let v_ptrs: Vec<u64> = (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).1
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).1)
                         .collect();
                     unsafe {
                         cuda_core::sys::cuMemcpyHtoD_v2(
@@ -24011,18 +24672,14 @@ impl CutileGpuModel {
             let captured_k_ptrs: Vec<Vec<u64>> = (0..cfg.num_layers)
                 .map(|l| {
                     (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).0
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).0)
                         .collect()
                 })
                 .collect();
             let captured_v_ptrs: Vec<Vec<u64>> = (0..cfg.num_layers)
                 .map(|l| {
                     (0..m)
-                        .map(|r| {
-                            kv_caches[r].kv_device_base_ptrs(l).1
-                        })
+                        .map(|r| kv_caches[r].kv_device_base_ptrs(l).1)
                         .collect()
                 })
                 .collect();
@@ -24077,7 +24734,11 @@ impl CutileGpuModel {
         // lm_head: [M, H] -> [M, vocab]  -- run outside graph (allocation OK here)
         let logits_dev = self.lm_head_gemm(&last_dev, m, SLOT_LOGITS);
         let logits_flat = self.download_logits(&logits_dev);
-        let rows: Vec<Vec<f32>> = logits_flat.chunks(vocab).take(m).map(|c| c.to_vec()).collect();
+        let rows: Vec<Vec<f32>> = logits_flat
+            .chunks(vocab)
+            .take(m)
+            .map(|c| c.to_vec())
+            .collect();
         assert_eq!(
             rows.len(),
             m,
@@ -24412,10 +25073,7 @@ impl CutileGpuModel {
                 .expect("input_layernorm weight missing");
             let normed_dev = {
                 let mut ng = self.nograph.borrow_mut();
-                let scratch = ng
-                    .rms
-                    .entry((0, m))
-                    .or_insert_with(RmsnormScratch::empty);
+                let scratch = ng.rms.entry((0, m)).or_insert_with(RmsnormScratch::empty);
                 self.cutile_rmsnorm
                     .forward_device_fused_scratch(
                         stream,
@@ -24506,61 +25164,31 @@ impl CutileGpuModel {
                     crate::cutile_kv_cache::KvDtype::F32 => self
                         .kv_scatter_write
                         .copy_m_with_per_row_offsets(
-                            k_src_dev,
-                            bases_k,
-                            offs_dev,
-                            kv_dim_u32,
-                            m as u32,
-                            cu_stream,
+                            k_src_dev, bases_k, offs_dev, kv_dim_u32, m as u32, cu_stream,
                         )
                         .and_then(|_| {
                             self.kv_scatter_write.copy_m_with_per_row_offsets(
-                                v_src_dev,
-                                bases_v,
-                                offs_dev,
-                                kv_dim_u32,
-                                m as u32,
-                                cu_stream,
+                                v_src_dev, bases_v, offs_dev, kv_dim_u32, m as u32, cu_stream,
                             )
                         }),
                     crate::cutile_kv_cache::KvDtype::F16 => self
                         .kv_scatter_write
                         .copy_m_with_per_row_offsets_f16(
-                            k_src_dev,
-                            bases_k,
-                            offs_dev,
-                            kv_dim_u32,
-                            m as u32,
-                            cu_stream,
+                            k_src_dev, bases_k, offs_dev, kv_dim_u32, m as u32, cu_stream,
                         )
                         .and_then(|_| {
                             self.kv_scatter_write.copy_m_with_per_row_offsets_f16(
-                                v_src_dev,
-                                bases_v,
-                                offs_dev,
-                                kv_dim_u32,
-                                m as u32,
-                                cu_stream,
+                                v_src_dev, bases_v, offs_dev, kv_dim_u32, m as u32, cu_stream,
                             )
                         }),
                     crate::cutile_kv_cache::KvDtype::E4M3 => self
                         .kv_scatter_write
                         .copy_m_with_per_row_offsets_e4m3(
-                            k_src_dev,
-                            bases_k,
-                            offs_dev,
-                            kv_dim_u32,
-                            m as u32,
-                            cu_stream,
+                            k_src_dev, bases_k, offs_dev, kv_dim_u32, m as u32, cu_stream,
                         )
                         .and_then(|_| {
                             self.kv_scatter_write.copy_m_with_per_row_offsets_e4m3(
-                                v_src_dev,
-                                bases_v,
-                                offs_dev,
-                                kv_dim_u32,
-                                m as u32,
-                                cu_stream,
+                                v_src_dev, bases_v, offs_dev, kv_dim_u32, m as u32, cu_stream,
                             )
                         }),
                 };
@@ -24648,10 +25276,7 @@ impl CutileGpuModel {
                 .expect("post_attention_layernorm weight missing");
             let normed2_dev = {
                 let mut ng = self.nograph.borrow_mut();
-                let scratch = ng
-                    .rms
-                    .entry((1, m))
-                    .or_insert_with(RmsnormScratch::empty);
+                let scratch = ng.rms.entry((1, m)).or_insert_with(RmsnormScratch::empty);
                 self.cutile_rmsnorm
                     .forward_device_fused_scratch(
                         stream,
@@ -24756,10 +25381,7 @@ impl CutileGpuModel {
             .expect("model.norm weight missing");
         let last_dev = {
             let mut ng = self.nograph.borrow_mut();
-            let scratch = ng
-                .rms
-                .entry((2, m))
-                .or_insert_with(RmsnormScratch::empty);
+            let scratch = ng.rms.entry((2, m)).or_insert_with(RmsnormScratch::empty);
             self.cutile_rmsnorm
                 .forward_device_fused_scratch(
                     stream,
@@ -24980,9 +25602,7 @@ impl CutileGpuModel {
                     }
                 }
                 Err(e) => {
-                    eprintln!(
-                        "[m2p_graph] end_capture failed: {e:?} (m={m}); warm-up result used"
-                    );
+                    eprintln!("[m2p_graph] end_capture failed: {e:?} (m={m}); warm-up result used");
                 }
             }
         }
@@ -25080,7 +25700,11 @@ impl CutileGpuModel {
         }
 
         let logits_flat = self.download_logits(&logits_dev);
-        let rows: Vec<Vec<f32>> = logits_flat.chunks(vocab).take(m).map(|c| c.to_vec()).collect();
+        let rows: Vec<Vec<f32>> = logits_flat
+            .chunks(vocab)
+            .take(m)
+            .map(|c| c.to_vec())
+            .collect();
         assert_eq!(
             rows.len(),
             m,
@@ -25093,7 +25717,9 @@ impl CutileGpuModel {
             .zip(greedy.iter())
             .map(|(logits, &g)| {
                 if g {
-                    crate::model::BatchDecodeOutput::Token(crate::model::greedy_argmax_host(&logits))
+                    crate::model::BatchDecodeOutput::Token(crate::model::greedy_argmax_host(
+                        &logits,
+                    ))
                 } else {
                     crate::model::BatchDecodeOutput::Logits(logits)
                 }
@@ -25171,14 +25797,20 @@ impl CutileGpuModel {
         if self.config.gemma4.is_some() || self.config.mla.is_some() {
             return (0..m)
                 .map(|r| {
-                    let logits =
-                        self.forward(positions[r] as usize, &[token_ids[r]], qweights, &mut kv_caches[r]);
+                    let logits = self.forward(
+                        positions[r] as usize,
+                        &[token_ids[r]],
+                        qweights,
+                        &mut kv_caches[r],
+                    );
                     kv_caches[r].advance(1);
                     if greedy[r] {
                         let arg = logits
                             .iter()
                             .enumerate()
-                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                            .max_by(|a, b| {
+                                a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)
+                            })
                             .map(|(i, _)| i as u32)
                             .unwrap_or(0);
                         crate::model::BatchDecodeOutput::Token(arg)
@@ -25337,9 +25969,9 @@ impl CutileGpuModel {
                 && self.oxide_decode_attn.is_some()
                 && kv_caches.iter().all(|kvc| kvc.has_device_kv())
                 && kv_caches.iter().all(|kvc| kvc.kv_dtype() == dtype)
-                && positions.iter().all(|&p| {
-                    p >= 1 && (p as usize) < self.cutile_rope.table_max_pos()
-                })
+                && positions
+                    .iter()
+                    .all(|&p| p >= 1 && (p as usize) < self.cutile_rope.table_max_pos())
                 && tempura_kernels::cutile_rope::CutileRoPE::tile_geometry(head_dim).is_none()
                 && self.q_pad % half == 0
                 && kv_pad % half == 0
@@ -25386,9 +26018,9 @@ impl CutileGpuModel {
             && self.oxide_decode_attn.is_some()
             && kv_caches.iter().all(|kvc| kvc.has_device_kv())
             && !cfg.use_alibi
-            && positions.iter().all(|&p| {
-                p >= 1 && (p as usize) < self.cutile_rope.table_max_pos()
-            })
+            && positions
+                .iter()
+                .all(|&p| p >= 1 && (p as usize) < self.cutile_rope.table_max_pos())
         {
             let dtype = kv_caches[0].kv_dtype();
             let dtype_uniform = kv_caches.iter().all(|kvc| kvc.kv_dtype() == dtype);
@@ -25544,10 +26176,7 @@ impl CutileGpuModel {
             // x 32 layers per step.  Bitwise-identical kernels.
             let normed_dev = {
                 let mut ng = self.nograph.borrow_mut();
-                let scratch = ng
-                    .rms
-                    .entry((0, m))
-                    .or_insert_with(RmsnormScratch::empty);
+                let scratch = ng.rms.entry((0, m)).or_insert_with(RmsnormScratch::empty);
                 self.cutile_rmsnorm
                     .forward_device_fused_scratch(
                         stream,
@@ -25773,8 +26402,10 @@ impl CutileGpuModel {
                         .iter()
                         .map(|kvc| kvc.kv_device_base_ptrs(layer).1)
                         .collect();
-                    let kv_lens: Vec<i32> =
-                        kv_caches.iter().map(|kvc| (kvc.seq_len() + 1) as i32).collect();
+                    let kv_lens: Vec<i32> = kv_caches
+                        .iter()
+                        .map(|kvc| (kvc.seq_len() + 1) as i32)
+                        .collect();
                     let mut ng = self.nograph.borrow_mut();
                     let k_dev_arr = ng
                         .batch_k_ptrs
@@ -26003,18 +26634,16 @@ impl CutileGpuModel {
                     // Collect per-request KV cache device pointers and kv_lens.
                     let k_ptrs: Vec<u64> = kv_caches
                         .iter()
-                        .map(|kvc| {
-                            kvc.kv_device_base_ptrs(layer).0
-                        })
+                        .map(|kvc| kvc.kv_device_base_ptrs(layer).0)
                         .collect();
                     let v_ptrs: Vec<u64> = kv_caches
                         .iter()
-                        .map(|kvc| {
-                            kvc.kv_device_base_ptrs(layer).1
-                        })
+                        .map(|kvc| kvc.kv_device_base_ptrs(layer).1)
                         .collect();
-                    let kv_lens: Vec<i32> =
-                        kv_caches.iter().map(|kvc| (kvc.seq_len() + 1) as i32).collect();
+                    let kv_lens: Vec<i32> = kv_caches
+                        .iter()
+                        .map(|kvc| (kvc.seq_len() + 1) as i32)
+                        .collect();
 
                     // Concatenate Q-rotated parts into one tensor for the batch kernel.
                     // q_rot_parts[r] is [q_dim], stack to [m * q_dim].
@@ -26135,16 +26764,40 @@ impl CutileGpuModel {
                     // to the per-request path.
                     let attn_res = match dtype {
                         crate::cutile_kv_cache::KvDtype::F16 => oda.forward_batch_d2d_ptrs_f16(
-                            &attn_out, &q_batch, k_ptrs_dev, v_ptrs_dev, kv_lens_dev, m,
-                            n_heads, n_kv_heads, head_dim, scale,
+                            &attn_out,
+                            &q_batch,
+                            k_ptrs_dev,
+                            v_ptrs_dev,
+                            kv_lens_dev,
+                            m,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            scale,
                         ),
                         crate::cutile_kv_cache::KvDtype::E4M3 => oda.forward_batch_d2d_ptrs_e4m3(
-                            &attn_out, &q_batch, k_ptrs_dev, v_ptrs_dev, kv_lens_dev, m,
-                            n_heads, n_kv_heads, head_dim, scale,
+                            &attn_out,
+                            &q_batch,
+                            k_ptrs_dev,
+                            v_ptrs_dev,
+                            kv_lens_dev,
+                            m,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            scale,
                         ),
                         crate::cutile_kv_cache::KvDtype::F32 => oda.forward_batch_d2d_ptrs(
-                            &attn_out, &q_batch, k_ptrs_dev, v_ptrs_dev, kv_lens_dev, m,
-                            n_heads, n_kv_heads, head_dim, scale,
+                            &attn_out,
+                            &q_batch,
+                            k_ptrs_dev,
+                            v_ptrs_dev,
+                            kv_lens_dev,
+                            m,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            scale,
                         ),
                     };
                     attn_res.expect("oxide_decode_attn_batch failed");
@@ -26218,20 +26871,39 @@ impl CutileGpuModel {
                         // read as raw bits, converted in-kernel).
                         let attn_res = if kv_caches[r].kv_f16() {
                             oda.forward_kpar_d2d_ptrs_f16(
-                                &out_r, q_rot, k_base, v_base, &self.d_kv_len, n_heads,
-                                n_kv_heads, head_dim, scale,
+                                &out_r,
+                                q_rot,
+                                k_base,
+                                v_base,
+                                &self.d_kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                scale,
                             )
-                        } else if kv_caches[r].kv_dtype()
-                            == crate::cutile_kv_cache::KvDtype::E4M3
-                        {
+                        } else if kv_caches[r].kv_dtype() == crate::cutile_kv_cache::KvDtype::E4M3 {
                             oda.forward_kpar_d2d_ptrs_e4m3(
-                                &out_r, q_rot, k_base, v_base, &self.d_kv_len, n_heads,
-                                n_kv_heads, head_dim, scale,
+                                &out_r,
+                                q_rot,
+                                k_base,
+                                v_base,
+                                &self.d_kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                scale,
                             )
                         } else {
                             oda.forward_kpar_d2d_ptrs(
-                                &out_r, q_rot, k_base, v_base, &self.d_kv_len, n_heads,
-                                n_kv_heads, head_dim, scale,
+                                &out_r,
+                                q_rot,
+                                k_base,
+                                v_base,
+                                &self.d_kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                scale,
                             )
                         };
                         attn_res.expect("batch attn single step failed");
@@ -26272,8 +26944,8 @@ impl CutileGpuModel {
                     // oxide loaded); pooled batch caches require oxide
                     // attention (see forward_batch_mxfp4_inner_graph).
                     let (k_full, v_full) = kv_caches[r]
-                            .kv_device_tensors(layer)
-                            .expect("f16 pools require the oxide attention kernels");
+                        .kv_device_tensors(layer)
+                        .expect("f16 pools require the oxide attention kernels");
                     let kv_len_r = (kv_caches[r].seq_len() + 1) as i32;
                     let attn_r = self
                         .flash_attn
@@ -26315,8 +26987,7 @@ impl CutileGpuModel {
             // o_dev is [m, h]; pad to h_pad for models with h != h_pad
             // (Qwen2.5) via the D->D path -- the raw operand fails the add
             // kernel's extent check.
-            let o_padded =
-                self.pad_rows_device(&o_dev, h, self.h_pad, m, &self.oproj_pad_scratch);
+            let o_padded = self.pad_rows_device(&o_dev, h, self.h_pad, m, &self.oproj_pad_scratch);
             hidden_dev = {
                 let mut ng = self.nograph.borrow_mut();
                 let scr = &mut ng.hidden.entry(m).or_insert([None, None])[hidden_side ^ 1];
@@ -26331,10 +27002,7 @@ impl CutileGpuModel {
                 .expect("post_attention_layernorm weight missing");
             let normed2_dev = {
                 let mut ng = self.nograph.borrow_mut();
-                let scratch = ng
-                    .rms
-                    .entry((1, m))
-                    .or_insert_with(RmsnormScratch::empty);
+                let scratch = ng.rms.entry((1, m)).or_insert_with(RmsnormScratch::empty);
                 self.cutile_rmsnorm
                     .forward_device_fused_scratch(
                         stream,
@@ -26457,10 +27125,7 @@ impl CutileGpuModel {
             .expect("model.norm weight missing");
         let last_dev = {
             let mut ng = self.nograph.borrow_mut();
-            let scratch = ng
-                .rms
-                .entry((2, m))
-                .or_insert_with(RmsnormScratch::empty);
+            let scratch = ng.rms.entry((2, m)).or_insert_with(RmsnormScratch::empty);
             self.cutile_rmsnorm
                 .forward_device_fused_scratch(
                     stream,
@@ -26481,7 +27146,8 @@ impl CutileGpuModel {
         // batch-composition dependent.  The batch fn's per-row GEMVs run
         // the same exact kernel for every row regardless of m --
         // composition-invariant, which the p24 streaming A/B requires.
-        let logits_dev = self.gemm_any_d2d_batch(&last_dev, "lm_head.weight", m, self.h_pad, SLOT_LOGITS);
+        let logits_dev =
+            self.gemm_any_d2d_batch(&last_dev, "lm_head.weight", m, self.h_pad, SLOT_LOGITS);
 
         // Greedy argmax / download tail shared with the ragged-graph route
         // (extracted verbatim -- same kernels, same semantics).
@@ -26570,7 +27236,10 @@ impl CutileGpuModel {
     /// graphs capture references to).
     pub fn eagle_upload(&mut self, w: crate::eagle::Eagle3Weights) -> Result<(), String> {
         if self.is_hybrid {
-            return Err("eagle: hybrid models are v1-unsupported (host-bridged layers are not capturable)".into());
+            return Err(
+                "eagle: hybrid models are v1-unsupported (host-bridged layers are not capturable)"
+                    .into(),
+            );
         }
         if self.eagle.is_some() {
             return Err("eagle: head already loaded".into());
@@ -26609,15 +27278,8 @@ impl CutileGpuModel {
         let f32_mode = std::env::var("TEMPURA_EAGLE_F32").as_deref() == Ok("1");
         let mut up_q6k = |name: &str, data: &[f32], n: usize, k: usize| -> Result<(), String> {
             if f32_mode {
-                Self::upload(
-                    &self.matmul,
-                    &mut self.device_weights,
-                    name,
-                    data,
-                    n,
-                    k,
-                )
-                .map_err(|e| format!("eagle: upload {name}: {e}"))?;
+                Self::upload(&self.matmul, &mut self.device_weights, name, data, n, k)
+                    .map_err(|e| format!("eagle: upload {name}: {e}"))?;
                 return Ok(());
             }
             let bytes = crate::eagle::quantize_q6k_host(data, n, k);
@@ -26716,7 +27378,11 @@ impl CutileGpuModel {
             1,
             cfg.draft_vocab_size,
             crate::eagle::Eagle3Config::tap_layers(self.config.num_layers),
-            (w.fc.len() + w.q_proj.len() + w.k_proj.len() + w.v_proj.len() + w.o_proj.len()
+            (w.fc.len()
+                + w.q_proj.len()
+                + w.k_proj.len()
+                + w.v_proj.len()
+                + w.o_proj.len()
                 + w.gate_proj.len()
                 + w.up_proj.len()
                 + w.down_proj.len()
@@ -27060,7 +27726,8 @@ impl CutileGpuModel {
             .forward_device_fused_scratch(
                 stream,
                 hidden1.clone(),
-                self.norm_weights.get("eagle.post_attention_layernorm.weight")?,
+                self.norm_weights
+                    .get("eagle.post_attention_layernorm.weight")?,
                 1,
                 h,
                 h_pad,
@@ -27142,8 +27809,7 @@ impl CutileGpuModel {
             // hidden_out = hidden1 + down, into the caller's ping-pong buf.
             let mut scr = eg.t_add2.borrow_mut();
             let s = scr.entry(0usize).or_insert(None);
-            let added =
-                self.add_device_scratch(&hidden1, &down_flat, h_pad, s);
+            let added = self.add_device_scratch(&hidden1, &down_flat, h_pad, s);
             unsafe {
                 cuda_core::memcpy_dtod_async::<f32>(
                     hidden_out.device_pointer().cu_deviceptr(),
@@ -27331,15 +27997,7 @@ impl CutileGpuModel {
             }
             .expect("eagle t_hidden row stage");
             let hidden_row: Arc<Tensor<f32>> = eg.s_t_hidden_row.clone();
-            let _ = self.eagle_head_row(
-                eg,
-                tokens[r],
-                &hidden_row,
-                positions[r],
-                kv,
-                0,
-                false,
-            );
+            let _ = self.eagle_head_row(eg, tokens[r], &hidden_row, positions[r], kv, 0, false);
         }
         // (per-row host seq_len advancement happens inside head_row)
         // Anchor: the LAST row's pre-norm output hidden -- the next draft
@@ -27499,14 +28157,7 @@ impl CutileGpuModel {
         if kv.seq_len() > base {
             kv.rollback(base);
         }
-        self.eagle_teacher_rows(
-            eg,
-            &[token],
-            &sources,
-            &[(base + shift) as u32],
-            kv,
-            anchor,
-        )?;
+        self.eagle_teacher_rows(eg, &[token], &sources, &[(base + shift) as u32], kv, anchor)?;
         self.matmul.stream().synchronize().ok()?;
         Some(())
     }
@@ -27518,54 +28169,60 @@ impl CutileGpuModel {
     /// Runtime residency switch (the upload built the state; the env
     /// re-read keeps the bisect usable on a running configuration).
     pub(crate) fn q4_res_available(&self) -> bool {
-        self.q4_res.borrow().is_some()
-            && std::env::var("TEMPURA_NO_Q4_RES").as_deref() != Ok("1")
+        self.q4_res.borrow().is_some() && std::env::var("TEMPURA_NO_Q4_RES").as_deref() != Ok("1")
     }
 
     /// Resident-path call counter (the engine test's eligibility
     /// assertion).
     pub fn q4_res_call_count(&self) -> u64 {
-        self.q4_res_calls
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.q4_res_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runtime stage-B switch: the QSA layers armed at upload AND the
     /// env re-read (TEMPURA_NO_Q4_QSA=1 bisects the attention layers
     /// back to the host bridge inside the resident forward).
     pub(crate) fn q4_qsa_available(&self) -> bool {
-        self.q4_res.borrow().as_ref().map(|r| !r.qsa_geom.is_empty()).unwrap_or(false)
+        self.q4_res
+            .borrow()
+            .as_ref()
+            .map(|r| !r.qsa_geom.is_empty())
+            .unwrap_or(false)
             && std::env::var("TEMPURA_NO_Q4_QSA").as_deref() != Ok("1")
     }
 
     /// Stage-B QSA device-path call counter (the engine test's
     /// eligibility assertion).
     pub fn q4_qsa_call_count(&self) -> u64 {
-        self.q4_qsa_calls
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.q4_qsa_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stored-K width of a weight in whichever map holds it.
     fn q4_weight_k_store(&self, name: &str) -> Option<usize> {
-        self.device_weights.get(name).map(|d| d.k_pad).or_else(|| {
-            self.device_weights_q4k
-                .get(name)
-                .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
-        })
-        .or_else(|| {
-            self.device_weights_q6k
-                .get(name)
-                .map(|d| d.k_blocks * Q6K_QK)
-        })
-        .or_else(|| {
-            self.device_weights_q2
-                .get(name)
-                .map(|d| d.k_blocks * Q2_0_QK)
-        })
+        self.device_weights
+            .get(name)
+            .map(|d| d.k_pad)
+            .or_else(|| {
+                self.device_weights_q4k
+                    .get(name)
+                    .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            })
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .or_else(|| {
+                self.device_weights_q2
+                    .get(name)
+                    .map(|d| d.k_blocks * Q2_0_QK)
+            })
     }
 
     /// Output width (n) of a landed weight, whichever map holds it.
     fn q4_weight_n(&self, name: &str) -> Option<usize> {
-        self.device_weights.get(name).map(|d| d.n)
+        self.device_weights
+            .get(name)
+            .map(|d| d.n)
             .or_else(|| self.device_weights_q4k.get(name).map(|d| d.n))
             .or_else(|| self.device_weights_q6k.get(name).map(|d| d.n))
             .or_else(|| self.device_weights_q2.get(name).map(|d| d.n))
@@ -27705,10 +28362,7 @@ impl CutileGpuModel {
                 // zeros+sync_on execution lock is not), and no fresh
                 // output alloc per call. Both arms share this route
                 // (the bit-identity bar).
-                let owned = rs
-                    .q
-                    .out_buf(stream, dw.n)
-                    .expect("q4_gemm_m1: f32 out_buf");
+                let owned = rs.q.out_buf(stream, dw.n).expect("q4_gemm_m1: f32 out_buf");
                 let view: Tensor<f32> = unsafe {
                     Tensor::<f32>::borrow_raw_parts(
                         owned.device_pointer().cu_deviceptr(),
@@ -27718,12 +28372,7 @@ impl CutileGpuModel {
                     )
                 };
                 tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
-                    stream,
-                    &a2,
-                    &dw.tensor,
-                    view,
-                    dw.n,
-                    dw.k_pad,
+                    stream, &a2, &dw.tensor, view, dw.n, dw.k_pad,
                 )
                 .unwrap_or_else(|e| panic!("q4_gemm_m1: f32 GEMV {name} failed: {e}"));
                 return owned;
@@ -27751,10 +28400,9 @@ impl CutileGpuModel {
         // (stream-ordered; callers return it via ret_arc after their
         // consumers launch).
         let n_valid = self.q4_weight_n(name).unwrap();
-        let owned = rs
-            .q
-            .out_buf(self.matmul.stream(), n_valid)
-            .expect("q4_gemm_m1: out_buf");
+        let owned =
+            rs.q.out_buf(self.matmul.stream(), n_valid)
+                .expect("q4_gemm_m1: out_buf");
         unsafe {
             cuda_core::memcpy_dtod_async::<f32>(
                 owned.device_pointer().cu_deviceptr(),
@@ -27792,10 +28440,9 @@ impl CutileGpuModel {
             .get(norm_name)
             .unwrap_or_else(|| panic!("q4_hc_mix_gpu: {norm_name} not uploaded"))
             .clone();
-        let xn = rs
-            .q
-            .hc_norm(stream, res, &w, m, h, hc, eps)
-            .expect("q4_hc_mix_gpu: hc_norm failed");
+        let xn =
+            rs.q.hc_norm(stream, res, &w, m, h, hc, eps)
+                .expect("q4_hc_mix_gpu: hc_norm failed");
         // merged [down | inject] (width lr+hc) vs plain head down (lr)
         let down_n = self
             .q4_weight_n(down_name)
@@ -27812,32 +28459,26 @@ impl CutileGpuModel {
                 &d[lr.saturating_sub(2)..]
             );
         }
-        let lo = rs
-            .q
-            .lo_silu(stream, &lo_inject, m, lr, hc, n_lo)
-            .expect("q4_hc_mix_gpu: lo_silu failed");
+        let lo =
+            rs.q.lo_silu(stream, &lo_inject, m, lr, hc, n_lo)
+                .expect("q4_hc_mix_gpu: lo_silu failed");
         let gate = self.q4_gemm_m1(rs, &lo, lr, up_name, SLOT_Q4_HC_UP);
-        let cur = rs
-            .q
-            .hc_mix(stream, &xn, &gate, m, h, hc)
-            .expect("q4_hc_mix_gpu: hc_mix failed");
+        let cur =
+            rs.q.hc_mix(stream, &xn, &gate, m, h, hc)
+                .expect("q4_hc_mix_gpu: hc_mix failed");
         rs.q.ret_arc(xn);
         rs.q.ret_arc(lo);
         rs.q.ret_arc(gate);
         let inj = if merged {
             lo_inject
         } else {
-            let z = rs
-                .zeros_inj
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(|| {
-                    Arc::new(
-                        api::zeros::<f32>(&[hc])
-                            .sync_on(stream)
-                            .expect("q4_hc_mix_gpu: zeros inj alloc failed"),
-                    )
-                });
+            let z = rs.zeros_inj.borrow_mut().take().unwrap_or_else(|| {
+                Arc::new(
+                    api::zeros::<f32>(&[hc])
+                        .sync_on(stream)
+                        .expect("q4_hc_mix_gpu: zeros inj alloc failed"),
+                )
+            });
             *rs.zeros_inj.borrow_mut() = Some(z.clone());
             z
         };
@@ -28010,7 +28651,8 @@ impl CutileGpuModel {
                     w_t[ki * conv_dim + ch] = conv_w[ch * ks + ki];
                 }
             }
-            let c = tempura_kernels::cutile_deltanet::CutileDeltaNet::conv_tile(full_cols, conv_dim);
+            let c =
+                tempura_kernels::cutile_deltanet::CutileDeltaNet::conv_tile(full_cols, conv_dim);
             if full_cols % c != 0 || conv_dim % c != 0 {
                 return Ok(None);
             }
@@ -28095,21 +28737,20 @@ impl CutileGpuModel {
                     // conv1d weight: F32 in the official GGUFs, F16 in
                     // the unsloth quants -- TRANSPOSED to [kern, hc_dim]
                     // (the gdn conv1d upload layout)
-                    let conv_w: Option<Vec<f32>> = match qw
-                        .get_f32(&format!("{p}.ple.conv1d.weight"))
-                    {
-                        Some(w) => Some(w.to_vec()),
-                        None => qw.get_f16(&format!("{p}.ple.conv1d.weight")).map(|b| {
-                            (0..b.len() / 2)
-                                .map(|i| {
-                                    crate::gguf_loader::f16_to_f32(u16::from_le_bytes([
-                                        b[i * 2],
-                                        b[i * 2 + 1],
-                                    ]))
-                                })
-                                .collect()
-                        }),
-                    };
+                    let conv_w: Option<Vec<f32>> =
+                        match qw.get_f32(&format!("{p}.ple.conv1d.weight")) {
+                            Some(w) => Some(w.to_vec()),
+                            None => qw.get_f16(&format!("{p}.ple.conv1d.weight")).map(|b| {
+                                (0..b.len() / 2)
+                                    .map(|i| {
+                                        crate::gguf_loader::f16_to_f32(u16::from_le_bytes([
+                                            b[i * 2],
+                                            b[i * 2 + 1],
+                                        ]))
+                                    })
+                                    .collect()
+                            }),
+                        };
                     match conv_w {
                         Some(w) if w.len() == hc * h * kern => {
                             let mut w_t = vec![0.0f32; w.len()];
@@ -28254,16 +28895,14 @@ impl CutileGpuModel {
         for (gi, g) in rs.gdn_geom.iter().enumerate() {
             let st_arc = Arc::new(sd.state[gi].take().expect("q4_flush_session_gdn: state"));
             let host = self.download_device_tensor(&st_arc);
-            sd.state[gi] = Some(
-                Arc::try_unwrap(st_arc).expect("q4_flush_session_gdn: state reclaim"),
-            );
+            sd.state[gi] =
+                Some(Arc::try_unwrap(st_arc).expect("q4_flush_session_gdn: state reclaim"));
             dns.state_mut(g.dn_idx).copy_from_slice(&host);
             let cur = sd.hist_cur[gi];
             let hist_arc = Arc::new(sd.hist[gi][cur].take().expect("q4_flush_session_gdn: hist"));
             let host = self.download_device_tensor(&hist_arc);
-            sd.hist[gi][cur] = Some(
-                Arc::try_unwrap(hist_arc).expect("q4_flush_session_gdn: hist reclaim"),
-            );
+            sd.hist[gi][cur] =
+                Some(Arc::try_unwrap(hist_arc).expect("q4_flush_session_gdn: hist reclaim"));
             // a fresh session's conv state is EMPTY (grown lazily by the
             // host path): grow it to the device layout before the copy
             // (the device prefill arm can be the first ever to touch it)
@@ -28429,13 +29068,8 @@ impl CutileGpuModel {
             let host_pooled_len = host_pooled.len() / idx_dim;
             if slot.pooled_cap < host_pooled_len + 1 {
                 let new_cap = (host_pooled_len + 1).max(64).next_power_of_two();
-                slot.pooled = Self::qsa_grow_pool(
-                    stream,
-                    &slot.pooled,
-                    slot.pooled_len,
-                    new_cap,
-                    idx_dim,
-                );
+                slot.pooled =
+                    Self::qsa_grow_pool(stream, &slot.pooled, slot.pooled_len, new_cap, idx_dim);
                 slot.pooled_cap = new_cap;
             }
             if slot.pooled_len < host_pooled_len {
@@ -28594,7 +29228,11 @@ impl CutileGpuModel {
 
         // -- table-driven partial IMROPE (the step table, all layers) --
         let pairs = cfg.rope_dim.unwrap_or(head_dim) / 2;
-        let table = rs.qsa_table.borrow().clone().expect("qsa_sublayer_gpu: table");
+        let table = rs
+            .qsa_table
+            .borrow()
+            .clone()
+            .expect("qsa_sublayer_gpu: table");
         let q_r = rs
             .qsa
             .imrope(stream, &q_n, &table, n_heads, head_dim, pairs)
@@ -28618,13 +29256,21 @@ impl CutileGpuModel {
         // memory -- the prelude refreshes rs.qsa_off from the session's
         // slot lengths. Capacity is ensured pre-step (a growth inside a
         // captured segment would be a synced alloc).
-        let stage = rs.qsa_stage.borrow().clone().expect("qsa_sublayer_gpu: stage");
+        let stage = rs
+            .qsa_stage
+            .borrow()
+            .clone()
+            .expect("qsa_sublayer_gpu: stage");
         let kraw_stage = rs
             .qsa_kraw_stage
             .borrow()
             .clone()
             .expect("qsa_sublayer_gpu: kraw stage");
-        let off_cell = rs.qsa_off.borrow().clone().expect("qsa_sublayer_gpu: offsets cell");
+        let off_cell = rs
+            .qsa_off
+            .borrow()
+            .clone()
+            .expect("qsa_sublayer_gpu: offsets cell");
         {
             let sd = session.q4_qsa_dev.as_mut().unwrap();
             let slot = &mut sd.slots[gi];
@@ -28701,7 +29347,16 @@ impl CutileGpuModel {
             if let Some(ctl) = gctl.as_deref_mut() {
                 ctl.sel_dev = true;
             }
-            let view = self.q4_qsa_select_dev(rs, session, gi, &qi_r, &k_raw, p0, n_cells_fixed, capturing);
+            let view = self.q4_qsa_select_dev(
+                rs,
+                session,
+                gi,
+                &qi_r,
+                &k_raw,
+                p0,
+                n_cells_fixed,
+                capturing,
+            );
             rs.qsa.ret_arc(qi_r);
             rs.q.ret_arc(k_raw);
             view
@@ -28850,14 +29505,26 @@ impl CutileGpuModel {
         let g_layer = rs.qsa_geom[gi].layer;
         let prefix = format!("model.layers.{g_layer}");
         let n_visible = (p0 + 1) / kpool;
-        let meta = rs.qsa_meta.borrow().clone().expect("q4_qsa_select_dev: meta cell");
+        let meta = rs
+            .qsa_meta
+            .borrow()
+            .clone()
+            .expect("q4_qsa_select_dev: meta cell");
         let cells_buf = rs
             .qsa_cells
             .borrow()
             .clone()
             .expect("q4_qsa_select_dev: cells buf (the prelude ensures it)");
-        let pool_a = rs.qsa_pool_a.borrow().clone().expect("q4_qsa_select_dev: pool_a");
-        let pool_b = rs.qsa_pool_b.borrow().clone().expect("q4_qsa_select_dev: pool_b");
+        let pool_a = rs
+            .qsa_pool_a
+            .borrow()
+            .clone()
+            .expect("q4_qsa_select_dev: pool_a");
+        let pool_b = rs
+            .qsa_pool_b
+            .borrow()
+            .clone()
+            .expect("q4_qsa_select_dev: pool_b");
         let table_pool = rs
             .qsa_table_pool
             .borrow()
@@ -28865,7 +29532,11 @@ impl CutileGpuModel {
             .expect("q4_qsa_select_dev: pooled table");
         // 1. idx_raw append (device-read row offset -- the SAME offsets
         //    cell the k/v appends read: cells and idx rows are 1:1)
-        let off_cell = rs.qsa_off.borrow().clone().expect("q4_qsa_select_dev: offsets cell");
+        let off_cell = rs
+            .qsa_off
+            .borrow()
+            .clone()
+            .expect("q4_qsa_select_dev: offsets cell");
         {
             let sd = session.q4_qsa_dev.as_mut().unwrap();
             let slot = &mut sd.slots[gi];
@@ -28899,7 +29570,16 @@ impl CutileGpuModel {
             (sd.slots[gi].pooled.clone(), sd.slots[gi].idx_raw.clone())
         };
         rs.qsa
-            .pool_mean_norm(stream, &idx_raw_arc, &iknw, &meta, &pool_a, kpool, idx_dim, eps)
+            .pool_mean_norm(
+                stream,
+                &idx_raw_arc,
+                &iknw,
+                &meta,
+                &pool_a,
+                kpool,
+                idx_dim,
+                eps,
+            )
             .expect("q4_qsa_select_dev: pool mean+norm failed");
         rs.qsa
             .imrope_into(stream, &pool_a, &table_pool, &pool_b, 1, idx_dim, pairs)
@@ -28948,7 +29628,10 @@ impl CutileGpuModel {
                 )
                 .expect("q4_qsa_select_dev: tail cells H2D failed");
             }
-            return tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+            return tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(
+                &cells_buf,
+                n_cells_fixed,
+            );
         }
         // 3. pool scores over the FULL pooled-cap grid (step-stable)
         let pooled_cap = {
@@ -29210,8 +29893,10 @@ impl CutileGpuModel {
                     )
                     .expect("q4_qsa_prefill_gpu: tail cells H2D failed");
                 }
-                cells_view =
-                    tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+                cells_view = tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(
+                    &cells_buf,
+                    n_cells_fixed,
+                );
             } else {
                 let qi_view = view_f32(&qi_dev, t * n_idx_h * idx_dim, n_idx_h * idx_dim);
                 let scores = rs
@@ -29219,28 +29904,38 @@ impl CutileGpuModel {
                     .pool_scores_cap(stream, &qi_view, &pooled_arc, pooled_cap, n_idx_h, idx_dim)
                     .ok()?;
                 let meta_view = view_i32(&meta_dev, t * 2, 2);
-                topk
-                    .topk(
-                        stream,
-                        &cells_buf,
-                        &scores,
-                        &meta_view,
-                        n_visible,
-                        top_pools,
-                        kpool,
-                        n_cells_fixed,
-                    )
-                    .ok()?;
+                topk.topk(
+                    stream,
+                    &cells_buf,
+                    &scores,
+                    &meta_view,
+                    n_visible,
+                    top_pools,
+                    kpool,
+                    n_cells_fixed,
+                )
+                .ok()?;
                 rs.qsa.ret_arc(scores);
-                cells_view =
-                    tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+                cells_view = tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(
+                    &cells_buf,
+                    n_cells_fixed,
+                );
             }
             let q_view = view_f32(&q_dev, t * q_dim, q_dim);
             let out_t = rs
                 .qsa
                 .gather_attn(
-                    stream, &q_view, &k_pool, &v_pool, &cells_view, n_cells_fixed, n_heads, hd,
-                    kv_dim, n_kv_heads, scale,
+                    stream,
+                    &q_view,
+                    &k_pool,
+                    &v_pool,
+                    &cells_view,
+                    n_cells_fixed,
+                    n_heads,
+                    hd,
+                    kv_dim,
+                    n_kv_heads,
+                    scale,
                 )
                 .ok()?;
             let out_t = if has_q_gate {
@@ -29446,27 +30141,23 @@ impl CutileGpuModel {
         let nq = small(&format!("{p}.ple.norm_query.weight"));
         let nc = small(&format!("{p}.ple.norm_conv.weight"));
         let cw = small(&format!("{p}.ple.conv1d.weight"));
-        let key_n = rs
-            .q
-            .hc_norm(stream, &key, &nk, 1, h, hc, eps)
-            .expect("q4_ple_gpu: key norm failed");
-        let query_n = rs
-            .q
-            .hc_norm(stream, &res_arc, &nq, 1, h, hc, eps)
-            .expect("q4_ple_gpu: query norm failed");
+        let key_n =
+            rs.q.hc_norm(stream, &key, &nk, 1, h, hc, eps)
+                .expect("q4_ple_gpu: key norm failed");
+        let query_n =
+            rs.q.hc_norm(stream, &res_arc, &nq, 1, h, hc, eps)
+                .expect("q4_ple_gpu: query norm failed");
         rs.q.ret_arc(key);
         // -- the stream gate + the conv input norm ----------------------
-        let gated = rs
-            .q
-            .ple_gate(stream, &key_n, &query_n, &value, h, hc)
-            .expect("q4_ple_gpu: gate failed");
+        let gated =
+            rs.q.ple_gate(stream, &key_n, &query_n, &value, h, hc)
+                .expect("q4_ple_gpu: gate failed");
         rs.q.ret_arc(key_n);
         rs.q.ret_arc(query_n);
         rs.q.ret_arc(value);
-        let gated_n = rs
-            .q
-            .hc_norm(stream, &gated, &nc, 1, h, hc, eps)
-            .expect("q4_ple_gpu: conv-input norm failed");
+        let gated_n =
+            rs.q.hc_norm(stream, &gated, &nc, 1, h, hc, eps)
+                .expect("q4_ple_gpu: conv-input norm failed");
         // -- conv + residual add (in place on the res cell) -------------
         // (gated is the residual term, gated_n the conv input -- both
         // stay live through the conv launch, then ret)
@@ -29476,19 +30167,9 @@ impl CutileGpuModel {
             .expect("q4_ple_gpu: hist in")
             .clone();
         let res_t = Arc::try_unwrap(res_arc).expect("q4_ple_gpu: res uniquely owned");
-        let res_t = rs
-            .q
-            .ple_conv_res(
-                stream,
-                res_t,
-                &gated,
-                &gated_n,
-                &cw,
-                &hist_in,
-                h,
-                hc,
-                ple_kern,
-                ple_dil,
+        let res_t =
+            rs.q.ple_conv_res(
+                stream, res_t, &gated, &gated_n, &cw, &hist_in, h, hc, ple_kern, ple_dil,
             )
             .expect("q4_ple_gpu: conv+res failed");
         // -- the history shift into the ping-pong buffer (plain D2D) ---
@@ -29555,7 +30236,8 @@ impl CutileGpuModel {
                 tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
             (view, Some(Q4Break::Qsa { gi, qi_r }))
         } else {
-            let view = self.q4_qsa_break_work(rs, session, q4state, qw, gi, &qi_r, p0, n_cells_fixed);
+            let view =
+                self.q4_qsa_break_work(rs, session, q4state, qw, gi, &qi_r, p0, n_cells_fixed);
             rs.q.ret_arc(k_raw);
             rs.qsa.ret_arc(qi_r);
             (view, None)
@@ -29663,9 +30345,7 @@ impl CutileGpuModel {
             // p0+1-n_tail >= 0 always (n_tail == p0+1 here); written
             // this way because `p0 - n_tail` underflows usize in
             // debug builds on this arm
-            (0..n_tail)
-                .map(|i| (p0 + 1 - n_tail + i) as i32)
-                .collect()
+            (0..n_tail).map(|i| (p0 + 1 - n_tail + i) as i32).collect()
         } else {
             let pooled_arc = {
                 let sd = session.q4_qsa_dev.as_ref().unwrap();
@@ -29896,18 +30576,7 @@ impl CutileGpuModel {
         let nz = rs
             .dn
             .norm_z_sig(
-                stream,
-                out_t,
-                z_src,
-                &norm_w,
-                m,
-                heads,
-                hd,
-                eps,
-                heads,
-                1,
-                z_cols,
-                z_off,
+                stream, out_t, z_src, &norm_w, m, heads, hd, eps, heads, 1, z_cols, z_off,
             )
             .expect("gdn_sublayer_qwen4_gpu: norm_z_sig");
         let nz_arc = Arc::new(nz);
@@ -30208,16 +30877,7 @@ impl CutileGpuModel {
         // -- post-conv + recurrence --------------------------------------
         let (q, k, v) = rs
             .dn
-            .post_conv(
-                stream,
-                conv_out,
-                m,
-                heads,
-                key_dim / hd,
-                hd,
-                conv_dim,
-                eps,
-            )
+            .post_conv(stream, conv_out, m, heads, key_dim / hd, hd, conv_dim, eps)
             .expect("q4_gdn_prefill_gpu: post_conv");
         let state_t = sd.state[gi].take().unwrap();
         let (state_t, out_t) = rs
@@ -30236,18 +30896,7 @@ impl CutileGpuModel {
         let nz = rs
             .dn
             .norm_z_sig(
-                stream,
-                out_t,
-                z_src,
-                &norm_w,
-                m,
-                heads,
-                hd,
-                eps,
-                heads,
-                1,
-                z_cols,
-                z_off,
+                stream, out_t, z_src, &norm_w, m, heads, hd, eps, heads, 1, z_cols, z_off,
             )
             .expect("q4_gdn_prefill_gpu: norm_z_sig");
         let nz_arc = Arc::new(nz);
@@ -30285,7 +30934,11 @@ impl CutileGpuModel {
         }
         self.q4_gdn_pf_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some((0..m).flat_map(|r| host[r * h..(r + 1) * h].iter().copied()).collect())
+        Some(
+            (0..m)
+                .flat_map(|r| host[r * h..(r + 1) * h].iter().copied())
+                .collect(),
+        )
     }
 
     /// In-process gate for the GDN prefill device arm (the engine
@@ -30391,7 +31044,13 @@ impl CutileGpuModel {
                     .expect("q4_gemm_dev_d2d: pad staging alloc failed"),
             );
             tempura_kernels::cutile_elementwise::pad_rows_dev(
-                a, cell, m, k, pad, PC, self.matmul.stream(),
+                a,
+                cell,
+                m,
+                k,
+                pad,
+                PC,
+                self.matmul.stream(),
             )
             .ok()?
         } else {
@@ -30469,12 +31128,7 @@ impl CutileGpuModel {
         let mut host = vec![0u32; n_u32];
         let src = scratch.device_pointer().cu_deviceptr();
         unsafe {
-            cuda_core::memcpy_dtoh_async::<u32>(
-                host.as_mut_ptr(),
-                src,
-                n_u32,
-                self.matmul.stream(),
-            )
+            cuda_core::memcpy_dtoh_async::<u32>(host.as_mut_ptr(), src, n_u32, self.matmul.stream())
         }
         .expect("mix-cksum: D2H failed");
         self.matmul
@@ -30547,10 +31201,9 @@ impl CutileGpuModel {
                 .sync_on(stream)
                 .expect("q4_hc_mix_prefill_gpu: res upload failed"),
         );
-        let xn = rs
-            .q
-            .hc_norm(stream, &xn_src, &norm_w, m, h, hc, eps)
-            .expect("q4_hc_mix_prefill_gpu: hc_norm");
+        let xn =
+            rs.q.hc_norm(stream, &xn_src, &norm_w, m, h, hc, eps)
+                .expect("q4_hc_mix_prefill_gpu: hc_norm");
         // ign5 stage checkpoint: the grouped-RMSNorm output (with the
         // canonical res_hc input, this splits the H2D upload + hc_norm
         // kernel from the down GEMM).
@@ -30571,16 +31224,14 @@ impl CutileGpuModel {
         }
         // 3. the lo/inject split (or the plain head-mixer lo)
         let (lo, inj) = if head {
-            let lo = rs
-                .q
-                .lo_silu(stream, &d, m, lr, hc, n_lo)
-                .expect("q4_hc_mix_prefill_gpu: head lo_silu");
+            let lo =
+                rs.q.lo_silu(stream, &d, m, lr, hc, n_lo)
+                    .expect("q4_hc_mix_prefill_gpu: head lo_silu");
             (lo, None)
         } else {
-            let (lo, inj) = rs
-                .q
-                .split_silu(stream, &d, m, lr, hc, n_lo)
-                .expect("q4_hc_mix_prefill_gpu: split_silu");
+            let (lo, inj) =
+                rs.q.split_silu(stream, &d, m, lr, hc, n_lo)
+                    .expect("q4_hc_mix_prefill_gpu: split_silu");
             (lo, Some(inj))
         };
         // ign5 stage checkpoints: the split_silu outputs
@@ -30601,10 +31252,9 @@ impl CutileGpuModel {
             self.q4_mix_cksum(cksite, "up", &gate, m * hc_dim);
         }
         // 5. the stream-mean mix
-        let mixed = rs
-            .q
-            .hc_mix(stream, &xn, &gate, m, h, hc)
-            .expect("q4_hc_mix_prefill_gpu: hc_mix");
+        let mixed =
+            rs.q.hc_mix(stream, &xn, &gate, m, h, hc)
+                .expect("q4_hc_mix_prefill_gpu: hc_mix");
         // ign5 stage checkpoint: the mix output PRE-DOWNLOAD (with the
         // caller's post-D2H `L<l>:hc_a` SUB checkpoint this names the
         // D2H crossing as the entry when they disagree)
@@ -30735,8 +31385,7 @@ impl CutileGpuModel {
             .expect("q4 moe d2d: input row D2D failed");
         }
         // -- 2..7: the shared grouped body -------------------------------
-        let logits_dev: Arc<Tensor<f32>> = if let Some(dw) = self.device_weights.get(&router_name)
-        {
+        let logits_dev: Arc<Tensor<f32>> = if let Some(dw) = self.device_weights.get(&router_name) {
             let a: Arc<Tensor<f32>> = unsafe {
                 Tensor::<f32>::borrow_raw_parts(
                     x.device_pointer().cu_deviceptr(),
@@ -30759,12 +31408,7 @@ impl CutileGpuModel {
                 )
             };
             let r = tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
-                stream,
-                &a,
-                &dw.tensor,
-                view,
-                dw.n,
-                dw.k_pad,
+                stream, &a, &dw.tensor, view, dw.n, dw.k_pad,
             )
             .ok()?;
             *st.router_out.borrow_mut() = Some(out_cell.clone());
@@ -30855,9 +31499,19 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
             let __gg1 = ox.forward_moe_grouped_rows(
-                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, &qs, &ds,
-            )
-            ;
+                &x,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_used,
+                e_inter,
+                bg.k_blocks,
+                0,
+                &qs,
+                &ds,
+            );
             if let Err(e) = &__gg1 {
                 if tempura_kernels::q4_capture_active() {
                     eprintln!("[q4-graph] d2d None: grouped gemv #1 failed: {e:?}");
@@ -30869,9 +31523,19 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
             let __gg2 = ox.forward_moe_grouped_rows(
-                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, &qs, &ds,
-            )
-            ;
+                &x,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_used,
+                e_inter,
+                bu.k_blocks,
+                0,
+                &qs,
+                &ds,
+            );
             if let Err(e) = &__gg2 {
                 if tempura_kernels::q4_capture_active() {
                     eprintln!("[q4-graph] d2d None: grouped gemv #2 failed: {e:?}");
@@ -30885,9 +31549,18 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
             let __gg3 = ox.forward_moe_grouped_rows(
-                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, e_inter,
-            )
-            ;
+                &x,
+                0,
+                &bg.tensor,
+                &se,
+                &g_out,
+                0,
+                n_used,
+                e_inter,
+                bg.k_blocks,
+                0,
+                e_inter,
+            );
             if let Err(e) = &__gg3 {
                 if tempura_kernels::q4_capture_active() {
                     eprintln!("[q4-graph] d2d None: grouped gemv #3 failed: {e:?}");
@@ -30899,9 +31572,18 @@ impl CutileGpuModel {
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
             let __gg4 = ox.forward_moe_grouped_rows(
-                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, e_inter,
-            )
-            ;
+                &x,
+                0,
+                &bu.tensor,
+                &se,
+                &u_out,
+                0,
+                n_used,
+                e_inter,
+                bu.k_blocks,
+                0,
+                e_inter,
+            );
             if let Err(e) = &__gg4 {
                 if tempura_kernels::q4_capture_active() {
                     eprintln!("[q4-graph] d2d None: grouped gemv #4 failed: {e:?}");
@@ -30931,12 +31613,21 @@ impl CutileGpuModel {
                 .device_weights_q4k
                 .get(&format!("{p}.mlp.moe_blob.down"))
                 .unwrap();
-            let (qs, ds) =
-                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
             let __gg5 = ox.forward_moe_grouped_rows(
-                &act, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, e_inter, &qs, &ds,
-            )
-            ;
+                &act,
+                0,
+                &bd.tensor,
+                &se,
+                &slots,
+                0,
+                n_used,
+                h,
+                bd.k_blocks,
+                e_inter,
+                &qs,
+                &ds,
+            );
             if let Err(e) = &__gg5 {
                 if tempura_kernels::q4_capture_active() {
                     eprintln!("[q4-graph] d2d None: grouped gemv #5 failed: {e:?}");
@@ -30971,9 +31662,18 @@ impl CutileGpuModel {
                 stage
             };
             let __gg6 = ox.forward_moe_grouped_rows(
-                &x_down, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, k_store, h,
-            )
-            ;
+                &x_down,
+                0,
+                &bd.tensor,
+                &se,
+                &slots,
+                0,
+                n_used,
+                h,
+                bd.k_blocks,
+                k_store,
+                h,
+            );
             if let Err(e) = &__gg6 {
                 if tempura_kernels::q4_capture_active() {
                     eprintln!("[q4-graph] d2d None: grouped gemv #6 failed: {e:?}");
@@ -31040,7 +31740,8 @@ impl CutileGpuModel {
                 // On-device combine in ASCENDING-EXPERT order (the host
                 // loop's exact accumulation order, now a kernel so the
                 // decode step has no per-layer host crossing).
-                let se = self.qwen4s
+                let se = self
+                    .qwen4s
                     .borrow()
                     .as_ref()
                     .unwrap()
@@ -31049,7 +31750,8 @@ impl CutileGpuModel {
                     .as_ref()
                     .cloned()
                     .expect("moe combine: sel_expert");
-                let sw = self.qwen4s
+                let sw = self
+                    .qwen4s
                     .borrow()
                     .as_ref()
                     .unwrap()
@@ -31058,10 +31760,9 @@ impl CutileGpuModel {
                     .as_ref()
                     .cloned()
                     .expect("moe combine: sel_weight");
-                let combined = rs
-                    .q
-                    .moe_combine(stream, &slots_dev, &se, &sw, n_used, h)
-                    .expect("moe_ffn_gpu_m1: device combine failed");
+                let combined =
+                    rs.q.moe_combine(stream, &slots_dev, &se, &sw, n_used, h)
+                        .expect("moe_ffn_gpu_m1: device combine failed");
                 unsafe {
                     cuda_core::memcpy_dtod_async::<f32>(
                         block_t.device_pointer().cu_deviceptr(),
@@ -31111,10 +31812,9 @@ impl CutileGpuModel {
                         SLOT_DOWN,
                     );
                     let shg = self.q4_gemm_m1(rs, fcur, h, &sh_gate_name, SLOT_Q4_GATE_INP);
-                    let block_t = rs
-                        .q
-                        .shared_add(stream, block_t, &s_out, &shg, m, h)
-                        .expect("moe_ffn_gpu_m1: shared_add failed");
+                    let block_t =
+                        rs.q.shared_add(stream, block_t, &s_out, &shg, m, h)
+                            .expect("moe_ffn_gpu_m1: shared_add failed");
                     rs.q.ret_arc(s_out);
                     rs.q.ret_arc(shg);
                     block_t
@@ -31429,7 +32129,11 @@ impl CutileGpuModel {
             let mut offs = vec![0i32; n_geom];
             let completing = (position + 1) % kpool == 0;
             let n_visible_now = (position + 1) / kpool;
-            let pooled_need = if completing { n_visible_now } else { n_visible_now.saturating_sub(1) };
+            let pooled_need = if completing {
+                n_visible_now
+            } else {
+                n_visible_now.saturating_sub(1)
+            };
             {
                 let sd = session.q4_qsa_dev.as_mut().unwrap();
                 for (gi, slot) in sd.slots.iter_mut().enumerate() {
@@ -31475,7 +32179,12 @@ impl CutileGpuModel {
                 } else {
                     (0, pooled_cap0 - 1) // the throwaway spare row
                 };
-                let meta = [n_visible_now as i32, position as i32, src_row0 as i32, dst_row as i32];
+                let meta = [
+                    n_visible_now as i32,
+                    position as i32,
+                    src_row0 as i32,
+                    dst_row as i32,
+                ];
                 let meta_cell = rs.qsa_meta.borrow().clone().unwrap();
                 unsafe {
                     cuda_core::memcpy_htod_async::<i32>(
@@ -31542,9 +32251,8 @@ impl CutileGpuModel {
         // TEMPURA_Q4_RES_CMP=1: per-stage norm ladder (compare against
         // the CPU reference's TEMPURA_Q4_TD dumps). Eager only.
         let cmp_dbg = gctl.is_none() && std::env::var("TEMPURA_Q4_RES_CMP").is_ok();
-        let norm2 = |v: &[f32]| -> f64 {
-            v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt()
-        };
+        let norm2 =
+            |v: &[f32]| -> f64 { v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt() };
 
         // PLE at layer 0 applies to the fresh embedding -- BEFORE any
         // segment opens (no empty first segment). Device arm: fully
@@ -31555,8 +32263,7 @@ impl CutileGpuModel {
                     res_arc = self.q4_ple_gpu(rs, session, res_arc, cfg, q4x, q4state, capturing);
                     if let Some(ctl) = gctl.as_deref_mut() {
                         ctl.ple_dev = true;
-                        ctl.ple_hist_read =
-                            Some(session.q4_ple_dev.as_ref().unwrap().hist_cur);
+                        ctl.ple_hist_read = Some(session.q4_ple_dev.as_ref().unwrap().hist_cur);
                     }
                 } else {
                     self.q4_ple_break(
@@ -31589,8 +32296,7 @@ impl CutileGpuModel {
                             self.q4_ple_gpu(rs, session, res_arc, cfg, q4x, q4state, capturing);
                         if let Some(ctl) = gctl.as_deref_mut() {
                             ctl.ple_dev = true;
-                            ctl.ple_hist_read =
-                                Some(session.q4_ple_dev.as_ref().unwrap().hist_cur);
+                            ctl.ple_hist_read = Some(session.q4_ple_dev.as_ref().unwrap().hist_cur);
                         }
                     } else {
                         if let Some(ctl) = gctl.as_deref_mut() {
@@ -31722,12 +32428,11 @@ impl CutileGpuModel {
                     }
                 }
             };
-            let res_t = Arc::try_unwrap(res_arc)
-                .expect("forward_qwen4_res: res Arc uniquely owned (attn)");
-            let res_t = rs
-                .q
-                .hc_combine(stream, res_t, &block, &inj_a, m, h, hc, n_lo_a, lr)
-                .expect("forward_qwen4_res: hc_combine (attn) failed");
+            let res_t =
+                Arc::try_unwrap(res_arc).expect("forward_qwen4_res: res Arc uniquely owned (attn)");
+            let res_t =
+                rs.q.hc_combine(stream, res_t, &block, &inj_a, m, h, hc, n_lo_a, lr)
+                    .expect("forward_qwen4_res: hc_combine (attn) failed");
             res_arc = Arc::new(res_t);
             if cmp_dbg {
                 let r_ = self.download_device_tensor(&res_arc);
@@ -31765,12 +32470,11 @@ impl CutileGpuModel {
                     norm2(&b_)
                 );
             }
-            let res_t = Arc::try_unwrap(res_arc)
-                .expect("forward_qwen4_res: res Arc uniquely owned (ffn)");
-            let res_t = rs
-                .q
-                .hc_combine(stream, res_t, &block, &inj_f, m, h, hc, n_lo_f, lr)
-                .expect("forward_qwen4_res: hc_combine (ffn) failed");
+            let res_t =
+                Arc::try_unwrap(res_arc).expect("forward_qwen4_res: res Arc uniquely owned (ffn)");
+            let res_t =
+                rs.q.hc_combine(stream, res_t, &block, &inj_f, m, h, hc, n_lo_f, lr)
+                    .expect("forward_qwen4_res: hc_combine (ffn) failed");
             res_arc = Arc::new(res_t);
             rs.q.ret_arc(fcur);
             rs.q.ret_arc(inj_f);
@@ -31822,7 +32526,11 @@ impl CutileGpuModel {
         // it directly, no flush needed).
         if qsa_ran {
             let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-            let stage = rs.qsa_stage.borrow().clone().expect("forward_qwen4_res: stage");
+            let stage = rs
+                .qsa_stage
+                .borrow()
+                .clone()
+                .expect("forward_qwen4_res: stage");
             let rows = self.download_device_tensor(&stage);
             for (gi, g) in rs.qsa_geom.iter().enumerate() {
                 let k = &rows[gi * 2 * kv_dim..(gi * 2 + 1) * kv_dim];
@@ -31877,7 +32585,9 @@ impl CutileGpuModel {
         let ple = q4x.ple.as_ref().unwrap();
         let mut rh = self.download_tensor_ref(res_arc);
         let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
-        crate::qwen4::apply_ple(&exec, qw, cfg, q4x, ple, layer, ple_emb, &mut rh, m, q4state);
+        crate::qwen4::apply_ple(
+            &exec, qw, cfg, q4x, ple, layer, ple_emb, &mut rh, m, q4state,
+        );
         unsafe {
             cuda_core::memcpy_htod_async::<f32>(
                 res_arc.device_pointer().cu_deviceptr(),
@@ -32002,7 +32712,9 @@ impl CutileGpuModel {
         let qsa = rs.qsa.pool_stats();
         let dn = rs.dn.pool_stats();
         let live = Q4_LIVE_GRAPHS.load(std::sync::atomic::Ordering::Relaxed);
-        let replays = self.q4_graph_replays.load(std::sync::atomic::Ordering::Relaxed);
+        let replays = self
+            .q4_graph_replays
+            .load(std::sync::atomic::Ordering::Relaxed);
         let (free, _total) = unsafe {
             let mut free: usize = 0;
             let mut total: usize = 0;
@@ -32077,13 +32789,19 @@ impl CutileGpuModel {
         let mut fp = Vec::new();
         let mut push = |p: Option<u64>| fp.push(p.unwrap_or(0));
         let cell_f = |c: &RefCell<Option<Tensor<f32>>>| {
-            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+            c.borrow()
+                .as_ref()
+                .map(|t| t.device_pointer().cu_deviceptr())
         };
         let cell_af = |c: &RefCell<Option<Arc<Tensor<f32>>>>| {
-            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+            c.borrow()
+                .as_ref()
+                .map(|t| t.device_pointer().cu_deviceptr())
         };
         let cell_ai = |c: &RefCell<Option<Arc<Tensor<i32>>>>| {
-            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+            c.borrow()
+                .as_ref()
+                .map(|t| t.device_pointer().cu_deviceptr())
         };
         push(cell_f(&rs.res));
         push(cell_af(&rs.block));
@@ -32101,14 +32819,34 @@ impl CutileGpuModel {
         push(cell_af(&rs.ple_emb));
         if let Some(sd) = session.q4_gdn_dev.as_ref() {
             for gi in 0..rs.gdn_geom.len() {
-                push(sd.state[gi].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
-                push(sd.hist[gi][0].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
-                push(sd.hist[gi][1].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+                push(
+                    sd.state[gi]
+                        .as_ref()
+                        .map(|t| t.device_pointer().cu_deviceptr()),
+                );
+                push(
+                    sd.hist[gi][0]
+                        .as_ref()
+                        .map(|t| t.device_pointer().cu_deviceptr()),
+                );
+                push(
+                    sd.hist[gi][1]
+                        .as_ref()
+                        .map(|t| t.device_pointer().cu_deviceptr()),
+                );
             }
         }
         if let Some(sd) = session.q4_ple_dev.as_ref() {
-            push(sd.hist[0].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
-            push(sd.hist[1].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+            push(
+                sd.hist[0]
+                    .as_ref()
+                    .map(|t| t.device_pointer().cu_deviceptr()),
+            );
+            push(
+                sd.hist[1]
+                    .as_ref()
+                    .map(|t| t.device_pointer().cu_deviceptr()),
+            );
         }
         if let Some(sd) = session.q4_qsa_dev.as_ref() {
             for slot in &sd.slots {
@@ -32203,8 +32941,7 @@ impl CutileGpuModel {
             return Vec::new();
         }
         let _ = stream.synchronize();
-        let bytes =
-            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
         bytes.to_vec()
     }
 
@@ -32493,7 +33230,11 @@ impl CutileGpuModel {
             }
         }
         {
-            let t = rs.qsa_table.borrow().clone().expect("q4 pre_step: rope table");
+            let t = rs
+                .qsa_table
+                .borrow()
+                .clone()
+                .expect("q4 pre_step: rope table");
             unsafe {
                 cuda_core::memcpy_htod_async::<f32>(
                     t.device_pointer().cu_deviceptr(),
@@ -32520,7 +33261,11 @@ impl CutileGpuModel {
                 offs[gi] = slot.len as i32;
             }
         }
-        let off_cell = rs.qsa_off.borrow().clone().expect("q4 pre_step: offsets cell");
+        let off_cell = rs
+            .qsa_off
+            .borrow()
+            .clone()
+            .expect("q4 pre_step: offsets cell");
         unsafe {
             cuda_core::memcpy_htod_async::<i32>(
                 off_cell.device_pointer().cu_deviceptr(),
@@ -32539,7 +33284,11 @@ impl CutileGpuModel {
             let idx_dim = q4x2.indexer_head_dim;
             let completing = (position + 1) % kpool == 0;
             let n_visible_now = (position + 1) / kpool;
-            let pooled_need = if completing { n_visible_now } else { n_visible_now.saturating_sub(1) };
+            let pooled_need = if completing {
+                n_visible_now
+            } else {
+                n_visible_now.saturating_sub(1)
+            };
             {
                 let sd = session.q4_qsa_dev.as_mut().unwrap();
                 for slot in sd.slots.iter_mut() {
@@ -32574,8 +33323,17 @@ impl CutileGpuModel {
             } else {
                 (0, pooled_cap0 - 1)
             };
-            let meta = [n_visible_now as i32, position as i32, src_row0 as i32, dst_row as i32];
-            let meta_cell = rs.qsa_meta.borrow().clone().expect("q4 pre_step: meta cell");
+            let meta = [
+                n_visible_now as i32,
+                position as i32,
+                src_row0 as i32,
+                dst_row as i32,
+            ];
+            let meta_cell = rs
+                .qsa_meta
+                .borrow()
+                .clone()
+                .expect("q4 pre_step: meta cell");
             unsafe {
                 cuda_core::memcpy_htod_async::<i32>(
                     meta_cell.device_pointer().cu_deviceptr(),
@@ -32606,7 +33364,11 @@ impl CutileGpuModel {
                         table2[pairs2 + j] = 0.0;
                     }
                 }
-                let t2 = rs.qsa_table_pool.borrow().clone().expect("q4 pre_step: pooled table");
+                let t2 = rs
+                    .qsa_table_pool
+                    .borrow()
+                    .clone()
+                    .expect("q4 pre_step: pooled table");
                 unsafe {
                     cuda_core::memcpy_htod_async::<f32>(
                         t2.device_pointer().cu_deviceptr(),
@@ -32695,8 +33457,7 @@ impl CutileGpuModel {
             || session.q4_gdn_dev_stale
             || session.q4_qsa_dev.is_none()
             || session.q4_qsa_dev_stale
-            || (ple_dev_armed
-                && (session.q4_ple_dev.is_none() || session.q4_ple_dev_stale))
+            || (ple_dev_armed && (session.q4_ple_dev.is_none() || session.q4_ple_dev_stale))
         {
             if let Some(sg) = session.q4_graph.as_mut() {
                 sg.graph = None;
@@ -32767,171 +33528,177 @@ impl CutileGpuModel {
                 }
             }
             'capture: loop {
-            // -- the capture pass (retried: a deferred-free retirement
-            //    landing mid-capture poisons the context's sticky error
-            //    state for exactly one op -- a transient failure) ------
-            let stream = self.matmul.stream();
-            let mut cap = Q4GraphCapture {
-                segs: Vec::new(),
-                open: false,
-                logits_buf: None,
-                gdn_hist_read: Vec::new(),
-                sel_dev: false,
-                ple_dev: false,
-                ple_hist_read: None,
-                failed: false,
-            };
-            self.quiesce_retirement_before_capture(&stream);
-            // DRAIN the deferred-free retirement thread: the eager
-            // warm-up steps' temporaries are retired on a background
-            // thread whose Allocation::drop binds the context from ITS
-            // thread -- cuCtxSetCurrent during an active capture fails
-            // (DriverError 1) and poisons the context's STICKY error
-            // state, killing every later launch. A PRECISE drain: sync
-            // (every retirement event completes) + quiesce the worker
-            // until every deferred cleanup has run (the local
-            // cuda-oxide patch's completion::quiesce -- typically a few
-            // ms post-sync). The old fixed 300ms+20ms sleeps were most
-            // of the first-tokens capture stall (~320 of ~345 ms).
-            stream.synchronize().expect("q4 graph: pre-capture sync");
-            if !cuda_core::completion::quiesce(std::time::Duration::from_millis(300)) {
-                eprintln!("[q4-graph] retirement drain timed out after 300ms (continuing)");
-            }
-            stream.synchronize().expect("q4 graph: post-drain sync");
-            // deepen the LIFO pools at EVERY attempt (a failed
-            // attempt's unwind drops taken-but-unretted buffers): the
-            // capture pass holds some buffers the eager ret discipline
-            // returns (the break-meta Arcs, the logits buffer); a
-            // mid-capture take miss is a synced alloc, which is
-            // capture-illegal
-            {
-                let rs_guard = self.q4_res.borrow();
-                let rs = rs_guard.as_ref().expect("q4 graph: rs (deepen)");
-                // 6 on rs.q: the device PLE sublayer holds up to 4
-                // concurrent hc_dim bufs (key_n/query_n/gated/gated_n)
-                // plus the GEMV out_bufs
-                rs.q.deepen_pool(&stream, 6);
-                rs.qsa.deepen_pool(&stream, 4);
-                rs.dn.deepen_pool(&stream, 3);
-            }
-            self.q4_pool_note("pre-capture");
-            let jit_before = cutile::tile_kernel::jit_compile_count();
-            tempura_kernels::set_q4_capture_active(true);
-            // the session state is LENT to the capture pass (a panic
-            // mid-body must not lose it -- the eager fallback re-runs
-            // the step)
-            let mut q4state_cap = session
-                .qwen4_state
-                .take()
-                .expect("q4 graph capture: session state lost");
-            let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let r = self.forward_qwen4_res_body(
-                    qw,
-                    cfg,
-                    q4x,
-                    session,
-                    token_ids,
-                    &mut q4state_cap,
-                    Some(&mut cap),
-                );
-                r
-            }));
-            tempura_kernels::set_q4_capture_active(false);
-            let jit_compiles_during_capture =
-                cutile::tile_kernel::jit_compile_count() - jit_before;
-            if jit_compiles_during_capture > 0 {
-                eprintln!(
+                // -- the capture pass (retried: a deferred-free retirement
+                //    landing mid-capture poisons the context's sticky error
+                //    state for exactly one op -- a transient failure) ------
+                let stream = self.matmul.stream();
+                let mut cap = Q4GraphCapture {
+                    segs: Vec::new(),
+                    open: false,
+                    logits_buf: None,
+                    gdn_hist_read: Vec::new(),
+                    sel_dev: false,
+                    ple_dev: false,
+                    ple_hist_read: None,
+                    failed: false,
+                };
+                self.quiesce_retirement_before_capture(&stream);
+                // DRAIN the deferred-free retirement thread: the eager
+                // warm-up steps' temporaries are retired on a background
+                // thread whose Allocation::drop binds the context from ITS
+                // thread -- cuCtxSetCurrent during an active capture fails
+                // (DriverError 1) and poisons the context's STICKY error
+                // state, killing every later launch. A PRECISE drain: sync
+                // (every retirement event completes) + quiesce the worker
+                // until every deferred cleanup has run (the local
+                // cuda-oxide patch's completion::quiesce -- typically a few
+                // ms post-sync). The old fixed 300ms+20ms sleeps were most
+                // of the first-tokens capture stall (~320 of ~345 ms).
+                stream.synchronize().expect("q4 graph: pre-capture sync");
+                if !cuda_core::completion::quiesce(std::time::Duration::from_millis(300)) {
+                    eprintln!("[q4-graph] retirement drain timed out after 300ms (continuing)");
+                }
+                stream.synchronize().expect("q4 graph: post-drain sync");
+                // deepen the LIFO pools at EVERY attempt (a failed
+                // attempt's unwind drops taken-but-unretted buffers): the
+                // capture pass holds some buffers the eager ret discipline
+                // returns (the break-meta Arcs, the logits buffer); a
+                // mid-capture take miss is a synced alloc, which is
+                // capture-illegal
+                {
+                    let rs_guard = self.q4_res.borrow();
+                    let rs = rs_guard.as_ref().expect("q4 graph: rs (deepen)");
+                    // 6 on rs.q: the device PLE sublayer holds up to 4
+                    // concurrent hc_dim bufs (key_n/query_n/gated/gated_n)
+                    // plus the GEMV out_bufs
+                    rs.q.deepen_pool(&stream, 6);
+                    rs.qsa.deepen_pool(&stream, 4);
+                    rs.dn.deepen_pool(&stream, 3);
+                }
+                self.q4_pool_note("pre-capture");
+                let jit_before = cutile::tile_kernel::jit_compile_count();
+                tempura_kernels::set_q4_capture_active(true);
+                // the session state is LENT to the capture pass (a panic
+                // mid-body must not lose it -- the eager fallback re-runs
+                // the step)
+                let mut q4state_cap = session
+                    .qwen4_state
+                    .take()
+                    .expect("q4 graph capture: session state lost");
+                let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let r = self.forward_qwen4_res_body(
+                        qw,
+                        cfg,
+                        q4x,
+                        session,
+                        token_ids,
+                        &mut q4state_cap,
+                        Some(&mut cap),
+                    );
+                    r
+                }));
+                tempura_kernels::set_q4_capture_active(false);
+                let jit_compiles_during_capture =
+                    cutile::tile_kernel::jit_compile_count() - jit_before;
+                if jit_compiles_during_capture > 0 {
+                    eprintln!(
                     "[q4-graph] WARNING: {jit_compiles_during_capture} JIT compiles fired during the capture pass (site thrash -- capture will likely fail)"
                 );
-            }
-            session.qwen4_state = Some(q4state_cap);
-            let ok = body.is_ok()
-                && !cap.failed
-                && !cap.segs.is_empty()
-                && cap.logits_buf.is_some();
-            if !ok {
-                // discard any partial capture (the stream may still be
-                // in capture mode after a mid-body failure)
-                let _ = unsafe { stream.end_capture() };
-                // The capture pass's GDN section toggled hist_cur
-                // without executing the convs: undo it so the eager
-                // re-run reads the real latest history.
+                }
+                session.qwen4_state = Some(q4state_cap);
+                let ok =
+                    body.is_ok() && !cap.failed && !cap.segs.is_empty() && cap.logits_buf.is_some();
+                if !ok {
+                    // discard any partial capture (the stream may still be
+                    // in capture mode after a mid-body failure)
+                    let _ = unsafe { stream.end_capture() };
+                    // The capture pass's GDN section toggled hist_cur
+                    // without executing the convs: undo it so the eager
+                    // re-run reads the real latest history.
+                    {
+                        let sd = session.q4_gdn_dev.as_mut().unwrap();
+                        for gi in 0..sd.hist_cur.len() {
+                            sd.hist_cur[gi] = 1 - sd.hist_cur[gi];
+                        }
+                    }
+                    // drain the transient sticky error (check_err clears on
+                    // read) and retry a bounded number of times before
+                    // disabling the graph for the session
+                    let _ = stream.context().check_err();
+                    stream.synchronize().ok();
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    capture_attempts += 1;
+                    if capture_attempts >= 4 {
+                        let sg = session.q4_graph.as_mut().unwrap();
+                        sg.unsupported = true;
+                        eprintln!("[q4-graph] capture failed x{capture_attempts} -- graph disabled, eager fallback");
+                        return None;
+                    }
+                    eprintln!("[q4-graph] capture failed (attempt {capture_attempts}) -- retrying");
+                    continue 'capture;
+                }
+                // The capture pass's GDN section toggled hist_cur after the
+                // convs read their buffers: the captured READ index is the
+                // toggled-back value, and the latest history lives there.
                 {
                     let sd = session.q4_gdn_dev.as_mut().unwrap();
                     for gi in 0..sd.hist_cur.len() {
-                        sd.hist_cur[gi] = 1 - sd.hist_cur[gi];
+                        let read = 1 - sd.hist_cur[gi];
+                        cap.gdn_hist_read.push(read);
+                        sd.hist_cur[gi] = read;
                     }
                 }
-                // drain the transient sticky error (check_err clears on
-                // read) and retry a bounded number of times before
-                // disabling the graph for the session
-                let _ = stream.context().check_err();
-                stream.synchronize().ok();
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                capture_attempts += 1;
-                if capture_attempts >= 4 {
-                    let sg = session.q4_graph.as_mut().unwrap();
-                    sg.unsupported = true;
-                    eprintln!("[q4-graph] capture failed x{capture_attempts} -- graph disabled, eager fallback");
-                    return None;
+                let fp = {
+                    let rs_guard = self.q4_res.borrow();
+                    let rs = rs_guard.as_ref().expect("q4 graph: rs");
+                    self.q4_graph_fingerprint(rs, session)
+                };
+                let graph = Qwen4DecodeGraph {
+                    segs: cap.segs,
+                    device: Arc::new(stream.context().device()),
+                    fp,
+                    gdn_hist_read: cap.gdn_hist_read,
+                    ple_hist_read: cap.ple_hist_read,
+                    qsa_sel_dev: cap.sel_dev,
+                    logits_buf: cap.logits_buf.unwrap(),
+                    cap_seq: self
+                        .q4_cksum_captures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                };
+                session.q4_graph.as_mut().unwrap().graph = Some(graph);
+                Q4_LIVE_GRAPHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.q4_pool_note("captured");
+                eprintln!(
+                    "[q4-graph] decode graph captured ({} segments, {} attempts)",
+                    session
+                        .q4_graph
+                        .as_ref()
+                        .unwrap()
+                        .graph
+                        .as_ref()
+                        .unwrap()
+                        .segs
+                        .len(),
+                    capture_attempts + 1
+                );
+                // ignition-loop (#23 follow-up, Arm 2): post-capture device
+                // state (kernels recorded, not executed -- this is what the
+                // first replay's captured reads will see before any
+                // recorded fill lands)
+                if Self::q4_cksum_on() {
+                    let rs_guard = self.q4_res.borrow();
+                    let rs = rs_guard.as_ref().expect("q4 graph: rs (cksum)");
+                    let g = session
+                        .q4_graph
+                        .as_ref()
+                        .unwrap()
+                        .graph
+                        .as_ref()
+                        .expect("q4 graph: fresh graph (cksum)");
+                    self.q4_cksum_snapshot(g.cap_seq, 0, "captured", rs, session, g);
                 }
-                eprintln!("[q4-graph] capture failed (attempt {capture_attempts}) -- retrying");
-                continue 'capture;
-            }
-            // The capture pass's GDN section toggled hist_cur after the
-            // convs read their buffers: the captured READ index is the
-            // toggled-back value, and the latest history lives there.
-            {
-                let sd = session.q4_gdn_dev.as_mut().unwrap();
-                for gi in 0..sd.hist_cur.len() {
-                    let read = 1 - sd.hist_cur[gi];
-                    cap.gdn_hist_read.push(read);
-                    sd.hist_cur[gi] = read;
-                }
-            }
-            let fp = {
-                let rs_guard = self.q4_res.borrow();
-                let rs = rs_guard.as_ref().expect("q4 graph: rs");
-                self.q4_graph_fingerprint(rs, session)
-            };
-            let graph = Qwen4DecodeGraph {
-                segs: cap.segs,
-                device: Arc::new(stream.context().device()),
-                fp,
-                gdn_hist_read: cap.gdn_hist_read,
-                ple_hist_read: cap.ple_hist_read,
-                qsa_sel_dev: cap.sel_dev,
-                logits_buf: cap.logits_buf.unwrap(),
-                cap_seq: self
-                    .q4_cksum_captures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            };
-            session.q4_graph.as_mut().unwrap().graph = Some(graph);
-            Q4_LIVE_GRAPHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.q4_pool_note("captured");
-            eprintln!(
-                "[q4-graph] decode graph captured ({} segments, {} attempts)",
-                session.q4_graph.as_ref().unwrap().graph.as_ref().unwrap().segs.len(),
-                capture_attempts + 1
-            );
-            // ignition-loop (#23 follow-up, Arm 2): post-capture device
-            // state (kernels recorded, not executed -- this is what the
-            // first replay's captured reads will see before any
-            // recorded fill lands)
-            if Self::q4_cksum_on() {
-                let rs_guard = self.q4_res.borrow();
-                let rs = rs_guard.as_ref().expect("q4 graph: rs (cksum)");
-                let g = session
-                    .q4_graph
-                    .as_ref()
-                    .unwrap()
-                    .graph
-                    .as_ref()
-                    .expect("q4 graph: fresh graph (cksum)");
-                self.q4_cksum_snapshot(g.cap_seq, 0, "captured", rs, session, g);
-            }
-            // fall through: the first replay below executes THIS step
-            break 'capture;
+                // fall through: the first replay below executes THIS step
+                break 'capture;
             }
         }
         // -- replay -------------------------------------------------------
@@ -33036,9 +33803,8 @@ impl CutileGpuModel {
                         &mut q4state,
                         false,
                     );
-                    *rs.res.borrow_mut() = Some(
-                        Arc::try_unwrap(res_arc).expect("q4 replay: res reclaim (ple)"),
-                    );
+                    *rs.res.borrow_mut() =
+                        Some(Arc::try_unwrap(res_arc).expect("q4 replay: res reclaim (ple)"));
                 } else {
                     let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
                     self.q4_ple_break(
@@ -33109,10 +33875,7 @@ impl CutileGpuModel {
         // -- 4 bytes downloaded, no logits row, no host sampler. The
         // kernel's tie-breaking matches Rust `max_by` (last max wins),
         // so the token equals argmax(logits) exactly.
-        let out = if greedy
-            && self.greedy_argmax.is_some()
-            && self.greedy_out.is_some()
-        {
+        let out = if greedy && self.greedy_argmax.is_some() && self.greedy_out.is_some() {
             let ga = self.greedy_argmax.as_ref().unwrap();
             let out_buf = self.greedy_out.as_ref().unwrap();
             unsafe {
@@ -33131,19 +33894,14 @@ impl CutileGpuModel {
                     .sync_on(stream)
                     .expect("q4 greedy argmax download failed")
             } else {
-                self.download_pinned(
-                    out_buf.device_pointer().cu_deviceptr(),
-                    out_buf.size(),
-                )
+                self.download_pinned(out_buf.device_pointer().cu_deviceptr(), out_buf.size())
             };
             if packed.len() < 2 {
                 return None;
             }
             Q4StepOut::Token(packed[0])
         } else {
-            Q4StepOut::Logits(
-                self.download_device_tensor(&g.logits_buf)[..cfg.vocab_size].to_vec(),
-            )
+            Q4StepOut::Logits(self.download_device_tensor(&g.logits_buf)[..cfg.vocab_size].to_vec())
         };
         // -- the stage-B mirror + bookkeeping (the eager epilogue) -----
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
@@ -33183,11 +33941,18 @@ impl CutileGpuModel {
         }
         self.q4_res_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.q4_qsa_calls
-            .fetch_add(rs.qsa_geom.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.q4_qsa_calls.fetch_add(
+            rs.qsa_geom.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.q4_graph_replays
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self.q4_graph_replays.load(std::sync::atomic::Ordering::Relaxed) % 256 == 0 {
+        if self
+            .q4_graph_replays
+            .load(std::sync::atomic::Ordering::Relaxed)
+            % 256
+            == 0
+        {
             self.q4_pool_note("replay");
         }
         if ck_do {
@@ -33245,10 +34010,11 @@ impl Q4GraphCapture {
                     return;
                 }
                 let cu_exec = unsafe { cu_exec_uninit.assume_init() };
-                let rc_up =
-                    unsafe { cuda_core::sys::cuGraphUpload(cu_exec, stream.cu_stream()) };
+                let rc_up = unsafe { cuda_core::sys::cuGraphUpload(cu_exec, stream.cu_stream()) };
                 if rc_up != 0 {
-                    eprintln!("[q4-graph] cuGraphUpload rc={rc_up} (continuing; first launch uploads)");
+                    eprintln!(
+                        "[q4-graph] cuGraphUpload rc={rc_up} (continuing; first launch uploads)"
+                    );
                 }
                 self.segs.push(Q4GraphSeg {
                     cu_exec,
@@ -33283,7 +34049,6 @@ fn fc_r2_helper(t: &Arc<Tensor<f32>>, m: usize, k: usize) -> Arc<Tensor<f32>> {
         .expect("eagle fc rank-2 reshape")
         .into()
 }
-
 
 #[cfg(test)]
 mod f32_dequant_cache_tests {
@@ -33552,7 +34317,10 @@ mod q4_prefill_ladder_tests {
         // The LANDED fix collapses the maps + the MoE scratch (the
         // structures literally keyed by m): before grows ~linearly in the
         // distinct-m count, after is ladder-bounded.
-        let distinct_m = stream.iter().collect::<std::collections::HashSet<_>>().len();
+        let distinct_m = stream
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         assert!(
             b_maps > distinct_m as u64 * 40_000,
             "the before-arm must reproduce the keyed-by-m growth signature"

@@ -37,10 +37,10 @@
 // Run:
 //   ./target/release/mxf4-gemv
 
-use cutlass_primitives::mma::{Accumulator16x8, Mxf4A, Mxf4B, ScalePairA, ScalePairB, mma_mxf4};
-use cutlass_primitives::{cuda_module, float, kernel, thread};
 use cuda_core::LaunchConfig;
 use cuda_core::{CudaContext, DeviceBuffer};
+use cutlass_primitives::mma::{Accumulator16x8, Mxf4A, Mxf4B, ScalePairA, ScalePairB, mma_mxf4};
+use cutlass_primitives::{cuda_module, float, kernel, thread};
 
 // UE8M0 byte for scale = 1.0: biased exponent 127 = 0x7F.
 // Packed as u16: low byte = scale for K[0..32], high byte = scale for K[32..64].
@@ -62,7 +62,6 @@ mod kernels {
         let e = float::ex2_approx_f32(x * -1.4426950408889634_f32);
         x * (1.0_f32 / (1.0_f32 + e)) * up
     }
-
 
     // One warp computes one m16n8k64 MXFP4 MMA tile (hello-world correctness test).
     //
@@ -152,99 +151,99 @@ mod kernels {
         if tile_n >= n_tiles {
             return;
         }
-            let mut acc = Accumulator16x8::zero();
+        let mut acc = Accumulator16x8::zero();
 
-            let mut k = 0u32;
-            while k < k64_tiles {
-                // --- Load A fragment from global memory ---
-                // A[M][K/2] row-major. Each row has k64_tiles * 32 bytes.
-                // Fragment mapping for lane t, reg j (PTX m16n8k64 row-major A):
-                //   row   = (t/4) + 8*(j%2)        -- rows 0..7 (j%2=0) or 8..15 (j%2=1)
-                //   k_u32 = (t%4) + 4*(j/2)         -- u32 within k64: 0..3 (j/2=0) or 4..7 (j/2=1)
-                // Each u32 = 8 packed E2M1 nibbles for 8 consecutive k-columns.
-                let a_ptr = a_packed as *const u32;
-                // Row stride in u32s: (K/2 bytes) / 4 = k64_tiles * 8 u32s per row.
-                let a_row_u32 = (k64_tiles * 8) as usize;
-                let k_u32_base = (k * 8) as usize; // first u32 of this k64 tile in the row
-                let base_m = (tile_m * 16) as usize;
+        let mut k = 0u32;
+        while k < k64_tiles {
+            // --- Load A fragment from global memory ---
+            // A[M][K/2] row-major. Each row has k64_tiles * 32 bytes.
+            // Fragment mapping for lane t, reg j (PTX m16n8k64 row-major A):
+            //   row   = (t/4) + 8*(j%2)        -- rows 0..7 (j%2=0) or 8..15 (j%2=1)
+            //   k_u32 = (t%4) + 4*(j/2)         -- u32 within k64: 0..3 (j/2=0) or 4..7 (j/2=1)
+            // Each u32 = 8 packed E2M1 nibbles for 8 consecutive k-columns.
+            let a_ptr = a_packed as *const u32;
+            // Row stride in u32s: (K/2 bytes) / 4 = k64_tiles * 8 u32s per row.
+            let a_row_u32 = (k64_tiles * 8) as usize;
+            let k_u32_base = (k * 8) as usize; // first u32 of this k64 tile in the row
+            let base_m = (tile_m * 16) as usize;
 
-                let row0 = base_m + lane / 4;
-                let row1 = base_m + lane / 4 + 8;
-                let col_lo = lane % 4;       // u32 idx within k64 for K[0:31]
-                let col_hi = (lane % 4) + 4; // u32 idx within k64 for K[32:63]
+            let row0 = base_m + lane / 4;
+            let row1 = base_m + lane / 4 + 8;
+            let col_lo = lane % 4; // u32 idx within k64 for K[0:31]
+            let col_hi = (lane % 4) + 4; // u32 idx within k64 for K[32:63]
 
-                let a_reg = [
-                    unsafe { *a_ptr.add(row0 * a_row_u32 + k_u32_base + col_lo) },
-                    unsafe { *a_ptr.add(row1 * a_row_u32 + k_u32_base + col_lo) },
-                    unsafe { *a_ptr.add(row0 * a_row_u32 + k_u32_base + col_hi) },
-                    unsafe { *a_ptr.add(row1 * a_row_u32 + k_u32_base + col_hi) },
-                ];
-                let a_frag = Mxf4A::from_registers(a_reg);
+            let a_reg = [
+                unsafe { *a_ptr.add(row0 * a_row_u32 + k_u32_base + col_lo) },
+                unsafe { *a_ptr.add(row1 * a_row_u32 + k_u32_base + col_lo) },
+                unsafe { *a_ptr.add(row0 * a_row_u32 + k_u32_base + col_hi) },
+                unsafe { *a_ptr.add(row1 * a_row_u32 + k_u32_base + col_hi) },
+            ];
+            let a_frag = Mxf4A::from_registers(a_reg);
 
-                // --- Load B fragment from global memory ---
-                // B[N][K/2] row-major (N rows = n-columns, K/2 bytes per row).
-                // Fragment mapping for lane t, reg j (column-major B, K-rows x N-cols):
-                //   n_col = tile_n*8 + t/4           -- which n-column (0..7 within n8 tile)
-                //   k_u32 = (t%4) + 4*j              -- u32 index in row (for k-rows k0..k0+7)
-                //     where k0 = k64_tile*32 + (t%4)*4 (k-row byte = k64_tile*32 + (t%4)*4)
-                //   k64 tile occupies bytes [k64_tile*32 .. k64_tile*32+32] of each n row.
-                //   col_lo selects first k32, col_hi selects second k32 within k64.
-                let b_ptr = b_packed as *const u32;
-                let b_row_u32 = (k64_tiles * 8) as usize; // u32s per n-row
-                let n_col = (tile_n * 8) as usize + lane / 4;
-                let bk_base = (k * 8) as usize; // first u32 of k64 tile within n-row
-                let bk_lo = lane % 4;     // u32 for k-rows (t%4)*8..(t%4)*8+7 in k-group 0
-                let bk_hi = (lane % 4) + 4; // k-group 1 (shifted by 32 k-rows)
+            // --- Load B fragment from global memory ---
+            // B[N][K/2] row-major (N rows = n-columns, K/2 bytes per row).
+            // Fragment mapping for lane t, reg j (column-major B, K-rows x N-cols):
+            //   n_col = tile_n*8 + t/4           -- which n-column (0..7 within n8 tile)
+            //   k_u32 = (t%4) + 4*j              -- u32 index in row (for k-rows k0..k0+7)
+            //     where k0 = k64_tile*32 + (t%4)*4 (k-row byte = k64_tile*32 + (t%4)*4)
+            //   k64 tile occupies bytes [k64_tile*32 .. k64_tile*32+32] of each n row.
+            //   col_lo selects first k32, col_hi selects second k32 within k64.
+            let b_ptr = b_packed as *const u32;
+            let b_row_u32 = (k64_tiles * 8) as usize; // u32s per n-row
+            let n_col = (tile_n * 8) as usize + lane / 4;
+            let bk_base = (k * 8) as usize; // first u32 of k64 tile within n-row
+            let bk_lo = lane % 4; // u32 for k-rows (t%4)*8..(t%4)*8+7 in k-group 0
+            let bk_hi = (lane % 4) + 4; // k-group 1 (shifted by 32 k-rows)
 
-                let b_reg = [
-                    unsafe { *b_ptr.add(n_col * b_row_u32 + bk_base + bk_lo) },
-                    unsafe { *b_ptr.add(n_col * b_row_u32 + bk_base + bk_hi) },
-                ];
-                let b_frag = Mxf4B::from_registers(b_reg);
+            let b_reg = [
+                unsafe { *b_ptr.add(n_col * b_row_u32 + bk_base + bk_lo) },
+                unsafe { *b_ptr.add(n_col * b_row_u32 + bk_base + bk_hi) },
+            ];
+            let b_frag = Mxf4B::from_registers(b_reg);
 
-                // --- Load scales (thread-0 scale is broadcast to all lanes) ---
-                // a_scales: [M_tiles][k64_tiles * 2] u8 (lo then hi for each k64)
-                let a_scale_base = (tile_m * k64_tiles * 2 + k * 2) as usize;
-                let a_lo = unsafe { *a_scales.add(a_scale_base) };
-                let a_hi = unsafe { *a_scales.add(a_scale_base + 1) };
-                let scale_a = ScalePairA::from_bits((a_lo as u16) | ((a_hi as u16) << 8));
+            // --- Load scales (thread-0 scale is broadcast to all lanes) ---
+            // a_scales: [M_tiles][k64_tiles * 2] u8 (lo then hi for each k64)
+            let a_scale_base = (tile_m * k64_tiles * 2 + k * 2) as usize;
+            let a_lo = unsafe { *a_scales.add(a_scale_base) };
+            let a_hi = unsafe { *a_scales.add(a_scale_base + 1) };
+            let scale_a = ScalePairA::from_bits((a_lo as u16) | ((a_hi as u16) << 8));
 
-                let b_scale_base = (tile_n * k64_tiles * 2 + k * 2) as usize;
-                let b_lo = unsafe { *b_scales.add(b_scale_base) };
-                let b_hi = unsafe { *b_scales.add(b_scale_base + 1) };
-                let scale_b = ScalePairB::from_bits((b_lo as u16) | ((b_hi as u16) << 8));
+            let b_scale_base = (tile_n * k64_tiles * 2 + k * 2) as usize;
+            let b_lo = unsafe { *b_scales.add(b_scale_base) };
+            let b_hi = unsafe { *b_scales.add(b_scale_base + 1) };
+            let scale_b = ScalePairB::from_bits((b_lo as u16) | ((b_hi as u16) << 8));
 
-                // Issue SM120a m16n8k64 MXFP4 MMA.
-                acc = unsafe { mma_mxf4(acc, a_frag, b_frag, scale_a, scale_b) };
+            // Issue SM120a m16n8k64 MXFP4 MMA.
+            acc = unsafe { mma_mxf4(acc, a_frag, b_frag, scale_a, scale_b) };
 
-                k += 1;
+            k += 1;
+        }
+
+        // --- Store accumulator to C ---
+        // C[M][N] f32 row-major. Canonical m16n8 accumulator layout
+        // (cuda-device mma_frag::acc_coords):
+        //   row = lane/4 + 8*(j>>1)  in [0,16)
+        //   col = 2*(lane%4) + (j&1) in [0,8)
+        // The original hand-derived mapping (row = lane%16 + 8*(j/2),
+        // col = (lane/16)*2 + j%2) overflowed the tile: rows up to 23
+        // wrote past the tile into the cudaMallocAsync pool (silent
+        // neighbor corruption at small grids, illegal access at ~896+
+        // blocks) and columns 4-7 were never written. Validated against
+        // a random-data CPU reference; the uniform-data tests could not
+        // catch it (any store permutation "passes", and NaN comparisons
+        // are false).
+        let c_row_base = (tile_m * 16) as usize;
+        let c_col_base = (tile_n * 8) as usize;
+        let n_usize = n as usize;
+        let regs = acc.registers();
+
+        for j in 0..4usize {
+            let row = c_row_base + lane / 4 + 8 * (j >> 1);
+            let col = c_col_base + 2 * (lane % 4) + (j & 1);
+            unsafe {
+                *c.add(row * n_usize + col) = regs[j];
             }
-
-            // --- Store accumulator to C ---
-            // C[M][N] f32 row-major. Canonical m16n8 accumulator layout
-            // (cuda-device mma_frag::acc_coords):
-            //   row = lane/4 + 8*(j>>1)  in [0,16)
-            //   col = 2*(lane%4) + (j&1) in [0,8)
-            // The original hand-derived mapping (row = lane%16 + 8*(j/2),
-            // col = (lane/16)*2 + j%2) overflowed the tile: rows up to 23
-            // wrote past the tile into the cudaMallocAsync pool (silent
-            // neighbor corruption at small grids, illegal access at ~896+
-            // blocks) and columns 4-7 were never written. Validated against
-            // a random-data CPU reference; the uniform-data tests could not
-            // catch it (any store permutation "passes", and NaN comparisons
-            // are false).
-            let c_row_base = (tile_m * 16) as usize;
-            let c_col_base = (tile_n * 8) as usize;
-            let n_usize = n as usize;
-            let regs = acc.registers();
-
-            for j in 0..4usize {
-                let row = c_row_base + lane / 4 + 8 * (j >> 1);
-                let col = c_col_base + 2 * (lane % 4) + (j & 1);
-                unsafe {
-                    *c.add(row * n_usize + col) = regs[j];
-                }
-            }
+        }
     }
 
     // Register-blocked variant: each warp computes an m16 x n32 tile (FOUR
@@ -409,16 +408,24 @@ mod kernels {
             let row = c_row_base + lane / 4 + 8 * (j >> 1);
             let sub = 2 * (lane % 4) + (j & 1);
             if j_valid[0] {
-                unsafe { *c.add(row * n_usize + tn[0] * 8 + sub) = regs0[j]; }
+                unsafe {
+                    *c.add(row * n_usize + tn[0] * 8 + sub) = regs0[j];
+                }
             }
             if j_valid[1] {
-                unsafe { *c.add(row * n_usize + tn[1] * 8 + sub) = regs1[j]; }
+                unsafe {
+                    *c.add(row * n_usize + tn[1] * 8 + sub) = regs1[j];
+                }
             }
             if j_valid[2] {
-                unsafe { *c.add(row * n_usize + tn[2] * 8 + sub) = regs2[j]; }
+                unsafe {
+                    *c.add(row * n_usize + tn[2] * 8 + sub) = regs2[j];
+                }
             }
             if j_valid[3] {
-                unsafe { *c.add(row * n_usize + tn[3] * 8 + sub) = regs3[j]; }
+                unsafe {
+                    *c.add(row * n_usize + tn[3] * 8 + sub) = regs3[j];
+                }
             }
         }
     }
@@ -532,12 +539,10 @@ mod kernels {
             let as_hi = ((tile_m0 + 1) * k64_tiles * 2 + k * 2) as usize;
             let sa_lo = unsafe { *a_scales.add(as_lo) };
             let sa_hi = unsafe { *a_scales.add(as_lo + 1) };
-            let scale_a_lo =
-                ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
+            let scale_a_lo = ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
             let sb_lo = unsafe { *a_scales.add(as_hi) };
             let sb_hi = unsafe { *a_scales.add(as_hi + 1) };
-            let scale_a_hi =
-                ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
+            let scale_a_hi = ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
 
             // Per-n-tile: B fragment + scale pair, shared by both m-halves.
             let b_reg0 = [
@@ -603,20 +608,36 @@ mod kernels {
             let row_lo = c_row_base + lane / 4 + 8 * (j >> 1);
             let row_hi = row_lo + 16;
             if j_valid[0] {
-                unsafe { *c.add(row_lo * n_usize + tn[0] * 8 + sub) = r0[j]; }
-                unsafe { *c.add(row_hi * n_usize + tn[0] * 8 + sub) = r4[j]; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[0] * 8 + sub) = r0[j];
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[0] * 8 + sub) = r4[j];
+                }
             }
             if j_valid[1] {
-                unsafe { *c.add(row_lo * n_usize + tn[1] * 8 + sub) = r1[j]; }
-                unsafe { *c.add(row_hi * n_usize + tn[1] * 8 + sub) = r5[j]; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[1] * 8 + sub) = r1[j];
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[1] * 8 + sub) = r5[j];
+                }
             }
             if j_valid[2] {
-                unsafe { *c.add(row_lo * n_usize + tn[2] * 8 + sub) = r2[j]; }
-                unsafe { *c.add(row_hi * n_usize + tn[2] * 8 + sub) = r6[j]; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[2] * 8 + sub) = r2[j];
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[2] * 8 + sub) = r6[j];
+                }
             }
             if j_valid[3] {
-                unsafe { *c.add(row_lo * n_usize + tn[3] * 8 + sub) = r3[j]; }
-                unsafe { *c.add(row_hi * n_usize + tn[3] * 8 + sub) = r7[j]; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[3] * 8 + sub) = r3[j];
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[3] * 8 + sub) = r7[j];
+                }
             }
         }
     }
@@ -657,19 +678,10 @@ mod kernels {
             return;
         }
 
-        let tn = [
-            tile_n0 as usize,
-            (tile_n0 + 1) as usize,
-        ];
+        let tn = [tile_n0 as usize, (tile_n0 + 1) as usize];
         let n_clamp = (n_tiles - 1) as usize;
-        let tnc = [
-            tn[0].min(n_clamp),
-            tn[1].min(n_clamp),
-        ];
-        let j_valid = [
-            tn[0] < n_tiles as usize,
-            tn[1] < n_tiles as usize,
-        ];
+        let tnc = [tn[0].min(n_clamp), tn[1].min(n_clamp)];
+        let j_valid = [tn[0] < n_tiles as usize, tn[1] < n_tiles as usize];
 
         // 8 accumulators: [m-half][n-tile].
         let mut a00 = Accumulator16x8::zero();
@@ -677,7 +689,6 @@ mod kernels {
 
         let mut a10 = Accumulator16x8::zero();
         let mut a11 = Accumulator16x8::zero();
-
 
         let a_ptr = a_packed as *const u32;
         let a_row_u32 = (k64_tiles * 8) as usize;
@@ -720,12 +731,10 @@ mod kernels {
             let as_hi = ((tile_m0 + 1) * k64_tiles * 2 + k * 2) as usize;
             let sa_lo = unsafe { *a_scales.add(as_lo) };
             let sa_hi = unsafe { *a_scales.add(as_lo + 1) };
-            let scale_a_lo =
-                ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
+            let scale_a_lo = ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
             let sb_lo = unsafe { *a_scales.add(as_hi) };
             let sb_hi = unsafe { *a_scales.add(as_hi + 1) };
-            let scale_a_hi =
-                ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
+            let scale_a_hi = ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
 
             // Per-n-tile: B fragment + scale pair, shared by both m-halves.
             let b_reg0 = [
@@ -767,12 +776,20 @@ mod kernels {
             let row_lo = c_row_base + lane / 4 + 8 * (j >> 1);
             let row_hi = row_lo + 16;
             if j_valid[0] {
-                unsafe { *c.add(row_lo * n_usize + tn[0] * 8 + sub) = r0[j]; }
-                unsafe { *c.add(row_hi * n_usize + tn[0] * 8 + sub) = r4[j]; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[0] * 8 + sub) = r0[j];
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[0] * 8 + sub) = r4[j];
+                }
             }
             if j_valid[1] {
-                unsafe { *c.add(row_lo * n_usize + tn[1] * 8 + sub) = r1[j]; }
-                unsafe { *c.add(row_hi * n_usize + tn[1] * 8 + sub) = r5[j]; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[1] * 8 + sub) = r1[j];
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[1] * 8 + sub) = r5[j];
+                }
             }
         }
     }
@@ -892,12 +909,10 @@ mod kernels {
             let as_hi = ((tile_m0 + 1) * k64_tiles * 2 + k * 2) as usize;
             let sa_lo = unsafe { *a_scales.add(as_lo) };
             let sa_hi = unsafe { *a_scales.add(as_lo + 1) };
-            let scale_a_lo =
-                ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
+            let scale_a_lo = ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
             let sb_lo = unsafe { *a_scales.add(as_hi) };
             let sb_hi = unsafe { *a_scales.add(as_hi + 1) };
-            let scale_a_hi =
-                ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
+            let scale_a_hi = ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
 
             // Per-n-tile: B fragment + scale pair, shared by both m-halves.
             let b_reg0 = [
@@ -963,24 +978,63 @@ mod kernels {
             let row_lo = c_row_base + lane / 4 + 8 * (j >> 1);
             let row_hi = row_lo + 16;
             if j_valid[0] {
-                unsafe { *c.add(row_lo * n_usize + tn[0] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_lo * n_usize + tn[0] * 8 + sub) }, r0[j]); }
-                unsafe { *c.add(row_hi * n_usize + tn[0] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_hi * n_usize + tn[0] * 8 + sub) }, r4[j]); }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[0] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_lo * n_usize + tn[0] * 8 + sub) },
+                        r0[j],
+                    );
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[0] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_hi * n_usize + tn[0] * 8 + sub) },
+                        r4[j],
+                    );
+                }
             }
             if j_valid[1] {
-                unsafe { *c.add(row_lo * n_usize + tn[1] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_lo * n_usize + tn[1] * 8 + sub) }, r1[j]); }
-                unsafe { *c.add(row_hi * n_usize + tn[1] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_hi * n_usize + tn[1] * 8 + sub) }, r5[j]); }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[1] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_lo * n_usize + tn[1] * 8 + sub) },
+                        r1[j],
+                    );
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[1] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_hi * n_usize + tn[1] * 8 + sub) },
+                        r5[j],
+                    );
+                }
             }
             if j_valid[2] {
-                unsafe { *c.add(row_lo * n_usize + tn[2] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_lo * n_usize + tn[2] * 8 + sub) }, r2[j]); }
-                unsafe { *c.add(row_hi * n_usize + tn[2] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_hi * n_usize + tn[2] * 8 + sub) }, r6[j]); }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[2] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_lo * n_usize + tn[2] * 8 + sub) },
+                        r2[j],
+                    );
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[2] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_hi * n_usize + tn[2] * 8 + sub) },
+                        r6[j],
+                    );
+                }
             }
             if j_valid[3] {
-                unsafe { *c.add(row_lo * n_usize + tn[3] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_lo * n_usize + tn[3] * 8 + sub) }, r3[j]); }
-                unsafe { *c.add(row_hi * n_usize + tn[3] * 8 + sub) = silu_mul(unsafe { *c_gate.add(row_hi * n_usize + tn[3] * 8 + sub) }, r7[j]); }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[3] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_lo * n_usize + tn[3] * 8 + sub) },
+                        r3[j],
+                    );
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[3] * 8 + sub) = silu_mul(
+                        unsafe { *c_gate.add(row_hi * n_usize + tn[3] * 8 + sub) },
+                        r7[j],
+                    );
+                }
             }
         }
     }
-
 
     // rb2m32 + residual-add epilogue (the DOWN projection): C = acc + res,
     // where res (the residual hidden state, same [m, n] layout and row
@@ -1024,19 +1078,10 @@ mod kernels {
             return;
         }
 
-        let tn = [
-            tile_n0 as usize,
-            (tile_n0 + 1) as usize,
-        ];
+        let tn = [tile_n0 as usize, (tile_n0 + 1) as usize];
         let n_clamp = (n_tiles - 1) as usize;
-        let tnc = [
-            tn[0].min(n_clamp),
-            tn[1].min(n_clamp),
-        ];
-        let j_valid = [
-            tn[0] < n_tiles as usize,
-            tn[1] < n_tiles as usize,
-        ];
+        let tnc = [tn[0].min(n_clamp), tn[1].min(n_clamp)];
+        let j_valid = [tn[0] < n_tiles as usize, tn[1] < n_tiles as usize];
 
         // 8 accumulators: [m-half][n-tile].
         let mut a00 = Accumulator16x8::zero();
@@ -1044,7 +1089,6 @@ mod kernels {
 
         let mut a10 = Accumulator16x8::zero();
         let mut a11 = Accumulator16x8::zero();
-
 
         let a_ptr = a_packed as *const u32;
         let a_row_u32 = (k64_tiles * 8) as usize;
@@ -1087,12 +1131,10 @@ mod kernels {
             let as_hi = ((tile_m0 + 1) * k64_tiles * 2 + k * 2) as usize;
             let sa_lo = unsafe { *a_scales.add(as_lo) };
             let sa_hi = unsafe { *a_scales.add(as_lo + 1) };
-            let scale_a_lo =
-                ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
+            let scale_a_lo = ScalePairA::from_bits((sa_lo as u16) | ((sa_hi as u16) << 8));
             let sb_lo = unsafe { *a_scales.add(as_hi) };
             let sb_hi = unsafe { *a_scales.add(as_hi + 1) };
-            let scale_a_hi =
-                ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
+            let scale_a_hi = ScalePairA::from_bits((sb_lo as u16) | ((sb_hi as u16) << 8));
 
             // Per-n-tile: B fragment + scale pair, shared by both m-halves.
             let b_reg0 = [
@@ -1134,12 +1176,24 @@ mod kernels {
             let row_lo = c_row_base + lane / 4 + 8 * (j >> 1);
             let row_hi = row_lo + 16;
             if j_valid[0] {
-                unsafe { *c.add(row_lo * n_usize + tn[0] * 8 + sub) = r0[j] + unsafe { *c_res.add(row_lo * n_usize + tn[0] * 8 + sub) }; }
-                unsafe { *c.add(row_hi * n_usize + tn[0] * 8 + sub) = r4[j] + unsafe { *c_res.add(row_hi * n_usize + tn[0] * 8 + sub) }; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[0] * 8 + sub) =
+                        r0[j] + unsafe { *c_res.add(row_lo * n_usize + tn[0] * 8 + sub) };
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[0] * 8 + sub) =
+                        r4[j] + unsafe { *c_res.add(row_hi * n_usize + tn[0] * 8 + sub) };
+                }
             }
             if j_valid[1] {
-                unsafe { *c.add(row_lo * n_usize + tn[1] * 8 + sub) = r1[j] + unsafe { *c_res.add(row_lo * n_usize + tn[1] * 8 + sub) }; }
-                unsafe { *c.add(row_hi * n_usize + tn[1] * 8 + sub) = r5[j] + unsafe { *c_res.add(row_hi * n_usize + tn[1] * 8 + sub) }; }
+                unsafe {
+                    *c.add(row_lo * n_usize + tn[1] * 8 + sub) =
+                        r1[j] + unsafe { *c_res.add(row_lo * n_usize + tn[1] * 8 + sub) };
+                }
+                unsafe {
+                    *c.add(row_hi * n_usize + tn[1] * 8 + sub) =
+                        r5[j] + unsafe { *c_res.add(row_hi * n_usize + tn[1] * 8 + sub) };
+                }
             }
         }
     }
@@ -1271,9 +1325,7 @@ fn main() {
             }
         }
         if pass {
-            println!(
-                "PASS tiled: M={m} N={n} K={k} all {c_size} outputs = {expected:.1}"
-            );
+            println!("PASS tiled: M={m} N={n} K={k} all {c_size} outputs = {expected:.1}");
         } else {
             eprintln!("FAIL tiled: incorrect output.");
             std::process::exit(1);
@@ -1470,7 +1522,8 @@ fn main() {
                         .expect("rb4 launch")
                 }
             };
-            let c_rb = DeviceBuffer::from_host(&stream, &vec![f32::NAN; c_size]).expect("alloc C_rb");
+            let c_rb =
+                DeviceBuffer::from_host(&stream, &vec![f32::NAN; c_size]).expect("alloc C_rb");
             launch_rb4(&c_rb);
             stream.synchronize().expect("synchronize rb4");
             let rr = c_rb.to_host_vec(&stream).expect("copy C_rb");
@@ -1479,8 +1532,7 @@ fn main() {
                 .iter()
                 .zip(&reference)
                 .filter(|(got, want)| {
-                    !(**got).is_nan()
-                        && ((**got) - (**want)).abs() / (**want).abs().max(1.0) > 1e-3
+                    !(**got).is_nan() && ((**got) - (**want)).abs() / (**want).abs().max(1.0) > 1e-3
                 })
                 .count();
             let rb_xdiff = r1
@@ -1603,7 +1655,11 @@ fn main() {
                 let launch_ep = |silu: bool, c_dev: &DeviceBuffer<f32>, aux: &DeviceBuffer<f32>| {
                     let config = LaunchConfig {
                         grid_dim: (
-                            if silu { (n / 8).div_ceil(16) } else { (n / 8).div_ceil(8) },
+                            if silu {
+                                (n / 8).div_ceil(16)
+                            } else {
+                                (n / 8).div_ceil(8)
+                            },
                             m / 32,
                             1,
                         ),
@@ -1614,14 +1670,17 @@ fn main() {
                         unsafe {
                             module
                                 .mxf4_batch_gemm_tiled_rb4m32_silu(
-                                    &stream, config,
+                                    &stream,
+                                    config,
                                     a_dev.cu_deviceptr() as *const u8,
                                     a_sc_dev.cu_deviceptr() as *const u8,
                                     b_dev.cu_deviceptr() as *const u8,
                                     b_sc_dev.cu_deviceptr() as *const u8,
                                     aux.cu_deviceptr() as *const f32,
                                     c_dev.cu_deviceptr() as *mut f32,
-                                    m, n, k64_tiles,
+                                    m,
+                                    n,
+                                    k64_tiles,
                                 )
                                 .expect("rb4m32_silu launch")
                         }
@@ -1629,14 +1688,17 @@ fn main() {
                         unsafe {
                             module
                                 .mxf4_batch_gemm_tiled_rb2m32_add(
-                                    &stream, config,
+                                    &stream,
+                                    config,
                                     a_dev.cu_deviceptr() as *const u8,
                                     a_sc_dev.cu_deviceptr() as *const u8,
                                     b_dev.cu_deviceptr() as *const u8,
                                     b_sc_dev.cu_deviceptr() as *const u8,
                                     aux.cu_deviceptr() as *const f32,
                                     c_dev.cu_deviceptr() as *mut f32,
-                                    m, n, k64_tiles,
+                                    m,
+                                    n,
+                                    k64_tiles,
                                 )
                                 .expect("rb2m32_add launch")
                         }
@@ -1663,7 +1725,8 @@ fn main() {
                     .zip(&gate_f32)
                     .filter(|((got, want), g)| {
                         let expect = silu_ref(**g) * (**want as f64);
-                        !(**got).is_nan() && ((**got) as f64 - expect).abs() > 1e-3 * expect.abs().max(1.0)
+                        !(**got).is_nan()
+                            && ((**got) as f64 - expect).abs() > 1e-3 * expect.abs().max(1.0)
                     })
                     .count();
                 let ab = ra
@@ -1682,16 +1745,19 @@ fn main() {
                 .iter()
                 .zip(&reference)
                 .filter(|(got, want)| {
-                    !(**got).is_nan()
-                        && ((**got) - (**want)).abs() / (**want).abs().max(1.0) > 1e-3
+                    !(**got).is_nan() && ((**got) - (**want)).abs() / (**want).abs().max(1.0) > 1e-3
                 })
                 .count();
 
-            let c2_dev = DeviceBuffer::from_host(&stream, &vec![f32::NAN; c_size]).expect("alloc C2");
+            let c2_dev =
+                DeviceBuffer::from_host(&stream, &vec![f32::NAN; c_size]).expect("alloc C2");
             launch(&c2_dev);
             stream.synchronize().expect("synchronize 2");
             let r2 = c2_dev.to_host_vec(&stream).expect("copy C2");
-            let det_diff = r1.iter().zip(&r2).position(|(x, y)| x.to_bits() != y.to_bits());
+            let det_diff = r1
+                .iter()
+                .zip(&r2)
+                .position(|(x, y)| x.to_bits() != y.to_bits());
 
             println!(
                 "shape M={m} N={n} K={k}: blocks={} nan={nan}/{c_size} ref_over_tol={over} \
@@ -1701,11 +1767,25 @@ fn main() {
                  xdiff_vs_m16n8={r2m32_xdiff}] epilogues[silu_bad={ep_silu_bad} \
                  add_bad={ep_add_bad}] {}",
                 (n / 8).div_ceil(4) * (m / 16),
-                if nan == 0 && over == 0 && det_diff.is_none() && rb_nan == 0 && rb_over == 0
-                    && rb_xdiff == 0 && m32_nan == 0 && m32_over == 0 && m32_xdiff == 0
-                    && r2m32_nan == 0 && r2m32_over == 0 && r2m32_xdiff == 0
-                    && ep_silu_bad == 0 && ep_add_bad == 0
-                { "PASS" } else { "FAIL" }
+                if nan == 0
+                    && over == 0
+                    && det_diff.is_none()
+                    && rb_nan == 0
+                    && rb_over == 0
+                    && rb_xdiff == 0
+                    && m32_nan == 0
+                    && m32_over == 0
+                    && m32_xdiff == 0
+                    && r2m32_nan == 0
+                    && r2m32_over == 0
+                    && r2m32_xdiff == 0
+                    && ep_silu_bad == 0
+                    && ep_add_bad == 0
+                {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
             );
         }
     }
@@ -1714,10 +1794,10 @@ fn main() {
     {
         println!("\n--- benchmark (m=128 prefill shapes) ---");
         for &(m, n, k) in [
-            (128u32, 1024u32, 4096u32),   // k/v proj
-            (128, 4096, 4096),            // q/o proj
-            (128, 14336, 4096),           // gate/up proj
-            (128, 4096, 14336),           // down proj
+            (128u32, 1024u32, 4096u32), // k/v proj
+            (128, 4096, 4096),          // q/o proj
+            (128, 14336, 4096),         // gate/up proj
+            (128, 4096, 14336),         // down proj
         ]
         .iter()
         {
@@ -1751,13 +1831,16 @@ fn main() {
                         unsafe {
                             module
                                 .mxf4_batch_gemm_tiled_rb4(
-                                    &stream, config,
+                                    &stream,
+                                    config,
                                     a_dev.cu_deviceptr() as *const u8,
                                     a_sc_dev.cu_deviceptr() as *const u8,
                                     b_dev.cu_deviceptr() as *const u8,
                                     b_sc_dev.cu_deviceptr() as *const u8,
                                     c_dev.cu_deviceptr() as *mut f32,
-                                    m, n, k64_tiles,
+                                    m,
+                                    n,
+                                    k64_tiles,
                                 )
                                 .expect("bench rb4 launch")
                         }
@@ -1765,13 +1848,16 @@ fn main() {
                         unsafe {
                             module
                                 .mxf4_batch_gemm_tiled_rb4m32(
-                                    &stream, config,
+                                    &stream,
+                                    config,
                                     a_dev.cu_deviceptr() as *const u8,
                                     a_sc_dev.cu_deviceptr() as *const u8,
                                     b_dev.cu_deviceptr() as *const u8,
                                     b_sc_dev.cu_deviceptr() as *const u8,
                                     c_dev.cu_deviceptr() as *mut f32,
-                                    m, n, k64_tiles,
+                                    m,
+                                    n,
+                                    k64_tiles,
                                 )
                                 .expect("bench rb4m32 launch")
                         }
@@ -1779,13 +1865,16 @@ fn main() {
                         unsafe {
                             module
                                 .mxf4_batch_gemm_tiled_rb2m32(
-                                    &stream, config,
+                                    &stream,
+                                    config,
                                     a_dev.cu_deviceptr() as *const u8,
                                     a_sc_dev.cu_deviceptr() as *const u8,
                                     b_dev.cu_deviceptr() as *const u8,
                                     b_sc_dev.cu_deviceptr() as *const u8,
                                     c_dev.cu_deviceptr() as *mut f32,
-                                    m, n, k64_tiles,
+                                    m,
+                                    n,
+                                    k64_tiles,
                                 )
                                 .expect("bench rb2m32 launch")
                         }
@@ -1793,13 +1882,16 @@ fn main() {
                         unsafe {
                             module
                                 .mxf4_batch_gemm_tiled(
-                                    &stream, config,
+                                    &stream,
+                                    config,
                                     a_dev.cu_deviceptr() as *const u8,
                                     a_sc_dev.cu_deviceptr() as *const u8,
                                     b_dev.cu_deviceptr() as *const u8,
                                     b_sc_dev.cu_deviceptr() as *const u8,
                                     c_dev.cu_deviceptr() as *mut f32,
-                                    m, n, k64_tiles,
+                                    m,
+                                    n,
+                                    k64_tiles,
                                 )
                                 .expect("bench launch")
                         }

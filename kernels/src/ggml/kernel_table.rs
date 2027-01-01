@@ -494,7 +494,10 @@ mod tests {
             .unwrap_or(false);
         let expected = if bisected {
             0.0f32
-        } else if cfg!(any(target_feature = "avxvnni", target_feature = "avx512vnni")) {
+        } else if cfg!(any(
+            target_feature = "avxvnni",
+            target_feature = "avx512vnni"
+        )) {
             1.0
         } else {
             0.0
@@ -589,11 +592,7 @@ mod tests {
             act[8] = 127 * s8;
             let mut bsums = [0i16; 16];
             bsums[0] = (127 * (s0 as i32 + s8 as i32)) as i16;
-            BlockQ8K {
-                d,
-                qs: act,
-                bsums,
-            }
+            BlockQ8K { d, qs: act, bsums }
         };
         let mut mk_a1 = || {
             let mut act = [0i8; 256];

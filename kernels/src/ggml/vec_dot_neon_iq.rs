@@ -71,7 +71,8 @@ unsafe fn vec_dot_iq4_nl_q8_0_neon(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8_0]) 
         let mut sumi2 = 0i32;
         for j in 0..QK / 2 {
             sumi1 += y[ib].qs[j] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] & 0xF) as usize] as i32;
-            sumi2 += y[ib].qs[j + QK / 2] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] >> 4) as usize] as i32;
+            sumi2 +=
+                y[ib].qs[j + QK / 2] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] >> 4) as usize] as i32;
         }
         sumf += d * (sumi1 + sumi2) as f32;
         ib += 1;
@@ -438,12 +439,12 @@ unsafe fn vec_dot_iq2_s_q8_k_neon(n: usize, x: &[BlockIQ2S], y: &[BlockQ8K]) -> 
     let nb = n / QK_K;
 
     static K_MASK1: [u8; 32] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
-        3, 3, 3,
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
     ];
     static K_MASK2: [u8; 16] = [
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
-        0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
+        0x80,
     ];
 
     let grid = IQ2S_GRID.as_ptr();
@@ -473,20 +474,44 @@ unsafe fn vec_dot_iq2_s_q8_k_neon(n: usize, x: &[BlockIQ2S], y: &[BlockQ8K]) -> 
             let qh0 = *qh.add(ib32) as u32;
             let qh1 = *qh.add(ib32 + 1) as u32;
             let q2s0 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib32 * 4)) as u32 | ((qh0 << 8) & 0x300)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib32 * 4 + 1)) as u32 | ((qh0 << 6) & 0x300)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4)) as u32 | ((qh0 << 8) & 0x300)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4 + 1)) as u32 | ((qh0 << 6) & 0x300)) as usize)
+                        as *const i8,
+                ),
             );
             let q2s1 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib32 * 4 + 2)) as u32 | ((qh0 << 4) & 0x300)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib32 * 4 + 3)) as u32 | ((qh0 << 2) & 0x300)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4 + 2)) as u32 | ((qh0 << 4) & 0x300)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4 + 3)) as u32 | ((qh0 << 2) & 0x300)) as usize)
+                        as *const i8,
+                ),
             );
             let q2s2 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib32 * 4 + 4)) as u32 | ((qh1 << 8) & 0x300)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib32 * 4 + 5)) as u32 | ((qh1 << 6) & 0x300)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4 + 4)) as u32 | ((qh1 << 8) & 0x300)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4 + 5)) as u32 | ((qh1 << 6) & 0x300)) as usize)
+                        as *const i8,
+                ),
             );
             let q2s3 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib32 * 4 + 6)) as u32 | ((qh1 << 4) & 0x300)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib32 * 4 + 7)) as u32 | ((qh1 << 2) & 0x300)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4 + 6)) as u32 | ((qh1 << 4) & 0x300)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib32 * 4 + 7)) as u32 | ((qh1 << 2) & 0x300)) as usize)
+                        as *const i8,
+                ),
             );
 
             // sign lanes: 4 u16s carry the 64 sign bits (group ib32 uses the
@@ -687,12 +712,12 @@ unsafe fn vec_dot_iq3_s_q8_k_neon(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]) -> 
     let nb = n / QK_K;
 
     static K_MASK1: [u8; 32] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
-        3, 3, 3,
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
     ];
     static K_MASK2: [u8; 16] = [
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
-        0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
+        0x80,
     ];
     static K_SHIFT: [i16; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
 
@@ -715,11 +740,7 @@ unsafe fn vec_dot_iq3_s_q8_k_neon(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]) -> 
         // preprocessed scales: low nibbles -> bytes 0..4, high -> 4..8,
         // each expanded to (2n+1)
         let mut scales32 = [0u32; 2];
-        std::ptr::copy_nonoverlapping(
-            x[i].scales.as_ptr(),
-            scales32.as_mut_ptr() as *mut u8,
-            4,
-        );
+        std::ptr::copy_nonoverlapping(x[i].scales.as_ptr(), scales32.as_mut_ptr() as *mut u8, 4);
         scales32[1] = (((scales32[0] >> 4) & 0x0f0f0f0f) << 1) | 0x01010101;
         scales32[0] = ((scales32[0] & 0x0f0f0f0f) << 1) | 0x01010101;
         let scales8: [u8; 8] = {
@@ -745,7 +766,10 @@ unsafe fn vec_dot_iq3_s_q8_k_neon(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]) -> 
             );
             let idx_hi = vorrq_u16(
                 vmovl_u8(vget_high_u8(idx_l)),
-                vandq_u16(vshlq_u16(vdupq_n_u16(*qh.add(ib32 + 1) as u16), hshift), m256),
+                vandq_u16(
+                    vshlq_u16(vdupq_n_u16(*qh.add(ib32 + 1) as u16), hshift),
+                    m256,
+                ),
             );
 
             // vgetq_lane_* needs const lane indices -- the C's union
@@ -865,20 +889,44 @@ unsafe fn vec_dot_iq1_s_q8_k_neon(n: usize, x: &[BlockIQ1S], y: &[BlockQ8K]) -> 
             let qh0 = *qh.add(ib) as u32;
             let qh1 = *qh.add(ib + 1) as u32;
             let q1b0 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4)) as u32 | ((qh0 << 8) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 1)) as u32 | ((qh0 << 5) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4)) as u32 | ((qh0 << 8) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 1)) as u32 | ((qh0 << 5) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
             let q1b1 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 2)) as u32 | ((qh0 << 2) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 3)) as u32 | ((qh0 >> 1) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 2)) as u32 | ((qh0 << 2) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 3)) as u32 | ((qh0 >> 1) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
             let q1b2 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 4)) as u32 | ((qh1 << 8) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 5)) as u32 | ((qh1 << 5) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 4)) as u32 | ((qh1 << 8) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 5)) as u32 | ((qh1 << 5) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
             let q1b3 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 6)) as u32 | ((qh1 << 2) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 7)) as u32 | ((qh1 >> 1) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 6)) as u32 | ((qh1 << 2) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 7)) as u32 | ((qh1 >> 1) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
 
             let q8b0 = vld1q_s8(q8.add(ib * 32));
@@ -964,7 +1012,8 @@ unsafe fn vec_dot_iq1_m_q8_k_neon(n: usize, x: &[BlockIQ1M], y: &[BlockQ8K]) -> 
         let sc1 = *sc.add(1);
         let sc2 = *sc.add(2);
         let sc3 = *sc.add(3);
-        let scale_bits = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
+        let scale_bits =
+            (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
         let scale_d = f16_to_f32(scale_bits);
 
         let mut sumi1 = zero;
@@ -977,20 +1026,44 @@ unsafe fn vec_dot_iq1_m_q8_k_neon(n: usize, x: &[BlockIQ1M], y: &[BlockQ8K]) -> 
             let qh2 = *qh.add(ib * 2 + 2) as u32;
             let qh3 = *qh.add(ib * 2 + 3) as u32;
             let q1b0 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4)) as u32 | ((qh0 << 8) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 1)) as u32 | ((qh0 << 4) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4)) as u32 | ((qh0 << 8) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 1)) as u32 | ((qh0 << 4) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
             let q1b1 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 2)) as u32 | ((qh1 << 8) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 3)) as u32 | ((qh1 << 4) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 2)) as u32 | ((qh1 << 8) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 3)) as u32 | ((qh1 << 4) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
             let q1b2 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 4)) as u32 | ((qh2 << 8) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 5)) as u32 | ((qh2 << 4) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 4)) as u32 | ((qh2 << 8) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 5)) as u32 | ((qh2 << 4) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
             let q1b3 = vcombine_s8(
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 6)) as u32 | ((qh3 << 8) & 0x700)) as usize) as *const i8),
-                vld1_s8(grid.add(((*qs.add(ib * 4 + 7)) as u32 | ((qh3 << 4) & 0x700)) as usize) as *const i8),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 6)) as u32 | ((qh3 << 8) & 0x700)) as usize)
+                        as *const i8,
+                ),
+                vld1_s8(
+                    grid.add(((*qs.add(ib * 4 + 7)) as u32 | ((qh3 << 4) & 0x700)) as usize)
+                        as *const i8,
+                ),
             );
 
             let q8b0 = vld1q_s8(q8.add(ib * 32));
@@ -1041,9 +1114,8 @@ unsafe fn vec_dot_iq1_m_q8_k_neon(n: usize, x: &[BlockIQ1M], y: &[BlockQ8K]) -> 
 
             ib += 2;
         }
-        sumf += y[i].d
-            * scale_d
-            * (vaddvq_s32(sumi1) as f32 + IQ1M_DELTA * vaddvq_s32(sumi2) as f32);
+        sumf +=
+            y[i].d * scale_d * (vaddvq_s32(sumi1) as f32 + IQ1M_DELTA * vaddvq_s32(sumi2) as f32);
     }
     sumf
 }
@@ -1067,8 +1139,10 @@ pub fn vec_dot_iq1_m_q8_k_best(n: usize, x: &[BlockIQ1M], y: &[BlockQ8K]) -> f32
 /// on the measured band instead (the assert_band form).
 #[cfg(test)]
 mod crossval {
-    use super::super::blocks::{BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS,
-        BlockIQ4NL, BlockIQ4XS, BlockQ8K, BlockQ8_0};
+    use super::super::blocks::{
+        BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4NL, BlockIQ4XS,
+        BlockQ8K, BlockQ8_0,
+    };
     use super::*;
 
     fn strict() -> bool {
@@ -1116,9 +1190,7 @@ mod crossval {
     fn assert_bitexact(case: &str, got: f32, expected: f32) {
         let bit_exact = got.to_bits() == expected.to_bits();
         let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
-        eprintln!(
-            "{case}: got={got:.8} expected={expected:.8} bit_exact={bit_exact} ulps={ulps}"
-        );
+        eprintln!("{case}: got={got:.8} expected={expected:.8} bit_exact={bit_exact} ulps={ulps}");
         assert!(
             bit_exact,
             "{case}: NEON {got:.8} ({:#x}) vs ggml {expected:.8} ({:#x}), ulps={ulps} \
@@ -1616,7 +1688,6 @@ mod tests {
             check_close(got, want, 1e-6, &format!("iq1_m x q8_K k={k}"));
         }
     }
-
 }
 
 /// Release-mode perf probe, the ggml/bench.rs convention:

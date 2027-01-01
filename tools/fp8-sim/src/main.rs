@@ -88,9 +88,8 @@ fn resolve_corpus_path(arg: Option<String>) -> PathBuf {
     if let Some(p) = arg {
         return PathBuf::from(p);
     }
-    let cache = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| {
-        format!("{}/.cache", std::env::var("HOME").unwrap_or_default())
-    });
+    let cache = std::env::var("XDG_CACHE_HOME")
+        .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
     Path::new(&cache).join("tempura/eval/mmlu/mmlu_sample.jsonl")
 }
 
@@ -183,7 +182,12 @@ fn evaluate(
         }
         picks.push(best);
         if (i + 1) % 25 == 0 {
-            eprintln!("  [{label}] {}/{} ({:.1}s)", i + 1, prompts.len(), t.elapsed().as_secs_f64());
+            eprintln!(
+                "  [{label}] {}/{} ({:.1}s)",
+                i + 1,
+                prompts.len(),
+                t.elapsed().as_secs_f64()
+            );
         }
     }
     eprintln!("  [{label}] done in {:.1}s", t.elapsed().as_secs_f64());
@@ -292,7 +296,11 @@ fn main() {
 
     let prompts: Vec<Vec<u32>> = questions
         .iter()
-        .map(|q| tokenizer.encode(&q.prompt).expect("prompt tokenization failed"))
+        .map(|q| {
+            tokenizer
+                .encode(&q.prompt)
+                .expect("prompt tokenization failed")
+        })
         .collect();
     let avg_len = prompts.iter().map(|p| p.len()).sum::<usize>() / prompts.len();
     println!("  Prompts tokenized (avg {avg_len} tokens)");
@@ -310,8 +318,7 @@ fn main() {
     let ppl_chunks = env_usize("TEMPURA_FP8_SIM_PPL_CHUNKS", 8);
     let ppl_ctx = env_usize("TEMPURA_FP8_SIM_PPL_CTX", 512);
     let corpus_tokens = ppl_path.as_ref().map(|p| {
-        let text = std::fs::read_to_string(p)
-            .unwrap_or_else(|e| panic!("failed to read {p}: {e}"));
+        let text = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("failed to read {p}: {e}"));
         tokenizer.encode(&text).expect("corpus tokenization failed")
     });
     let run_ppl = |label: &str| {
@@ -326,7 +333,10 @@ fn main() {
             collect_logprobs: false,
         };
         let r = perplexity(&model, &config, toks, &opts).expect("corpus too short for one chunk");
-        println!("  [{label}] ppl {:.4} ({} chunks, {} positions, {} NaN steps)", r.ppl, r.chunks, r.count, r.nan_steps);
+        println!(
+            "  [{label}] ppl {:.4} ({} chunks, {} positions, {} NaN steps)",
+            r.ppl, r.chunks, r.count, r.nan_steps
+        );
         r
     };
 
@@ -372,9 +382,7 @@ fn main() {
     println!("  logit band (first {band_n} prompts):");
     println!("    max |delta|:    {max_abs:.4}");
     println!("    mean |delta|:   {mean_abs:.5}");
-    println!(
-        "    max rel to peak |logit|: {max_rel:.4}  (MXFP4 GPU band ~0.10-0.13; exact ~0)"
-    );
+    println!("    max rel to peak |logit|: {max_rel:.4}  (MXFP4 GPU band ~0.10-0.13; exact ~0)");
     if let (Some(r), Some(s)) = (&ref_ppl, &sim_ppl) {
         println!(
             "  ppl: ref {:.4} / sim {:.4} / ratio {:.4}  ({} chunks; standing ratio class ~1.01)",
@@ -471,9 +479,16 @@ fn kv_sim_sweep_main(sweep_spec: &str) {
 
     let prompts: Vec<Vec<u32>> = questions
         .iter()
-        .map(|q| tokenizer.encode(&q.prompt).expect("prompt tokenization failed"))
+        .map(|q| {
+            tokenizer
+                .encode(&q.prompt)
+                .expect("prompt tokenization failed")
+        })
         .collect();
-    println!("  Prompts tokenized (avg {} tokens)", prompts.iter().map(|p| p.len()).sum::<usize>() / prompts.len());
+    println!(
+        "  Prompts tokenized (avg {} tokens)",
+        prompts.iter().map(|p| p.len()).sum::<usize>() / prompts.len()
+    );
 
     let t1 = Instant::now();
     let qw = loader.to_quantized_weights();
@@ -485,8 +500,7 @@ fn kv_sim_sweep_main(sweep_spec: &str) {
 
     // Corpus for the ppl leg (tokenized once, shared by every run).
     let corpus_tokens = ppl_path.as_ref().map(|p| {
-        let text = std::fs::read_to_string(p)
-            .unwrap_or_else(|e| panic!("failed to read {p}: {e}"));
+        let text = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("failed to read {p}: {e}"));
         tokenizer.encode(&text).expect("corpus tokenization failed")
     });
 
@@ -508,7 +522,10 @@ fn kv_sim_sweep_main(sweep_spec: &str) {
         perplexity(&model, &config, toks, &opts).expect("corpus too short for one chunk")
     });
     if let Some(ref r) = ref_ppl {
-        println!("  ppl {:.4} ({} chunks, {} positions, {} NaN steps)", r.ppl, r.chunks, r.count, r.nan_steps);
+        println!(
+            "  ppl {:.4} ({} chunks, {} positions, {} NaN steps)",
+            r.ppl, r.chunks, r.count, r.nan_steps
+        );
     }
 
     println!("\n=== KV polar-quant ladder (gate: agreement >= 95%, ppl ratio <= 1.01) ===");
@@ -545,11 +562,20 @@ fn kv_sim_sweep_main(sweep_spec: &str) {
         };
         println!(
             "{:>10} {:>10} {:>12.4} {:>12.1} {:>10.1}% {:>10.1}% {:>10}",
-            c.bits, c.group, bpe, kib, sim_acc * 100.0, agr * 100.0, ppl_ratio
+            c.bits,
+            c.group,
+            bpe,
+            kib,
+            sim_acc * 100.0,
+            agr * 100.0,
+            ppl_ratio
         );
         println!(
             "           logit band: max |d| {max_abs:.4}, max rel-to-peak {max_rel:.4}; ppl {}",
-            sim_ppl.as_ref().map(|r| format!("{:.4}", r.ppl)).unwrap_or_else(|| "-".into())
+            sim_ppl
+                .as_ref()
+                .map(|r| format!("{:.4}", r.ppl))
+                .unwrap_or_else(|| "-".into())
         );
         results.push(format!(
             "bits={} group={} B/elem={:.4} KiB/tok={:.1} acc={:.1}% agr={:.1}% ppl={} ratio={}",
@@ -559,7 +585,10 @@ fn kv_sim_sweep_main(sweep_spec: &str) {
             kib,
             sim_acc * 100.0,
             agr * 100.0,
-            sim_ppl.as_ref().map(|r| format!("{:.4}", r.ppl)).unwrap_or_else(|| "-".into()),
+            sim_ppl
+                .as_ref()
+                .map(|r| format!("{:.4}", r.ppl))
+                .unwrap_or_else(|| "-".into()),
             ppl_ratio
         ));
     }

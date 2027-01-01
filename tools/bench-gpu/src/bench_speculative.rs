@@ -138,8 +138,8 @@ fn main() {
     // Load draft model.
     println!("Loading draft model...");
     let t0 = Instant::now();
-    let draft_loader = GgufLoader::from_file_quantized(Path::new(draft_path))
-        .expect("failed to open draft GGUF");
+    let draft_loader =
+        GgufLoader::from_file_quantized(Path::new(draft_path)).expect("failed to open draft GGUF");
     let draft_config = draft_loader.config.clone();
     let draft_qw = draft_loader.to_quantized_weights();
     let mut draft_wrapper = CutileInferenceWrapper::new(draft_config.clone());
@@ -178,8 +178,10 @@ fn main() {
     println!("Warmup ({WARMUP} rounds)...");
     for _ in 0..WARMUP {
         speculative_round(
-            &draft_wrapper, &target_wrapper,
-            &mut draft_session, &mut target_session,
+            &draft_wrapper,
+            &target_wrapper,
+            &mut draft_session,
+            &mut target_session,
             last_token,
         );
     }
@@ -192,8 +194,10 @@ fn main() {
 
     for _ in 0..BENCH_ROUNDS {
         let (toks, ms) = speculative_round(
-            &draft_wrapper, &target_wrapper,
-            &mut draft_session, &mut target_session,
+            &draft_wrapper,
+            &target_wrapper,
+            &mut draft_session,
+            &mut target_session,
             last_token,
         );
         total_tokens += toks;
@@ -221,7 +225,8 @@ fn main() {
     println!("  Speedup vs target-alone: {speedup:.2}x");
     if speedup < 1.0 {
         println!("  NOTE: Draft model too slow for net speedup.");
-        println!("  Need draft ITL < {:.1}ms ({:.0} tok/s) for K={K}, alpha={:.0}%",
+        println!(
+            "  Need draft ITL < {:.1}ms ({:.0} tok/s) for K={K}, alpha={:.0}%",
             target_alone_ms * (1.0 - 1.0 / (K as f64 * avg_acceptance + 1.0)),
             1000.0 / (target_alone_ms * (1.0 - 1.0 / (K as f64 * avg_acceptance + 1.0))),
             avg_acceptance * 100.0,

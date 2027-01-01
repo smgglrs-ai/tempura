@@ -14,9 +14,21 @@ use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
 pub fn compare_ref_vs_opt() -> VerificationReport {
     let runner = DualPipelineRunner::default();
     let configs = vec![
-        Q4kConfig { m: 1, n: 4096,  k: 4096 },
-        Q4kConfig { m: 1, n: 11008, k: 4096 },
-        Q4kConfig { m: 8, n: 4096,  k: 4096 },
+        Q4kConfig {
+            m: 1,
+            n: 4096,
+            k: 4096,
+        },
+        Q4kConfig {
+            m: 1,
+            n: 11008,
+            k: 4096,
+        },
+        Q4kConfig {
+            m: 8,
+            n: 4096,
+            k: 4096,
+        },
     ];
     runner.compare_q4k(
         "CpuMatMulQ4K-ref-vs-CpuMatMulQ4KOpt",
@@ -37,7 +49,11 @@ pub fn compare_ref_vs_gpu() -> VerificationReport {
     use tempura_kernels::cutile_quantized_gemm::CutileQuantizedGemm;
     let runner = DualPipelineRunner::default();
     let gpu = CutileQuantizedGemm::new().expect("CUDA device required");
-    let configs = vec![Q4kConfig { m: 1, n: 4096, k: 4096 }];
+    let configs = vec![Q4kConfig {
+        m: 1,
+        n: 4096,
+        k: 4096,
+    }];
     runner.compare_q4k(
         "CpuMatMulQ4K-ref-vs-CutileQuantizedGemm-GPU",
         &CpuMatMulQ4K,

@@ -51,9 +51,8 @@ fn env_f64(name: &str, default: f64) -> f64 {
 
 fn resolve_model_path(arg: Option<String>) -> PathBuf {
     let store = {
-        let cache = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| {
-            format!("{}/.cache", std::env::var("HOME").unwrap_or_default())
-        });
+        let cache = std::env::var("XDG_CACHE_HOME")
+            .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
         Path::new(&cache).join("tempura/models")
     };
     match arg {
@@ -215,7 +214,11 @@ fn main() {
 
     let prompts: Vec<Vec<u32>> = questions
         .iter()
-        .map(|q| tokenizer.encode(&q.prompt).expect("prompt tokenization failed"))
+        .map(|q| {
+            tokenizer
+                .encode(&q.prompt)
+                .expect("prompt tokenization failed")
+        })
         .collect();
     let avg_len = prompts.iter().map(|p| p.len()).sum::<usize>() / prompts.len();
     println!("  Prompts tokenized (avg {avg_len} tokens)");
@@ -284,7 +287,8 @@ fn main() {
             format!("{home}/Code/github.com/llama.cpp/build/bin/llama-perplexity")
         });
         // llama_logitprobe lives in tests-ggml/ (built on the GPU host).
-        let probe = std::env::var("LLAMA_LOGITPROBE").unwrap_or_else(|_| "/tmp/llama-logitprobe".to_string());
+        let probe = std::env::var("LLAMA_LOGITPROBE")
+            .unwrap_or_else(|_| "/tmp/llama-logitprobe".to_string());
         if Path::new(&probe).exists() {
             println!("\n--- llama.cpp (CPU) ---");
             let t = Instant::now();
@@ -301,12 +305,18 @@ fn main() {
                 .output()
                 .expect("failed to run llama_logitprobe");
             if !status.status.success() {
-                eprintln!("  llama_logitprobe failed: {}", String::from_utf8_lossy(&status.stderr));
+                eprintln!(
+                    "  llama_logitprobe failed: {}",
+                    String::from_utf8_lossy(&status.stderr)
+                );
                 None
             } else {
                 let bytes = std::fs::read(&out_file).expect("failed to read llama logits");
                 let nv = config.vocab_size;
-                assert!(bytes.len() >= prompts.len() * nv * 4, "llama logits file too small");
+                assert!(
+                    bytes.len() >= prompts.len() * nv * 4,
+                    "llama logits file too small"
+                );
                 let mut picks = Vec::with_capacity(prompts.len());
                 for (i, _) in prompts.iter().enumerate() {
                     let logits: Vec<f32> = bytes[i * nv * 4..(i + 1) * nv * 4]
@@ -332,9 +342,7 @@ fn main() {
                 Some(picks)
             }
         } else {
-            println!(
-                "\n  (llama-logitprobe not found at {probe}; set LLAMA_LOGITPROBE to enable)"
-            );
+            println!("\n  (llama-logitprobe not found at {probe}; set LLAMA_LOGITPROBE to enable)");
             None
         }
     } else {
@@ -352,8 +360,14 @@ fn main() {
         println!("  GPU/CPU choice agreement: {:.1}%", gpu_cpu * 100.0);
     }
     if let Some(lp) = &llama_picks {
-        println!("  CPU/llama.cpp agreement:   {:.1}%", agreement(&cpu_picks, lp) * 100.0);
-        println!("  GPU/llama.cpp agreement:   {:.1}%", agreement(&gpu_picks, lp) * 100.0);
+        println!(
+            "  CPU/llama.cpp agreement:   {:.1}%",
+            agreement(&cpu_picks, lp) * 100.0
+        );
+        println!(
+            "  GPU/llama.cpp agreement:   {:.1}%",
+            agreement(&gpu_picks, lp) * 100.0
+        );
     }
 
     let passed = if cpu_picks.is_empty() {

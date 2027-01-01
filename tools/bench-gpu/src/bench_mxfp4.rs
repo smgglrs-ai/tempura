@@ -12,7 +12,6 @@
 ///   RUSTUP_TOOLCHAIN=nightly-2026-10-11 cargo run \
 ///     --manifest-path tools/bench-gpu/Cargo.toml --release \
 ///     --bin bench-mxfp4 -- /path/to/model.gguf
-
 use std::path::Path;
 use std::time::Instant;
 
@@ -20,26 +19,24 @@ use tempura_engine::gguf_loader::GgufLoader;
 use tempura_engine::model::CutileInferenceWrapper;
 
 fn main() {
-    let model_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| {
-            let candidates = [
-                "/data/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
-                "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
-            ];
-            candidates
-                .iter()
-                .find(|p| Path::new(p).exists())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    eprintln!("Usage: bench-mxfp4 <model.gguf>");
-                    std::process::exit(1);
-                })
-        });
+    let model_path = std::env::args().nth(1).unwrap_or_else(|| {
+        let candidates = [
+            "/data/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+            "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        ];
+        candidates
+            .iter()
+            .find(|p| Path::new(p).exists())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                eprintln!("Usage: bench-mxfp4 <model.gguf>");
+                std::process::exit(1);
+            })
+    });
 
     eprintln!("Loading model from {model_path}");
-    let loader = GgufLoader::from_file_quantized(Path::new(&model_path))
-        .expect("GgufLoader failed");
+    let loader =
+        GgufLoader::from_file_quantized(Path::new(&model_path)).expect("GgufLoader failed");
     let config = loader.config.clone();
     let qw = loader.to_quantized_weights();
     let mut wrapper = CutileInferenceWrapper::new(config);
@@ -54,10 +51,16 @@ fn main() {
     let cfg = &wrapper.model.config;
     eprintln!(
         "Model: hidden={} inter={} layers={} heads={}/kv_heads={}",
-        cfg.hidden_size, cfg.intermediate_size, cfg.num_layers,
-        cfg.num_attention_heads, cfg.num_kv_heads,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.num_layers,
+        cfg.num_attention_heads,
+        cfg.num_kv_heads,
     );
-    eprintln!("MXFP4 ready: {} tiled weights loaded", wrapper.mxfp4_weight_count());
+    eprintln!(
+        "MXFP4 ready: {} tiled weights loaded",
+        wrapper.mxfp4_weight_count()
+    );
 
     // Benchmark at batch sizes that are multiples of 16 (m16-tile requirement).
     for &batch in &[16usize, 32, 48, 64] {
@@ -73,15 +76,18 @@ fn main() {
                 let inter = cfg.intermediate_size;
                 let q_dim = cfg.num_attention_heads * cfg.head_dim;
                 let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-                let total_flops = 2 * batch * (
-                    h * q_dim   // Q
+                let total_flops = 2
+                    * batch
+                    * (
+                        h * q_dim   // Q
                     + h * kv_dim // K
                     + h * kv_dim // V
                     + q_dim * h  // O
                     + h * inter  // gate
                     + h * inter  // up
-                    + inter * h  // down
-                );
+                    + inter * h
+                        // down
+                    );
                 let tflops = total_flops as f64 / (dur.as_secs_f64() * 1e12);
                 println!("M={batch:3}: {ms:.3} ms/layer  {tflops:.2} TFLOPS  MXFP4");
             }

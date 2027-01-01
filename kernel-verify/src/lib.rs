@@ -1,9 +1,9 @@
-use rand::{Rng, SeedableRng};
 use rand::RngCore;
+use rand::{Rng, SeedableRng};
 use serde::Serialize;
 use tempura_kernel_api::{
-    Attention, MatMul, MatMulQ, RMSNorm, RoPE, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE,
-    Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, I2S_BLOCK_SIZE,
+    Attention, MatMul, MatMulQ, RMSNorm, RoPE, I2S_BLOCK_SIZE, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE,
+    Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE,
 };
 
 pub mod bitnet;
@@ -267,9 +267,7 @@ impl DualPipelineRunner {
     ) -> VerificationReport {
         let mut results = Vec::new();
         for &n in ns {
-            results.push(compare_vec_dot_single(
-                format, ref_dot, opt_dot, n, rel_tol,
-            ));
+            results.push(compare_vec_dot_single(format, ref_dot, opt_dot, n, rel_tol));
         }
         let pass = results.iter().all(|r| r.pass);
         VerificationReport {
@@ -310,9 +308,7 @@ impl DualPipelineRunner {
     ) -> VerificationReport {
         let mut results = Vec::new();
         for &n in ns {
-            results.push(compare_preq_dot_q8_single(
-                ref_dot, opt_dot, n, rel_tol,
-            ));
+            results.push(compare_preq_dot_q8_single(ref_dot, opt_dot, n, rel_tol));
         }
         let pass = results.iter().all(|r| r.pass);
         VerificationReport {
@@ -348,9 +344,7 @@ impl DualPipelineRunner {
     ) -> VerificationReport {
         let mut results = Vec::new();
         for &n in ns {
-            results.push(compare_f32_dot_q6k_single(
-                ref_dot, opt_dot, n, rel_tol,
-            ));
+            results.push(compare_f32_dot_q6k_single(ref_dot, opt_dot, n, rel_tol));
         }
         let pass = results.iter().all(|r| r.pass);
         VerificationReport {
@@ -454,7 +448,7 @@ impl DualPipelineRunner {
     /// The grid-family gemm comparator (IQ-3 close-out): the
     /// compare_gemm_iq4xs structure generalized over the format via the
     /// production forced cores. `ref_gemm`/`opt_gemm` closures receive
-        /// RAW BLOCK BYTES (the same buffers forced_nb8/16 consume);
+    /// RAW BLOCK BYTES (the same buffers forced_nb8/16 consume);
     /// `rel_tol = 0.0` demands bit-identity per element, `rel_tol > 0`
     /// is the cancellation-aware absum bound (the tile-extraction
     /// denominator below).
@@ -514,9 +508,7 @@ impl DualPipelineRunner {
     ) -> VerificationReport {
         let mut results = Vec::new();
         for &n in ns {
-            results.push(compare_quantize_single(
-                format, ref_q, opt_q, n, rel_tol,
-            ));
+            results.push(compare_quantize_single(format, ref_q, opt_q, n, rel_tol));
         }
         let pass = results.iter().all(|r| r.pass);
         VerificationReport {
@@ -559,9 +551,7 @@ impl DualPipelineRunner {
     ) -> VerificationReport {
         let mut results = Vec::new();
         for &n in ns {
-            results.push(compare_dequant_single(
-                format, ref_d, opt_d, n, rel_tol,
-            ));
+            results.push(compare_dequant_single(format, ref_d, opt_d, n, rel_tol));
         }
         let pass = results.iter().all(|r| r.pass);
         VerificationReport {
@@ -680,8 +670,16 @@ impl DualPipelineRunner {
     pub fn compare_sampler_decode(
         &self,
         name: &str,
-        ref_f: &dyn Fn(&[f32], &tempura_kernel_api::SamplingParams, &mut dyn RngCore) -> Option<u32>,
-        opt_f: &dyn Fn(&[f32], &tempura_kernel_api::SamplingParams, &mut dyn RngCore) -> Option<u32>,
+        ref_f: &dyn Fn(
+            &[f32],
+            &tempura_kernel_api::SamplingParams,
+            &mut dyn RngCore,
+        ) -> Option<u32>,
+        opt_f: &dyn Fn(
+            &[f32],
+            &tempura_kernel_api::SamplingParams,
+            &mut dyn RngCore,
+        ) -> Option<u32>,
         cases: &[(usize, tempura_kernel_api::SamplingParams)],
         trials: u32,
         rel_tol: f32,
@@ -936,7 +934,9 @@ impl DequantFormat {
     pub fn block_size(&self) -> usize {
         match self {
             DequantFormat::Q4_0 | DequantFormat::IQ4NL => 32,
-            DequantFormat::Q4_1 | DequantFormat::Q5_0 | DequantFormat::Q5_1
+            DequantFormat::Q4_1
+            | DequantFormat::Q5_0
+            | DequantFormat::Q5_1
             | DequantFormat::MXFP4 => 32,
             DequantFormat::Q2_0 | DequantFormat::NVFP4 => 64,
             _ => 256,
@@ -1067,21 +1067,40 @@ fn compare_q4k_single(
             pass: false,
             max_abs_diff: f32::NAN,
             l2_distance: f32::NAN,
-            detail: format!("k={} not divisible by Q4K_BLOCK_SIZE={}", cfg.k, Q4K_BLOCK_SIZE),
+            detail: format!(
+                "k={} not divisible by Q4K_BLOCK_SIZE={}",
+                cfg.k, Q4K_BLOCK_SIZE
+            ),
         };
     }
 
     let weights = make_q4k_weights(cfg.n, cfg.k, 42);
     let activations: Vec<f32> = {
         let mut rng = rand::rngs::StdRng::seed_from_u64(99);
-        (0..cfg.m * cfg.k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+        (0..cfg.m * cfg.k)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect()
     };
 
     let mut out_ref = vec![0.0f32; cfg.m * cfg.n];
     let mut out_opt = vec![0.0f32; cfg.m * cfg.n];
 
-    let res_ref = ref_impl.forward_b_transposed_q4k(&activations, &weights, &mut out_ref, cfg.m, cfg.n, cfg.k);
-    let res_opt = opt_impl.forward_b_transposed_q4k(&activations, &weights, &mut out_opt, cfg.m, cfg.n, cfg.k);
+    let res_ref = ref_impl.forward_b_transposed_q4k(
+        &activations,
+        &weights,
+        &mut out_ref,
+        cfg.m,
+        cfg.n,
+        cfg.k,
+    );
+    let res_opt = opt_impl.forward_b_transposed_q4k(
+        &activations,
+        &weights,
+        &mut out_opt,
+        cfg.m,
+        cfg.n,
+        cfg.k,
+    );
 
     match (res_ref, res_opt) {
         (Ok(()), Ok(())) => {
@@ -1159,8 +1178,7 @@ fn make_q6k_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
             }
             // qh: 64 bytes -- high 2 bits of each weight
             for i in 0..64 {
-                weights[base + 128 + i] =
-                    ((row * 64 + blk * 11 + i * 7 + seed as usize) % 4) as u8;
+                weights[base + 128 + i] = ((row * 64 + blk * 11 + i * 7 + seed as usize) % 4) as u8;
             }
             // scales: 16 i8 values (kept small and positive to avoid cancellation)
             for i in 0..16 {
@@ -1177,7 +1195,6 @@ fn make_q6k_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     weights
 }
 
-
 fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     // Layout: n*(k/4) bytes of packed 2-bit weights, then 4 bytes of f32 w_scale.
     // The forward_b_transposed_i2s reads w_scale at b_quantized[n*k/4].
@@ -1187,7 +1204,7 @@ fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     for row in 0..n {
         for i in 0..row_packed_bytes {
             let s = seed.wrapping_add(row as u8);
-            let b0 = (s.wrapping_add((i as u8).wrapping_mul(4))     % 4) as u8;
+            let b0 = (s.wrapping_add((i as u8).wrapping_mul(4)) % 4) as u8;
             let b1 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(1)) % 4) as u8;
             let b2 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(2)) % 4) as u8;
             let b3 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(3)) % 4) as u8;
@@ -1216,8 +1233,8 @@ fn blocks_to_bytes<T: Copy>(blocks: &[T]) -> Vec<u8> {
 
 fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
     use tempura_kernels::ggml::blocks::{
-        BlockIQ4NL, BlockIQ4XS, BlockMxfp4, BlockNvfp4, BlockQ2_0, BlockQ4_0, BlockQ4_1, BlockQ4K,
-        BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
+        BlockIQ4NL, BlockIQ4XS, BlockMxfp4, BlockNvfp4, BlockQ2_0, BlockQ4K, BlockQ4_0, BlockQ4_1,
+        BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
     };
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let f16_scale = |rng: &mut rand::rngs::StdRng| {
@@ -1398,8 +1415,12 @@ fn make_vec_dot_activations(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
     match format {
-        VecDotFormat::Q4_0Q8_0 | VecDotFormat::Q8_0Q8_0 | VecDotFormat::Q2_0Q8_0
-        | VecDotFormat::Q5_0Q8_0 | VecDotFormat::MXFP4Q8_0 | VecDotFormat::NVFP4Q8_0
+        VecDotFormat::Q4_0Q8_0
+        | VecDotFormat::Q8_0Q8_0
+        | VecDotFormat::Q2_0Q8_0
+        | VecDotFormat::Q5_0Q8_0
+        | VecDotFormat::MXFP4Q8_0
+        | VecDotFormat::NVFP4Q8_0
         | VecDotFormat::IQ4NLQ8_0 => {
             let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n / 32];
             tempura_kernels::ggml::quantize::quantize_row_q8_0(&src, &mut blocks);
@@ -1408,11 +1429,20 @@ fn make_vec_dot_activations(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8
         // The Q8_1 activation side (f16 d + f16 s sum term), via tempura's
         // real scalar quantizer -- the same class the C vectors generate.
         VecDotFormat::Q4_1Q8_1 | VecDotFormat::Q5_1Q8_1 => {
-            let mut blocks = vec![BlockQ8_1 { d: 0, s: 0, qs: [0; 32] }; n / 32];
+            let mut blocks = vec![
+                BlockQ8_1 {
+                    d: 0,
+                    s: 0,
+                    qs: [0; 32]
+                };
+                n / 32
+            ];
             tempura_kernels::ggml::quantize::quantize_row_q8_1(&src, &mut blocks);
             blocks_to_bytes(&blocks)
         }
-        VecDotFormat::Q4KQ8K | VecDotFormat::Q5KQ8K | VecDotFormat::Q6KQ8K
+        VecDotFormat::Q4KQ8K
+        | VecDotFormat::Q5KQ8K
+        | VecDotFormat::Q6KQ8K
         | VecDotFormat::TQ2_0Q8K
         | VecDotFormat::TQ1_0Q8K
         | VecDotFormat::IQ4XSQ8K => {
@@ -1586,11 +1616,7 @@ fn compare_f32_dot_single(
     let y: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
     let out_ref = ref_dot(&x, &y);
     let out_opt = opt_dot(&x, &y);
-    let absum: f64 = x
-        .iter()
-        .zip(&y)
-        .map(|(a, b)| ((a * b) as f64).abs())
-        .sum();
+    let absum: f64 = x.iter().zip(&y).map(|(a, b)| ((a * b) as f64).abs()).sum();
     let mad = (out_ref - out_opt).abs();
     let rel_err = (mad as f64 / (absum + 1e-30)) as f32;
     let detail = format!(
@@ -1703,7 +1729,9 @@ fn make_gemm_iq4xs_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
 fn make_gemm_iq4xs_acts(m: usize, k: usize, seed: u64) -> Vec<u8> {
     use tempura_kernels::ggml::blocks::BlockQ8K;
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let src: Vec<f32> = (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+    let src: Vec<f32> = (0..m * k)
+        .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+        .collect();
     let kblocks = k / 256;
     let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; m * kblocks];
     for r in 0..m {
@@ -1734,10 +1762,8 @@ fn gemm_iq4xs_absum(w: &[u8], aq: &[u8], m: usize, n: usize, k: usize) -> Vec<f3
                 let d4d8 = f16_to_f32(x.d) * y.d;
                 let mut h = x.scales_h;
                 for ib in (0..8usize).step_by(2) {
-                    let l1 = (((x.scales_l[ib / 2] & 0xF) | (((h << 4) as u8 & 0x30))) as i32)
-                        - 32;
-                    let l2 = (((x.scales_l[ib / 2] >> 4) | (((h << 2) as u8 & 0x30))) as i32)
-                        - 32;
+                    let l1 = (((x.scales_l[ib / 2] & 0xF) | ((h << 4) as u8 & 0x30)) as i32) - 32;
+                    let l2 = (((x.scales_l[ib / 2] >> 4) | ((h << 2) as u8 & 0x30)) as i32) - 32;
                     h >>= 4;
                     for (g, ls) in [(ib, l1), (ib + 1, l2)] {
                         let mut gd = 0i32;
@@ -1814,12 +1840,15 @@ fn gemm_grid_absum(
     n: usize,
     k: usize,
 ) -> Vec<f32> {
-    use tempura_kernels::ggml::blocks::{cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K};
+    use tempura_kernels::ggml::blocks::{
+        cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockQ4K,
+        BlockQ5K, BlockQ6K, BlockQ8K,
+    };
+    use tempura_kernels::ggml::tiled::tile::{TileSrc0, TILE_K};
     use tempura_kernels::ggml::tiled::unpack::{
         unpack_iq2_s, unpack_iq2_xs, unpack_iq2_xxs, unpack_iq3_s, unpack_iq3_xxs, unpack_q4_k,
         unpack_q5_k, unpack_q6_k,
     };
-    use tempura_kernels::ggml::tiled::tile::{TileSrc0, TILE_K};
 
     let kblocks = k / 256;
     let subblk = match fmt.nb() {
@@ -1867,7 +1896,9 @@ fn gemm_grid_absum(
                     let wb: &[BlockIQ2S] = cast_blocks(wblk, bs);
                     unpack_iq2_s(wb, 1, 1, &mut t0_16);
                 }
-                tempura_kernels::ggml::tiled::TiledFormat::Iq4Xs => unreachable!("iq4xs uses the iq4xs comparator"),
+                tempura_kernels::ggml::tiled::TiledFormat::Iq4Xs => {
+                    unreachable!("iq4xs uses the iq4xs comparator")
+                }
                 tempura_kernels::ggml::tiled::TiledFormat::Q4K => {
                     let wb: &[BlockQ4K] = cast_blocks(wblk, bs);
                     unpack_q4_k(wb, 1, 1, &mut t0_8);
@@ -2075,11 +2106,7 @@ fn compare_quantize_single(
     // Both buffers are zero-initialized: bytes neither impl writes match
     // trivially -- ABSOLUTE drift of a skipped byte is caught by the C-vector
     // crossval, this arm grades the two impls against each other.
-    let mismatches = a
-        .iter()
-        .zip(b.iter())
-        .filter(|(x, y)| x != y)
-        .count();
+    let mismatches = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
     let fraction = mismatches as f32 / a.len() as f32;
     let pass = fraction <= rel_tol;
     KernelTestResult {
@@ -2088,9 +2115,15 @@ fn compare_quantize_single(
         max_abs_diff: fraction,
         l2_distance: 0.0, // byte grading has no l2; the fraction is in max_abs_diff
         detail: if pass {
-            format!("{mismatches}/{} bytes differ (fraction {fraction:.3e} <= tol {rel_tol:.3e})", a.len())
+            format!(
+                "{mismatches}/{} bytes differ (fraction {fraction:.3e} <= tol {rel_tol:.3e})",
+                a.len()
+            )
         } else {
-            format!("{mismatches}/{} bytes differ (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})", a.len())
+            format!(
+                "{mismatches}/{} bytes differ (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})",
+                a.len()
+            )
         },
     }
 }
@@ -2490,9 +2523,7 @@ fn compare_sampler_decode_single(
         params.temperature, params.top_k, params.top_p, params.min_p
     );
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED_0000 + case);
-    let logits: Vec<f32> = (0..n)
-        .map(|_| rng.random::<f32>() * 20.0 - 10.0)
-        .collect();
+    let logits: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 20.0 - 10.0).collect();
     let mut mismatches = 0usize;
     let mut bail: Option<String> = None;
     for t in 0..trials {
@@ -2508,7 +2539,9 @@ fn compare_sampler_decode_single(
                 }
             }
             (None, None) => {
-                bail = Some(format!("both arms bailed (trial {t}) -- fused path does not cover this config"));
+                bail = Some(format!(
+                    "both arms bailed (trial {t}) -- fused path does not cover this config"
+                ));
                 break;
             }
             (a, b) => {
@@ -2580,8 +2613,7 @@ fn compare_gemm_f32_single(
             let idx = i * n + j;
             let mut absum = 0.0f64;
             for c in 0..k {
-                absum +=
-                    (a[i * k + c] as f64).abs() * (b[c * n + j] as f64).abs();
+                absum += (a[i * k + c] as f64).abs() * (b[c * n + j] as f64).abs();
             }
             let d = (out_ref[idx] - out_opt[idx]).abs();
             if rel_tol == 0.0 {
@@ -2667,11 +2699,7 @@ fn compare_kv_append_single(
         total: &mut usize,
     ) -> Option<String> {
         if a.len() != b.len() {
-            return Some(format!(
-                "{what} length differs: {} vs {}",
-                a.len(),
-                b.len()
-            ));
+            return Some(format!("{what} length differs: {} vs {}", a.len(), b.len()));
         }
         *total += a.len();
         for (x, y) in a.iter().zip(b.iter()) {
@@ -2789,24 +2817,39 @@ fn compare_q6k_single(
             pass: false,
             max_abs_diff: f32::NAN,
             l2_distance: f32::NAN,
-            detail: format!("k={} not divisible by Q6K_BLOCK_SIZE={}", cfg.k, Q6K_BLOCK_SIZE),
+            detail: format!(
+                "k={} not divisible by Q6K_BLOCK_SIZE={}",
+                cfg.k, Q6K_BLOCK_SIZE
+            ),
         };
     }
 
     let weights = make_q6k_weights(cfg.n, cfg.k, 42);
     let activations: Vec<f32> = {
         let mut rng = rand::rngs::StdRng::seed_from_u64(17);
-        (0..cfg.m * cfg.k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+        (0..cfg.m * cfg.k)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect()
     };
 
     let mut out_ref = vec![0.0f32; cfg.m * cfg.n];
     let mut out_opt = vec![0.0f32; cfg.m * cfg.n];
 
     let res_ref = ref_impl.forward_b_transposed_q6k(
-        &activations, &weights, &mut out_ref, cfg.m, cfg.n, cfg.k,
+        &activations,
+        &weights,
+        &mut out_ref,
+        cfg.m,
+        cfg.n,
+        cfg.k,
     );
     let res_opt = opt_impl.forward_b_transposed_q6k(
-        &activations, &weights, &mut out_opt, cfg.m, cfg.n, cfg.k,
+        &activations,
+        &weights,
+        &mut out_opt,
+        cfg.m,
+        cfg.n,
+        cfg.k,
     );
 
     match (res_ref, res_opt) {
@@ -2847,7 +2890,6 @@ fn compare_q6k_single(
     }
 }
 
-
 fn compare_i2s_single(
     ref_impl: &dyn MatMulQ,
     opt_impl: &dyn MatMulQ,
@@ -2862,24 +2904,39 @@ fn compare_i2s_single(
             pass: false,
             max_abs_diff: f32::NAN,
             l2_distance: f32::NAN,
-            detail: format!("k={} not divisible by I2S_BLOCK_SIZE={}", cfg.k, I2S_BLOCK_SIZE),
+            detail: format!(
+                "k={} not divisible by I2S_BLOCK_SIZE={}",
+                cfg.k, I2S_BLOCK_SIZE
+            ),
         };
     }
 
     let weights = make_i2s_weights(cfg.n, cfg.k, 42);
     let activations: Vec<f32> = {
         let mut rng = rand::rngs::StdRng::seed_from_u64(17);
-        (0..cfg.m * cfg.k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+        (0..cfg.m * cfg.k)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect()
     };
 
     let mut out_ref = vec![0.0f32; cfg.m * cfg.n];
     let mut out_opt = vec![0.0f32; cfg.m * cfg.n];
 
     let res_ref = ref_impl.forward_b_transposed_i2s(
-        &activations, &weights, &mut out_ref, cfg.m, cfg.n, cfg.k,
+        &activations,
+        &weights,
+        &mut out_ref,
+        cfg.m,
+        cfg.n,
+        cfg.k,
     );
     let res_opt = opt_impl.forward_b_transposed_i2s(
-        &activations, &weights, &mut out_opt, cfg.m, cfg.n, cfg.k,
+        &activations,
+        &weights,
+        &mut out_opt,
+        cfg.m,
+        cfg.n,
+        cfg.k,
     );
 
     match (res_ref, res_opt) {
@@ -3035,7 +3092,9 @@ fn compare_attention_single(
                 cfg.kv_len,
                 cfg.num_heads,
                 cfg.head_dim,
-                cfg.window.map(|w| w.to_string()).unwrap_or_else(|| "-".into())
+                cfg.window
+                    .map(|w| w.to_string())
+                    .unwrap_or_else(|| "-".into())
             ),
             pass,
             max_abs_diff: mad,
@@ -3204,7 +3263,9 @@ fn compare_rope_single(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempura_kernels::attention::{CpuAttention, CpuAttentionF16, CpuAttentionGgml, CpuFlashAttention};
+    use tempura_kernels::attention::{
+        CpuAttention, CpuAttentionF16, CpuAttentionGgml, CpuFlashAttention,
+    };
     use tempura_kernels::matmul::CpuMatMul;
     use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
     use tempura_kernels::rmsnorm::{CpuRMSNorm, CpuRMSNormDet, CpuRMSNormGgml};
@@ -3259,11 +3320,15 @@ mod tests {
                 .collect();
 
             let n = nb * 256;
-            let g4 = tempura_kernels::ggml::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(n, &xs, &ys);
+            let g4 = tempura_kernels::ggml::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(
+                n, &xs, &ys,
+            );
             let i4 = tempura_kernels::idiomatic::vec_dot_q4_k_q8_k(n, &xs, &ys);
             assert_eq!(g4.to_bits(), i4.to_bits(), "q4k nb={nb}: {g4} vs {i4}");
 
-            let g6 = tempura_kernels::ggml::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(n, &x6, &ys);
+            let g6 = tempura_kernels::ggml::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(
+                n, &x6, &ys,
+            );
             let i6 = tempura_kernels::idiomatic::vec_dot_q6_k_q8_k(n, &x6, &ys);
             assert_eq!(g6.to_bits(), i6.to_bits(), "q6k nb={nb}: {g6} vs {i6}");
         }
@@ -3318,7 +3383,8 @@ mod tests {
         let ref_k = CpuRMSNorm;
         let opt_k = CpuRMSNormGgml;
         let configs = test_generators::rmsnorm_configs();
-        let report = runner.compare_rmsnorm("CpuRMSNorm vs CpuRMSNormGgml", &ref_k, &opt_k, &configs);
+        let report =
+            runner.compare_rmsnorm("CpuRMSNorm vs CpuRMSNormGgml", &ref_k, &opt_k, &configs);
         assert!(report.pass, "rmsnorm ref vs ggml: {:?}", report.results);
     }
 
@@ -3328,7 +3394,8 @@ mod tests {
         let ref_k = CpuRMSNorm;
         let opt_k = CpuRMSNormDet;
         let configs = test_generators::rmsnorm_configs();
-        let report = runner.compare_rmsnorm("CpuRMSNorm vs CpuRMSNormDet", &ref_k, &opt_k, &configs);
+        let report =
+            runner.compare_rmsnorm("CpuRMSNorm vs CpuRMSNormDet", &ref_k, &opt_k, &configs);
         assert!(report.pass, "rmsnorm ref vs det: {:?}", report.results);
     }
 
@@ -3360,17 +3427,15 @@ mod tests {
         let theta_k = tempura_kernels::rope::CpuRoPETheta;
         let powf_k = tempura_kernels::rope::CpuRoPEPowf;
         let configs = test_generators::rope_configs();
-        let report = runner.compare_rope("CpuRoPETheta vs CpuRoPEPowf", &theta_k, &powf_k, &configs);
+        let report =
+            runner.compare_rope("CpuRoPETheta vs CpuRoPEPowf", &theta_k, &powf_k, &configs);
         assert!(
             report.pass,
             "rope theta-vs-powf class band exceeded: {:?}",
             report.results
         );
         // Non-vacuity: the classes differ in bits at these configs.
-        let any_diff = report
-            .results
-            .iter()
-            .any(|r| r.max_abs_diff > 0.0);
+        let any_diff = report.results.iter().any(|r| r.max_abs_diff > 0.0);
         assert!(
             any_diff,
             "theta and powf classes produced identical bits -- vacuous class row"
@@ -3389,7 +3454,12 @@ mod tests {
         let ref_k = CpuAttention;
         let opt_k = CpuFlashAttention;
         let configs = test_generators::attention_configs();
-        let report = runner.compare_attention("CpuAttention vs CpuFlashAttention", &ref_k, &opt_k, &configs);
+        let report = runner.compare_attention(
+            "CpuAttention vs CpuFlashAttention",
+            &ref_k,
+            &opt_k,
+            &configs,
+        );
         assert!(report.pass, "attention ref vs flash: {:?}", report.results);
     }
 
@@ -3401,12 +3471,9 @@ mod tests {
     #[test]
     fn attn_prefill_dot_simd_vs_scalar_chain() {
         let runner = DualPipelineRunner::new(1e-4);
-        let chain = |x: &[f32], y: &[f32]| -> f32 {
-            x.iter().zip(y).map(|(a, b)| a * b).sum()
-        };
-        let simd = |x: &[f32], y: &[f32]| -> f32 {
-            tempura_kernels::ggml::vec_llama::vec_dot_f32(x, y)
-        };
+        let chain = |x: &[f32], y: &[f32]| -> f32 { x.iter().zip(y).map(|(a, b)| a * b).sum() };
+        let simd =
+            |x: &[f32], y: &[f32]| -> f32 { tempura_kernels::ggml::vec_llama::vec_dot_f32(x, y) };
         let ns = [64usize, 100, 128, 256, 1024];
         let report = runner.compare_f32_dot(
             "f32-dot scalar-chain vs SIMD (R1-2)",
@@ -3484,7 +3551,10 @@ mod tests {
         );
         assert!(report.pass, "tensor-level ③ arm: {:?}", report.results);
         // Below the gate the twin collapses to the reference: bit-exact.
-        assert_eq!(report.results[2].max_abs_diff, 0.0, "below-gate config must be bit-identical");
+        assert_eq!(
+            report.results[2].max_abs_diff, 0.0,
+            "below-gate config must be bit-identical"
+        );
         // On a SIMD host the live-lever configs must differ SOMEWHERE
         // (the arms are real; banded, never 0.0) — unless an ambient
         // bisect env armed the reference class (the OnceLocks cache it;
@@ -3499,7 +3569,8 @@ mod tests {
         .any(|k| std::env::var(k).map(|v| v != "0").unwrap_or(false));
         #[cfg(target_arch = "x86_64")]
         {
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && !env_bisected {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && !env_bisected
+            {
                 assert!(
                     report.results[0].max_abs_diff > 0.0 || report.results[1].max_abs_diff > 0.0,
                     "armed twin is bit-identical to the reference on a SIMD host -- vacuous"
@@ -3639,7 +3710,8 @@ mod tests {
         let ref_k = CpuAttention;
         let opt_k = CpuAttentionF16;
         let configs = test_generators::attention_configs();
-        let report = runner.compare_attention("CpuAttention vs CpuAttentionF16", &ref_k, &opt_k, &configs);
+        let report =
+            runner.compare_attention("CpuAttention vs CpuAttentionF16", &ref_k, &opt_k, &configs);
         assert!(report.pass, "attention ref vs f16: {:?}", report.results);
     }
 
@@ -3649,7 +3721,8 @@ mod tests {
         let ref_k = CpuAttention;
         let opt_k = CpuAttentionGgml;
         let configs = test_generators::attention_configs();
-        let report = runner.compare_attention("CpuAttention vs CpuAttentionGgml", &ref_k, &opt_k, &configs);
+        let report =
+            runner.compare_attention("CpuAttention vs CpuAttentionGgml", &ref_k, &opt_k, &configs);
         assert!(report.pass, "attention ref vs ggml: {:?}", report.results);
     }
 
@@ -3716,14 +3789,8 @@ mod tests {
             };
             let bs = format.block_size();
             let ns = [bs, bs * 4, bs * 16, bs * 64];
-            let report = runner.compare_vec_dot(
-                "scalar-registry-self",
-                format,
-                &scalar,
-                &scalar,
-                &ns,
-                0.0,
-            );
+            let report =
+                runner.compare_vec_dot("scalar-registry-self", format, &scalar, &scalar, &ns, 0.0);
             assert!(report.pass, "{format:?} self: {:?}", report.results);
             for r in &report.results {
                 assert_eq!(r.max_abs_diff, 0.0, "{format:?} self must be bit-identical");
@@ -4105,13 +4172,7 @@ mod tests {
             for col in 0..n {
                 let wcol = &w[col * w_row..(col + 1) * w_row];
                 let mut r = 0.0f32;
-                tempura_kernels::ggml::vec_dot::vec_dot(
-                    k,
-                    &mut r,
-                    wcol,
-                    act,
-                    GgmlType::IQ4XS,
-                );
+                tempura_kernels::ggml::vec_dot::vec_dot(k, &mut r, wcol, act, GgmlType::IQ4XS);
                 dst[row * n + col] = r;
             }
         }
@@ -4178,7 +4239,8 @@ mod tests {
     /// kernels (the ggml_crossval_iq4xs_tiled_dst consumer: real C
     /// data, both C dsts, plus the quantizer byte-pin).
     #[test]
-    fn gemm_iq4xs_tiled_vs_vec_dot_reference() {        let runner = DualPipelineRunner::new(1e-5);
+    fn gemm_iq4xs_tiled_vs_vec_dot_reference() {
+        let runner = DualPipelineRunner::new(1e-5);
         let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
         let report = runner.compare_gemm_iq4xs(
             "iq4xs scalar-tiled vs per-element vec_dot (fold shape)",
@@ -4274,12 +4336,10 @@ mod tests {
         let nb = fmt.nb();
         let mk = |arm: TiledArm| -> Box<dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32])> {
             match nb {
-                8 => Box::new(move |m, n, k, w, aq, dst| {
-                    forced_nb8(arm, fmt, w, aq, dst, m, n, k)
-                }),
-                _ => Box::new(move |m, n, k, w, aq, dst| {
-                    forced_nb16(arm, fmt, w, aq, dst, m, n, k)
-                }),
+                8 => Box::new(move |m, n, k, w, aq, dst| forced_nb8(arm, fmt, w, aq, dst, m, n, k)),
+                _ => {
+                    Box::new(move |m, n, k, w, aq, dst| forced_nb16(arm, fmt, w, aq, dst, m, n, k))
+                }
             }
         };
         let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
@@ -4441,9 +4501,8 @@ mod tests {
             ("q6_k mixed twin", twin),
         ];
         #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
-        arms.push((
-            "q6_k vnni dp-busd",
-            |n: usize, w: &[u8], a: &[u8]| -> f32 {
+        arms.push(
+            ("q6_k vnni dp-busd", |n: usize, w: &[u8], a: &[u8]| -> f32 {
                 unsafe {
                     vec_dot_avx2::vec_dot_q6_k_q8_k_vnni(
                         n,
@@ -4451,8 +4510,8 @@ mod tests {
                         cast::<BlockQ8K>(a, n / 256),
                     )
                 }
-            },
-        ));
+            }),
+        );
         for (name, avx2) in arms {
             let report = runner.compare_vec_dot(name, format, &scalar, &avx2, &ns, 1e-4);
             for r in &report.results {
@@ -4538,9 +4597,8 @@ mod tests {
             ("q4_k twin", twin),
         ];
         #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
-        arms.push((
-            "q4_k vnni dp-busd",
-            |n: usize, w: &[u8], a: &[u8]| -> f32 {
+        arms.push(
+            ("q4_k vnni dp-busd", |n: usize, w: &[u8], a: &[u8]| -> f32 {
                 unsafe {
                     vec_dot_avx2::vec_dot_q4_k_q8_k_vnni(
                         n,
@@ -4548,8 +4606,8 @@ mod tests {
                         cast::<BlockQ8K>(a, n / 256),
                     )
                 }
-            },
-        ));
+            }),
+        );
         for (name, avx2) in arms {
             let report = runner.compare_vec_dot(name, format, &scalar, &avx2, &ns, 1e-4);
             for r in &report.results {
@@ -4638,7 +4696,10 @@ mod tests {
             sum
         };
         type PreqDotFn = fn(usize, &[u8], &[i8], &[f32], &[f32]) -> f32;
-        for (name, opt) in [("q4k_dot_q8 avx2", avx2 as PreqDotFn), ("q4k_dot_q8 vnni", vnni as PreqDotFn)] {
+        for (name, opt) in [
+            ("q4k_dot_q8 avx2", avx2 as PreqDotFn),
+            ("q4k_dot_q8 vnni", vnni as PreqDotFn),
+        ] {
             if name.contains("vnni") && !std::arch::is_x86_feature_detected!("avxvnni") {
                 continue; // the runtime probe's own arm (wave-2): not compiled in reach here
             }
@@ -4726,9 +4787,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn vec_dot_dispatch_vs_scalar_registry() {
-        use tempura_kernels::ggml::blocks::{
-            BlockQ4K, BlockQ4_0, BlockQ6K, BlockQ8K, BlockQ8_0,
-        };
+        use tempura_kernels::ggml::blocks::{BlockQ4K, BlockQ4_0, BlockQ6K, BlockQ8K, BlockQ8_0};
         use tempura_kernels::ggml::vec_dot as scalar_registry;
         use tempura_kernels::ggml::vec_dot_avx2;
 
@@ -4738,9 +4797,7 @@ mod tests {
         }
 
         if !cfg!(all(target_feature = "avx2", target_feature = "fma")) {
-            eprintln!(
-                "SKIP: built without AVX2+FMA codegen -- dispatch would fall back to scalar"
-            );
+            eprintln!("SKIP: built without AVX2+FMA codegen -- dispatch would fall back to scalar");
             return;
         }
 
@@ -4841,14 +4898,8 @@ mod tests {
             let scalar = |src: &[f32], dst: &mut [u8]| quantize_activations_scalar(src, dst, ty);
             let bs = format.block_size();
             let ns = [bs, bs * 4, bs * 16, bs * 64];
-            let report = runner.compare_quantize(
-                "scalar-quantize-self",
-                format,
-                &scalar,
-                &scalar,
-                &ns,
-                0.0,
-            );
+            let report =
+                runner.compare_quantize("scalar-quantize-self", format, &scalar, &scalar, &ns, 0.0);
             assert!(report.pass, "{format:?} self: {:?}", report.results);
             for r in &report.results {
                 assert_eq!(
@@ -4975,14 +5026,8 @@ mod tests {
                 |w: &[u8], out: &mut [f32], n: usize| registry.dequantize_row(w, out, ty, n);
             let bs = format.block_size();
             let ns = [bs, bs * 4, bs * 16, bs * 64];
-            let report = runner.compare_dequant(
-                "scalar-dequant-self",
-                format,
-                &scalar,
-                &scalar,
-                &ns,
-                0.0,
-            );
+            let report =
+                runner.compare_dequant("scalar-dequant-self", format, &scalar, &scalar, &ns, 0.0);
             assert!(report.pass, "{format:?} self: {:?}", report.results);
             for r in &report.results {
                 assert_eq!(
@@ -5055,9 +5100,21 @@ mod tests {
         let ref_k = CpuMatMulQ4K;
         let opt_k = CpuMatMulQ4KOpt;
         let configs = vec![
-            Q6kConfig { m: 1, n: 16, k: 256 },
-            Q6kConfig { m: 1, n: 64, k: 512 },
-            Q6kConfig { m: 4, n: 32, k: 256 },
+            Q6kConfig {
+                m: 1,
+                n: 16,
+                k: 256,
+            },
+            Q6kConfig {
+                m: 1,
+                n: 64,
+                k: 512,
+            },
+            Q6kConfig {
+                m: 4,
+                n: 32,
+                k: 256,
+            },
         ];
         // 1% rel tol -- Q6K i16 quant is 256x finer than Q4K i8
         let report = runner.compare_q6k("Q6K-ref-vs-opt", &ref_k, &opt_k, &configs, 0.01);
@@ -5241,7 +5298,10 @@ mod tests {
         for r in &report.results {
             eprintln!("  {}: {}", r.test_name, r.detail);
         }
-        assert!(report.pass, "fused_residual_rmsnorm_q8snap vs sequential failed");
+        assert!(
+            report.pass,
+            "fused_residual_rmsnorm_q8snap vs sequential failed"
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -5274,12 +5334,7 @@ mod tests {
         // over the raw I2S bytes with the weight scale they store.
         let scalar_arm = |acts: &[f32], i2s: &[u8], out: &mut [f32], m: usize, k: usize| -> bool {
             let off = m * k / 4;
-            let w_scale = f32::from_ne_bytes([
-                i2s[off],
-                i2s[off + 1],
-                i2s[off + 2],
-                i2s[off + 3],
-            ]);
+            let w_scale = f32::from_ne_bytes([i2s[off], i2s[off + 1], i2s[off + 2], i2s[off + 3]]);
             tl2_gemv_direct_scalar(acts, i2s, w_scale, out, m, k);
             true
         };
@@ -5310,22 +5365,18 @@ mod tests {
         let runner = DualPipelineRunner::new(0.0);
 
         // The full path: apply + sample_token over the dense probs.
-        let full = |logits: &[f32],
-                    params: &SamplingParams,
-                    rng: &mut dyn RngCore|
-         -> Option<u32> {
-            let mut probs = vec![0.0f32; logits.len()];
-            CpuSampler.apply(logits, &mut probs, params).unwrap();
-            Some(CpuSampler.sample_token(&probs, Some(rng)))
-        };
+        let full =
+            |logits: &[f32], params: &SamplingParams, rng: &mut dyn RngCore| -> Option<u32> {
+                let mut probs = vec![0.0f32; logits.len()];
+                CpuSampler.apply(logits, &mut probs, params).unwrap();
+                Some(CpuSampler.sample_token(&probs, Some(rng)))
+            };
         // The fused decode path: top-k heap + O(k) softmax over the
         // surviving candidates.
-        let fused = |logits: &[f32],
-                     params: &SamplingParams,
-                     rng: &mut dyn RngCore|
-         -> Option<u32> {
-            CpuSampler.sample_from_logits(logits, params, Some(rng))
-        };
+        let fused =
+            |logits: &[f32], params: &SamplingParams, rng: &mut dyn RngCore| -> Option<u32> {
+                CpuSampler.sample_from_logits(logits, params, Some(rng))
+            };
 
         // Mirrors the in-kernels fused_sampler_matches_full_path case
         // table: (temperature, top_k, top_p, min_p), typical_p disabled so
@@ -5366,10 +5417,9 @@ mod tests {
         let runner = DualPipelineRunner::new(0.0);
 
         // The canonical row-major arm: forward over b stored [k, n].
-        let rowmajor =
-            |m: usize, n: usize, k: usize, a: &[f32], b: &[f32], dst: &mut [f32]| {
-                CpuMatMul.forward(a, b, dst, m, n, k).unwrap();
-            };
+        let rowmajor = |m: usize, n: usize, k: usize, a: &[f32], b: &[f32], dst: &mut [f32]| {
+            CpuMatMul.forward(a, b, dst, m, n, k).unwrap();
+        };
         // The layout arm: forward_b_transposed over the SAME values laid
         // out [n, k] (the transpose the arm exists to avoid).
         let bt = |m: usize, n: usize, k: usize, a: &[f32], b: &[f32], dst: &mut [f32]| {
@@ -5439,7 +5489,7 @@ mod tests {
     #[test]
     fn mul_mat_q_dispatch_vs_scalar_reference() {
         use tempura_kernels::ggml::mul_mat::{mul_mat_q, mul_mat_q_scalar};
-        use tempura_kernels::ggml::{GgmlType, blocks::*};
+        use tempura_kernels::ggml::{blocks::*, GgmlType};
 
         // Weight makers: seeded random valid blocks, n rows x k cols
         // row-major (the layout both mul_mat arms consume).
@@ -5455,7 +5505,9 @@ mod tests {
         };
         let make_q8_0_weights = |n: usize, k: usize| -> Vec<u8> {
             let mut rng = rand::rngs::StdRng::seed_from_u64(0xBADF00D);
-            let src: Vec<f32> = (0..n * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+            let src: Vec<f32> = (0..n * k)
+                .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                .collect();
             let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n * (k / 32)];
             for i in 0..blocks.len() {
                 tempura_kernels::ggml::quantize::quantize_row_q8_0(
@@ -5484,7 +5536,13 @@ mod tests {
         let mut worst = 0.0f32;
         let mut any_diff = false;
         for (ty, weights, m, n, k) in [
-            (GgmlType::Q4_0, make_q4_0_weights(16, 256), 1usize, 16usize, 256usize),
+            (
+                GgmlType::Q4_0,
+                make_q4_0_weights(16, 256),
+                1usize,
+                16usize,
+                256usize,
+            ),
             (GgmlType::Q4_0, make_q4_0_weights(16, 256), 4, 16, 256),
             (GgmlType::Q8_0, make_q8_0_weights(32, 256), 1, 32, 256),
             (GgmlType::Q4K, make_q4k_weights(16, 256, 42), 1, 16, 256),
@@ -5495,7 +5553,9 @@ mod tests {
         ] {
             let acts: Vec<f32> = {
                 let mut rng = rand::rngs::StdRng::seed_from_u64(99);
-                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+                (0..m * k)
+                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                    .collect()
             };
             let mut out_ref = vec![0.0f32; m * n];
             let mut out_opt = vec![0.0f32; m * n];
@@ -5540,7 +5600,9 @@ mod tests {
         let weights = make_q6k_weights(n, k, 42);
         let acts: Vec<f32> = {
             let mut rng = rand::rngs::StdRng::seed_from_u64(17);
-            (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+            (0..m * k)
+                .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                .collect()
         };
 
         // Reference: the strided scalar path.
@@ -5553,7 +5615,14 @@ mod tests {
         };
         let mut packed = Vec::new();
         repack_q6_k_to_q6_k_8_bl(blocks, n, k / 256, 8, &mut packed).unwrap();
-        let mut q8k = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; k / 256];
+        let mut q8k = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            k / 256
+        ];
         quantize_row_q8_k(&acts, &mut q8k);
         let mut out_opt = vec![0.0f32; m * n];
         unsafe {
@@ -5593,7 +5662,9 @@ mod tests {
             let weights = make_q6k_weights(n, k, 42);
             let acts: Vec<f32> = {
                 let mut rng = rand::rngs::StdRng::seed_from_u64(17);
-                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+                (0..m * k)
+                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                    .collect()
             };
 
             let mut out_ref = vec![0.0f32; m * n];
@@ -5655,7 +5726,9 @@ mod tests {
             let weights = make_q4k_weights(n, k, 42);
             let acts: Vec<f32> = {
                 let mut rng = rand::rngs::StdRng::seed_from_u64(99);
-                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+                (0..m * k)
+                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                    .collect()
             };
 
             let mut out_ref = vec![0.0f32; m * n];
@@ -5668,7 +5741,16 @@ mod tests {
             repack_q4_k_to_q4_k_8_bl(blocks, n, k / 256, 8, &mut packed).unwrap();
             let packed_a = quantize_mat_q8k_4x8(&acts, m, k);
 
-            let run = |label: &str, gemm: unsafe fn(usize, *mut f32, usize, *const u8, *const u8, usize, usize)| unsafe {
+            let run = |label: &str,
+                       gemm: unsafe fn(
+                usize,
+                *mut f32,
+                usize,
+                *const u8,
+                *const u8,
+                usize,
+                usize,
+            )| unsafe {
                 let mut out_opt = vec![0.0f32; m * n];
                 gemm(
                     k,
@@ -5734,7 +5816,9 @@ mod tests {
             let weights = blocks_to_bytes(&blocks);
             let acts: Vec<f32> = {
                 let mut rng = rand::rngs::StdRng::seed_from_u64(99);
-                (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+                (0..m * k)
+                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                    .collect()
             };
 
             let mut out_ref = vec![0.0f32; m * n];
@@ -5742,7 +5826,13 @@ mod tests {
 
             let mut packed = Vec::new();
             repack_q4_0_to_q4_0_8_bl(&blocks, n, k / 32, 8, &mut packed).unwrap();
-            let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0i8; 32] }; k / 32];
+            let mut q8 = vec![
+                BlockQ8_0 {
+                    d: 0,
+                    qs: [0i8; 32]
+                };
+                k / 32
+            ];
             quantize_row_q8_0(&acts, &mut q8);
             let mut out_opt = vec![0.0f32; m * n];
             unsafe {
@@ -5826,15 +5916,11 @@ mod tests {
             for s in 0..seq_len {
                 for h in 0..n_heads {
                     for d in 0..head_dim {
-                        q_f[(h * seq_len + s) * head_dim + d] =
-                            q[(s * n_heads + h) * head_dim + d];
+                        q_f[(h * seq_len + s) * head_dim + d] = q[(s * n_heads + h) * head_dim + d];
                     }
                 }
             }
-            let (mut k_f, mut v_f) = (
-                vec![0u16; k.len()],
-                vec![0u16; v.len()],
-            );
+            let (mut k_f, mut v_f) = (vec![0u16; k.len()], vec![0u16; v.len()]);
             for p in 0..kv_len {
                 for h in 0..n_kv_heads {
                     for d in 0..head_dim {
@@ -5901,8 +5987,7 @@ mod tests {
                 let n_chunks = 2usize;
                 let partial_size = 2 + head_dim;
                 let mut partials = vec![0.0f32; n_heads * n_chunks * partial_size];
-                for (ci, (ic0, ic1)) in [(0usize, chunk), (chunk, kv_len)].into_iter().enumerate()
-                {
+                for (ci, (ic0, ic1)) in [(0usize, chunk), (chunk, kv_len)].into_iter().enumerate() {
                     let pchunk = &mut partials[ci * partial_size..];
                     flash_attn_ext_f16_one_chunk(
                         &q_f,
@@ -5945,9 +6030,7 @@ mod tests {
                     1,
                 );
                 let mad = max_abs_diff(&out_ref, &out_red);
-                eprintln!(
-                    "flash_attn [chunked-reduce] s={seq_len} kv={kv_len}: mad={mad:.6e}"
-                );
+                eprintln!("flash_attn [chunked-reduce] s={seq_len} kv={kv_len}: mad={mad:.6e}");
                 assert!(
                     mad <= 1e-3,
                     "flash_attn [chunked-reduce] s={seq_len} kv={kv_len}: mad={mad:.6e} exceeds the 1e-3 f16 band"
@@ -5966,9 +6049,8 @@ mod tests {
         let generic = |x: &[f32], y: &[f32]| -> f32 {
             tempura_kernels::ggml::vec_llama::vec_dot_f32_generic(x, y)
         };
-        let simd = |x: &[f32], y: &[f32]| -> f32 {
-            tempura_kernels::ggml::vec_llama::vec_dot_f32(x, y)
-        };
+        let simd =
+            |x: &[f32], y: &[f32]| -> f32 { tempura_kernels::ggml::vec_llama::vec_dot_f32(x, y) };
         let ns = [64usize, 100, 128, 256, 1024];
         let report = runner.compare_f32_dot(
             "vec_dot_f32 avx2 vs ggml generic mirror",
@@ -6047,7 +6129,8 @@ mod tests {
             let max = 0.0f32; // the post-subtraction domain: scores - max <= 0
 
             let mut y_vec = x.clone();
-            let sum_vec = tempura_kernels::ggml::vec_llama::vec_soft_max_f32_inplace(&mut y_vec, max);
+            let sum_vec =
+                tempura_kernels::ggml::vec_llama::vec_soft_max_f32_inplace(&mut y_vec, max);
 
             let mut y_scalar = x.clone();
             let mut sum_scalar = 0.0f64;
@@ -6144,12 +6227,14 @@ mod tests {
     /// loop asserts below.
     #[test]
     fn verified_equivalent_registry() {
-        use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
-        use tempura_kernels::rmsnorm::{CpuRMSNorm, CpuRMSNormDet, CpuRMSNormGgml};
-        use tempura_kernels::attention::{CpuAttention, CpuAttentionF16, CpuAttentionGgml, CpuFlashAttention};
+        use tempura_kernels::attention::{
+            CpuAttention, CpuAttentionF16, CpuAttentionGgml, CpuFlashAttention,
+        };
         use tempura_kernels::ggml::dequantize::{GgmlRefDequant, ScalarDequantRegistry};
         use tempura_kernels::ggml::quantize::{GgmlRefQuantize, ScalarQuantizeRegistry};
         use tempura_kernels::ggml::vec_dot::{GgmlGenericVecDot, ScalarVecDotRegistry};
+        use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
+        use tempura_kernels::rmsnorm::{CpuRMSNorm, CpuRMSNormDet, CpuRMSNormGgml};
         use tempura_kernels::VerifiedEquivalent;
 
         struct Row {
@@ -6710,29 +6795,45 @@ mod tests {
             Row {
                 kernel: "CudaMatMulQ4K",
                 reference: "CpuMatMulQ4K",
-                error_bound: <tempura_kernels::quantized::CudaMatMulQ4K as VerifiedEquivalent<tempura_kernels::quantized::CpuMatMulQ4K>>::max_relative_error(),
-                proof: <tempura_kernels::quantized::CudaMatMulQ4K as VerifiedEquivalent<tempura_kernels::quantized::CpuMatMulQ4K>>::proof_name(),
+                error_bound: <tempura_kernels::quantized::CudaMatMulQ4K as VerifiedEquivalent<
+                    tempura_kernels::quantized::CpuMatMulQ4K,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::quantized::CudaMatMulQ4K as VerifiedEquivalent<
+                    tempura_kernels::quantized::CpuMatMulQ4K,
+                >>::proof_name(),
                 tier: "proven",
             },
             Row {
                 kernel: "CudaMatMul",
                 reference: "CpuMatMul",
-                error_bound: <tempura_kernels::matmul::CudaMatMul as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::max_relative_error(),
-                proof: <tempura_kernels::matmul::CudaMatMul as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::proof_name(),
+                error_bound: <tempura_kernels::matmul::CudaMatMul as VerifiedEquivalent<
+                    tempura_kernels::matmul::CpuMatMul,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::matmul::CudaMatMul as VerifiedEquivalent<
+                    tempura_kernels::matmul::CpuMatMul,
+                >>::proof_name(),
                 tier: "proven",
             },
             Row {
                 kernel: "CudaRMSNorm",
                 reference: "CpuRMSNorm",
-                error_bound: <tempura_kernels::rmsnorm::CudaRMSNorm as VerifiedEquivalent<tempura_kernels::rmsnorm::CpuRMSNorm>>::max_relative_error(),
-                proof: <tempura_kernels::rmsnorm::CudaRMSNorm as VerifiedEquivalent<tempura_kernels::rmsnorm::CpuRMSNorm>>::proof_name(),
+                error_bound: <tempura_kernels::rmsnorm::CudaRMSNorm as VerifiedEquivalent<
+                    tempura_kernels::rmsnorm::CpuRMSNorm,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::rmsnorm::CudaRMSNorm as VerifiedEquivalent<
+                    tempura_kernels::rmsnorm::CpuRMSNorm,
+                >>::proof_name(),
                 tier: "proven",
             },
             Row {
                 kernel: "CudaRoPE",
                 reference: "CpuRoPE",
-                error_bound: <tempura_kernels::rope::CudaRoPE as VerifiedEquivalent<tempura_kernels::rope::CpuRoPE>>::max_relative_error(),
-                proof: <tempura_kernels::rope::CudaRoPE as VerifiedEquivalent<tempura_kernels::rope::CpuRoPE>>::proof_name(),
+                error_bound: <tempura_kernels::rope::CudaRoPE as VerifiedEquivalent<
+                    tempura_kernels::rope::CpuRoPE,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::rope::CudaRoPE as VerifiedEquivalent<
+                    tempura_kernels::rope::CpuRoPE,
+                >>::proof_name(),
                 tier: "proven",
             },
             // 1% bound: online-softmax flash attention vs the naive
@@ -6741,8 +6842,12 @@ mod tests {
             Row {
                 kernel: "CudaAttention",
                 reference: "CpuAttention",
-                error_bound: <tempura_kernels::attention::CudaAttention as VerifiedEquivalent<tempura_kernels::attention::CpuAttention>>::max_relative_error(),
-                proof: <tempura_kernels::attention::CudaAttention as VerifiedEquivalent<tempura_kernels::attention::CpuAttention>>::proof_name(),
+                error_bound: <tempura_kernels::attention::CudaAttention as VerifiedEquivalent<
+                    tempura_kernels::attention::CpuAttention,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::attention::CudaAttention as VerifiedEquivalent<
+                    tempura_kernels::attention::CpuAttention,
+                >>::proof_name(),
                 tier: "proven",
             },
         ]);
@@ -6782,8 +6887,12 @@ mod tests {
             Row {
                 kernel: "CpuSamplerFused",
                 reference: "CpuSamplerFull",
-                error_bound: <tempura_kernels::sampling::CpuSamplerFused as VerifiedEquivalent<tempura_kernels::sampling::CpuSamplerFull>>::max_relative_error(),
-                proof: <tempura_kernels::sampling::CpuSamplerFused as VerifiedEquivalent<tempura_kernels::sampling::CpuSamplerFull>>::proof_name(),
+                error_bound: <tempura_kernels::sampling::CpuSamplerFused as VerifiedEquivalent<
+                    tempura_kernels::sampling::CpuSamplerFull,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::sampling::CpuSamplerFused as VerifiedEquivalent<
+                    tempura_kernels::sampling::CpuSamplerFull,
+                >>::proof_name(),
                 tier: "tested",
             },
             // sampler_chain.rs: the f32 LogitProcessor chain vs the
@@ -6792,8 +6901,13 @@ mod tests {
             Row {
                 kernel: "SamplerChainF32",
                 reference: "AnalyticChainReference",
-                error_bound: <tempura_kernels::sampler_chain::SamplerChainF32 as VerifiedEquivalent<tempura_kernels::sampler_chain::AnalyticChainReference>>::max_relative_error(),
-                proof: <tempura_kernels::sampler_chain::SamplerChainF32 as VerifiedEquivalent<tempura_kernels::sampler_chain::AnalyticChainReference>>::proof_name(),
+                error_bound:
+                    <tempura_kernels::sampler_chain::SamplerChainF32 as VerifiedEquivalent<
+                        tempura_kernels::sampler_chain::AnalyticChainReference,
+                    >>::max_relative_error(),
+                proof: <tempura_kernels::sampler_chain::SamplerChainF32 as VerifiedEquivalent<
+                    tempura_kernels::sampler_chain::AnalyticChainReference,
+                >>::proof_name(),
                 tier: "tested",
             },
             // turboquant.rs: the incremental append quantizer vs the
@@ -6802,8 +6916,13 @@ mod tests {
             Row {
                 kernel: "PolarQuantAppend",
                 reference: "PolarQuantFull",
-                error_bound: <tempura_kernels::turboquant::PolarQuantAppend as VerifiedEquivalent<tempura_kernels::turboquant::PolarQuantFull>>::max_relative_error(),
-                proof: <tempura_kernels::turboquant::PolarQuantAppend as VerifiedEquivalent<tempura_kernels::turboquant::PolarQuantFull>>::proof_name(),
+                error_bound:
+                    <tempura_kernels::turboquant::PolarQuantAppend as VerifiedEquivalent<
+                        tempura_kernels::turboquant::PolarQuantFull,
+                    >>::max_relative_error(),
+                proof: <tempura_kernels::turboquant::PolarQuantAppend as VerifiedEquivalent<
+                    tempura_kernels::turboquant::PolarQuantFull,
+                >>::proof_name(),
                 tier: "tested",
             },
             // mxfp4.rs: the padding-mask contract of the tiled activation
@@ -6814,8 +6933,13 @@ mod tests {
             Row {
                 kernel: "Mxfp4TiledQuantMasked",
                 reference: "Mxfp4TiledQuantClean",
-                error_bound: <tempura_kernels::mxfp4::Mxfp4TiledQuantMasked as VerifiedEquivalent<tempura_kernels::mxfp4::Mxfp4TiledQuantClean>>::max_relative_error(),
-                proof: <tempura_kernels::mxfp4::Mxfp4TiledQuantMasked as VerifiedEquivalent<tempura_kernels::mxfp4::Mxfp4TiledQuantClean>>::proof_name(),
+                error_bound:
+                    <tempura_kernels::mxfp4::Mxfp4TiledQuantMasked as VerifiedEquivalent<
+                        tempura_kernels::mxfp4::Mxfp4TiledQuantClean,
+                    >>::max_relative_error(),
+                proof: <tempura_kernels::mxfp4::Mxfp4TiledQuantMasked as VerifiedEquivalent<
+                    tempura_kernels::mxfp4::Mxfp4TiledQuantClean,
+                >>::proof_name(),
                 tier: "tested",
             },
             // allreduce.rs: the ring bridge vs the order-faithful
@@ -6824,8 +6948,13 @@ mod tests {
             Row {
                 kernel: "RingAllReduceMemWire",
                 reference: "RingReference",
-                error_bound: <tempura_kernels::allreduce::RingAllReduceMemWire as VerifiedEquivalent<tempura_kernels::allreduce::RingReference>>::max_relative_error(),
-                proof: <tempura_kernels::allreduce::RingAllReduceMemWire as VerifiedEquivalent<tempura_kernels::allreduce::RingReference>>::proof_name(),
+                error_bound:
+                    <tempura_kernels::allreduce::RingAllReduceMemWire as VerifiedEquivalent<
+                        tempura_kernels::allreduce::RingReference,
+                    >>::max_relative_error(),
+                proof: <tempura_kernels::allreduce::RingAllReduceMemWire as VerifiedEquivalent<
+                    tempura_kernels::allreduce::RingReference,
+                >>::proof_name(),
                 tier: "tested",
             },
             // matmul.rs (CPU side): the transposed-B layout arm vs the
@@ -6834,8 +6963,12 @@ mod tests {
             Row {
                 kernel: "CpuMatMulBt",
                 reference: "CpuMatMul",
-                error_bound: <tempura_kernels::matmul::CpuMatMulBt as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::max_relative_error(),
-                proof: <tempura_kernels::matmul::CpuMatMulBt as VerifiedEquivalent<tempura_kernels::matmul::CpuMatMul>>::proof_name(),
+                error_bound: <tempura_kernels::matmul::CpuMatMulBt as VerifiedEquivalent<
+                    tempura_kernels::matmul::CpuMatMul,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::matmul::CpuMatMulBt as VerifiedEquivalent<
+                    tempura_kernels::matmul::CpuMatMul,
+                >>::proof_name(),
                 tier: "tested",
             },
         ]);
@@ -6851,15 +6984,24 @@ mod tests {
             Row {
                 kernel: "FusedRmsNormQ8Snap",
                 reference: "UnfusedRmsNormQ8Snap",
-                error_bound: <tempura_kernels::fused::FusedRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedRmsNormQ8Snap>>::max_relative_error(),
-                proof: <tempura_kernels::fused::FusedRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedRmsNormQ8Snap>>::proof_name(),
+                error_bound: <tempura_kernels::fused::FusedRmsNormQ8Snap as VerifiedEquivalent<
+                    tempura_kernels::fused::UnfusedRmsNormQ8Snap,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::fused::FusedRmsNormQ8Snap as VerifiedEquivalent<
+                    tempura_kernels::fused::UnfusedRmsNormQ8Snap,
+                >>::proof_name(),
                 tier: "tested",
             },
             Row {
                 kernel: "FusedResidualRmsNormQ8Snap",
                 reference: "UnfusedResidualRmsNormQ8Snap",
-                error_bound: <tempura_kernels::fused::FusedResidualRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedResidualRmsNormQ8Snap>>::max_relative_error(),
-                proof: <tempura_kernels::fused::FusedResidualRmsNormQ8Snap as VerifiedEquivalent<tempura_kernels::fused::UnfusedResidualRmsNormQ8Snap>>::proof_name(),
+                error_bound:
+                    <tempura_kernels::fused::FusedResidualRmsNormQ8Snap as VerifiedEquivalent<
+                        tempura_kernels::fused::UnfusedResidualRmsNormQ8Snap,
+                    >>::max_relative_error(),
+                proof: <tempura_kernels::fused::FusedResidualRmsNormQ8Snap as VerifiedEquivalent<
+                    tempura_kernels::fused::UnfusedResidualRmsNormQ8Snap,
+                >>::proof_name(),
                 tier: "tested",
             },
             // fused.rs: the raw AVX2 elementwise arms vs their scalar
@@ -6867,15 +7009,23 @@ mod tests {
             Row {
                 kernel: "FusedSqreluMulAvx2",
                 reference: "FusedSqreluMulScalar",
-                error_bound: <tempura_kernels::fused::FusedSqreluMulAvx2 as VerifiedEquivalent<tempura_kernels::fused::FusedSqreluMulScalar>>::max_relative_error(),
-                proof: <tempura_kernels::fused::FusedSqreluMulAvx2 as VerifiedEquivalent<tempura_kernels::fused::FusedSqreluMulScalar>>::proof_name(),
+                error_bound: <tempura_kernels::fused::FusedSqreluMulAvx2 as VerifiedEquivalent<
+                    tempura_kernels::fused::FusedSqreluMulScalar,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::fused::FusedSqreluMulAvx2 as VerifiedEquivalent<
+                    tempura_kernels::fused::FusedSqreluMulScalar,
+                >>::proof_name(),
                 tier: "tested",
             },
             Row {
                 kernel: "ResidualAddAvx2",
                 reference: "ResidualAddScalar",
-                error_bound: <tempura_kernels::fused::ResidualAddAvx2 as VerifiedEquivalent<tempura_kernels::fused::ResidualAddScalar>>::max_relative_error(),
-                proof: <tempura_kernels::fused::ResidualAddAvx2 as VerifiedEquivalent<tempura_kernels::fused::ResidualAddScalar>>::proof_name(),
+                error_bound: <tempura_kernels::fused::ResidualAddAvx2 as VerifiedEquivalent<
+                    tempura_kernels::fused::ResidualAddScalar,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::fused::ResidualAddAvx2 as VerifiedEquivalent<
+                    tempura_kernels::fused::ResidualAddScalar,
+                >>::proof_name(),
                 tier: "tested",
             },
             // tl2.rs: the AVX2 LUT-GEMM vs the scalar ternary oracle --
@@ -6888,12 +7038,15 @@ mod tests {
             Row {
                 kernel: "Tl2Avx2Lut",
                 reference: "Tl2DirectScalar",
-                error_bound: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<tempura_kernels::tl2::Tl2DirectScalar>>::max_relative_error(),
-                proof: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<tempura_kernels::tl2::Tl2DirectScalar>>::proof_name(),
+                error_bound: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<
+                    tempura_kernels::tl2::Tl2DirectScalar,
+                >>::max_relative_error(),
+                proof: <tempura_kernels::tl2::Tl2Avx2Lut as VerifiedEquivalent<
+                    tempura_kernels::tl2::Tl2DirectScalar,
+                >>::proof_name(),
                 tier: "tested",
             },
         ]);
-
 
         // #34 A3 llama-family rows --------------------------------------------
         // ONE contiguous append-only block (the parallel w2k1 child adds
@@ -7049,17 +7202,42 @@ mod tests {
             },
         ]);
 
-        println!("\n{:<22} {:<16} {:>12} {}", "Kernel", "Reference", "Error bound", "Proof");
+        println!(
+            "\n{:<22} {:<16} {:>12} {}",
+            "Kernel", "Reference", "Error bound", "Proof"
+        );
         println!("{}", "-".repeat(90));
         for r in &rows {
-            println!("{:<22} {:<16} {:>11.4}% {}", r.kernel, r.reference, r.error_bound * 100.0, r.proof);
-            assert!(r.error_bound <= 0.05, "{}: error bound {:.4} exceeds 5%", r.kernel, r.error_bound);
-            assert!(!r.proof.is_empty(), "{}: proof_name() must not be empty", r.kernel);
-            assert!(r.tier == "proven" || r.tier == "tested",
-                "{}: verification_tier() must be Proven or Tested, got {}", r.kernel, r.tier);
+            println!(
+                "{:<22} {:<16} {:>11.4}% {}",
+                r.kernel,
+                r.reference,
+                r.error_bound * 100.0,
+                r.proof
+            );
+            assert!(
+                r.error_bound <= 0.05,
+                "{}: error bound {:.4} exceeds 5%",
+                r.kernel,
+                r.error_bound
+            );
+            assert!(
+                !r.proof.is_empty(),
+                "{}: proof_name() must not be empty",
+                r.kernel
+            );
+            assert!(
+                r.tier == "proven" || r.tier == "tested",
+                "{}: verification_tier() must be Proven or Tested, got {}",
+                r.kernel,
+                r.tier
+            );
         }
         println!("{}", "-".repeat(90));
-        println!("{} kernel(s) registered with formal equivalence proofs.", rows.len());
+        println!(
+            "{} kernel(s) registered with formal equivalence proofs.",
+            rows.len()
+        );
     }
 }
 
@@ -7123,7 +7301,8 @@ mod gpu_tests {
         // Flash attention uses online softmax; naive uses standard -- 1% tolerance
         let runner = DualPipelineRunner::new(1e-2);
         let configs = test_generators::attention_configs();
-        let report = runner.compare_attention("CpuAttention vs CutileFlashAttention", &cpu, &gpu, &configs);
+        let report =
+            runner.compare_attention("CpuAttention vs CutileFlashAttention", &cpu, &gpu, &configs);
         for r in &report.results {
             eprintln!("  {}: max_abs_diff={:.6}", r.test_name, r.max_abs_diff);
         }
@@ -7136,7 +7315,13 @@ mod gpu_tests {
         let cpu = CpuMatMulQ4K;
         let runner = DualPipelineRunner::new(1e-6);
         let configs = test_generators::q4k_configs();
-        let report = runner.compare_q4k("CpuMatMulQ4K vs CutileQuantizedGemm", &cpu, &gpu, &configs, 0.001);
+        let report = runner.compare_q4k(
+            "CpuMatMulQ4K vs CutileQuantizedGemm",
+            &cpu,
+            &gpu,
+            &configs,
+            0.001,
+        );
         for r in &report.results {
             eprintln!("  {}: {}", r.test_name, r.detail);
         }
@@ -7149,7 +7334,13 @@ mod gpu_tests {
         let cpu = CpuMatMulQ4K;
         let runner = DualPipelineRunner::new(1e-6);
         let configs = test_generators::q6k_configs();
-        let report = runner.compare_q6k("CpuMatMulQ4K vs CutileQuantizedGemm (Q6K)", &cpu, &gpu, &configs, 0.001);
+        let report = runner.compare_q6k(
+            "CpuMatMulQ4K vs CutileQuantizedGemm (Q6K)",
+            &cpu,
+            &gpu,
+            &configs,
+            0.001,
+        );
         for r in &report.results {
             eprintln!("  {}: {}", r.test_name, r.detail);
         }
@@ -7162,7 +7353,13 @@ mod gpu_tests {
         let cpu = CpuMatMulQ4K;
         let runner = DualPipelineRunner::new(1e-6);
         let configs = test_generators::i2s_configs();
-        let report = runner.compare_i2s("CpuMatMulQ4K vs CutileQuantizedGemm (I2S)", &cpu, &gpu, &configs, 0.005);
+        let report = runner.compare_i2s(
+            "CpuMatMulQ4K vs CutileQuantizedGemm (I2S)",
+            &cpu,
+            &gpu,
+            &configs,
+            0.005,
+        );
         for r in &report.results {
             eprintln!("  {}: {}", r.test_name, r.detail);
         }

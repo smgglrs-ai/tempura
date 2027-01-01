@@ -51,10 +51,7 @@ pub struct PageRunAllocator {
 impl PageRunAllocator {
     /// New allocator with the whole universe free.
     pub fn new(total_pages: usize) -> Self {
-        let mut free = [Run {
-            start: 0,
-            pages: 0,
-        }; MAX_FREE_RUNS];
+        let mut free = [Run { start: 0, pages: 0 }; MAX_FREE_RUNS];
         free[0] = Run {
             start: 0,
             pages: total_pages,
@@ -338,10 +335,7 @@ impl PageRunAllocator {
                 let mut j = 0;
                 while j < self.free_len {
                     let f = self.free[j];
-                    if !dest_tried[j]
-                        && f.pages >= victim.pages
-                        && f.pages < dest_pages
-                    {
+                    if !dest_tried[j] && f.pages >= victim.pages && f.pages < dest_pages {
                         dest = Some(f);
                         dest_pages = f.pages;
                         dest_idx = j;
@@ -359,7 +353,13 @@ impl PageRunAllocator {
                 }
                 sim.free(victim);
                 if sim.largest_free_run() >= need {
-                    return Some((victim, Run { start: d.start, pages: victim.pages }));
+                    return Some((
+                        victim,
+                        Run {
+                            start: d.start,
+                            pages: victim.pages,
+                        },
+                    ));
                 }
             }
         }
@@ -530,8 +530,8 @@ mod tests {
         let r2 = a.alloc(16).unwrap(); // [32,48)
         a.free(r0); // hole [0,16)
         a.free(r2); // hole [32,48); tail [48,64) free
-        // 8 pages from the largest run: the tail (16) ties with the
-        // holes; from_largest picks a 16-page run (any tie) -- carve 8.
+                    // 8 pages from the largest run: the tail (16) ties with the
+                    // holes; from_largest picks a 16-page run (any tie) -- carve 8.
         let r3 = a.alloc_from_largest(8).unwrap();
         assert_eq!(r3.pages, 8);
         // The other 16-page runs remain whole: a 16-page allocation
@@ -547,7 +547,8 @@ mod tests {
     }
 
     #[test]
-    fn try_extend_in_place_when_adjacent_free() {        let mut a = PageRunAllocator::new(32);
+    fn try_extend_in_place_when_adjacent_free() {
+        let mut a = PageRunAllocator::new(32);
         let r0 = a.alloc(8).unwrap(); // [0,8)
         let r1 = a.alloc(8).unwrap(); // [8,16) blocks extension
         assert!(!a.try_extend(r0.start, r0.pages, 12));
@@ -574,7 +575,13 @@ mod tests {
         assert_eq!(a.allocated_pages(), 8);
         // Two remainders: [0,8) and [16,32) -- both intact and usable.
         let r2 = a.alloc_exact_at(16, 16).unwrap();
-        assert_eq!(r2, Run { start: 16, pages: 16 });
+        assert_eq!(
+            r2,
+            Run {
+                start: 16,
+                pages: 16
+            }
+        );
         // Rejected: not inside a single free run (crosses the [8,16) run).
         assert!(a.alloc_exact_at(4, 8).is_none());
         // Out of bounds.
@@ -596,21 +603,34 @@ mod tests {
         let mut a = PageRunAllocator::new(64);
         let victim = a.alloc_exact_at(24, 8).unwrap(); // [24,32) live
         let blocker = a.alloc_exact_at(32, 24).unwrap(); // [32,56) live
-        // Free: [0,24) (24 pages) + [56,64) (8 pages) = 32 total,
-        // largest contiguous 24.
+                                                         // Free: [0,24) (24 pages) + [56,64) (8 pages) = 32 total,
+                                                         // largest contiguous 24.
         assert_eq!(a.free_pages(), 32);
         assert_eq!(a.largest_free_run(), 24);
         assert!(a.alloc(32).is_none(), "count suffices, contiguity does not");
         let live = [victim, blocker];
         let (v, target) = a.plan_compaction(&live, 32).expect("plan exists");
         assert_eq!(v, victim, "smallest relocatable set first");
-        assert_eq!(target, Run { start: 56, pages: 8 }, "smallest-fitting hole");
+        assert_eq!(
+            target,
+            Run {
+                start: 56,
+                pages: 8
+            },
+            "smallest-fitting hole"
+        );
         // Execute the plan: take the exact target, free the victim.
-        assert_eq!(a.alloc_exact_at(target.start, target.pages).unwrap(), target);
+        assert_eq!(
+            a.alloc_exact_at(target.start, target.pages).unwrap(),
+            target
+        );
         a.free(v);
         assert_eq!(a.free_pages(), 32, "conservation: pages moved, not created");
         assert_eq!(a.largest_free_run(), 32, "coalesced run fits the need");
-        assert!(a.alloc(32).is_some(), "the unblocking condition the plan promised");
+        assert!(
+            a.alloc(32).is_some(),
+            "the unblocking condition the plan promised"
+        );
     }
 
     #[test]
@@ -622,7 +642,7 @@ mod tests {
         let mut a = PageRunAllocator::new(48);
         let small = a.alloc_exact_at(20, 4).unwrap(); // [20,24) live
         let mid = a.alloc_exact_at(24, 8).unwrap(); // [24,32) live
-        // Free: [0,20) (20) + [32,48) (16) = 36 total, largest 20.
+                                                    // Free: [0,20) (20) + [32,48) (16) = 36 total, largest 20.
         assert_eq!(a.free_pages(), 36);
         assert_eq!(a.largest_free_run(), 20);
         assert!(a.alloc(24).is_none());
@@ -631,7 +651,10 @@ mod tests {
         assert_eq!(v, small, "smallest relocatable set first (cheapest copy)");
         assert_eq!(target.pages, 4);
         // Vacated [20,24) coalesces with the [0,20) hole -> [0,24).
-        assert_eq!(a.alloc_exact_at(target.start, target.pages).unwrap(), target);
+        assert_eq!(
+            a.alloc_exact_at(target.start, target.pages).unwrap(),
+            target
+        );
         a.free(v);
         assert!(a.largest_free_run() >= 24);
         assert!(a.alloc(24).is_some());
@@ -648,17 +671,17 @@ mod tests {
         let r1 = a.alloc(4).unwrap(); // [4,8)
         let r2 = a.alloc(4).unwrap(); // [8,12)
         let r3 = a.alloc(4).unwrap(); // [12,16)
-        // Re-carve 1-page holes between the live runs: take page 4 back
-        // from r1, page 8 from r2, page 12 from r3... simpler: free r1
-        // and re-alloc its sub-runs, leaving 1-page slivers.
+                                      // Re-carve 1-page holes between the live runs: take page 4 back
+                                      // from r1, page 8 from r2, page 12 from r3... simpler: free r1
+                                      // and re-alloc its sub-runs, leaving 1-page slivers.
         a.free(r1);
         let x = a.alloc_exact_at(4, 3).unwrap(); // [4,7)
         a.free(r3);
         let y = a.alloc_exact_at(12, 3).unwrap(); // [12,15)
-        // Free: [7,8) (1 page) + [15,16) (1 page) = 2 pages... need a
-        // count-sufficient signature: use need 1?  need is one page --
-        // has a run.  Use the sliver geometry instead: free pages are
-        // exactly [7,8) and [15,16); need 2 with count 2 but largest 1.
+                                                  // Free: [7,8) (1 page) + [15,16) (1 page) = 2 pages... need a
+                                                  // count-sufficient signature: use need 1?  need is one page --
+                                                  // has a run.  Use the sliver geometry instead: free pages are
+                                                  // exactly [7,8) and [15,16); need 2 with count 2 but largest 1.
         assert_eq!(a.free_pages(), 2);
         assert_eq!(a.largest_free_run(), 1);
         assert!(a.alloc(2).is_none(), "count suffices, contiguity does not");
@@ -739,7 +762,11 @@ mod kani_proofs {
         let r2 = a.alloc(want2);
         if let Some(r2) = r2 {
             // Distinct allocated runs never overlap.
-            let (lo, hi) = if r1.start <= r2.start { (r1, r2) } else { (r2, r1) };
+            let (lo, hi) = if r1.start <= r2.start {
+                (r1, r2)
+            } else {
+                (r2, r1)
+            };
             assert!(lo.start + lo.pages <= hi.start);
             bounded(&a);
             assert!(well_formed(&a));
@@ -844,7 +871,7 @@ mod kani_proofs {
         let mut a = PageRunAllocator::new(16);
         let v = a.alloc_exact_at(4, 4).unwrap(); // live victim [4,8)
         let _blocker = a.alloc_exact_at(8, 4).unwrap(); // live [8,12)
-        // Free space: [0,4) and [12,16) -- 8 pages, largest run 4.
+                                                        // Free space: [0,4) and [12,16) -- 8 pages, largest run 4.
         bounded(&a);
         let need: usize = kani::any();
         kani::assume(need >= 1 && need <= 16);
@@ -857,7 +884,10 @@ mod kani_proofs {
             assert_eq!(got.unwrap(), target);
             a.free(victim);
             assert!(a.free_pages() == free_before, "page conservation");
-            assert!(a.largest_free_run() >= need, "the plan's coalescing promise");
+            assert!(
+                a.largest_free_run() >= need,
+                "the plan's coalescing promise"
+            );
             bounded(&a);
             assert!(well_formed(&a));
             assert!(a.free_pages() + a.allocated_pages() == 16);

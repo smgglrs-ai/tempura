@@ -38,11 +38,11 @@
  *      prefill rows are bit-identical to decode rows.
  */
 
-use cuda_device::{DisjointSlice, DynamicSharedArray, kernel, thread, warp};
-use cuda_device::vector::F32x4;
-use cuda_host::cuda_module;
-use cuda_core::{CudaContext, DeviceBuffer};
 use cuda_core::LaunchConfig;
+use cuda_core::{CudaContext, DeviceBuffer};
+use cuda_device::vector::F32x4;
+use cuda_device::{kernel, thread, warp, DisjointSlice, DynamicSharedArray};
+use cuda_host::cuda_module;
 
 const WARPS_PER_BLOCK: u32 = 4;
 const BLOCK_DIM: u32 = WARPS_PER_BLOCK * 32; // 128 threads per block
@@ -73,10 +73,10 @@ mod kernels {
         n: u32,
         k_blocks: u32,
     ) {
-        let tid     = thread::threadIdx_x();
-        let bid     = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
         let k = k_blocks * 64;
 
         // Phase 1: All BLOCK_DIM threads cooperatively stage x from global
@@ -90,10 +90,10 @@ mod kernels {
         // wide transactions) rather than four scalar accesses.
         let smem: *mut f32 = DynamicSharedArray::<f32>::get();
         unsafe {
-            let x_v4    = x.as_ptr() as *const F32x4;
-            let smem_v4 = smem       as *mut   F32x4;
-            let num_v4  = k / 4;
-            let mut vi  = tid;
+            let x_v4 = x.as_ptr() as *const F32x4;
+            let smem_v4 = smem as *mut F32x4;
+            let num_v4 = k / 4;
+            let mut vi = tid;
             while vi < num_v4 {
                 *smem_v4.add(vi as usize) = *x_v4.add(vi as usize);
                 vi += BLOCK_DIM;
@@ -104,8 +104,8 @@ mod kernels {
         thread::sync_threads();
 
         // Two-output-per-warp split.
-        let my_half = lane / 16;  // 0 = lower half -> n_out_0, 1 = upper half -> n_out_1
-        let my_lane = lane % 16;  // 0-15 within half (= bit_pair position within each word)
+        let my_half = lane / 16; // 0 = lower half -> n_out_0, 1 = upper half -> n_out_1
+        let my_lane = lane % 16; // 0-15 within half (= bit_pair position within each word)
 
         let n_out_0 = (bid * WARPS_PER_BLOCK + warp_id) * 2;
         let n_out_1 = n_out_0 + 1;
@@ -118,7 +118,11 @@ mod kernels {
 
         let my_n_out = if my_half == 0 { n_out_0 } else { n_out_1 };
         // Masks and base-lane for masked shuffles within each 16-lane half.
-        let half_mask      = if my_half == 0 { 0x0000_FFFF_u32 } else { 0xFFFF_0000_u32 };
+        let half_mask = if my_half == 0 {
+            0x0000_FFFF_u32
+        } else {
+            0xFFFF_0000_u32
+        };
         let half_base_lane = if my_half == 0 { 0_u32 } else { 16_u32 };
 
         // Phase 2: Each half-warp accumulates one output neuron.
@@ -131,7 +135,11 @@ mod kernels {
             let base = (my_n_out * k_blocks + blk) * 5;
 
             // Scale broadcast: my_lane==0 of each half loads, all half-lanes receive.
-            let scale_raw = if my_lane == 0 { packed[base as usize] } else { 0 };
+            let scale_raw = if my_lane == 0 {
+                packed[base as usize]
+            } else {
+                0
+            };
             let scale = f32::from_bits(warp::shuffle_sync(half_mask, scale_raw, half_base_lane));
 
             // Inner loop over the 4 packed words; each lane extracts bit_pair = my_lane.
@@ -192,10 +200,10 @@ mod kernels {
         m: u32,
         x_stride: u32,
     ) {
-        let tid     = thread::threadIdx_x();
-        let bid     = thread::blockIdx_x();
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
         let warp_id = tid / 32;
-        let lane    = tid % 32;
+        let lane = tid % 32;
 
         let my_half = lane / 16;
         let my_lane = lane % 16;
@@ -205,7 +213,11 @@ mod kernels {
             return;
         }
         let my_n_out = if my_half == 0 { n_out_0 } else { n_out_0 + 1 };
-        let half_mask = if my_half == 0 { 0x0000_FFFF_u32 } else { 0xFFFF_0000_u32 };
+        let half_mask = if my_half == 0 {
+            0x0000_FFFF_u32
+        } else {
+            0xFFFF_0000_u32
+        };
         let half_base_lane = if my_half == 0 { 0_u32 } else { 16_u32 };
 
         let mut row = 0u32;
@@ -215,8 +227,13 @@ mod kernels {
             let mut blk = 0u32;
             while blk < k_blocks {
                 let base = (my_n_out * k_blocks + blk) * 5;
-                let scale_raw = if my_lane == 0 { packed[base as usize] } else { 0 };
-                let scale = f32::from_bits(warp::shuffle_sync(half_mask, scale_raw, half_base_lane));
+                let scale_raw = if my_lane == 0 {
+                    packed[base as usize]
+                } else {
+                    0
+                };
+                let scale =
+                    f32::from_bits(warp::shuffle_sync(half_mask, scale_raw, half_base_lane));
 
                 let mut word_idx = 0u32;
                 while word_idx < 4 {
@@ -291,7 +308,7 @@ fn main() {
         }
     }
 
-    let x_dev     = DeviceBuffer::from_host(&stream, &x_host).expect("upload x");
+    let x_dev = DeviceBuffer::from_host(&stream, &x_host).expect("upload x");
     let mut p_dev = DeviceBuffer::from_host(&stream, &packed_host).expect("upload packed");
     let mut out_dev = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc out");
 
@@ -305,7 +322,7 @@ fn main() {
     let grid_x = (n + 2 * wpb - 1) / (2 * wpb);
     let shared_mem_bytes = (k * std::mem::size_of::<f32>()) as u32;
     let cfg = LaunchConfig {
-        grid_dim:  (grid_x as u32, 1, 1),
+        grid_dim: (grid_x as u32, 1, 1),
         block_dim: (BLOCK_DIM, 1, 1),
         shared_mem_bytes,
     };
@@ -351,7 +368,9 @@ fn main() {
             }
         }
     }
-    p_dev.copy_from_host(&stream, &packed_host).expect("re-upload");
+    p_dev
+        .copy_from_host(&stream, &packed_host)
+        .expect("re-upload");
     // Re-zero output: copy from a host zeroed buffer.
     let zeros = vec![0.0_f32; n];
     out_dev.copy_from_host(&stream, &zeros).expect("zero out");
@@ -371,15 +390,14 @@ fn main() {
 
     let result2 = out_dev.to_host_vec(&stream).expect("download 2");
     let x_sum: f32 = x_host.iter().sum();
-    let max_err2 = result2.iter().map(|v| (v - x_sum).abs()).fold(0.0_f32, f32::max);
+    let max_err2 = result2
+        .iter()
+        .map(|v| (v - x_sum).abs())
+        .fold(0.0_f32, f32::max);
     if max_err2 < 1e-2 {
-        println!(
-            "oxide-gemv test 2 (q=2->1.0): PASSED (expected={x_sum}, max_err={max_err2:.2e})"
-        );
+        println!("oxide-gemv test 2 (q=2->1.0): PASSED (expected={x_sum}, max_err={max_err2:.2e})");
     } else {
-        eprintln!(
-            "oxide-gemv test 2 FAILED (expected={x_sum}, max_err={max_err2:.4})"
-        );
+        eprintln!("oxide-gemv test 2 FAILED (expected={x_sum}, max_err={max_err2:.4})");
         std::process::exit(1);
     }
 
@@ -412,7 +430,7 @@ fn main() {
     let x_rows_dev = DeviceBuffer::from_host(&stream, &x_rows).expect("upload x_rows");
     let mut out_rows_dev = DeviceBuffer::<f32>::zeroed(&stream, m * n).expect("alloc out rows");
     let cfg_rows = LaunchConfig {
-        grid_dim:  (grid_x as u32, 1, 1),
+        grid_dim: (grid_x as u32, 1, 1),
         block_dim: (BLOCK_DIM, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -442,9 +460,7 @@ fn main() {
             "oxide-gemv test 3 (rows kernel, {m} random rows vs CPU ref): PASSED (max_err={max_err3:.2e}, band={band3:.2e})"
         );
     } else {
-        eprintln!(
-            "oxide-gemv test 3 FAILED (max_err={max_err3:.4}, band={band3:.4})"
-        );
+        eprintln!("oxide-gemv test 3 FAILED (max_err={max_err3:.4}, band={band3:.4})");
         std::process::exit(1);
     }
 

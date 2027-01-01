@@ -1097,7 +1097,6 @@ fn dequant_weights_q6k(b_quantized: &[u8], n: usize, k: usize) -> Vec<f32> {
     b_f32
 }
 
-
 // I2S dequantization: 2-bit signed integer packed weights with a single global scale.
 // Layout: packed_bytes = n*k/4 bytes of 2-bit values, then 4 bytes f32 scale.
 // Each 2-bit value encodes a value in {-1, 0, 1, 2} (i2s signed: -2..1 range).

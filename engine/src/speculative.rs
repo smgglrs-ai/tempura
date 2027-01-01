@@ -141,11 +141,7 @@ where
                 } else {
                     Some(&mut draft_session.rng)
                 };
-                let token = self
-                    .draft
-                    .pipeline
-                    .sampler
-                    .sample_token(&probs, rng_ref);
+                let token = self.draft.pipeline.sampler.sample_token(&probs, rng_ref);
                 draft_tokens.push(token);
                 draft_probs_vec.push(probs);
                 last_token = token;
@@ -227,12 +223,8 @@ where
                         verify_token = draft_token;
                     } else {
                         rejected.push(draft_token);
-                        let residual = residual_distribution(
-                            &target_probs,
-                            &draft_probs_vec[i],
-                        );
-                        let rng_ref: Option<&mut dyn rand::RngCore> =
-                            Some(&mut target_session.rng);
+                        let residual = residual_distribution(&target_probs, &draft_probs_vec[i]);
+                        let rng_ref: Option<&mut dyn rand::RngCore> = Some(&mut target_session.rng);
                         let corrected = self
                             .target
                             .pipeline

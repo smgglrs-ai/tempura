@@ -11,11 +11,11 @@
 //
 // Run: scripts/gpu-remote.sh bench probe-q4k
 
-use std::sync::Arc;
 use cuda_core::Stream;
 use cutile::api;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
+use std::sync::Arc;
 use tempura_kernels::cutile_quantized_gemm::{CutileQ4Gemv, Q4K_PACKED_U32S};
 
 /// CPU emulation of cutile_q4k_gemv's math on the same packed layout
@@ -79,7 +79,9 @@ fn main() {
 
     for (n, k_blocks) in [(8usize, 16usize), (64, 16), (128, 56), (4096, 16)] {
         let k = k_blocks * 256;
-        let x: Vec<f32> = (0..k).map(|_| (nxt() & 0xFFFF) as f32 / 65535.0 - 0.5).collect();
+        let x: Vec<f32> = (0..k)
+            .map(|_| (nxt() & 0xFFFF) as f32 / 65535.0 - 0.5)
+            .collect();
         // Random-ish packed blocks: d in [0.001, 0.01], dmin in [0, 0.002],
         // sc/m bytes nonzero, qs bytes arbitrary.
         let total = n * k_blocks * Q4K_PACKED_U32S;

@@ -94,9 +94,9 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
 /// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
-        0 | 1 | 7 => *o += 1, // u8, i8, bool
-        2 | 3 => *o += 2,     // u16, i16
-        4 | 5 | 6 => *o += 4, // u32, i32, f32
+        0 | 1 | 7 => *o += 1,    // u8, i8, bool
+        2 | 3 => *o += 2,        // u16, i16
+        4 | 5 | 6 => *o += 4,    // u32, i32, f32
         10 | 11 | 12 => *o += 8, // u64, i64, f64
         8 => {
             rd_str(b, o);
@@ -461,10 +461,9 @@ fn resolve(name: &str, bid: Option<usize>, blocks: &[Block]) -> Source {
             "indexer.proj.weight" => one(l("attention.indexer.weights_proj.weight"), Xform::None),
             "indexer.q_norm.bias" => one(l("attention.indexer.q_input_norm.bias"), Xform::None),
             "indexer.q_norm.weight" => one(l("attention.indexer.q_input_norm.weight"), Xform::None),
-            "hc_attn_read.weight" => one(
-                l("attention_connection.reader.read_logit"),
-                Xform::Sigmoid,
-            ),
+            "hc_attn_read.weight" => {
+                one(l("attention_connection.reader.read_logit"), Xform::Sigmoid)
+            }
             "hc_attn_write.weight" => one(
                 l("attention_connection.writer.write_logit"),
                 Xform::TwoSigmoid,
@@ -474,10 +473,9 @@ fn resolve(name: &str, bid: Option<usize>, blocks: &[Block]) -> Source {
                 Xform::DiagRetention,
             ),
             "hc_ffn_read.weight" => one(ld("ffn_connection.reader.read_logit"), Xform::Sigmoid),
-            "hc_ffn_write.weight" => one(
-                ld("ffn_connection.writer.write_logit"),
-                Xform::TwoSigmoid,
-            ),
+            "hc_ffn_write.weight" => {
+                one(ld("ffn_connection.writer.write_logit"), Xform::TwoSigmoid)
+            }
             "hc_ffn_mix.weight" => one(
                 ld("ffn_connection.writer.discount.retention_logit"),
                 Xform::DiagRetention,
@@ -554,7 +552,8 @@ fn f32_to_bf16(x: f32) -> u16 {
 fn sleef_expf_u10(d: f32) -> f32 {
     // The C literals parse as double then narrow — the f64-spelled
     // constants reproduce that double rounding exactly.
-    const R_LN2F: f32 = 1.442695040888963407359924681001892137426645954152985934135449406931f64 as f32;
+    const R_LN2F: f32 =
+        1.442695040888963407359924681001892137426645954152985934135449406931f64 as f32;
     const L2U: f32 = 0.693145751953125f64 as f32;
     const L2L: f32 = 1.428606765330187045e-06f64 as f32;
     const P0: f32 = 0.000198527617612853646278381f64 as f32;
@@ -801,18 +800,15 @@ fn emit_tensor(p: &Plan, ctx: &Ctx) -> Vec<u8> {
             let per_expert = rows * groups * 17;
             let mut out = vec![0u8; ctx.n_experts * per_expert];
             let per_thread = ctx.n_experts.div_ceil(ctx.threads).max(1);
-            let chunks: Vec<&mut [u8]> =
-                out.chunks_mut(per_thread * per_expert).collect();
+            let chunks: Vec<&mut [u8]> = out.chunks_mut(per_thread * per_expert).collect();
             std::thread::scope(|s| {
                 for (ti, chunk) in chunks.into_iter().enumerate() {
                     let e0 = ti * per_thread;
                     let e1 = (e0 + per_thread).min(ctx.n_experts);
                     s.spawn(move || {
                         for e in e0..e1 {
-                            let packed_name = format!(
-                                "layers.{}.experts.{}.{}.weight",
-                                p.mixer_layer, e, proj
-                            );
+                            let packed_name =
+                                format!("layers.{}.experts.{}.{}.weight", p.mixer_layer, e, proj);
                             let scale_name = format!(
                                 "layers.{}.experts.{}.{}.weight_scale",
                                 p.mixer_layer, e, proj
@@ -850,7 +846,11 @@ fn emit_tensor(p: &Plan, ctx: &Ctx) -> Vec<u8> {
             let mut out = Vec::with_capacity((qr + kr + vr) * 4 * 4);
             let widen = |bytes: &[u8], out: &mut Vec<u8>| {
                 for chunk in bytes.chunks_exact(2) {
-                    out.extend_from_slice(&bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])).to_bits().to_le_bytes());
+                    out.extend_from_slice(
+                        &bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))
+                            .to_bits()
+                            .to_le_bytes(),
+                    );
                 }
             };
             widen(qb, &mut out);
@@ -966,7 +966,8 @@ fn main() {
     let ckpt = Checkpoint::open(Path::new(&args.ckpt));
     eprintln!("checkpoint tensors: {}", ckpt.tensors.len());
     let params: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(Path::new(&args.ckpt).join("params.json")).expect("read params.json"),
+        &std::fs::read_to_string(Path::new(&args.ckpt).join("params.json"))
+            .expect("read params.json"),
     )
     .expect("parse params.json");
     let pattern = params["hybrid_layer_pattern"].as_str().expect("pattern");
@@ -977,8 +978,13 @@ fn main() {
         .expect("max_forget") as f32;
     let n_experts = params["moe"]["num_experts"].as_u64().expect("num_experts") as usize;
     let gdp_heads = params["gdp"]["n_qk_heads"].as_u64().expect("n_qk_heads") as usize;
-    let householder = params["gdp"]["num_householder"].as_u64().expect("householder") as usize;
-    assert_eq!(householder, 3, "the official converter requires householder=3");
+    let householder = params["gdp"]["num_householder"]
+        .as_u64()
+        .expect("householder") as usize;
+    assert_eq!(
+        householder, 3,
+        "the official converter requires householder=3"
+    );
     assert_eq!(params["layer_naming_convention"], "megatron");
     assert_eq!(params["converted"]["PackMxfp4RoutedExperts"], true);
     eprintln!(
@@ -996,12 +1002,11 @@ fn main() {
     for (si, sh) in tshards.iter().enumerate() {
         for t in sh.infos.iter() {
             assert!(
-                tmap
-                    .insert(
-                        t.name.clone(),
-                        (si, t.off, t.bytes, logical_bytes(&t.dims, t.dtype))
-                    )
-                    .is_none(),
+                tmap.insert(
+                    t.name.clone(),
+                    (si, t.off, t.bytes, logical_bytes(&t.dims, t.dtype))
+                )
+                .is_none(),
                 "duplicate template tensor {}",
                 t.name
             );
@@ -1071,7 +1076,8 @@ fn main() {
                     if *xform == Xform::DiagRetention {
                         assert_eq!(ct.shape, vec![3], "{name}: [3] expected");
                         assert_eq!(&t.dims[..2], &[3, 3], "{name}: [3,3] out");
-                    } else if matches!(src, Source::One { .. }) && t.dims.len() >= 2
+                    } else if matches!(src, Source::One { .. })
+                        && t.dims.len() >= 2
                         && (out_dtype == DTYPE_Q6K || out_dtype == DTYPE_Q8_0)
                     {
                         // torch [rows=ne1, cols=ne0]
@@ -1104,8 +1110,7 @@ fn main() {
                             sig.pop();
                         }
                         sig.reverse();
-                        let expect: Vec<usize> =
-                            sig.iter().map(|d| *d as usize).collect();
+                        let expect: Vec<usize> = sig.iter().map(|d| *d as usize).collect();
                         assert_eq!(ct.shape, expect, "{name}: shape vs template dims");
                     }
                     assert!(
@@ -1129,9 +1134,7 @@ fn main() {
                     assert_eq!(t.dims[2] as usize, n_experts, "{}: expert count", t.name);
                     for e in 0..n_experts {
                         for suffix in ["weight", "weight_scale"] {
-                            let n = format!(
-                                "layers.{mixer_layer}.experts.{e}.{proj}.{suffix}"
-                            );
+                            let n = format!("layers.{mixer_layer}.experts.{e}.{proj}.{suffix}");
                             assert!(
                                 consumed.insert(n.clone()),
                                 "checkpoint tensor consumed twice: {n}"
@@ -1142,9 +1145,8 @@ fn main() {
                     let vals = t.dims[0] as usize;
                     assert_eq!(vals % 32, 0, "{}: cols", t.name);
                     for e in [0usize, 1, n_experts - 1] {
-                        let w = ckpt.get(&format!(
-                            "layers.{mixer_layer}.experts.{e}.{proj}.weight"
-                        ));
+                        let w =
+                            ckpt.get(&format!("layers.{mixer_layer}.experts.{e}.{proj}.weight"));
                         assert_eq!(w.shape, vec![rows, vals / 2], "{} e{e}: packed", t.name);
                         let s = ckpt.get(&format!(
                             "layers.{mixer_layer}.experts.{e}.{proj}.weight_scale"
@@ -1320,7 +1322,9 @@ fn main() {
     }
 
     if args.verify || args.verify_only {
-        run_gates(&args, &plan, &tshards, &ctx, &consumed, &excluded, n_template);
+        run_gates(
+            &args, &plan, &tshards, &ctx, &consumed, &excluded, n_template,
+        );
     } else {
         eprintln!("-- skipping gates (pass --verify to run them)");
     }
@@ -1436,7 +1440,9 @@ fn run_gates(
     let mut a_sampled = 0usize;
     let mut seed = 0xA5A5_5EEDu64;
     let mut next = move || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (seed >> 33) as usize
     };
     for p in plan.iter().filter(|p| p.out_dtype == DTYPE_MXFP4) {
@@ -1472,10 +1478,8 @@ fn run_gates(
             _ => unreachable!(),
         };
         for e in sample {
-            let packed_name =
-                format!("layers.{}.experts.{e}.{proj}.weight", p.mixer_layer);
-            let scale_name =
-                format!("layers.{}.experts.{e}.{proj}.weight_scale", p.mixer_layer);
+            let packed_name = format!("layers.{}.experts.{e}.{proj}.weight", p.mixer_layer);
+            let scale_name = format!("layers.{}.experts.{e}.{proj}.weight_scale", p.mixer_layer);
             let mut buf = vec![0u8; per];
             repack_mxfp4_expert(
                 ctx.ckpt.bytes(&packed_name),
@@ -1511,18 +1515,19 @@ fn run_gates(
     let mut c_ulp_tensors = 0usize;
     let mut c_ulp_match = 0usize;
     let mut c_ulp_elems = 0usize;
-    for p in plan
-        .iter()
-        .filter(|p| {
-            p.out_dtype == DTYPE_F32
-                || p.out_dtype == DTYPE_BF16
-                || p.out_dtype == DTYPE_Q8_0
-        })
-    {
+    for p in plan.iter().filter(|p| {
+        p.out_dtype == DTYPE_F32 || p.out_dtype == DTYPE_BF16 || p.out_dtype == DTYPE_Q8_0
+    }) {
         let t = prod_by_name[p.name.as_str()];
         let mine = &prod.bytes[t.off..t.off + t.bytes];
         let tpl = &tshards[p.tsi].bytes[p.toff..p.toff + p.tbytes];
-        if matches!(&p.src, Source::One { xform: Xform::NegExp, .. }) {
+        if matches!(
+            &p.src,
+            Source::One {
+                xform: Xform::NegExp,
+                ..
+            }
+        ) {
             // the MKL-exp class: ≤1 ulp per f32 element
             assert_eq!(p.out_dtype, DTYPE_F32, "{}: NegExp must be F32", p.name);
             assert_eq!(p.tlogical % 4, 0);
@@ -1536,7 +1541,12 @@ fn run_gates(
                     mine[4 * i + 2],
                     mine[4 * i + 3],
                 ]);
-                let v = u32::from_le_bytes([tpl[4 * i], tpl[4 * i + 1], tpl[4 * i + 2], tpl[4 * i + 3]]);
+                let v = u32::from_le_bytes([
+                    tpl[4 * i],
+                    tpl[4 * i + 1],
+                    tpl[4 * i + 2],
+                    tpl[4 * i + 3],
+                ]);
                 let ulps = (m as i64 - v as i64).abs();
                 assert!(
                     ulps <= 1,
@@ -1607,7 +1617,13 @@ fn run_gates(
             _ => unreachable!(),
         };
         let src = ctx.ckpt.bytes(&src_name);
-        let order: Vec<usize> = if matches!(&p.src, Source::One { xform: Xform::ReorderUpdates, .. }) {
+        let order: Vec<usize> = if matches!(
+            &p.src,
+            Source::One {
+                xform: Xform::ReorderUpdates,
+                ..
+            }
+        ) {
             reorder_rows(rows, ctx.gdp_heads, ctx.householder)
         } else {
             (0..rows).collect()
@@ -1617,7 +1633,9 @@ fn run_gates(
         let mut rowset: Vec<usize> = vec![0, rows / 2, rows - 1];
         let mut s2 = 0x1234_5678u64;
         for _ in 0..8 {
-            s2 = s2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s2 = s2
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             rowset.push(((s2 >> 33) as usize) % rows);
         }
         let mut y = vec![0.0f32; k];
@@ -1647,7 +1665,11 @@ fn run_gates(
                 // |d - f16(d)| is the ABSOLUTE 2^-24-class error, not the
                 // relative 2^-11 (the first bound's miss — real blocks in
                 // blk.0.attn_q hit it).
-                let d_true = if amax > 0.0 { amax / (31.0 * 127.0) } else { 0.0 };
+                let d_true = if amax > 0.0 {
+                    amax / (31.0 * 127.0)
+                } else {
+                    0.0
+                };
                 let d_st = tempura_kernels::ggml::helpers::f16_to_f32(
                     tempura_kernels::ggml::helpers::f32_to_f16(d_true),
                 );
@@ -1716,7 +1738,10 @@ fn run_gates(
     assert_eq!(nx.mqa_head_dim, 256, "attention.key_length");
     assert_eq!(nx.idx_top_k, 2048, "indexer.top_k");
     assert_eq!(nx.moe_latent, 1536, "moe_latent_size");
-    assert!((nx.routed_scale - 3.16f32).abs() < 1e-6, "expert_weights_scale");
+    assert!(
+        (nx.routed_scale - 3.16f32).abs() < 1e-6,
+        "expert_weights_scale"
+    );
     assert!(nx.weights_norm, "expert_weights_norm");
     assert_eq!(nx.hc, 3, "hyper_connection.count");
     // the template's own config as the reference (shard 1's metadata is
@@ -1759,7 +1784,9 @@ fn run_gates(
         "model.layers.3.mlp.shared_experts.up_proj.weight",
     ];
     for name in probes_q6k {
-        let w = qw.get_q6k(name).unwrap_or_else(|| panic!("GATE-E: {name} not served (q6k)"));
+        let w = qw
+            .get_q6k(name)
+            .unwrap_or_else(|| panic!("GATE-E: {name} not served (q6k)"));
         assert!(!w.is_empty(), "{name}: empty q6k serve");
     }
     // The window-mirror probes: the exporter-sliced classes at the
@@ -1769,7 +1796,11 @@ fn run_gates(
         let (dt, w) = qw
             .get_typed("model.layers.0.self_attn.q_proj.weight")
             .expect("GATE-E: GDP q_proj (window-mirror) not served typed");
-        assert_eq!(dt, tempura_kernels::ggml::GgmlType::Q8_0, "GDP q_proj dtype");
+        assert_eq!(
+            dt,
+            tempura_kernels::ggml::GgmlType::Q8_0,
+            "GDP q_proj dtype"
+        );
         assert_eq!(w.len(), 5632 * 5120 / 32 * 34, "GDP q_proj serve size");
         let (dt, w) = qw
             .get_typed("model.layers.0.ssm.beta.weight")
@@ -1779,7 +1810,11 @@ fn run_gates(
         let (dt, w) = qw
             .get_typed("model.layers.3.self_attn.q_proj.weight")
             .expect("GATE-E: MQA q_proj (window-mirror) not served typed");
-        assert_eq!(dt, tempura_kernels::ggml::GgmlType::Q8_0, "MQA q_proj dtype");
+        assert_eq!(
+            dt,
+            tempura_kernels::ggml::GgmlType::Q8_0,
+            "MQA q_proj dtype"
+        );
         assert_eq!(w.len(), 5632 * 8192 / 32 * 34, "MQA q_proj serve size");
     }
     // token_embd: the loader's keep_raw gate EXCLUDES embed_tokens from the
@@ -1983,7 +2018,10 @@ mod tests {
             let f = bf16_to_f32(vals[i * 3 + i]);
             assert!((0.0..1.0).contains(&f), "diag {i} = {f}");
         }
-        assert!(bf16_to_f32(vals[0]) > bf16_to_f32(vals[8]), "monotone in -x");
+        assert!(
+            bf16_to_f32(vals[0]) > bf16_to_f32(vals[8]),
+            "monotone in -x"
+        );
     }
 
     /// SLEEF's expf u10 + ATen's sigmoid pinned against the template's own
@@ -1996,10 +2034,10 @@ mod tests {
         // exp: SLEEF-emu values (the port must reproduce the emu that
         // validated against the template's sigmoid outputs).
         let cases: &[(f32, u32)] = &[
-            (0.44921875, 1070110290),  // 1.5670874
-            (1.75, 1085810100),        // 5.7546024 — == the template's MKL value here
-            (2.328125, 1092887446),    // 10.258688 — == glibc, MKL differs by 1 ulp
-            (-0.5859375, 1057913927),  // 0.5565838
+            (0.44921875, 1070110290), // 1.5670874
+            (1.75, 1085810100),       // 5.7546024 — == the template's MKL value here
+            (2.328125, 1092887446),   // 10.258688 — == glibc, MKL differs by 1 ulp
+            (-0.5859375, 1057913927), // 0.5565838
         ];
         for &(x, want) in cases {
             assert_eq!(sleef_expf_u10(x).to_bits(), want, "exp({x})");

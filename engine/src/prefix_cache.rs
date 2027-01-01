@@ -243,7 +243,10 @@ impl PrefixBlockTable {
     }
 
     pub fn new(max_entries: usize) -> Self {
-        Self::with_budget(max_entries, crate::kv_cache::DEFAULT_PREFIX_CACHE_MAX_TOKENS)
+        Self::with_budget(
+            max_entries,
+            crate::kv_cache::DEFAULT_PREFIX_CACHE_MAX_TOKENS,
+        )
     }
 
     fn seed_hash(salt: Option<&str>) -> u64 {
@@ -283,8 +286,10 @@ impl PrefixBlockTable {
         // Arc clones of the matched blocks (cheap pointer bumps) -- the
         // contiguity memcpy happens AFTER the lock drops, so a large
         // reassembly never blocks concurrent probes/stores.
-        let mut blocks: Vec<(Vec<Arc<crate::kv_cache::KvSnapshot>>, Vec<Arc<crate::kv_cache::KvSnapshot>>)> =
-            Vec::new();
+        let mut blocks: Vec<(
+            Vec<Arc<crate::kv_cache::KvSnapshot>>,
+            Vec<Arc<crate::kv_cache::KvSnapshot>>,
+        )> = Vec::new();
 
         for i in 0..token_ids.len() / PREFIX_BLOCK_SIZE {
             let block = &token_ids[i * PREFIX_BLOCK_SIZE..(i + 1) * PREFIX_BLOCK_SIZE];
@@ -337,8 +342,14 @@ impl PrefixBlockTable {
     /// by construction to a full-run snapshot of the same span).
     /// Free-standing so the caller runs it outside the table lock.
     pub fn reassemble_blocks(
-        blocks: &[(Vec<Arc<crate::kv_cache::KvSnapshot>>, Vec<Arc<crate::kv_cache::KvSnapshot>>)],
-    ) -> Option<(Vec<Arc<crate::kv_cache::KvSnapshot>>, Vec<Arc<crate::kv_cache::KvSnapshot>>)> {
+        blocks: &[(
+            Vec<Arc<crate::kv_cache::KvSnapshot>>,
+            Vec<Arc<crate::kv_cache::KvSnapshot>>,
+        )],
+    ) -> Option<(
+        Vec<Arc<crate::kv_cache::KvSnapshot>>,
+        Vec<Arc<crate::kv_cache::KvSnapshot>>,
+    )> {
         let (first_k, first_v) = blocks.first()?;
         let n_layers = first_k.len();
         if first_v.len() != n_layers || n_layers == 0 {
@@ -475,8 +486,8 @@ impl PrefixBlockTable {
                 let remain = span_tokens_full - off;
                 let (toks, n) = if remain >= PREFIX_BLOCK_SIZE {
                     (
-                        &token_ids[span_start_full + off
-                            ..span_start_full + off + PREFIX_BLOCK_SIZE],
+                        &token_ids
+                            [span_start_full + off..span_start_full + off + PREFIX_BLOCK_SIZE],
                         PREFIX_BLOCK_SIZE,
                     )
                 } else {
@@ -764,7 +775,10 @@ impl VerifiedPrefixCache for PrefixBlockTable {
 /// thread inserts at retirement -- one lock guards the trie.
 pub type SharedPrefixBlockTable = Arc<std::sync::Mutex<PrefixBlockTable>>;
 
-pub fn new_shared_prefix_block_table(max_entries: usize, max_total_tokens: usize) -> SharedPrefixBlockTable {
+pub fn new_shared_prefix_block_table(
+    max_entries: usize,
+    max_total_tokens: usize,
+) -> SharedPrefixBlockTable {
     Arc::new(std::sync::Mutex::new(PrefixBlockTable::with_budget(
         max_entries,
         max_total_tokens,
@@ -879,7 +893,12 @@ mod tests {
 
     /// Full-run per-layer snapshots (the "device truth" a snapshotter
     /// would produce for [0..n)).
-    fn t_full_run(n: usize) -> (Vec<Arc<crate::kv_cache::KvSnapshot>>, Vec<Arc<crate::kv_cache::KvSnapshot>>) {
+    fn t_full_run(
+        n: usize,
+    ) -> (
+        Vec<Arc<crate::kv_cache::KvSnapshot>>,
+        Vec<Arc<crate::kv_cache::KvSnapshot>>,
+    ) {
         let mk = |l: usize| -> crate::kv_cache::KvSnapshot {
             let v: Vec<f32> = (0..n * T_KV_DIM)
                 .map(|i| {
@@ -898,15 +917,27 @@ mod tests {
 
     /// The worker-side span slice of a full run.
     fn t_span(
-        full: &(Vec<Arc<crate::kv_cache::KvSnapshot>>, Vec<Arc<crate::kv_cache::KvSnapshot>>),
+        full: &(
+            Vec<Arc<crate::kv_cache::KvSnapshot>>,
+            Vec<Arc<crate::kv_cache::KvSnapshot>>,
+        ),
         start: usize,
         n: usize,
-    ) -> (Vec<Arc<crate::kv_cache::KvSnapshot>>, Vec<Arc<crate::kv_cache::KvSnapshot>>) {
-        let s = |v: &Vec<Arc<crate::kv_cache::KvSnapshot>>| -> Vec<Arc<crate::kv_cache::KvSnapshot>> {
-            v.iter()
-                .map(|snap| Arc::new(snap.slice_bits(start * T_KV_DIM, n * T_KV_DIM).expect("span in range")))
-                .collect()
-        };
+    ) -> (
+        Vec<Arc<crate::kv_cache::KvSnapshot>>,
+        Vec<Arc<crate::kv_cache::KvSnapshot>>,
+    ) {
+        let s =
+            |v: &Vec<Arc<crate::kv_cache::KvSnapshot>>| -> Vec<Arc<crate::kv_cache::KvSnapshot>> {
+                v.iter()
+                    .map(|snap| {
+                        Arc::new(
+                            snap.slice_bits(start * T_KV_DIM, n * T_KV_DIM)
+                                .expect("span in range"),
+                        )
+                    })
+                    .collect()
+            };
         (s(&full.0), s(&full.1))
     }
 
@@ -985,7 +1016,11 @@ mod tests {
         let mut prompt2 = run1.clone();
         prompt2.extend(t_run_tokens(500)[..40].to_vec());
         let m = t.probe_blocks(&prompt2, None).expect("must hit");
-        assert_eq!(m.matched_len, run1.len(), "the full prior run incl. reply must match");
+        assert_eq!(
+            m.matched_len,
+            run1.len(),
+            "the full prior run incl. reply must match"
+        );
     }
 
     #[test]
@@ -1037,7 +1072,10 @@ mod tests {
         let mut repeat = prompt.clone();
         repeat.push(3);
         let m = t.probe_blocks(&repeat, None).expect("repeat must hit");
-        assert_eq!(m.matched_len, 40, "the prompt-end partial must carry the prompt tail");
+        assert_eq!(
+            m.matched_len, 40,
+            "the prompt-end partial must carry the prompt tail"
+        );
 
         // The extending multi-turn prompt matches the FULL run.
         let mut extend = run.clone();
@@ -1051,8 +1089,13 @@ mod tests {
         let mut t = PrefixBlockTable::with_budget(64, 4096);
         let run = t_run_tokens(40);
         t_store_run(&mut t, &run, Some("tenant-a"));
-        assert!(t.probe_blocks(&run, Some("tenant-b")).is_none(), "cross-salt match must not happen");
-        let m = t.probe_blocks(&run, Some("tenant-a")).expect("same-salt must hit");
+        assert!(
+            t.probe_blocks(&run, Some("tenant-b")).is_none(),
+            "cross-salt match must not happen"
+        );
+        let m = t
+            .probe_blocks(&run, Some("tenant-a"))
+            .expect("same-salt must hit");
         assert_eq!(m.matched_len, 40);
     }
 
@@ -1064,7 +1107,11 @@ mod tests {
         let mut t = PrefixBlockTable::with_budget(64, 48);
         let run = t_run_tokens(80);
         t_store_run(&mut t, &run, None);
-        assert!(t.cached_tokens() <= 48, "budget must hold, got {}", t.cached_tokens());
+        assert!(
+            t.cached_tokens() <= 48,
+            "budget must hold, got {}",
+            t.cached_tokens()
+        );
         let m = t.probe_blocks(&run, None).expect("prefix must survive");
         assert_eq!(
             m.matched_len, 48,
@@ -1105,8 +1152,8 @@ mod tests {
         run2.extend(t_run_tokens(800)[..16].to_vec());
         t_store_run(&mut t, &run1, None); // blocks 0,1 + run1's block = 48
         t_store_run(&mut t, &run2, None); // blocks 0,1 shared + run2's block = 64
-        // Third conversation overflows the budget; probes of run1/run2
-        // beforehand made their blocks hot.
+                                          // Third conversation overflows the budget; probes of run1/run2
+                                          // beforehand made their blocks hot.
         t.probe_blocks(&run1, None);
         t.probe_blocks(&run2, None);
         let run3: Vec<u32> = (5000..5080).map(|i| i as u32).collect();
@@ -1190,7 +1237,7 @@ mod tests {
         assert_eq!(s, KvSnapshot::F32(vec![3.0, 4.0]));
         assert!(a.slice_bits(3, 2).is_none());
         assert!(a.slice_bits(4, 0).is_some()); // empty tail slice is legal
-        // f16/e4m3 arms.
+                                               // f16/e4m3 arms.
         let h = KvSnapshot::F16(vec![1u16, 2, 3]);
         assert_eq!(h.slice_bits(1, 2).unwrap(), KvSnapshot::F16(vec![2u16, 3]));
         let e = KvSnapshot::E4m3(vec![9u8, 8, 7]);

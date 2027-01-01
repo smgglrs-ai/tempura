@@ -156,9 +156,9 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
 /// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
-        0 | 1 | 7 => *o += 1, // u8, i8, bool
-        2 | 3 => *o += 2,     // u16, i16
-        4 | 5 | 6 => *o += 4, // u32, i32, f32
+        0 | 1 | 7 => *o += 1,    // u8, i8, bool
+        2 | 3 => *o += 2,        // u16, i16
+        4 | 5 | 6 => *o += 4,    // u32, i32, f32
         10 | 11 | 12 => *o += 8, // u64, i64, f64
         8 => {
             rd_str(b, o);
@@ -222,7 +222,13 @@ fn parse_shard(bytes: memmap2::Mmap) -> ParsedShard {
         let dtype = rd_u32(b, &mut o);
         let offset = rd_u64(b, &mut o) as usize;
         offsets.push(offset);
-        infos.push(ShardInfo { name, dims, dtype, bytes: 0, src: (0, 0) });
+        infos.push(ShardInfo {
+            name,
+            dims,
+            dtype,
+            bytes: 0,
+            src: (0, 0),
+        });
     }
     let data_start = o.div_ceil(ALIGNMENT) * ALIGNMENT;
     // extents by offset adjacency (the loader's own robustness trick)
@@ -246,8 +252,12 @@ fn parse_shard(bytes: memmap2::Mmap) -> ParsedShard {
 fn split_shards(path: &str) -> Vec<String> {
     let p = std::path::Path::new(path);
     let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let Some(stem) = fname.strip_suffix(".gguf") else { return vec![] };
-    let Some(of_idx) = stem.rfind("-of-") else { return vec![] };
+    let Some(stem) = fname.strip_suffix(".gguf") else {
+        return vec![];
+    };
+    let Some(of_idx) = stem.rfind("-of-") else {
+        return vec![];
+    };
     if stem[..of_idx]
         .rsplit('-')
         .next()
@@ -352,15 +362,19 @@ fn logical_bytes(dims: &[u64], dtype: u32) -> usize {
 fn main() {
     let a = parse_args();
     let files = split_shards(&a.input);
-    let files: Vec<String> = if files.is_empty() { vec![a.input.clone()] } else { files };
+    let files: Vec<String> = if files.is_empty() {
+        vec![a.input.clone()]
+    } else {
+        files
+    };
     eprintln!("source shards: {:?}", files);
 
     // The GLOBAL config (shard 1's metadata is complete — the split sets
     // carry all keys in shard 1).
     let cfg = {
-        let g = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(
-            Path::new(files.first().unwrap()),
-        )
+        let g = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(Path::new(
+            files.first().unwrap(),
+        ))
         .expect("parse source (config)");
         println!(
             "source: arch={:?} blocks={} h={} vocab={} experts={}",
@@ -527,9 +541,7 @@ fn main() {
                     .and_then(|r| r.split('.').next())
                     .and_then(|s| s.parse::<usize>().ok());
                 let is_gdp = blk
-                    .map(|b| {
-                        kinds[b] == tempura_engine::config::LayerKind::DeltaNet
-                    })
+                    .map(|b| kinds[b] == tempura_engine::config::LayerKind::DeltaNet)
                     .unwrap_or(false);
                 let class = if t.name == "token_embd.weight" || t.name == "output.weight" {
                     Class::Vocab
@@ -768,7 +780,11 @@ fn main() {
             let delta = 100.0 * (file_gib / line - 1.0);
             println!(
                 "-- ladder (#53): line {line} GiB, rank {file_gib:.2} GiB -> delta {delta:+.2}% {}",
-                if delta.abs() <= 2.0 { "[within ±2%]" } else { "[OUTSIDE ±2% — record it]" }
+                if delta.abs() <= 2.0 {
+                    "[within ±2%]"
+                } else {
+                    "[OUTSIDE ±2% — record it]"
+                }
             );
         }
         None => println!("-- ladder: no known #53 line for this model class"),
@@ -853,7 +869,11 @@ fn verify(
 
     // -- 1. RAW byte-equality: shard file vs source files --------------
     let files = split_shards(src_path);
-    let files: Vec<String> = if files.is_empty() { vec![src_path.to_string()] } else { files };
+    let files: Vec<String> = if files.is_empty() {
+        vec![src_path.to_string()]
+    } else {
+        files
+    };
     let mut src_shards: Vec<ParsedShard> = Vec::with_capacity(files.len());
     let mut src_idx: std::collections::HashMap<String, (usize, usize)> =
         std::collections::HashMap::new();
@@ -879,8 +899,11 @@ fn verify(
     let shard_file = std::fs::File::open(shard).unwrap();
     let shard_mm = unsafe { memmap2::Mmap::map(&shard_file) }.unwrap();
     let shard_parsed = parse_shard(shard_mm);
-    let mut shard_by_name: std::collections::HashMap<&str, &ShardInfo> =
-        shard_parsed.infos.iter().map(|t| (t.name.as_str(), t)).collect();
+    let mut shard_by_name: std::collections::HashMap<&str, &ShardInfo> = shard_parsed
+        .infos
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
 
     let (elo, ehi) = (plan.ep_lo, plan.ep_lo + plan.ep_len);
     let mut n_repl = 0usize;
@@ -894,8 +917,7 @@ fn verify(
         let st_info = shard_by_name
             .remove(out.name.as_str())
             .unwrap_or_else(|| panic!("shard missing tensor {}", out.name));
-        let sb_full: &[u8] = &shard_parsed.bytes
-            [st_info.src.1..st_info.src.1 + st_info.bytes];
+        let sb_full: &[u8] = &shard_parsed.bytes[st_info.src.1..st_info.src.1 + st_info.bytes];
         let logical = logical_bytes(&out.dims, out.dtype);
         assert!(
             sb_full.len() >= logical,
@@ -939,7 +961,11 @@ fn verify(
             Some(sl) => {
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 let src_len = st.dims[dim_idx] as usize;
-                assert!(st.bytes % src_len == 0, "{}: source not divisible", out.name);
+                assert!(
+                    st.bytes % src_len == 0,
+                    "{}: source not divisible",
+                    out.name
+                );
                 let unit = st.bytes / src_len;
                 assert_eq!(logical, sl.out_len * unit, "{}: assembled size", out.name);
                 let mut off = 0usize;
@@ -961,7 +987,12 @@ fn verify(
                     "{}: pad suffix must be all-zero",
                     out.name
                 );
-                assert_eq!(off + sl.pad_rows * unit, logical, "{}: pad extent", out.name);
+                assert_eq!(
+                    off + sl.pad_rows * unit,
+                    logical,
+                    "{}: pad extent",
+                    out.name
+                );
                 n_sliced += 1;
                 cmp_bytes += sb.len() as u64;
             }
@@ -1016,14 +1047,22 @@ fn verify(
     let sh = GgufLoader::from_file_quantized(Path::new(shard))
         .expect("shard loads through the ordinary path");
     {
-        let nx = sh.config.nemochonk.as_ref().expect("shard config nemochonk");
+        let nx = sh
+            .config
+            .nemochonk
+            .as_ref()
+            .expect("shard config nemochonk");
         assert_eq!(nx.gdp_groups, plan.gdp_len, "rank-local gdp_groups");
         assert_eq!(nx.gdp_inner, 64 * plan.gdp_len, "rank-local gdp_inner");
         assert_eq!(nx.gdp_dt_rank, plan.gdp_len, "rank-local dt_rank");
         assert_eq!(nx.mqa_heads, plan.base.heads_loc, "rank-local mqa_heads");
         assert_eq!(sh.config.num_attention_heads, plan.base.heads_loc);
         assert_eq!(nx.n_experts, n_experts_global, "routing stays global");
-        assert_eq!(sh.config.vocab_size, plan.vocab_global(), "vocab stays global");
+        assert_eq!(
+            sh.config.vocab_size,
+            plan.vocab_global(),
+            "vocab stays global"
+        );
         assert_eq!(sh.config.num_layers, cfg.num_layers);
     }
     let sq = sh.to_quantized_weights();
@@ -1048,12 +1087,18 @@ fn verify(
             .or_else(|| sq.get_q6k(&engine).map(|b| b.len()))
             .or_else(|| sq.get_q4k(&engine).map(|b| b.len()))
             .unwrap_or_else(|| panic!("shard missing served tensor {engine} ({})", out.name));
-        assert!(served_len >= logical, "{engine}: served {served_len} < logical {logical}");
+        assert!(
+            served_len >= logical,
+            "{engine}: served {served_len} < logical {logical}"
+        );
         n_served += 1;
     }
     for name in sq.all_typed_names() {
         if let Some(exp) = expert_id_of(&name) {
-            assert!(exp >= elo && exp < ehi, "shard serves FOREIGN expert tensor {name}");
+            assert!(
+                exp >= elo && exp < ehi,
+                "shard serves FOREIGN expert tensor {name}"
+            );
         }
     }
     println!(
@@ -1130,7 +1175,11 @@ fn verify(
                 // are all-zero bytes (a subset).
                 let pad_len = sl.pad_rows * unit;
                 let pad_region = &sbytes[off..(off + pad_len).min(sbytes.len())];
-                assert_eq!(pad_region.len() % 4, 0, "{engine}: pad region not word-aligned");
+                assert_eq!(
+                    pad_region.len() % 4,
+                    0,
+                    "{engine}: pad region not word-aligned"
+                );
                 for (wi, w) in pad_region.chunks_exact(4).enumerate() {
                     let bits = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
                     if bits != 0 && bits != 0x8000_0000 {
@@ -1141,10 +1190,7 @@ fn verify(
                 }
             } else {
                 // replicated: full equality of the served forms
-                assert_eq!(
-                    sbytes, fbytes,
-                    "{engine}: replicated loader-vs-loader"
-                );
+                assert_eq!(sbytes, fbytes, "{engine}: replicated loader-vs-loader");
             }
             n_full += 1;
         }

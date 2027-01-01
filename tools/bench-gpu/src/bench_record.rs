@@ -265,11 +265,7 @@ fn exact_usize(what: &str, base: usize, got: usize, checks: &mut Vec<Check>) {
 
 fn exact_bool(what: &str, base: bool, got: bool, checks: &mut Vec<Check>) {
     if base == got {
-        checks.push(check(
-            what,
-            Status::Pass,
-            format!("{got} (exact)"),
-        ));
+        checks.push(check(what, Status::Pass, format!("{got} (exact)")));
     } else {
         checks.push(check(
             what,
@@ -391,11 +387,9 @@ pub fn evaluate_against_baseline(
             Status::Pass,
             "baseline wildcard 'any'".to_string(),
         )),
-        Some(sha) if sha == &record.git_sha.clone().unwrap_or_default() => checks.push(check(
-            "git_sha",
-            Status::Pass,
-            format!("{sha} (exact)"),
-        )),
+        Some(sha) if sha == &record.git_sha.clone().unwrap_or_default() => {
+            checks.push(check("git_sha", Status::Pass, format!("{sha} (exact)")))
+        }
         Some(sha) => checks.push(check(
             "git_sha",
             Status::Fail,
@@ -455,10 +449,7 @@ pub fn evaluate_against_baseline(
             ));
         }
         if bshape.only_m != rshape.only_m {
-            reasons.push(format!(
-                "only_m {:?} != {:?}",
-                bshape.only_m, rshape.only_m
-            ));
+            reasons.push(format!("only_m {:?} != {:?}", bshape.only_m, rshape.only_m));
         }
         if bshape.ab_steps != rshape.ab_steps {
             reasons.push(format!(
@@ -474,7 +465,12 @@ pub fn evaluate_against_baseline(
     }
 
     // --- fingerprints: EXACT-OR-FAIL ---
-    require_fp("probe_fp", baseline.probe_fp.as_ref(), record.probe_fp.as_ref(), &mut checks);
+    require_fp(
+        "probe_fp",
+        baseline.probe_fp.as_ref(),
+        record.probe_fp.as_ref(),
+        &mut checks,
+    );
     require_fp(
         "prefill_fp",
         baseline.prefill_fp.as_ref(),
@@ -551,7 +547,12 @@ pub fn evaluate_against_baseline(
                         },
                     ));
                 }
-                exact_bool(&format!("{what}.identical"), sar.identical, r.identical, &mut checks);
+                exact_bool(
+                    &format!("{what}.identical"),
+                    sar.identical,
+                    r.identical,
+                    &mut checks,
+                );
             }
             None => checks.push(check(
                 &what,
@@ -811,7 +812,10 @@ mod tests {
     #[test]
     fn nan_in_record_fails() {
         let mut r = record();
-        r.prefill_fp = Some(Fingerprint { nan: 3, ..fp(170541132943326) });
+        r.prefill_fp = Some(Fingerprint {
+            nan: 3,
+            ..fp(170541132943326)
+        });
         let out = evaluate_against_baseline(&r, &baseline(), 1.40);
         assert!(!out.passed);
         assert!(out
@@ -846,7 +850,11 @@ mod tests {
         r.model_sha256 = "cafebabe".into();
         let out = evaluate_against_baseline(&r, &baseline(), 1.40);
         assert!(!out.passed);
-        assert!(out.join_error.as_deref().unwrap_or("").contains("model_sha256"));
+        assert!(out
+            .join_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("model_sha256"));
     }
 
     #[test]
@@ -855,7 +863,11 @@ mod tests {
         b.bench = "batch".into();
         let out = evaluate_against_baseline(&record(), &b, 1.40);
         assert!(!out.passed);
-        assert!(out.join_error.as_deref().unwrap_or("").contains("bench mismatch"));
+        assert!(out
+            .join_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("bench mismatch"));
     }
 
     #[test]
@@ -866,7 +878,11 @@ mod tests {
         b.batch_rows = Vec::new();
         let out = evaluate_against_baseline(&record(), &b, 1.40);
         assert!(!out.passed);
-        assert!(out.join_error.as_deref().unwrap_or("").contains("pins NO fingerprint"));
+        assert!(out
+            .join_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("pins NO fingerprint"));
     }
 
     #[test]
@@ -881,7 +897,10 @@ mod tests {
         b.git_sha = Some("abc123".into());
         let out = evaluate_against_baseline(&r, &b, 1.40);
         assert!(!out.passed);
-        assert!(out.checks.iter().any(|c| c.name == "git_sha" && c.status == Status::Fail));
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "git_sha" && c.status == Status::Fail));
     }
 
     #[test]
@@ -902,7 +921,10 @@ mod tests {
         r.prefill_tok_s = Some(30000.0);
         let out = evaluate_against_baseline(&r, &baseline(), 1.40);
         assert!(out.passed);
-        assert!(out.checks.iter().any(|c| c.name == "prefill_tok_s" && c.status == Status::Warn));
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "prefill_tok_s" && c.status == Status::Warn));
     }
 
     #[test]
@@ -911,7 +933,10 @@ mod tests {
         r.prefill_len = Some(512);
         let out = evaluate_against_baseline(&r, &baseline(), 1.40);
         assert!(!out.passed);
-        assert!(out.checks.iter().any(|c| c.name == "shape" && c.status == Status::Fail));
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "shape" && c.status == Status::Fail));
     }
 
     #[test]
@@ -1052,9 +1077,11 @@ mod tests {
         let out = evaluate_against_baseline(&r, &b, 1.40);
         assert!(!out.passed);
         assert!(
-            out.checks.iter().any(|c| c.name == "ab_scenario[S1].checksums"
-                && c.status == Status::Fail
-                && c.detail.contains("at step 2 (1-based,")),
+            out.checks
+                .iter()
+                .any(|c| c.name == "ab_scenario[S1].checksums"
+                    && c.status == Status::Fail
+                    && c.detail.contains("at step 2 (1-based,")),
             "{:#?}",
             out.checks
         );
@@ -1102,11 +1129,17 @@ mod tests {
         b.bench = "decode-ops".into();
         b.probe_fp = None;
         b.prefill_fp = None;
-        b.decode_ops = vec![op("rope table path", true, Some(12345)), op("paged attn TC ident", true, None)];
+        b.decode_ops = vec![
+            op("rope table path", true, Some(12345)),
+            op("paged attn TC ident", true, None),
+        ];
 
         let mut r = record();
         r.bench = "decode-ops".into();
-        r.decode_ops = vec![op("rope table path", true, Some(12345)), op("paged attn TC ident", true, None)];
+        r.decode_ops = vec![
+            op("rope table path", true, Some(12345)),
+            op("paged attn TC ident", true, None),
+        ];
         let out = evaluate_against_baseline(&r, &b, 1.40);
         assert!(out.passed, "{:#?}", out.checks);
 
@@ -1114,8 +1147,10 @@ mod tests {
         r.decode_ops[0] = op("rope table path", true, Some(999));
         let out = evaluate_against_baseline(&r, &b, 1.40);
         assert!(!out.passed);
-        assert!(out.checks.iter().any(|c| c.name == "decode_ops[rope table path].bits_sum"
-            && c.status == Status::Fail));
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "decode_ops[rope table path].bits_sum" && c.status == Status::Fail));
 
         // an arm that failed its own gate
         r.decode_ops[0] = op("rope table path", false, Some(12345));
@@ -1130,10 +1165,9 @@ mod tests {
         r.decode_ops.pop();
         let out = evaluate_against_baseline(&r, &b, 1.40);
         assert!(!out.passed);
-        assert!(out
-            .checks
-            .iter()
-            .any(|c| c.name == "decode_ops[paged attn TC ident]" && c.detail.contains("FAIL-CLOSED")));
+        assert!(out.checks.iter().any(
+            |c| c.name == "decode_ops[paged attn TC ident]" && c.detail.contains("FAIL-CLOSED")
+        ));
     }
 
     // ---- kv-swap-ab ---------------------------------------------------------

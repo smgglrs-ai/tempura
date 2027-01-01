@@ -87,7 +87,12 @@ fn vm_hwm_kib() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
-            return rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            return rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap_or(0);
         }
     }
     0
@@ -98,7 +103,9 @@ fn f64_bits_sum(x: &[f32]) -> u64 {
     // enough for divergence localization; position-wise digests below)
     let mut acc: u64 = 0;
     for v in x {
-        acc = acc.wrapping_add(v.to_bits() as u64).wrapping_mul(0x100000001b3);
+        acc = acc
+            .wrapping_add(v.to_bits() as u64)
+            .wrapping_mul(0x100000001b3);
     }
     acc
 }
@@ -138,9 +145,7 @@ fn load_tp_shard(path: &Path) -> TpShard {
     // FAIL CLOSED: a shard without stamps is not a composed shard — the
     // mono forward on a windowed weight set would be silently wrong.
     let dims = loader.nemo_tp_dims.clone().unwrap_or_else(|| {
-        panic!(
-            "{path:?} carries no tempura.tp.{{rank,world}} stamps — not a nemochonk TP shard"
-        )
+        panic!("{path:?} carries no tempura.tp.{{rank,world}} stamps — not a nemochonk TP shard")
     });
     let nx = config.nemochonk.clone().expect("not a nemochonk GGUF");
     let tokenizer = Tokenizer::from_gguf_metadata(&metadata).expect("tokenizer extraction failed");
@@ -473,7 +478,9 @@ fn tp_inproc_main(args: &[String], corpus: &Path) {
     let mut ok = nan0 == 0;
     for (r, (bits, count, nan)) in results.iter().enumerate() {
         if *bits != bits0 || *count != count0 {
-            println!("NEMO-TP-INPROC rank {r} nll bits {bits:016x} != rank0 {bits0:016x} — MISMATCH");
+            println!(
+                "NEMO-TP-INPROC rank {r} nll bits {bits:016x} != rank0 {bits0:016x} — MISMATCH"
+            );
             ok = false;
         }
         if *nan != 0 {
@@ -495,7 +502,8 @@ fn tp_inproc_main(args: &[String], corpus: &Path) {
 fn tp_wire_main(args: &[String], corpus: &Path) {
     let rank = flag_u(args, "--rank", 0) as u32;
     let world = flag_u(args, "--world", 2) as u32;
-    let coord = flag(args, "--coord").unwrap_or_else(|| format!("127.0.0.1:{}", flag_u(args, "--port", 29533)));
+    let coord = flag(args, "--coord")
+        .unwrap_or_else(|| format!("127.0.0.1:{}", flag_u(args, "--port", 29533)));
     let seg_bytes = flag_u(args, "--seg-bytes", 256 * 1024);
     let slots = flag_u(args, "--slots", 0);
     echo_env();
@@ -664,10 +672,7 @@ fn main() {
         config.hidden_size,
         config.vocab_size
     );
-    let nx = config
-        .nemochonk
-        .as_ref()
-        .expect("not a nemochonk GGUF");
+    let nx = config.nemochonk.as_ref().expect("not a nemochonk GGUF");
     println!(
         "NEMO-CFG hc={} gdp(g={},d={},inner={},r={},conv={}) mqa(heads={},dim={},idx={},topk={}) moe(e={},k={},latent={},scale={})",
         nx.hc,
@@ -741,10 +746,7 @@ fn main() {
             // first 32 positions' target-logprobs at 17 digits
             let lp: &Vec<f64> = &r.logprobs;
             let n = lp.len().min(32);
-            let ladder: Vec<String> = lp[..n]
-                .iter()
-                .map(|v| format!("{v:.17e}"))
-                .collect();
+            let ladder: Vec<String> = lp[..n].iter().map(|v| format!("{v:.17e}")).collect();
             println!("NEMO-LADDER {n} {}", ladder.join(" "));
             let lps32: Vec<f32> = r.logprobs.iter().map(|v| *v as f32).collect();
             println!("NEMO-DIGEST bits_sum {:016x}", f64_bits_sum(&lps32));
@@ -764,59 +766,59 @@ fn main() {
 /// composed-TP ranks (printed per rank).
 #[cfg(feature = "cutile")]
 fn print_gpu_stats(gpu: &std::sync::Arc<tempura_engine::nemochonk_gpu::NemoGpuModel>) {
-        let (micros, steps) = gpu.gdp_stats();
-        if steps > 0 {
-            println!(
-                "NEMO-GDP {} steps, total {:.3}s, {:.3} ms/step (all GDP sublayers)",
-                steps,
-                micros as f64 / 1e6,
-                micros as f64 / 1e3 / steps as f64
-            );
-        }
-        // #50 rung 4: the lm_head arm's timing line
-        let (lm_us, lm_steps) = gpu.lm_stats();
-        if lm_steps > 0 {
-            println!(
-                "NEMO-LM {} steps, {:.3} ms/step (lm_head)",
-                lm_steps,
-                lm_us as f64 / 1e3 / lm_steps as f64
-            );
-        }
-        // #50 rung 4 class 2: the MoE-host arm's timing lines
-        let ((pre_us, pre_steps), (post_us, post_steps)) = gpu.moe_host_stats();
-        if pre_steps > 0 {
-            println!(
-                "NEMO-MOEHOST pre {} steps, {:.3} ms/step; post {} steps, {:.3} ms/step",
-                pre_steps,
-                pre_us as f64 / 1e3 / pre_steps as f64,
-                post_steps,
-                post_us as f64 / 1e3 / post_steps as f64
-            );
-        }
-        // #50 rung 4 class 3: the MQA arm's timing line
-        let (mqa_us, mqa_steps) = gpu.mqa_stats();
-        if mqa_steps > 0 {
-            println!(
-                "NEMO-MQA {} steps, {:.3} ms/step (projections)",
-                mqa_steps,
-                mqa_us as f64 / 1e3 / mqa_steps as f64
-            );
-        }
-        // #50 rung 5: the decode-attention arm's timing line
-        let (attn_us, attn_steps) = gpu.attn_stats();
-        if attn_steps > 0 {
-            println!(
-                "NEMO-MQAATTN {} steps, {:.3} ms/step (attention+softmax, all MQA sublayers)",
-                attn_steps,
-                attn_us as f64 / 1e3 / attn_steps as f64
-            );
-        }
-        // #50 rung 5 lever 2: the bridge-chain decomposition (the
-        // NEMO_BRIDGE_PROF sync-per-op protocol)
-        let (h2d, qx, up, clamp, qa, down, gather, d2h) = gpu.bridge_stats();
-        if h2d.1 > 0 {
-            let ms = |x: &(u64, u64)| x.0 as f64 / 1e3 / x.1 as f64;
-            println!(
+    let (micros, steps) = gpu.gdp_stats();
+    if steps > 0 {
+        println!(
+            "NEMO-GDP {} steps, total {:.3}s, {:.3} ms/step (all GDP sublayers)",
+            steps,
+            micros as f64 / 1e6,
+            micros as f64 / 1e3 / steps as f64
+        );
+    }
+    // #50 rung 4: the lm_head arm's timing line
+    let (lm_us, lm_steps) = gpu.lm_stats();
+    if lm_steps > 0 {
+        println!(
+            "NEMO-LM {} steps, {:.3} ms/step (lm_head)",
+            lm_steps,
+            lm_us as f64 / 1e3 / lm_steps as f64
+        );
+    }
+    // #50 rung 4 class 2: the MoE-host arm's timing lines
+    let ((pre_us, pre_steps), (post_us, post_steps)) = gpu.moe_host_stats();
+    if pre_steps > 0 {
+        println!(
+            "NEMO-MOEHOST pre {} steps, {:.3} ms/step; post {} steps, {:.3} ms/step",
+            pre_steps,
+            pre_us as f64 / 1e3 / pre_steps as f64,
+            post_steps,
+            post_us as f64 / 1e3 / post_steps as f64
+        );
+    }
+    // #50 rung 4 class 3: the MQA arm's timing line
+    let (mqa_us, mqa_steps) = gpu.mqa_stats();
+    if mqa_steps > 0 {
+        println!(
+            "NEMO-MQA {} steps, {:.3} ms/step (projections)",
+            mqa_steps,
+            mqa_us as f64 / 1e3 / mqa_steps as f64
+        );
+    }
+    // #50 rung 5: the decode-attention arm's timing line
+    let (attn_us, attn_steps) = gpu.attn_stats();
+    if attn_steps > 0 {
+        println!(
+            "NEMO-MQAATTN {} steps, {:.3} ms/step (attention+softmax, all MQA sublayers)",
+            attn_steps,
+            attn_us as f64 / 1e3 / attn_steps as f64
+        );
+    }
+    // #50 rung 5 lever 2: the bridge-chain decomposition (the
+    // NEMO_BRIDGE_PROF sync-per-op protocol)
+    let (h2d, qx, up, clamp, qa, down, gather, d2h) = gpu.bridge_stats();
+    if h2d.1 > 0 {
+        let ms = |x: &(u64, u64)| x.0 as f64 / 1e3 / x.1 as f64;
+        println!(
                 "NEMO-MOEEXP {} layer-calls: h2d {:.3} | quant_x {:.3} | mma_up {:.3} | clamp {:.3} | quant_act {:.3} | mma_down {:.3} | gather {:.3} | d2h {:.3} ms/layer-call (sum {:.3})",
                 h2d.1,
                 ms(&h2d),
@@ -829,16 +831,16 @@ fn print_gpu_stats(gpu: &std::sync::Arc<tempura_engine::nemochonk_gpu::NemoGpuMo
                 ms(&d2h),
                 ms(&h2d) + ms(&qx) + ms(&up) + ms(&clamp) + ms(&qa) + ms(&down) + ms(&gather) + ms(&d2h),
             );
-        }
-        // #50 rung 4 class 4: the dense arm's timing line
-        let (dense_us, dense_steps) = gpu.dense_stats();
-        if dense_steps > 0 {
-            println!(
-                "NEMO-DENSE {} steps, {:.3} ms/step",
-                dense_steps,
-                dense_us as f64 / 1e3 / dense_steps as f64
-            );
-        }
+    }
+    // #50 rung 4 class 4: the dense arm's timing line
+    let (dense_us, dense_steps) = gpu.dense_stats();
+    if dense_steps > 0 {
+        println!(
+            "NEMO-DENSE {} steps, {:.3} ms/step",
+            dense_steps,
+            dense_us as f64 / 1e3 / dense_steps as f64
+        );
+    }
 }
 
 fn greedy_arm<M: tempura_engine::model::InferenceModel>(
@@ -855,7 +857,9 @@ fn greedy_arm<M: tempura_engine::model::InferenceModel>(
     // tempura's Tokenizer::encode already prepends BOS when the GGUF sets
     // tokenizer.ggml.add_bos_token (llama-cli's common_tokenize parity) —
     // no extra insert here (the double-BOS bug shifted every comparison)
-    let prompt_tokens = tokenizer.encode(&prompt).expect("prompt tokenization failed");
+    let prompt_tokens = tokenizer
+        .encode(&prompt)
+        .expect("prompt tokenization failed");
     let _ = metadata;
     println!(
         "NEMO-GREEDY prompt {} chars -> {} tokens; decoding {} steps",
@@ -863,7 +867,11 @@ fn greedy_arm<M: tempura_engine::model::InferenceModel>(
         prompt_tokens.len(),
         steps
     );
-    let ids: Vec<String> = prompt_tokens.iter().take(24).map(|t| t.to_string()).collect();
+    let ids: Vec<String> = prompt_tokens
+        .iter()
+        .take(24)
+        .map(|t| t.to_string())
+        .collect();
     println!("NEMO-TOKIDS first24 [{}]", ids.join(","));
 
     let mut session = InferenceSession::new(config, Default::default(), 42);

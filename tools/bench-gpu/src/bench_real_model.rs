@@ -80,10 +80,12 @@ fn main() {
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
-                "--out" => out_path = Some(PathBuf::from(args.next().unwrap_or_else(|| {
-                    eprintln!("--out needs a path");
-                    std::process::exit(2);
-                }))),
+                "--out" => {
+                    out_path = Some(PathBuf::from(args.next().unwrap_or_else(|| {
+                        eprintln!("--out needs a path");
+                        std::process::exit(2);
+                    })))
+                }
                 p if p.starts_with('-') => {
                     eprintln!("unknown flag {p} (usage: bench-real-model [model.gguf] [--out record.json])");
                     std::process::exit(2);
@@ -97,9 +99,11 @@ fn main() {
     println!("???  tempura cuTile Real-Model Benchmark                   ???");
     println!("????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????\n");
     println!("  Model: {model_path}");
-    println!("  Warmup decode: {} steps, Bench decode: {} steps",
+    println!(
+        "  Warmup decode: {} steps, Bench decode: {} steps",
         env_usize("TEMPURA_BENCH_WARMUP_DECODE", WARMUP_DECODE_DEFAULT),
-        env_usize("TEMPURA_BENCH_DECODE", BENCH_DECODE_DEFAULT));
+        env_usize("TEMPURA_BENCH_DECODE", BENCH_DECODE_DEFAULT)
+    );
     println!("  Prefill length: {PREFILL_LEN} tokens\n");
 
     // --- Load GGUF ---
@@ -165,13 +169,8 @@ fn main() {
     }
     if probe_result.is_none() {
         println!("  WARNING: forward pass failed (clean kernel/JIT error -- panics");
-        println!(
-            "  exit non-zero above; this path is a returned Err, e.g. cuTile JIT"
-        );
-        println!(
-            "  shape limits for h={}.",
-            config.hidden_size
-        );
+        println!("  exit non-zero above; this path is a returned Err, e.g. cuTile JIT");
+        println!("  shape limits for h={}.", config.hidden_size);
         println!("  Timing data unavailable for this model shape.");
         println!("\n--- Weight Load Timing ---");
         println!("  Parse time:  {parse_elapsed:.2}s");

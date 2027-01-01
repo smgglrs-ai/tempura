@@ -37,14 +37,19 @@ pub(crate) fn qmm(
     // prism.hadamard: transform into the folded basis before the matmul.
     let hd: Option<Vec<f32>> = if std::env::var("TEMPURA_QMM_TIMING").is_ok() {
         let t0 = std::time::Instant::now();
-        let hd = qw.hadamard.as_ref().and_then(|rt| rt.prepare(a, name, m, k));
+        let hd = qw
+            .hadamard
+            .as_ref()
+            .and_then(|rt| rt.prepare(a, name, m, k));
         eprintln!(
             "[hd-t]  {name} m={m} k={k} {:.3} ms",
             t0.elapsed().as_secs_f64() * 1e3
         );
         hd
     } else {
-        qw.hadamard.as_ref().and_then(|rt| rt.prepare(a, name, m, k))
+        qw.hadamard
+            .as_ref()
+            .and_then(|rt| rt.prepare(a, name, m, k))
     };
     let a = hd.as_deref().unwrap_or(a);
 
@@ -123,17 +128,14 @@ pub fn gdn_sublayer(
     let eps = cfg.layer_norm_eps;
 
     // -- input RMSNorm ------------------------------------------------------
-    let input_ln_w = qw.get_f32(&format!("{prefix}.input_layernorm.weight")).unwrap();
+    let input_ln_w = qw
+        .get_f32(&format!("{prefix}.input_layernorm.weight"))
+        .unwrap();
     let mut normed = vec![0.0f32; m * h];
     normed.copy_from_slice(hidden);
     for row in 0..m {
         CpuRMSNorm
-            .forward(
-                &mut normed[row * h..(row + 1) * h],
-                input_ln_w,
-                h,
-                eps,
-            )
+            .forward(&mut normed[row * h..(row + 1) * h], input_ln_w, h, eps)
             .unwrap();
     }
 
@@ -152,8 +154,7 @@ pub fn gdn_sublayer(
     let mut alpha = vec![0.0f32; m * dn_heads];
     let mut beta = vec![0.0f32; m * dn_heads];
 
-    let has_in_proj =
-        qw.get_f32(&in_proj_name).is_some() || qw.get_q2(&in_proj_name).is_some();
+    let has_in_proj = qw.get_f32(&in_proj_name).is_some() || qw.get_q2(&in_proj_name).is_some();
     let has_qkv = qw.get_f32(&qkv_name).is_some()
         || qw.get_q2(&qkv_name).is_some()
         || qw.get_typed(&qkv_name).is_some();
@@ -196,15 +197,13 @@ pub fn gdn_sublayer(
         for t in 0..m {
             let src = &qkv_buf[t * qkv_cols..];
             q_dn[t * dn_dim..t * dn_dim + key_dim].copy_from_slice(&src[..key_dim]);
-            k_dn[t * dn_dim..t * dn_dim + key_dim]
-                .copy_from_slice(&src[key_dim..2 * key_dim]);
+            k_dn[t * dn_dim..t * dn_dim + key_dim].copy_from_slice(&src[key_dim..2 * key_dim]);
             v_dn[t * dn_dim..(t + 1) * dn_dim]
                 .copy_from_slice(&src[2 * key_dim..2 * key_dim + dn_dim]);
         }
     }
 
-    let has_ba =
-        qw.get_f32(&ba_name).is_some() || qw.get_q2(&ba_name).is_some();
+    let has_ba = qw.get_f32(&ba_name).is_some() || qw.get_q2(&ba_name).is_some();
     let has_separate = qw.get_f32(&alpha_name).is_some() || qw.get_q2(&alpha_name).is_some();
     if has_ba {
         let ba_cols = 2 * dn_heads;
@@ -217,8 +216,7 @@ pub fn gdn_sublayer(
             // the CPU forward panics for every token but the last on
             // multi-token prefill (latent beta_alpha-model bug, found by
             // gdn_sublayer_chunk_matches_sequential_calls)
-            alpha[t * dn_heads..(t + 1) * dn_heads]
-                .copy_from_slice(&src[dn_heads..2 * dn_heads]);
+            alpha[t * dn_heads..(t + 1) * dn_heads].copy_from_slice(&src[dn_heads..2 * dn_heads]);
         }
     } else if has_separate {
         qmm(qw, &normed, &alpha_name, &mut alpha, m, dn_heads, h);
@@ -315,14 +313,18 @@ pub fn gdn_sublayer(
                 .sum::<f32>()
                 .sqrt()
                 .max(eps);
-            q_dn[off..off + dn_head_dim].iter_mut().for_each(|x| *x /= norm);
+            q_dn[off..off + dn_head_dim]
+                .iter_mut()
+                .for_each(|x| *x /= norm);
             let norm: f32 = k_dn[off..off + dn_head_dim]
                 .iter()
                 .map(|x| x * x)
                 .sum::<f32>()
                 .sqrt()
                 .max(eps);
-            k_dn[off..off + dn_head_dim].iter_mut().for_each(|x| *x /= norm);
+            k_dn[off..off + dn_head_dim]
+                .iter_mut()
+                .for_each(|x| *x /= norm);
         }
     }
 
@@ -331,15 +333,21 @@ pub fn gdn_sublayer(
         static DEC_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let di = DEC_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if m > 1 || di == 0 {
-        use std::io::Write;
-        let pfx = format!("/tmp/dndmp_gpu_m{m}_l{layer:03}");
-        let mut wr = |name: &str, d: &[f32]| {
-            let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
-            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
-        };
-        wr("q", &q_dn); wr("k", &k_dn); wr("v", &v_dn);
-        wr("alpha", &alpha); wr("beta", &beta); wr("z", &z_gate);
-        let _ = di;
+            use std::io::Write;
+            let pfx = format!("/tmp/dndmp_gpu_m{m}_l{layer:03}");
+            let mut wr = |name: &str, d: &[f32]| {
+                let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+                for &v in d {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            };
+            wr("q", &q_dn);
+            wr("k", &k_dn);
+            wr("v", &v_dn);
+            wr("alpha", &alpha);
+            wr("beta", &beta);
+            wr("z", &z_gate);
+            let _ = di;
         }
     }
     let state = dn_state.state_mut(dn_layer_idx);
@@ -347,12 +355,31 @@ pub fn gdn_sublayer(
     let dk = tempura_kernels::deltanet::CpuDeltaNet;
     if m == 1 {
         dk.forward_recurrent(
-            &q_dn, &k_dn, &v_dn, &alpha, &beta, state, &mut dn_out, dn_heads, dn_head_dim, 1.0,
+            &q_dn,
+            &k_dn,
+            &v_dn,
+            &alpha,
+            &beta,
+            state,
+            &mut dn_out,
+            dn_heads,
+            dn_head_dim,
+            1.0,
         )
         .unwrap();
     } else {
         dk.forward_chunk(
-            &q_dn, &k_dn, &v_dn, &alpha, &beta, state, &mut dn_out, m, dn_heads, dn_head_dim, 1.0,
+            &q_dn,
+            &k_dn,
+            &v_dn,
+            &alpha,
+            &beta,
+            state,
+            &mut dn_out,
+            m,
+            dn_heads,
+            dn_head_dim,
+            1.0,
         )
         .unwrap();
     }
@@ -363,7 +390,12 @@ pub fn gdn_sublayer(
             for head in 0..dn_heads {
                 let off = t * dn_dim + head * dn_head_dim;
                 CpuRMSNorm
-                    .forward(&mut dn_out[off..off + dn_head_dim], norm_w, dn_head_dim, eps)
+                    .forward(
+                        &mut dn_out[off..off + dn_head_dim],
+                        norm_w,
+                        dn_head_dim,
+                        eps,
+                    )
                     .unwrap();
             }
         }
@@ -377,8 +409,11 @@ pub fn gdn_sublayer(
 
     if std::env::var("TEMPURA_DN_DUMP").is_ok() && m > 1 {
         use std::io::Write;
-        let mut f = std::fs::File::create(format!("/tmp/dndmp_gpu_m{m}_l{layer:03}_dnout.bin")).unwrap();
-        for &v in &dn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
+        let mut f =
+            std::fs::File::create(format!("/tmp/dndmp_gpu_m{m}_l{layer:03}_dnout.bin")).unwrap();
+        for &v in &dn_out {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
     }
     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
     qmm(qw, &dn_out, &out_proj_name, out, m, h, dn_dim);
@@ -435,7 +470,9 @@ pub fn attn_sublayer(
     let theta = cfg.layer_rope_theta(layer);
 
     // -- input RMSNorm ------------------------------------------------------
-    let input_ln_w = qw.get_f32(&format!("{prefix}.input_layernorm.weight")).unwrap();
+    let input_ln_w = qw
+        .get_f32(&format!("{prefix}.input_layernorm.weight"))
+        .unwrap();
     let mut normed = vec![0.0f32; m * h];
     normed.copy_from_slice(hidden);
     for row in 0..m {
@@ -536,10 +573,28 @@ pub fn attn_sublayer(
             }
         }
         tempura_kernels::rope::CpuRoPE
-            .forward(&mut q_rope, 1, m, n_heads, rope_hd, positions, theta, cfg.rope_attn_factor)
+            .forward(
+                &mut q_rope,
+                1,
+                m,
+                n_heads,
+                rope_hd,
+                positions,
+                theta,
+                cfg.rope_attn_factor,
+            )
             .unwrap();
         tempura_kernels::rope::CpuRoPE
-            .forward(&mut k_rope, 1, m, n_kv_heads, rope_hd, positions, theta, cfg.rope_attn_factor)
+            .forward(
+                &mut k_rope,
+                1,
+                m,
+                n_kv_heads,
+                rope_hd,
+                positions,
+                theta,
+                cfg.rope_attn_factor,
+            )
             .unwrap();
         for t in 0..m {
             for hh in 0..n_heads {
@@ -555,10 +610,28 @@ pub fn attn_sublayer(
         }
     } else {
         tempura_kernels::rope::CpuRoPE
-            .forward(&mut q, 1, m, n_heads, head_dim, positions, theta, cfg.rope_attn_factor)
+            .forward(
+                &mut q,
+                1,
+                m,
+                n_heads,
+                head_dim,
+                positions,
+                theta,
+                cfg.rope_attn_factor,
+            )
             .unwrap();
         tempura_kernels::rope::CpuRoPE
-            .forward(&mut k, 1, m, n_kv_heads, head_dim, positions, theta, cfg.rope_attn_factor)
+            .forward(
+                &mut k,
+                1,
+                m,
+                n_kv_heads,
+                head_dim,
+                positions,
+                theta,
+                cfg.rope_attn_factor,
+            )
             .unwrap();
     }
 
@@ -573,11 +646,20 @@ pub fn attn_sublayer(
         use std::io::Write;
         let kc: &[f32] = &k_cache;
         let vc: &[f32] = &v_cache;
-        let mut f = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_kcache.bin")).unwrap();
-        for &v in kc { f.write_all(&v.to_le_bytes()).unwrap(); }
-        let mut f = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_vcache.bin")).unwrap();
-        for &v in vc { f.write_all(&v.to_le_bytes()).unwrap(); }
-        eprintln!("[ATTD] L{layer} m=1 kv_len={kv_len} cl={cl} kcache.len={}", kc.len());
+        let mut f =
+            std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_kcache.bin")).unwrap();
+        for &v in kc {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+        let mut f =
+            std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_vcache.bin")).unwrap();
+        for &v in vc {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+        eprintln!(
+            "[ATTD] L{layer} m=1 kv_len={kv_len} cl={cl} kcache.len={}",
+            kc.len()
+        );
     }
     let mut attn_out = vec![0.0f32; m * q_dim];
     if std::env::var("TEMPURA_DN_DUMP").is_ok() && m == 1 {
@@ -585,10 +667,16 @@ pub fn attn_sublayer(
         let pfx = format!("/tmp/attdmp_gpu_l{layer:03}");
         let mut wr = |name: &str, d: &[f32]| {
             let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
-            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+            for &v in d {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
         };
-        wr("q", &q); wr("k", &k); wr("v", &v);
-        if has_q_gate { wr("qgate", &q_gate_buf); }
+        wr("q", &q);
+        wr("k", &k);
+        wr("v", &v);
+        if has_q_gate {
+            wr("qgate", &q_gate_buf);
+        }
     }
     tempura_kernels::attention::CpuAttention
         .forward(
@@ -624,17 +712,28 @@ pub fn attn_sublayer(
     if let Some(sub_norm_w) = qw.get_f32(&format!("{prefix}.self_attn.attn_sub_norm.weight")) {
         for row in 0..m {
             CpuRMSNorm
-                .forward(&mut attn_out[row * q_dim..(row + 1) * q_dim], sub_norm_w, q_dim, eps)
+                .forward(
+                    &mut attn_out[row * q_dim..(row + 1) * q_dim],
+                    sub_norm_w,
+                    q_dim,
+                    eps,
+                )
                 .unwrap();
         }
     }
 
     if std::env::var("TEMPURA_DN_DUMP").is_ok() && m == 1 {
         use std::io::Write;
-        let mut f = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_attnout.bin")).unwrap();
-        for &v in &attn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
-        let mut f2 = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_oout.bin")).unwrap();
-        for v in out.iter() { f2.write_all(&v.to_le_bytes()).unwrap(); }
+        let mut f =
+            std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_attnout.bin")).unwrap();
+        for &v in &attn_out {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+        let mut f2 =
+            std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_oout.bin")).unwrap();
+        for v in out.iter() {
+            f2.write_all(&v.to_le_bytes()).unwrap();
+        }
     }
     let o_name = format!("{prefix}.self_attn.o_proj.weight");
     qmm(qw, &attn_out, &o_name, out, m, h, q_dim);
@@ -673,9 +772,18 @@ mod tests {
         let mut qw = QuantizedWeights::empty();
         let prefix = "model.layers.0";
         qw.insert_f32(format!("{prefix}.input_layernorm.weight"), vec![1.0; h]);
-        qw.insert_f32(format!("{prefix}.ssm.in_proj.weight"), rand_vec(4 * dn_dim * h));
-        qw.insert_f32(format!("{prefix}.ssm.out_proj.weight"), rand_vec(h * dn_dim));
-        qw.insert_f32(format!("{prefix}.ssm.beta_alpha.weight"), rand_vec(2 * dn_heads * h));
+        qw.insert_f32(
+            format!("{prefix}.ssm.in_proj.weight"),
+            rand_vec(4 * dn_dim * h),
+        );
+        qw.insert_f32(
+            format!("{prefix}.ssm.out_proj.weight"),
+            rand_vec(h * dn_dim),
+        );
+        qw.insert_f32(
+            format!("{prefix}.ssm.beta_alpha.weight"),
+            rand_vec(2 * dn_heads * h),
+        );
         qw.insert_f32(
             format!("{prefix}.ssm.conv1d.weight"),
             rand_vec(2 * dn_dim * kernel_size),
@@ -691,7 +799,16 @@ mod tests {
         // Arm 1: one chunked call.
         let mut st_chunk = DeltaNetState::new(&config);
         let mut out_chunk = vec![0.0f32; m * h];
-        gdn_sublayer(&qw, &config, 0, 0, &hidden, m, &mut st_chunk, &mut out_chunk);
+        gdn_sublayer(
+            &qw,
+            &config,
+            0,
+            0,
+            &hidden,
+            m,
+            &mut st_chunk,
+            &mut out_chunk,
+        );
 
         // Arm 2: sequential per-token calls sharing one state.
         let mut st_seq = DeltaNetState::new(&config);

@@ -445,7 +445,6 @@ impl QuantConfig {
 }
 
 impl ModelConfig {
-
     pub fn llama2_7b() -> Self {
         Self {
             hidden_size: 4096,
@@ -706,13 +705,12 @@ impl ModelConfig {
         // Gemma-4 HF configs nest the text stack under text_config (the
         // top level is the multimodal wrapper). The GGUF converter reads
         // the same nesting.
-        let v: &serde_json::Value = if root.get("model_type").and_then(|t| t.as_str())
-            == Some("gemma4")
-        {
-            root.get("text_config").unwrap_or(&root)
-        } else {
-            &root
-        };
+        let v: &serde_json::Value =
+            if root.get("model_type").and_then(|t| t.as_str()) == Some("gemma4") {
+                root.get("text_config").unwrap_or(&root)
+            } else {
+                &root
+            };
 
         let hidden_size = v["hidden_size"]
             .as_u64()
@@ -767,9 +765,7 @@ impl ModelConfig {
             Some("geglu") => HiddenAct::GeGLU,
             // Gemma-4: "gelu_pytorch_tanh" gated FFN = GeGLU (llama.cpp
             // LLM_FFN_GELU + LLM_FFN_PAR).
-            _ if matches!(model_type, Some("gemma4") | Some("gemma4_text")) => {
-                HiddenAct::GeGLU
-            }
+            _ if matches!(model_type, Some("gemma4") | Some("gemma4_text")) => HiddenAct::GeGLU,
             _ => HiddenAct::SiluGate,
         };
 
@@ -839,9 +835,7 @@ impl ModelConfig {
 
         let (n_experts, n_experts_used, intermediate_size) = match model_type {
             Some("qwen3moe") => (
-                v.get("num_experts")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize,
+                v.get("num_experts").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 v.get("num_experts_per_tok")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize,
@@ -1127,7 +1121,11 @@ impl ModelConfig {
     /// layers).
     pub fn layer_ffn_size(&self, layer: usize) -> usize {
         match &self.gemma4 {
-            Some(g4) => g4.ffn_sizes.get(layer).copied().unwrap_or(self.intermediate_size),
+            Some(g4) => g4
+                .ffn_sizes
+                .get(layer)
+                .copied()
+                .unwrap_or(self.intermediate_size),
             None => self.intermediate_size,
         }
     }
@@ -1247,9 +1245,7 @@ impl ModelConfig {
 
     /// Effective attention scale for layer `il`.
     pub fn layer_attn_scale(&self, head_dim: usize) -> f32 {
-        let denom = self
-            .attn_scale_denominator
-            .unwrap_or(head_dim as f32);
+        let denom = self.attn_scale_denominator.unwrap_or(head_dim as f32);
         1.0 / denom.sqrt()
     }
 
@@ -1500,7 +1496,6 @@ mod tests {
         assert_eq!(c.architecture, Architecture::Gemma);
     }
 
-
     #[test]
     fn test_from_hf_json_gemma4_text_config() {
         // E2B-shaped (scaled down): nested text_config, layer_types array,
@@ -1545,7 +1540,13 @@ mod tests {
         assert_eq!(g.rot_pairs_full, 64, "512 * 0.25 / 2");
         assert_eq!(g.kv_shared_layers, 4);
         assert_eq!(g.ple_dim, 256);
-        assert_eq!(g.ffn_sizes, vec![6144; 6].into_iter().chain(vec![12288; 4]).collect::<Vec<_>>());
+        assert_eq!(
+            g.ffn_sizes,
+            vec![6144; 6]
+                .into_iter()
+                .chain(vec![12288; 4])
+                .collect::<Vec<_>>()
+        );
         assert_eq!(c.layer_rope_theta(0), 10000.0, "SWA theta");
         assert_eq!(c.layer_rope_theta(4), 1000000.0, "full theta");
         assert_eq!(c.layer_attn_scale(512), 1.0, "self.scaling = 1.0");
@@ -1750,7 +1751,10 @@ mod tests {
                 expect_swa,
                 "layer {il} sliding={expect_swa}"
             );
-            assert_eq!(c.layer_sliding_window(il), if expect_swa { Some(1024) } else { None });
+            assert_eq!(
+                c.layer_sliding_window(il),
+                if expect_swa { Some(1024) } else { None }
+            );
         }
         assert_eq!(c.layer_rope_theta(0), 10000.0);
         assert_eq!(c.layer_rope_theta(5), 1000000.0);
@@ -1942,8 +1946,14 @@ mod kani_proofs {
         kani::assume(layer < cfg.num_layers);
         let sliding = cfg.layer_is_sliding(layer);
         assert!(sliding == g4.swa_pattern[layer]);
-        assert!(cfg.layer_head_dim(layer)
-            == if sliding { g4.head_dim_swa } else { g4.head_dim_full });
+        assert!(
+            cfg.layer_head_dim(layer)
+                == if sliding {
+                    g4.head_dim_swa
+                } else {
+                    g4.head_dim_full
+                }
+        );
         if sliding {
             assert!(cfg.layer_sliding_window(layer).is_some());
         }

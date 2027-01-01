@@ -1,5 +1,5 @@
 use nixl_sys::{
-    Agent, MemoryRegion, MemType, NixlDescriptor, NotificationMap, OptArgs, XferDescList, XferOp,
+    Agent, MemType, MemoryRegion, NixlDescriptor, NotificationMap, OptArgs, XferDescList, XferOp,
     XferStatus,
 };
 use std::time::{Duration, Instant};
@@ -42,16 +42,23 @@ fn pattern(i: usize) -> u8 {
 }
 
 fn checksum(buf: &[u8]) -> u64 {
-    buf.iter()
-        .enumerate()
-        .fold(0u64, |a, (i, &b)| a.wrapping_mul(31).wrapping_add(b as u64).wrapping_add(i as u64))
+    buf.iter().enumerate().fold(0u64, |a, (i, &b)| {
+        a.wrapping_mul(31)
+            .wrapping_add(b as u64)
+            .wrapping_add(i as u64)
+    })
 }
 
 fn main() {
-    let mode = std::env::args().nth(1).expect("usage: fab <recv|send> [remote-md-file] [remote-addr]");
+    let mode = std::env::args()
+        .nth(1)
+        .expect("usage: fab <recv|send> [remote-md-file] [remote-addr]");
     if mode == "recv" {
         let agent = ucx_agent("tp-fab-recv");
-        let mut buf = DramBuf { data: vec![0u8; BUF_BYTES], _handle: None };
+        let mut buf = DramBuf {
+            data: vec![0u8; BUF_BYTES],
+            _handle: None,
+        };
         let handle = agent.register_memory(&buf, None).expect("register");
         buf._handle = Some(handle);
         let md = agent.get_local_md().expect("local md");
@@ -60,18 +67,29 @@ fn main() {
         out.write_all(&md).unwrap();
         drop(out);
         eprintln!("RECV_ADDR {:x}", buf.data.as_ptr() as usize);
-        eprintln!("recv: announced {} bytes md, waiting for notification", md.len());
+        eprintln!(
+            "recv: announced {} bytes md, waiting for notification",
+            md.len()
+        );
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut notifs = NotificationMap::new().expect("notif map");
         loop {
-            agent.get_notifications(&mut notifs, None).expect("get notifs");
+            agent
+                .get_notifications(&mut notifs, None)
+                .expect("get notifs");
             let mut found = false;
             for agent_name in notifs.agents() {
                 let agent_name = agent_name.expect("agent name");
                 let n = notifs.get_notifications_size(&agent_name).expect("size");
                 for i in 0..n {
-                    let msg = notifs.get_notification_bytes(&agent_name, i).expect("notif");
-                    eprintln!("recv: notif from {}: {:?}", agent_name, String::from_utf8_lossy(&msg));
+                    let msg = notifs
+                        .get_notification_bytes(&agent_name, i)
+                        .expect("notif");
+                    eprintln!(
+                        "recv: notif from {}: {:?}",
+                        agent_name,
+                        String::from_utf8_lossy(&msg)
+                    );
                     if msg == b"FAB_DONE" {
                         found = true;
                     }
@@ -95,12 +113,18 @@ fn main() {
     } else if mode == "send" {
         let md_file = std::env::args().nth(2).expect("send needs remote md file");
         let remote_addr = usize::from_str_radix(
-            std::env::args().nth(3).expect("send needs remote addr").trim_start_matches("0x"),
+            std::env::args()
+                .nth(3)
+                .expect("send needs remote addr")
+                .trim_start_matches("0x"),
             16,
         )
         .expect("addr parse");
         let agent = ucx_agent("tp-fab-send");
-        let mut buf = DramBuf { data: vec![0u8; BUF_BYTES], _handle: None };
+        let mut buf = DramBuf {
+            data: vec![0u8; BUF_BYTES],
+            _handle: None,
+        };
         for (i, b) in buf.data.iter_mut().enumerate() {
             *b = pattern(i);
         }
@@ -115,7 +139,8 @@ fn main() {
         remote.add_desc(remote_addr, BUF_BYTES, 0);
         let mut args = OptArgs::new().expect("opt args");
         args.set_has_notification(true).expect("set notif flag");
-        args.set_notification_message(b"FAB_DONE").expect("set notif msg");
+        args.set_notification_message(b"FAB_DONE")
+            .expect("set notif msg");
         let t0 = Instant::now();
         let req = agent
             .create_xfer_req(XferOp::Write, &local, &remote, &remote_name, Some(&args))
