@@ -921,9 +921,12 @@ mod kani_proofs {
             &qweight, &scales, &qzeros, &g_idx, n, k, &cfg_gptq(8), &mut out,
         )
         .unwrap();
-        for v in &out {
-            assert!(*v >= -16.0 && *v <= 15.0);
-        }
+        // Symbolic-index bound check: one symbolic element covers the
+        // whole output (the loop form needs unwind >= n*k -- the
+        // round-9 sizing lesson).
+        let idx: usize = kani::any();
+        kani::assume(idx < n * k);
+        assert!(out[idx] >= -16.0 && out[idx] <= 15.0);
     }
 
     /// AWQ dequant, fully symbolic packed words over a concrete shape
@@ -944,9 +947,9 @@ mod kani_proofs {
         let scales: Vec<u16> = vec![one_f16(); 16];
         let mut out = vec![0f32; n * k];
         awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(8), &mut out).unwrap();
-        for v in &out {
-            assert!(*v >= -15.0 && *v <= 15.0);
-        }
+        let idx: usize = kani::any();
+        kani::assume(idx < n * k);
+        assert!(out[idx] >= -15.0 && out[idx] <= 15.0);
     }
 
     /// The GPTQ packing roundtrip (the Tier-0 shard): a symbolic word
