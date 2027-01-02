@@ -257,6 +257,13 @@ pub struct VramBuffer {
     buf: cuda_core::DeviceBuffer<u8>,
     stream: std::sync::Arc<cuda_core::Stream>,
     handle: Option<nixl_sys::RegistrationHandle>,
+    /// Pinned pre-faulted D2H staging for `read_range` (#70 rung 2: the
+    /// org#12 exposure class -- a pageable D2H into fresh anon memory
+    /// wedges on the GB10s from ~512 KiB; the current slot slices are
+    /// KB-class but the funded staging-copy round's A2 form relays
+    /// GiB-class payloads through exactly this path).  Byte-typed, grows
+    /// geometrically, reused (the `e87100d7` pattern).
+    d2h_staging: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
 }
 
 #[cfg(feature = "nixl-vram")]
@@ -279,6 +286,7 @@ impl VramBuffer {
             buf,
             stream,
             handle: None,
+            d2h_staging: std::cell::RefCell::new(None),
         })
     }
 
@@ -307,6 +315,7 @@ impl VramBuffer {
             buf,
             stream,
             handle: None,
+            d2h_staging: std::cell::RefCell::new(None),
         })
     }
 
@@ -317,25 +326,41 @@ impl VramBuffer {
     /// is the recorded v1 limit; zero-copy device-side parsing is the
     /// follow-up.
     pub fn read_range(&self, off: usize, len: usize) -> Result<Vec<u8>, TransferError> {
-        let mut host = vec![0u8; len];
         if len == 0 {
-            return Ok(host);
+            return Ok(Vec::new());
         }
         let src = (self.buf.cu_deviceptr() as usize + off) as cuda_core::sys::CUdeviceptr;
+        // Pinned pre-faulted staging (see the field doc): one DtoHAsync
+        // into page-locked memory, sync, host copy out -- byte-identical
+        // to the pageable download, different staging.
         // safety: off+len <= the allocation (caller is the arena owner
-        // applying arena_layout arithmetic); host outlives the synchronize.
-        unsafe {
-            cuda_core::memory::memcpy_dtoh_async(
-                host.as_mut_ptr(),
-                src,
-                len,
-                self.stream.cu_stream(),
-            )
-        }
-        .map_err(|e| TransferError::Backend(format!("cuda D2H: {e}")))?;
-        self.stream
-            .synchronize()
-            .map_err(|e| TransferError::Backend(format!("cuda D2H sync: {e}")))?;
+        // applying arena_layout arithmetic); staging holds `len` bytes and
+        // outlives the synchronize inside this block.
+        let host = {
+            let mut staging = self.d2h_staging.borrow_mut();
+            if staging.as_ref().map(|b| b.len() < len).unwrap_or(true) {
+                let cur = staging.as_ref().map(|b| b.len()).unwrap_or(0);
+                let new_len = cur.saturating_mul(2).max(len);
+                let ctx = self.stream.context().clone();
+                *staging = Some(cuda_core::PinnedHostBuffer::zeroed(&ctx, new_len).map_err(
+                    |e| TransferError::Backend(format!("vram pinned D2H staging alloc: {e}")),
+                )?);
+            }
+            let buf = staging.as_mut().expect("vram pinned D2H staging");
+            unsafe {
+                cuda_core::memory::memcpy_dtoh_async(
+                    buf.as_mut_ptr(),
+                    src,
+                    len,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| TransferError::Backend(format!("cuda D2H: {e}")))?;
+            self.stream
+                .synchronize()
+                .map_err(|e| TransferError::Backend(format!("cuda D2H sync: {e}")))?;
+            buf.as_slice()[..len].to_vec()
+        };
         Ok(host)
     }
 
