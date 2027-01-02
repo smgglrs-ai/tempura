@@ -18,6 +18,10 @@ oxide-gemv = ["cutile"]
 openmp = []
 
 [build-dependencies]
+# cc: feature-conditional -- the `openmp` arm of build.rs compiles
+# src/openmp_gemv.c (-fopenmp); unused in default/cutile builds.
+# build-deps cannot be cfg-gated in Cargo, so the rationale lives here
+# (tempura#69 item 9; recorded-not-removed per the clippy round).
 cc = "1"
 
 [dependencies]
