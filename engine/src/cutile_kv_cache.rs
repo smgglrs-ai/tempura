@@ -239,6 +239,14 @@ pub struct CutileKvCache {
     /// num_elems is not a CAST_B multiple (kv_dim-512 models, odd token
     /// counts).  See [`Self::padded_cast_src`].
     f32_stage: Option<Arc<Tensor<f32>>>,
+    /// Pinned pre-faulted D2H staging for the mirror paths
+    /// (`sync_host_from_device` + the `append_device` fallback) — the
+    /// #70 rung-2 conversion: a pageable D2H into fresh anon memory
+    /// wedges on the GB10s from ~512 KiB (org#12) and the mirror prefix
+    /// reaches 4-64 MiB at real contexts.  Byte-typed, grows
+    /// geometrically to the max download, reused across layers and
+    /// calls (the `e87100d7` pattern).
+    d2h_staging: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
 }
 
 // SAFETY: Tensor<f32> and Stream hold raw CUDA pointers but tempura uses a
@@ -331,6 +339,7 @@ impl CutileKvCache {
             f16_stage: None,
             e4m3_stage: None,
             f32_stage: None,
+            d2h_staging: std::cell::RefCell::new(None),
             gpu_max_seq_len,
             host_stale: false,
             block_table_dev: None,
@@ -429,6 +438,7 @@ impl CutileKvCache {
             f16_stage: None,
             e4m3_stage: None,
             f32_stage: None,
+            d2h_staging: std::cell::RefCell::new(None),
             pool: Some(pool),
             base_page,
             run_pages,
@@ -795,17 +805,27 @@ impl CutileKvCache {
         v_new: &Arc<Tensor<f32>>,
         num_new_tokens: usize,
     ) -> Result<(), KernelError> {
-        use cuda_core::sys::CUdeviceptr;
-
-        // Update host mirror (D->H).
-        let k_host_new: Vec<f32> = k_new
-            .to_host_vec()
-            .sync_on(&self.stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-        let v_host_new: Vec<f32> = v_new
-            .to_host_vec()
-            .sync_on(&self.stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        // Update host mirror (D->H) through the pinned pre-faulted staging
+        // (the #70 rung-2 conversion): the prefill-fallback arm downloads
+        // chunk * kv_dim * 4 bytes per K/V -- 2 MiB each at a 512-token
+        // chunk, the org#12 never-completes band; decode's 4-KiB append
+        // is clean by size but rides the same path for uniformity.
+        let (k_host_new, v_host_new) = {
+            let stream = &self.stream;
+            let staging_cell = &self.d2h_staging;
+            let download = |t: &Arc<Tensor<f32>>| -> Result<Vec<f32>, KernelError> {
+                let n_bytes = t.size() * std::mem::size_of::<f32>();
+                let staging = Self::d2h_pinned(
+                    stream,
+                    staging_cell,
+                    t.device_pointer().cu_deviceptr(),
+                    n_bytes,
+                )?;
+                let bytes = &staging.as_ref().expect("kv pinned D2H staging").as_slice()[..n_bytes];
+                Ok(bytemuck::cast_slice::<u8, f32>(bytes).to_vec())
+            };
+            (download(k_new)?, download(v_new)?)
+        };
         self.append_host(layer, &k_host_new, &v_host_new, num_new_tokens);
 
         // GPU D->D: copy k_new/v_new into the flat GPU cache at the current
@@ -1063,6 +1083,41 @@ impl CutileKvCache {
         Ok(())
     }
 
+    /// One DtoHAsync into page-locked, pre-faulted host memory, stream
+    /// sync -- the pinned mirror-download primitive (the `e87100d7` /
+    /// `download_pinned` pattern, #70 rung 2).  Returns the staging
+    /// buffer borrowed; the caller reads `as_slice()[..n_bytes]` and
+    /// converts/copy-out.  Byte-identical to the pageable download,
+    /// different staging.  An associated fn (not `&self`) so callers
+    /// can hold it alongside disjoint `&mut` field borrows.
+    fn d2h_pinned<'a>(
+        stream: &Arc<Stream>,
+        staging_cell: &'a std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
+        src: cuda_core::sys::CUdeviceptr,
+        n_bytes: usize,
+    ) -> Result<std::cell::RefMut<'a, Option<cuda_core::PinnedHostBuffer<u8>>>, KernelError> {
+        let mut staging = staging_cell.borrow_mut();
+        if staging.as_ref().map(|b| b.len() < n_bytes).unwrap_or(true) {
+            let cur = staging.as_ref().map(|b| b.len()).unwrap_or(0);
+            let new_len = cur.saturating_mul(2).max(n_bytes);
+            let ctx = stream.context().clone();
+            *staging = Some(
+                cuda_core::PinnedHostBuffer::zeroed(&ctx, new_len).map_err(|e| {
+                    KernelError::InvalidConfig(format!("kv pinned D2H staging alloc: {e}"))
+                })?,
+            );
+        }
+        let buf = staging.as_mut().expect("kv pinned D2H staging");
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<u8>(buf.as_mut_ptr(), src, n_bytes, stream.cu_stream())
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("kv pinned D->H copy: {e}")))?;
+        stream
+            .synchronize()
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(staging)
+    }
+
     /// Rebuild the host mirror from the GPU cache for all layers up to `kv_len`.
     ///
     /// Must be called before switching to the CPU attention fallback after a
@@ -1085,95 +1140,39 @@ impl CutileKvCache {
         let base_off = self.kv_base_byte_offset();
         let elem = self.k_device.elem_size();
         let dtype = self.k_device.kv_dtype();
-        // f16/e4m3 pools download into a raw-bits staging and convert on
-        // the host via the SHARED e4m3/f16 helpers (the DRAM-tier mirror
-        // stays f32 for now).
-        let mut f16_tmp: Vec<u16> = if dtype == KvDtype::F16 {
-            vec![0u16; len]
-        } else {
-            Vec::new()
-        };
-        let mut e4m3_tmp: Vec<u8> = if dtype == KvDtype::E4M3 {
-            vec![0u8; len]
-        } else {
-            Vec::new()
-        };
+        // All three dtype arms download through the PINNED PRE-FAULTED
+        // staging (the #70 rung-2 conversion: a pageable D2H into fresh
+        // anon memory wedges on the GB10s from ~512 KiB and this
+        // prefix reaches 4-64 MiB at real contexts).  f16/e4m3 pools
+        // convert on the host via the SHARED e4m3/f16 helpers (the
+        // DRAM-tier mirror stays f32 for now).
+        let stream = &self.stream;
+        let staging_cell = &self.d2h_staging;
+        let n_bytes = len * elem;
         for layer in 0..self.n_layers {
             // Offset D2H (raw memcpy): pooled mode must NOT download the
             // whole pool tensor (to_host_vec) -- the pool can be tens of
             // GB while the live prefix is small.
             let k_src = self.k_device.ptr(layer) + base_off;
             let v_src = self.v_device.ptr(layer) + base_off;
-            if dtype == KvDtype::F16 {
-                for (src, mirror) in [(k_src, &mut self.k_host), (v_src, &mut self.v_host)] {
-                    unsafe {
-                        let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
-                            f16_tmp.as_mut_ptr() as *mut _,
-                            src,
-                            len * elem,
-                            self.stream.cu_stream(),
-                        );
-                        if rc != 0 {
-                            return Err(KernelError::InvalidConfig(format!(
-                                "sync_host f16 D2H rc={rc}"
-                            )));
+            for (src, mirror) in [(k_src, &mut self.k_host), (v_src, &mut self.v_host)] {
+                let staging = Self::d2h_pinned(stream, staging_cell, src, n_bytes)?;
+                let bytes = &staging.as_ref().expect("kv pinned D2H staging").as_slice()[..n_bytes];
+                match dtype {
+                    KvDtype::F16 => {
+                        let src16: &[u16] = bytemuck::cast_slice(bytes);
+                        crate::kv_cache::f16_bits_to_f32_slice(src16, &mut mirror[layer][..len]);
+                    }
+                    KvDtype::E4M3 => {
+                        let dst = &mut mirror[layer][..len];
+                        for (d, &b) in dst.iter_mut().zip(bytes.iter()) {
+                            *d = tempura_kernels::e4m3::e4m3_bits_to_f32(b);
                         }
                     }
-                    self.stream
-                        .synchronize()
-                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-                    let dst = &mut mirror[layer][..len];
-                    crate::kv_cache::f16_bits_to_f32_slice(&f16_tmp, dst);
-                }
-                continue;
-            }
-            if dtype == KvDtype::E4M3 {
-                for (src, mirror) in [(k_src, &mut self.k_host), (v_src, &mut self.v_host)] {
-                    unsafe {
-                        let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
-                            e4m3_tmp.as_mut_ptr() as *mut _,
-                            src,
-                            len * elem,
-                            self.stream.cu_stream(),
-                        );
-                        if rc != 0 {
-                            return Err(KernelError::InvalidConfig(format!(
-                                "sync_host e4m3 D2H rc={rc}"
-                            )));
-                        }
+                    KvDtype::F32 => {
+                        let src32: &[f32] = bytemuck::cast_slice(bytes);
+                        mirror[layer][..len].copy_from_slice(src32);
                     }
-                    self.stream
-                        .synchronize()
-                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-                    let dst = &mut mirror[layer][..len];
-                    for (d, &b) in dst.iter_mut().zip(e4m3_tmp.iter()) {
-                        *d = tempura_kernels::e4m3::e4m3_bits_to_f32(b);
-                    }
-                }
-                continue;
-            }
-            unsafe {
-                let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
-                    self.k_host[layer].as_mut_ptr() as *mut _,
-                    k_src,
-                    len * elem,
-                    self.stream.cu_stream(),
-                );
-                if rc != 0 {
-                    return Err(KernelError::InvalidConfig(format!(
-                        "sync_host k D2H rc={rc}"
-                    )));
-                }
-                let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
-                    self.v_host[layer].as_mut_ptr() as *mut _,
-                    v_src,
-                    len * elem,
-                    self.stream.cu_stream(),
-                );
-                if rc != 0 {
-                    return Err(KernelError::InvalidConfig(format!(
-                        "sync_host v D2H rc={rc}"
-                    )));
                 }
             }
         }
@@ -1270,6 +1269,7 @@ impl CutileKvCache {
                 f16_stage: None,
                 e4m3_stage: None,
                 f32_stage: None,
+                d2h_staging: std::cell::RefCell::new(None),
             })
             .collect()
     }
