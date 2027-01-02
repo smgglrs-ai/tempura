@@ -29,9 +29,18 @@ LLAMA_PPL=${LLAMA_PPL:-2.0807}
 ARCH_BAND=${ARCH_BAND:-1.10}
 W0=${W0:-$HOME/Code/github.com/smgglrs-ai/tempura-nemo-tp3}
 BIN="$W0/target/release/examples/nemo_gate"
-SHARD0=${SHARD0:-/dev/shm/official3-r0.gguf}
-SHARD1=${SHARD1:-/dev/shm/official3-r1.gguf}
-SHARD2=${SHARD2:-/dev/shm/official3-r2.gguf}
+# #50 A2 (the staging-copy round): the shards live on DISK (the /home
+# class) — the relay target moved /dev/shm -> disk. The tmpfs hop was the
+# OOM's real term (82 GB of never-evictable anon-LRU + the 72-GB staging
+# anon = 152 GB on a 123-GB node); the page cache holds the source
+# EVICTABLY and the kernel reclaims it under the staging populate's
+# pressure (the A2b proof: 31 GB reclaimed). The tmpfs remount + the
+# swappiness-pair emergency drop out of the bring-up; the shards survive
+# reboots. The staging copy goes disk-bound (~54 s one-time per rank, the
+# price of not OOMing).
+SHARD0=${SHARD0:-$HOME/data-relayed/official3-r0.gguf}
+SHARD1=${SHARD1:-$HOME/data-relayed/official3-r1.gguf}
+SHARD2=${SHARD2:-$HOME/data-relayed/official3-r2.gguf}
 CORPUS=$HOME/.cache/tempura/eval/wikitext-2-raw/wiki.test.raw
 if [ -n "${WORK:-}" ]; then mkdir -p "$WORK"; else
     WORK=$(mktemp -d /tmp/opencode/nemo-tp3-official.XXXX); fi
@@ -42,9 +51,9 @@ GPU_ENV=""
 # registers the wire buffers DEVICEMAP + prints COMPOSITE_ENGAGED on
 # both classes (criterion 5's witness at the wire level; the bridge
 # line assertion below stays CLASS=gpu-only). The GPU-class arm at the
-# official scale OOMs (the staging copy + the tmpfs shard = 152 GB on
-# a 123-GB node — the R7g bridge design's gap at the 240-GiB class,
-# routed as the honest delta); the CPU-composed arms carry the gates.
+# official scale runs through the A2 DISK staging (the tmpfs hop
+# eliminated — #50's staging-copy round; the R8-era 152-GB OOM is gone,
+# the staging copy goes disk-bound ~54 s one-time per rank).
 COMPOSITE_ENV="TEMPURA_WIRE_COMPOSITE=1"
 if [ "$CLASS" = gpu ]; then
     FEATS=uverbs,cutile

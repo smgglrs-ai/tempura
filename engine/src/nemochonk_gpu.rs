@@ -434,6 +434,68 @@ pub fn nemo_gpu() -> Option<Arc<NemoGpuModel>> {
     NEMO_GPU.get().cloned()
 }
 
+/// #50 A2 (the staging-copy round): the memory-arithmetic witness — VmHWM
+/// plus the node-level floor terms at every staging milestone, so the
+/// bring-up gate can assert the measured bands (the probe-ladder
+/// discipline: the numbers the design priced are the numbers the gate
+/// reads, from the same /proc sources).
+fn mem_line(tag: &str) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let hwm = status
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))
+        .and_then(|l| {
+            l.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let mi = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let get = |k: &str| {
+        mi.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| {
+                l.split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    };
+    let avail = get("MemAvailable:");
+    let cached = get("Cached:");
+    let swap_total = get("SwapTotal:");
+    let swap_free = get("SwapFree:");
+    eprintln!(
+        "[nemo-gpu][mem] {tag} VmHWM={hwm}kB MemAvailable={}MB Cached={}MB SwapUsed={}MB",
+        avail / 1024,
+        cached / 1024,
+        swap_total.saturating_sub(swap_free) / 1024,
+    );
+}
+
+/// #50 A2: the source-class witness — the /proc/self/maps pathname backing
+/// the given host address (the staging sources must ride the EVICTABLE
+/// disk page cache; a tmpfs-backed mapping silently reintroduces the
+/// never-evictable OOM term the redesign removed).
+fn mapping_path_of(addr: usize) -> Option<String> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut parts = line.splitn(6, ' ');
+        let range = parts.next()?;
+        let (lo, hi) = range.split_once('-')?;
+        let lo: usize = lo.parse().ok()?;
+        let hi: usize = hi.parse().ok()?;
+        if addr >= lo && addr < hi {
+            return line
+                .rsplit(' ')
+                .next()
+                .filter(|p| !p.is_empty())
+                .map(|p| p.to_string());
+        }
+    }
+    None
+}
+
 impl NemoGpuModel {
     pub fn new(
         qw: &QuantizedWeights,
@@ -578,6 +640,28 @@ impl NemoGpuModel {
             "[nemo-gpu] staging {total} bytes ({:.1} GiB) of expert blobs",
             total as f64 / (1 << 30) as f64
         );
+        // #50 A2 (the staging-copy round): the source re-sourced from the
+        // EVICTABLE disk page cache — the relay target moved /dev/shm ->
+        // disk, so the staging copy's reads fault page-cache pages that
+        // the kernel can reclaim under the anon populate's pressure (the
+        // probe-ladder A2b proof: 31 GB reclaimed during populate). The
+        // tmpfs hop (never-evictable anon-LRU) was the OOM's real term.
+        if let Some(&(src0, _, _, _, _)) = blob_meta.first() {
+            match mapping_path_of(src0 as usize) {
+                Some(p) if p.starts_with("/dev/shm") => {
+                    eprintln!(
+                        "[nemo-gpu][mem] SOURCE IS TMPFS-BACKED ({p}) — the A2 eviction \
+                         discipline is a no-op and the staging arithmetic does NOT hold; \
+                         relay the shard to a disk-backed path"
+                    );
+                }
+                Some(p) => {
+                    eprintln!("[nemo-gpu][mem] source mapping: {p} (disk page-cache class)");
+                }
+                None => eprintln!("[nemo-gpu][mem] source mapping: <unmapped?>"),
+            }
+        }
+        mem_line("staging-start");
         let staging_base = unsafe {
             let p = libc::mmap(
                 std::ptr::null_mut(),
@@ -592,6 +676,7 @@ impl NemoGpuModel {
             }
             p as *mut u8
         };
+        mem_line("anon-populated");
         // REGISTER FIRST, WRITE SECOND (the round-32/33 composite
         // protocol): the registration of pre-written pages races the
         // device-side PTE setup on this driver -- reads then fault or
@@ -626,7 +711,10 @@ impl NemoGpuModel {
             "[nemo-gpu] registered {total} bytes (dev base {dev_base:#x}) in {:.1}s",
             t_reg.elapsed().as_secs_f32()
         );
+        mem_line("registered");
         let t_copy = std::time::Instant::now();
+        // #50 A2: the evict-behind bisect (the memory-gate's A/B arm).
+        let no_evict = std::env::var("TEMPURA_NO_A2_EVICT").as_deref() == Ok("1");
         {
             // REPACK while copying: each expert row's 17-byte ggml blocks
             // -> [KB*16 contiguous data bytes][KB scale bytes] (same row
@@ -651,12 +739,52 @@ impl NemoGpuModel {
                     }
                 }
                 off += len;
+                // #50 A2 (the staging-copy round): evict-behind — once a
+                // blob's rows are repacked the bridge never reads the
+                // source again, so drop the pages behind the copy cursor
+                // and keep the copy's page-cache window bounded at one
+                // blob instead of accumulating the whole EP block (the
+                // probe-ladder arithmetic: peak ~= pinned anon + the
+                // window). 64-KiB alignment is the GB10 page size; on
+                // smaller-page hosts the aligned range merely extends a
+                // page into the neighbor tensor, which re-faults on
+                // demand (a read-only mapping can never dirty).
+                // Bisect: TEMPURA_NO_A2_EVICT=1.
+                if !no_evict {
+                    let pg = 65536usize;
+                    let s = (src as usize) & !(pg - 1);
+                    let e = ((src as usize) + len + pg - 1) & !(pg - 1);
+                    unsafe {
+                        libc::madvise(s as *mut libc::c_void, e - s, libc::MADV_DONTNEED);
+                    }
+                }
             }
         }
         eprintln!(
             "[nemo-gpu] blob repack+copy done in {:.1}s",
             t_copy.elapsed().as_secs_f32()
         );
+        // #50 A2: the staging checksum — a page-strided FNV-64 over the
+        // staged bytes (64 B per 64-KiB window, riding the just-copied
+        // cache; a full-width byte fold would cost a scalar pass over
+        // 67 GiB). The gate compares this across the three source-cache
+        // states: identical hashes == the staged bytes are
+        // cache-state-independent. The layout ground-truth check below
+        // carries the per-probe correctness leg.
+        {
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mut p = 0usize;
+            while p < total {
+                let w = (total - p).min(64);
+                let s = unsafe { std::slice::from_raw_parts(staging_base.add(p), w) };
+                for &b in s {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+                p += 65536;
+            }
+            eprintln!("[nemo-gpu] staging checksum fnv64={h:016x} ({total} bytes, page-strided)");
+        }
+        mem_line("copied");
         // THE LAYOUT GROUND-TRUTH CHECK: the staged bytes vs the LOADER's
         // own per-expert views (get_typed returns the fused tensor's
         // e-th slice -- if my e-stride assumption were wrong, every probe
@@ -742,6 +870,11 @@ impl NemoGpuModel {
                 return Err("nemo_gpu: staged layout diverges from the loader's expert views".into());
             }
         }
+        // #50 A2: the post-check witness — the evict-behind has dropped the
+        // copied source ranges; the probed views re-faulted on demand (the
+        // discipline's correctness leg: reads through dropped pages are
+        // just faults, never errors).
+        mem_line("layout-checked");
         let range = RegisteredRange {
             host_start: staging_base as usize,
             len: total,

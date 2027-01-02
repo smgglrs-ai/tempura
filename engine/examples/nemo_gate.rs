@@ -651,6 +651,44 @@ fn main() {
         tp_ring::bootstrap::coordinator(world, port).unwrap();
         return;
     }
+    // #50 A2 (the staging-copy round): the d33b-local staging gate — the
+    // full bridge build (the loader open+populate from DISK, the register-
+    // first anon staging, the repack-copy from the disk mmap, the
+    // evict-behind + checksum + memory-arithmetic witnesses, the layout
+    // ground-truth check) with NO fabric: the cache-state gate runs one
+    // node. The #53 TP=3 demonstration composes this with the triangle.
+    if mode == "staging-gate" {
+        #[cfg(not(feature = "cutile"))]
+        {
+            println!("FAIL: staging-gate needs the cutile feature (the bridge's GPU class)");
+            std::process::exit(1);
+        }
+        #[cfg(feature = "cutile")]
+        {
+            if std::env::var("TEMPURA_NEMO_GPU").as_deref() != Ok("1") {
+                println!("FAIL: staging-gate needs TEMPURA_NEMO_GPU=1 (the class-pinning audit)");
+                std::process::exit(1);
+            }
+            let shard = load_tp_shard(model_path);
+            let t = std::time::Instant::now();
+            match tempura_engine::nemochonk_gpu::init_nemo_gpu_tp(
+                &shard.qw,
+                &shard.config,
+                Some(&shard.dims),
+            ) {
+                Ok(_) => println!(
+                    "NEMO-STAGING-GATE PASS rank={} bridge ready in {:.1}s",
+                    shard.dims.base.rank,
+                    t.elapsed().as_secs_f32()
+                ),
+                Err(e) => {
+                    println!("FAIL: NEMO-STAGING-GATE bridge: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
 
     let t0 = std::time::Instant::now();
     let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(model_path)
