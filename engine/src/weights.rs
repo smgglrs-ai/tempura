@@ -1224,23 +1224,6 @@ impl QuantizedWeights {
         }
     }
 
-    pub fn build_q2_lut_tiled(&mut self, tensor_shapes: &HashMap<String, (usize, usize)>) {
-        use rayon::prelude::*;
-        let names: Vec<String> = self.mmap_q2.keys().cloned().collect();
-        let results: Vec<_> = names
-            .par_iter()
-            .filter_map(|name| {
-                let &(n, k) = tensor_shapes.get(name)?;
-                let q2_data = self.get_q2(name)?;
-                let tiled = tempura_kernels::quantized::q2_lut_repack(q2_data, n, k);
-                Some((name.clone(), tiled, n, k))
-            })
-            .collect();
-        for (name, tiled, n, k) in results {
-            self.q2_tiled.insert(name, (tiled, n, k));
-        }
-    }
-
     pub fn build_tl2_from_i2s(&mut self, tensor_shapes: &HashMap<String, (usize, usize)>) {
         let names: Vec<String> = self
             .i2s_tensors

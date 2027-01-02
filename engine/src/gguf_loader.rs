@@ -3756,7 +3756,6 @@ impl GgufLoader {
             .get("general.architecture")
             .and_then(|v| v.as_str())
             .unwrap_or("llama");
-        let q2_shapes = self.q2_tensor_shapes();
         let q4k_shapes = self.q4k_tensor_shapes();
         let q6k_shapes = self.q6k_tensor_shapes();
         let mut typed_tensors = HashMap::new();
@@ -3903,16 +3902,6 @@ impl GgufLoader {
             qw.build_tl2_from_i2s(&i2s_shapes);
         }
 
-        if !q2_shapes.is_empty() {
-            let t = std::time::Instant::now();
-            qw.build_q2_lut_tiled(&q2_shapes);
-            eprintln!(
-                "[Q2_0] LUT tiled repack: {} tensors in {:.1}s",
-                q2_shapes.len(),
-                t.elapsed().as_secs_f64()
-            );
-        }
-
         if !q4k_shapes.is_empty() {
             qw.build_q4k_repacked(&q4k_shapes);
         }
@@ -3978,23 +3967,6 @@ impl GgufLoader {
                         shapes.insert(key, (dims[1] as usize, dims[0] as usize));
                     }
                 }
-            }
-        }
-        shapes
-    }
-
-    pub fn q2_tensor_shapes(&self) -> HashMap<String, (usize, usize)> {
-        let shapes = HashMap::new();
-        let _arch = self.arch_name();
-        let _q2_count = 0usize;
-        for &(_, _, dtype) in self.mmap_ranges.values() {
-            if dtype == GgmlType::Q2_0 {
-                // Type 42 is the UPSTREAM ggml Q2_0 (QK=64, 18 B) since
-                // Bonsai 2 -- served through the typed registry path. The
-                // legacy gen-1 PrismML layout (QK=128, 34 B) that fed the
-                // LUT/tiled kernels is dropped: current llama.cpp cannot
-                // load those files either.
-                continue;
             }
         }
         shapes
