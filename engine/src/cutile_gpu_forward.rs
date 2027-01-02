@@ -8677,11 +8677,10 @@ impl CutileGpuModel {
     fn pf_dump_op(&self, tag: &str, layer: usize, t: &Arc<Tensor<f32>>) {
         if let Ok(dir) = std::env::var("TEMPURA_PF_DUMP_OPS") {
             use std::io::Write;
-            let host = t
-                .clone()
-                .to_host_vec()
-                .sync_on(self.matmul.stream())
-                .expect("PF op dump dl");
+            // Pinned pre-faulted staging (the org#12 exposure class: a
+            // pageable D2H into a fresh Vec wedges on the GB10s from
+            // ~512 KiB) -- the #70 rung-2 conversion.
+            let host: Vec<f32> = self.download_pinned(t.device_pointer().cu_deviceptr(), t.size());
             let path = format!("{dir}/{tag}-L{layer}.bin");
             let mut f = std::fs::File::create(&path).unwrap();
             for v in host.iter() {
@@ -11370,18 +11369,12 @@ impl CutileGpuModel {
             )
             .unwrap_or_else(|e| panic!("mxfp4 prefill quant {weight_name}: {e}"));
         if self.debug_nan_trace {
-            let ab: Vec<f32> = Arc::clone(&a_eff)
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("dbg a");
-            let pb: Vec<u8> = Arc::clone(&packed)
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("dbg packed");
-            let sb: Vec<u8> = Arc::clone(&scales)
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("dbg scales");
+            let ab: Vec<f32> =
+                self.download_pinned(a_eff.device_pointer().cu_deviceptr(), a_eff.size());
+            let pb: Vec<u8> =
+                self.download_pinned(packed.device_pointer().cu_deviceptr(), packed.size());
+            let sb: Vec<u8> =
+                self.download_pinned(scales.device_pointer().cu_deviceptr(), scales.size());
             let asum: u64 = ab.iter().map(|v| v.to_bits() as u64).sum();
             let fresh_p = m_pad * k / 2;
             let fresh_s = (m_pad / 16) * (k / 32);
@@ -11466,10 +11459,8 @@ impl CutileGpuModel {
             }
         }
         if self.debug_nan_trace {
-            let ob: Vec<f32> = Arc::clone(&out)
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("dbg out");
+            let ob: Vec<f32> =
+                self.download_pinned(out.device_pointer().cu_deviceptr(), out.size());
             let osum: u64 = ob[..(m_pad * n).min(ob.len())]
                 .iter()
                 .map(|v| v.to_bits() as u64)
@@ -14827,10 +14818,10 @@ impl CutileGpuModel {
                 unsafe {
                     stream.synchronize().expect("diag sync");
                 }
-                let kv_len_host: Vec<f32> = Arc::clone(&self.d_kv_len)
-                    .to_host_vec()
-                    .sync_on(stream)
-                    .expect("diag d2h");
+                let kv_len_host: Vec<f32> = self.download_pinned(
+                    self.d_kv_len.device_pointer().cu_deviceptr(),
+                    self.d_kv_len.size(),
+                );
                 let kv_len_bits = kv_len_host[0].to_bits();
                 eprintln!("[diag] d_kv_len bits={kv_len_bits:#010x} -> kv_len={kv_len_bits}");
             }
@@ -15267,8 +15258,7 @@ impl CutileGpuModel {
     /// identical runs localizes the first op whose output is
     /// allocation-history-dependent (read-before-write scratch).
     fn nan_report(&self, label: &str, t: &Arc<Tensor<f32>>) {
-        let stream = self.matmul.stream();
-        let v = t.to_host_vec().sync_on(stream).expect("nan-trace download");
+        let v: Vec<f32> = self.download_pinned(t.device_pointer().cu_deviceptr(), t.size());
         let n = v.iter().filter(|x| x.is_nan()).count();
         let bits_sum: u64 = v.iter().map(|x| x.to_bits() as u64).sum();
         if n > 0 {
@@ -23637,11 +23627,10 @@ impl CutileGpuModel {
 
         if let Ok(path) = std::env::var("TEMPURA_PF_DUMP_HIDDEN") {
             use std::io::Write;
-            let host = hidden_dev
-                .clone()
-                .to_host_vec()
-                .sync_on(self.matmul.stream())
-                .expect("PF hidden dump dl");
+            let host: Vec<f32> = self.download_pinned(
+                hidden_dev.device_pointer().cu_deviceptr(),
+                hidden_dev.size(),
+            );
             let mut f = std::fs::File::create(&path).unwrap();
             for v in host.iter() {
                 f.write_all(&v.to_le_bytes()).unwrap();
@@ -23751,10 +23740,8 @@ impl CutileGpuModel {
         }
         if let Ok(path) = std::env::var("TEMPURA_PF_DUMP_NORMED") {
             use std::io::Write;
-            let host = last_dev
-                .to_host_vec()
-                .sync_on(self.matmul.stream())
-                .expect("PF dump dl");
+            let host: Vec<f32> =
+                self.download_pinned(last_dev.device_pointer().cu_deviceptr(), last_dev.size());
             let mut f = std::fs::File::create(&path).unwrap();
             for v in host.iter() {
                 f.write_all(&v.to_le_bytes()).unwrap();
@@ -29081,10 +29068,8 @@ impl CutileGpuModel {
         if !*ON.get_or_init(|| std::env::var("TEMPURA_Q4_PAD_AUDIT").is_ok()) {
             return;
         }
-        let host = cell
-            .to_host_vec()
-            .sync_on(self.matmul.stream())
-            .expect("q4_pad_operand audit: download failed");
+        let host: Vec<f32> =
+            self.download_pinned(cell.device_pointer().cu_deviceptr(), cell.size());
         let dirty = (valid..pad)
             .filter(|&i| host[i].to_bits() != 0)
             .collect::<Vec<_>>();
