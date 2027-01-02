@@ -483,8 +483,8 @@ fn mapping_path_of(addr: usize) -> Option<String> {
         let mut parts = line.splitn(6, ' ');
         let range = parts.next()?;
         let (lo, hi) = range.split_once('-')?;
-        let lo: usize = lo.parse().ok()?;
-        let hi: usize = hi.parse().ok()?;
+        let lo: usize = usize::from_str_radix(lo, 16).ok()?;
+        let hi: usize = usize::from_str_radix(hi, 16).ok()?;
         if addr >= lo && addr < hi {
             return line
                 .rsplit(' ')
