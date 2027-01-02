@@ -60,7 +60,7 @@ macro_rules! fmt_bench {
         // warmup (pool spin-up + allocator steady state)
         mul_mat_q($ggml, &w, &acts, &mut dst, $m, $n, $k);
         let mut best = f64::INFINITY;
-        let mut med = f64::INFINITY;
+        let med;
         let mut times = Vec::with_capacity($reps);
         for _ in 0..$reps {
             let t = Instant::now();
@@ -134,7 +134,7 @@ fn main() {
     let n: usize = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(4096);
     let k: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(4096);
     let reps: usize = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(3);
-    assert!(k % 256 == 0, "k must be % 256 (the tiled gate)");
+    assert!(k.is_multiple_of(256), "k must be % 256 (the tiled gate)");
     println!(
         "gemm_slice_bench: arms via env (default={:?}, NO_TILED_AVX512, NO_TILED_MM)",
         [

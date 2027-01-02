@@ -36,8 +36,8 @@ fn main() {
     let names: Vec<String> = qw
         .all_typed_names()
         .into_iter()
-        .chain(qw.typed_tensor_names().into_iter())
-        .chain(qw.f32_tensor_names().into_iter())
+        .chain(qw.typed_tensor_names())
+        .chain(qw.f32_tensor_names())
         .collect();
     let uniq: std::collections::BTreeSet<&str> = names.iter().map(|s| s.as_str()).collect();
     println!(
@@ -66,7 +66,7 @@ fn main() {
         }
     }
     println!("layer-0 mlp tensor names:");
-    for (n, _) in expert_shapes.iter() {
+    for n in expert_shapes.keys() {
         println!("  {n}");
     }
     println!("max expert id seen in names: {max_e}");

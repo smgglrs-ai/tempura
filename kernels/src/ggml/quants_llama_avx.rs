@@ -295,7 +295,7 @@ pub unsafe fn ggml_vec_dot_q1_0_q8_0_avx(n: usize, x: &[BlockQ1_0], y: &[BlockQ8
 pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let mut accum = _mm256_setzero_ps();
 
     while ib + 1 < nb {
@@ -351,7 +351,7 @@ pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(n: usize, x: &[BlockQ4_0], y: &[BlockQ8
 pub unsafe fn ggml_vec_dot_mxfp4_q8_0_avx(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32; // QK_MXFP4 = 32
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let values128 = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
     let m4b = _mm_set1_epi8(0x0f);
     let mut accum = _mm256_setzero_ps();
@@ -397,7 +397,7 @@ pub unsafe fn ggml_vec_dot_nvfp4_q8_0_avx(n: usize, x: &[BlockNvfp4], y: &[Block
     // QK_NVFP4 = 64, each nvfp4 block pairs with 2 q8_0 blocks
     let nb = n / 64;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let values128 = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
     let m4b = _mm_set1_epi8(0x0f);
     let mut accum = _mm256_setzero_ps();
@@ -511,7 +511,7 @@ pub unsafe fn ggml_vec_dot_q5_1_q8_1_avx(n: usize, x: &[BlockQ5_1], y: &[BlockQ8
 pub unsafe fn ggml_vec_dot_q8_0_q8_0_avx(n: usize, x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let mut accum = _mm256_setzero_ps();
 
     while ib + 1 < nb {
@@ -674,7 +674,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k_avx(n: usize, x: &[BlockQ3K], y: &[BlockQ8K
             (((aux[1] >> 4) & KMASK2) | (((aux[2] >> 6) & KMASK1) << 4)) as i32,
             (((aux[0] >> 4) & KMASK2) | (((aux[2] >> 4) & KMASK1) << 4)) as i32,
             ((aux[1] & KMASK2) | (((aux[2] >> 2) & KMASK1) << 4)) as i32,
-            ((aux[0] & KMASK2) | (((aux[2] >> 0) & KMASK1) << 4)) as i32,
+            ((aux[0] & KMASK2) | ((aux[2] & KMASK1) << 4)) as i32,
         );
         scales128 = _mm_sub_epi8(scales128, m32);
         let scales_0 = _mm_cvtepi8_epi16(scales128);
@@ -843,7 +843,7 @@ pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(n: usize, x: &[BlockIQ2XXS], y: &[Bl
             );
             let s2_1_0 = _mm_set_epi64x(
                 signs64((aux32[1] >> 7) as usize & 127) as i64,
-                signs64((aux32[1] >> 0) as usize & 127) as i64,
+                signs64(aux32[1] as usize & 127) as i64,
             );
             let s2_1_1 = _mm_set_epi64x(
                 signs64((aux32[1] >> 21) as usize & 127) as i64,
@@ -851,7 +851,7 @@ pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(n: usize, x: &[BlockIQ2XXS], y: &[Bl
             );
             let s2_2_0 = _mm_set_epi64x(
                 signs64((aux32[3] >> 7) as usize & 127) as i64,
-                signs64((aux32[3] >> 0) as usize & 127) as i64,
+                signs64(aux32[3] as usize & 127) as i64,
             );
             let s2_2_1 = _mm_set_epi64x(
                 signs64((aux32[3] >> 21) as usize & 127) as i64,
@@ -1050,9 +1050,9 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(n: usize, x: &[BlockIQ2XS], y: &[Bloc
             let dot3_1 = _mm_maddubs_epi16(q2_3_1, q8s_3_1);
             let dot4_0 = _mm_maddubs_epi16(q2_4_0, q8s_4_0);
             let dot4_1 = _mm_maddubs_epi16(q2_4_1, q8s_4_1);
-            let sc1_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 0)));
+            let sc1_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32)));
             let sc1_1 = _mm_cvtepi8_epi16(_mm_srli_si128(
-                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 0)),
+                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32)),
                 8,
             ));
             let sc2_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 1)));
@@ -1199,9 +1199,8 @@ pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(n: usize, x: &[BlockIQ2S], y: &[BlockQ
             let dot2_0 = _mm_maddubs_epi16(q2_2_0, q8s_2_0);
             let dot2_1 = _mm_maddubs_epi16(q2_2_1, q8s_2_1);
             // scales: use get_k4_shuffle but split lo/hi
-            let sh0 = get_k4_shuffle(ib32 + 0);
-            let sh1 =
-                _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32 + 0) * 32 + 16) as *const __m128i);
+            let sh0 = get_k4_shuffle(ib32);
+            let sh1 = _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add(ib32 * 32 + 16) as *const __m128i);
             let sh2 = get_k4_shuffle(ib32 + 1);
             let sh3 =
                 _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32 + 1) * 32 + 16) as *const __m128i);
@@ -1285,7 +1284,7 @@ pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(n: usize, x: &[BlockIQ3XXS], y: &[Bl
             std::ptr::copy_nonoverlapping(gas.add(ib32 * 4), aux32.as_mut_ptr() as *mut u8, 8);
             let s2_1_0 = _mm_set_epi64x(
                 signs64((aux32[0] >> 7) as usize & 127) as i64,
-                signs64((aux32[0] >> 0) as usize & 127) as i64,
+                signs64(aux32[0] as usize & 127) as i64,
             );
             let s2_1_1 = _mm_set_epi64x(
                 signs64((aux32[0] >> 21) as usize & 127) as i64,
@@ -1293,7 +1292,7 @@ pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(n: usize, x: &[BlockIQ3XXS], y: &[Bl
             );
             let s2_2_0 = _mm_set_epi64x(
                 signs64((aux32[1] >> 7) as usize & 127) as i64,
-                signs64((aux32[1] >> 0) as usize & 127) as i64,
+                signs64(aux32[1] as usize & 127) as i64,
             );
             let s2_2_1 = _mm_set_epi64x(
                 signs64((aux32[1] >> 21) as usize & 127) as i64,
@@ -1495,8 +1494,8 @@ pub unsafe fn ggml_vec_dot_iq1_s_q8_k_avx(n: usize, x: &[BlockIQ1S], y: &[BlockQ
         let mut sumi_1 = _mm_setzero_si128();
         let mut sumi_s = 0i32;
         for ib in (0..(QK_K / 32)).step_by(2) {
-            let qh0 = *qh.add(ib) as usize & 0xffff;
-            let qh1 = *qh.add(ib + 1) as usize & 0xffff;
+            let qh0 = *qh.add(ib) & 0xffff;
+            let qh1 = *qh.add(ib + 1) & 0xffff;
             let q1b_1_0 = _mm_set_epi64x(
                 IQ1S_GRID[*qs.add(1) as usize | ((qh0 << 5) & 0x700)] as i64,
                 IQ1S_GRID[*qs as usize | ((qh0 << 8) & 0x700)] as i64,
@@ -1582,7 +1581,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ
         let sc2 = *sc.add(2);
         let sc3 = *sc.add(3);
         let scale_u16 =
-            ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000)) as u16;
+            (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
         let mut sumi1_0 = _mm_setzero_si128();
         let mut sumi1_1 = _mm_setzero_si128();
         let mut sumi2_0 = _mm_setzero_si128();
@@ -1675,7 +1674,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ
             let dot4_0 = mul_add_epi8_sse(delta2_0, q8_2_0);
             let dot4_1 = mul_add_epi8_sse(delta2_1, q8_2_1);
             let sc_ib = *sc.add(ib / 2);
-            let mut sc1_0 = _mm_set1_epi16((sc_ib >> 0) as i16);
+            let mut sc1_0 = _mm_set1_epi16(sc_ib as i16);
             let mut sc1_1 = _mm_set1_epi16((sc_ib >> 3) as i16);
             let mut sc2_0 = _mm_set1_epi16((sc_ib >> 6) as i16);
             let mut sc2_1 = _mm_set1_epi16((sc_ib >> 9) as i16);
@@ -1726,7 +1725,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ
 pub unsafe fn ggml_vec_dot_iq4_nl_q8_0_avx(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
     let nb = n / QK4_NL;
     let mut ib = 0usize;
-    let mut sumf = 0.0f32;
+    let mut sumf;
     let values128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
     let m4b = _mm_set1_epi8(0x0f);
     let mut accum = _mm256_setzero_ps();

@@ -30,9 +30,6 @@ pub struct MlaRope {
     /// cos/sin magnitude (ggml attn_factor AFTER the context-level
     /// adjustment chain).
     mscale: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    n_ctx_orig: usize,
     /// corr_dims[0] (floor of start), corr_dims[1] (ceil of end).
     corr: [f32; 2],
 }
@@ -129,9 +126,6 @@ impl MlaRope {
             freq_scale,
             ext_factor,
             mscale: attn_factor,
-            beta_fast,
-            beta_slow,
-            n_ctx_orig,
             corr: [start, end],
         }
     }
@@ -227,7 +221,6 @@ pub fn mla_kq_scale(cfg: &ModelConfig, mla: &MlaConfig) -> f32 {
 /// behind the mla_attention_absorbed_index_in_bounds note -- with the
 /// unit tests and the exact-arithmetic identity in
 /// verus-verified/src/mla.rs.
-
 /// One cached latent row: `[c_kv (kv_lora) || k_pe (rope_dim)]` -- the
 /// shared row width of the q and k_rows layouts.
 fn mla_absorbed_row_width(kv_lora: usize, rope_dim: usize) -> usize {

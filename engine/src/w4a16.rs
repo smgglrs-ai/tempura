@@ -288,7 +288,7 @@ pub fn gptq_dequant_f32(
         name: "gptq_dequant".into(),
         reason: r,
     };
-    if k % pf != 0 || n % pf != 0 {
+    if !k.is_multiple_of(pf) || !n.is_multiple_of(pf) {
         return Err(reason(format!(
             "k={k} and n={n} must be multiples of the pack factor {pf}"
         )));
@@ -385,7 +385,7 @@ pub fn awq_dequant_f32(
         name: "awq_dequant".into(),
         reason: r,
     };
-    if n % pf != 0 {
+    if !n.is_multiple_of(pf) {
         return Err(reason(format!(
             "n={n} must be a multiple of the pack factor {pf}"
         )));
@@ -454,7 +454,9 @@ pub struct PackedTensor {
 /// Read a u32 word slice from raw LE bytes.
 pub fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -462,7 +464,9 @@ pub fn words(bytes: &[u8]) -> Vec<u32> {
 /// Read an f16-bits slice from raw LE bytes.
 pub fn f16_bits(bytes: &[u8]) -> Vec<u16> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect()
 }
@@ -475,15 +479,21 @@ fn f32_from(view: &safetensors::tensor::TensorView) -> Result<Vec<f32>, W4a16Err
     };
     Ok(match view.dtype() {
         safetensors::Dtype::F32 => data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
         safetensors::Dtype::F16 => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect(),
         safetensors::Dtype::BF16 => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
             .collect(),
         dt => {
@@ -512,7 +522,9 @@ fn dequant_packed(
     let sc_bits = f16_bits(&pt.scales);
     let qz_words = words(&pt.qzeros);
     let g_idx_words: Option<Vec<i32>> = pt.g_idx.as_ref().map(|b| {
-        b.chunks_exact(4)
+        b.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     });
@@ -618,8 +630,8 @@ pub fn nvfp4_dequant_f32(
     let gs_raw = pt
         .g_idx
         .as_ref()
-        .and_then(|b| b.chunks_exact(4).next())
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .and_then(|b| b.as_chunks::<4>().0.first())
+        .map(|c| f32::from_le_bytes(*c))
         .unwrap_or(1.0);
     let gs = if gs_raw > 1.0 { 1.0 / gs_raw } else { gs_raw };
     let e2m1 = |nib: u8| -> f32 {
@@ -709,9 +721,7 @@ pub fn read_packed_dir(
                         entry.scales_shape = shape;
                     }
                     ("weight_global_scale", safetensors::Dtype::F32) => {
-                        let gs = f32::from_le_bytes(
-                            data.chunks_exact(4).next().unwrap().try_into().unwrap(),
-                        );
+                        let gs = f32::from_le_bytes(*data.as_chunks::<4>().0.first().unwrap());
                         gs_map.insert(stem, gs);
                     }
                     (s, dt) => {
@@ -1035,10 +1045,10 @@ mod tests {
         let n = 8usize;
         let k = 16usize;
         let qweight = vec![0x11111111u32; k * (n / 8)];
-        let one = f16_b32(1.0);
+        let _one = f16_b32(1.0);
         let two = f16_b32(2.0);
         let scales = vec![two; n]; // [1][n], all 2.0
-        let qzeros = vec![0x11111111u32; 1 * (n / 8)];
+        let qzeros = vec![0x11111111u32; n / 8];
         let mut out = vec![0f32; n * k];
         awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(-1), &mut out).unwrap();
         // every nibble=1, zero=1 -> w = (1-1)*2 = 0
@@ -1142,7 +1152,7 @@ mod tests {
         awq_dequant_f32(&qweight, &scales, &qzeros, n, k, &cfg_awq(2), &mut out).unwrap();
         for j in 0..n {
             // logical slot value = (j+1), zero 1 -> w = j
-            assert_eq!(out[j * k + 0], j as f32);
+            assert_eq!(out[j * k], j as f32);
             assert_eq!(out[j * k + 1], j as f32);
         }
     }
@@ -1151,11 +1161,11 @@ mod tests {
     fn gptq_roundtrip_random() {
         // quantize -> dequant roundtrip: q must survive the packing exactly.
         use rand::Rng;
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let n = 32usize;
         let k = 64usize;
         let g = 32i64;
-        let n_groups = (k / g as usize) as usize;
+        let n_groups = k / g as usize;
         let mut qweight = vec![0u32; (k / 8) * n];
         let mut qzeros = vec![0u32; n_groups * (n / 8)];
         let scales: Vec<u16> = (0..n_groups * n)
@@ -1173,7 +1183,7 @@ mod tests {
         }
         for j in 0..n {
             for i in 0..k {
-                let grp = i / g as usize;
+                let _grp = i / g as usize;
                 let q: u8 = rng.random_range(0..=15);
                 w_q[j * k + i] = q;
                 qweight[(i / 8) * n + j] |= (q as u32) << ((i % 8) * 4);

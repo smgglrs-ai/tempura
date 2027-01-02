@@ -57,9 +57,12 @@
 //! arm), the sign-trick maddubs/madd chain (AVX2 arm), or the scalar
 //! vec_dot generic's per-group sums.
 
-use super::microtile::{run_microtile_scalar, run_microtile_scalar_iq4xs, run_microtile_scalar_kq};
+use super::microtile::{run_microtile_scalar, run_microtile_scalar_kq};
 use super::tile::{TileAcc, TileSrc0, TileSrc1, MICRO, TILE_K, TILE_ROWS};
-use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig, NB_IQ4_XS};
+use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig};
+// NB_IQ4_XS is consumed only by the non-x86 run_avx2 stub below.
+#[cfg(not(target_arch = "x86_64"))]
+use super::unpack::NB_IQ4_XS;
 use crate::ggml::blocks::{
     cast_blocks, BlockIQ2S, BlockIQ2XS, BlockIQ2XXS, BlockIQ3S, BlockIQ3XXS, BlockIQ4XS, BlockQ4K,
     BlockQ5K, BlockQ6K, BlockQ8K,
@@ -229,7 +232,7 @@ fn tiled_arch_ok() -> bool {
 pub fn tiled_eligible(src0_type: GgmlType, m: usize, k: usize) -> bool {
     TiledFormat::from_type(src0_type).is_some()
         && m >= 8
-        && k % 256 == 0
+        && k.is_multiple_of(256)
         && k >= 256
         && tiled_mm_enabled()
         && tiled_arch_ok()
@@ -248,7 +251,7 @@ pub(crate) fn macrotile_of(
     n: usize,
     m: usize,
 ) -> (usize, usize, usize, usize) {
-    debug_assert!(win_n > 0 && win_n % MICRO == 0);
+    debug_assert!(win_n > 0 && win_n.is_multiple_of(MICRO));
     let wn = idx / wm_count;
     let wm = idx % wm_count;
     let col0 = wn * win_n;
@@ -326,7 +329,6 @@ pub fn mul_mat_q_tiled(
 ///
 /// Panics (fail-closed) on shape violations: src0.len() == n*k/256*136,
 /// act_q8k.len() == m*k/256*292, dst.len() == m*n, m >= 8, k % 256 == 0.
-#[expect(clippy::too_many_arguments)]
 /// The IQ4_XS forced entry (the round-2 signature preserved for
 /// kernel-verify's compare_gemm sides and the bisect wiring proofs).
 pub fn mul_mat_q_tiled_forced(
@@ -1627,7 +1629,7 @@ mod tests {
         let kblocks = k / 256;
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x6210);
         let w: Vec<u8> = (0..n * kblocks)
-            .map(|_| {
+            .flat_map(|_| {
                 let blk = BlockIQ2XS {
                     d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
                     qs: std::array::from_fn(|_| rng.random::<u16>()),
@@ -1641,7 +1643,6 @@ mod tests {
                     .to_vec()
                 }
             })
-            .flatten()
             .collect();
         let acts = make_acts(0x6211, m * k);
         let preq = PreQuantizedQ8::from_f32(&acts, k, GgmlType::IQ2XS);

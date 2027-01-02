@@ -2684,7 +2684,7 @@ mod tests {
                 let (mut input, _) = {
                     let n = head_dim; // one position, one head
                     let mut v = vec![1.0f32; n / 2];
-                    v.extend(std::iter::repeat(0.0).take(n / 2));
+                    v.extend(std::iter::repeat_n(0.0, n / 2));
                     (v, n)
                 };
                 cpu_rope_forward_forced(

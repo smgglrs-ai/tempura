@@ -12,7 +12,6 @@ tp-ring.workspace = true
 openai-wire.workspace = true
 rand = "0.9"
 tempura-kernels = { path = "../kernels" }
-tempura-model = { path = "../model" }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -22,7 +21,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
-core_affinity = "0.8"
 tokio-stream = "0.1"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"

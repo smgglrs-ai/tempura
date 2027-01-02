@@ -994,7 +994,7 @@ fn split_fused_gate_up_exps(
     let n_expert = dims[2] as usize;
     let k = dims[0] as usize;
     let n_rows = dims[1] as usize;
-    if n_rows % 2 != 0 || n_expert == 0 || byte_size % n_expert != 0 {
+    if !n_rows.is_multiple_of(2) || n_expert == 0 || !byte_size.is_multiple_of(n_expert) {
         return None;
     }
     let n_ff = n_rows / 2;
@@ -1056,7 +1056,7 @@ fn split_fused_deepseek_exps(
             _ => return None,
         }
     };
-    if n_expert == 0 || byte_size % n_expert != 0 {
+    if n_expert == 0 || !byte_size.is_multiple_of(n_expert) {
         return None;
     }
     let part_len = byte_size / n_expert;
@@ -1263,8 +1263,6 @@ pub(crate) fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "attn_qkv_gate.weight" => "ssm.qkvz_proj.weight",
             "indexer.q_proj.weight" => "self_attn.indexer_q_proj.weight",
             "indexer.k_proj.weight" => "self_attn.indexer_k_proj.weight",
-            "indexer.q_norm.weight" => "self_attn.indexer_q_norm.weight",
-            "indexer.k_norm.weight" => "self_attn.indexer_k_norm.weight",
             "ffn_gate_inp_shexp.weight" => "mlp.gate_inp_shexp.weight",
             "ple_key.weight" => "ple.key.weight",
             "ple_value.weight" => "ple.value.weight",
@@ -1563,11 +1561,9 @@ fn detect_and_apply_hybrid_layers(
 /// runtime. Weight names are GGUF names -- mapped to tempura HF-style names.
 fn build_hadamard_runtime(
     metadata: &HashMap<String, GgufValue>,
-    config: &ModelConfig,
+    _config: &ModelConfig,
 ) -> Option<crate::hadamard::HadamardRuntime> {
-    if metadata.get("prism.hadamard.version").is_none() {
-        return None;
-    }
+    metadata.get("prism.hadamard.version")?;
     let arch = metadata
         .get("general.architecture")
         .and_then(|v| v.as_str())
@@ -1657,7 +1653,7 @@ fn build_hadamard_runtime(
             .get(&format!("{arch}.ssm.time_step_rank"))
             .and_then(|v| v.as_u64())
             .unwrap_or(48) as usize;
-        assert!(dt_rank % nk == 0);
+        assert!(dt_rank.is_multiple_of(nk));
         Some((hd, nk, dt_rank / nk))
     } else {
         None
@@ -2177,7 +2173,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             (0..num_layers)
                 .map(|l| {
                     let is_recr = match &recr_bool {
-                        Some(a) => a.get(l).map(|v| *v).unwrap_or(false),
+                        Some(a) => a.get(l).copied().unwrap_or(false),
                         None => (l + 1) % 4 != 0,
                     };
                     if is_recr {
@@ -2275,7 +2271,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             ffn_len,
             ffn_exp_len,
         })
-        .map(|nx| {
+        .inspect(|nx| {
             // llama.cpp validation invariants (load_arch_hparams), fail-closed
             let _ = &kv_heads;
             assert_eq!(
@@ -2298,7 +2294,6 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
                 nx.moe_latent > 0,
                 "nemochonk: moe_latent_size must be nonzero"
             );
-            nx
         })
     } else {
         None
@@ -3417,7 +3412,7 @@ impl GgufLoader {
             // stamps `tempura.tp.embedding_sliced`) must NOT clobber the
             // verbatim vocab_size metadata — the slice's row count is
             // vocab/world, not vocab.
-            let tp_embedding_sliced = metadata.get("tempura.tp.embedding_sliced").is_some();
+            let tp_embedding_sliced = metadata.contains_key("tempura.tp.embedding_sliced");
             if let Some(vs) = vocab_size_from_embed {
                 if vs > 0 && !tp_embedding_sliced {
                     config.vocab_size = vs;
@@ -3696,7 +3691,7 @@ impl GgufLoader {
         });
 
         let mut config = extract_config(&metadata)?;
-        let tp_embedding_sliced = metadata.get("tempura.tp.embedding_sliced").is_some();
+        let tp_embedding_sliced = metadata.contains_key("tempura.tp.embedding_sliced");
         if let Some(vs) = vocab_size_from_embed {
             if vs > 0 && !tp_embedding_sliced {
                 config.vocab_size = vs;
@@ -3989,10 +3984,10 @@ impl GgufLoader {
     }
 
     pub fn q2_tensor_shapes(&self) -> HashMap<String, (usize, usize)> {
-        let mut shapes = HashMap::new();
-        let arch = self.arch_name();
-        let mut q2_count = 0usize;
-        for (name, &(_, _, dtype)) in &self.mmap_ranges {
+        let shapes = HashMap::new();
+        let _arch = self.arch_name();
+        let _q2_count = 0usize;
+        for &(_, _, dtype) in self.mmap_ranges.values() {
             if dtype == GgmlType::Q2_0 {
                 // Type 42 is the UPSTREAM ggml Q2_0 (QK=64, 18 B) since
                 // Bonsai 2 -- served through the typed registry path. The
@@ -4360,7 +4355,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(20261128);
         // Finite f16 only: NaN scales would make assert_eq fail on
         // NaN != NaN even when both sides match.
-        let mut fin = |rng: &mut StdRng| rng.random::<u16>() & 0x3FFF;
+        let fin = |rng: &mut StdRng| rng.random::<u16>() & 0x3FFF;
         const BLOCKS: usize = 7;
 
         let mut blocks4_0: Vec<BlockQ4_0> = Vec::new();
@@ -5255,6 +5250,7 @@ mod tests {
 ///     register_mmap_typed -> get_typed -> mul_mat_q, the corrected
 ///     C-vector-gated ggml registry kernels), and
 ///   - the f32 route (from_path -> dequant_tq{1,2} -> exact f32 matmul).
+///
 /// The two arms must agree within the Q8K-activation band and produce no
 /// NaN; the typed arm must be bit-deterministic across sessions. The
 /// pre-alignment behavior (id-34 bytes decoded as bitnet 2-bit I2S,
@@ -5274,7 +5270,7 @@ mod tq_gate_tests {
 
     /// C: q = ((uint16_t)q * 256 + 243 - 1) / 243 (ceiling division).
     fn ceil_div_243(q: u16) -> u8 {
-        ((q as u32 * 256 + 242) / 243) as u8
+        (q as u32 * 256).div_ceil(243) as u8
     }
 
     fn fp32_to_fp16(v: f32) -> u16 {
@@ -5400,12 +5396,12 @@ mod tq_gate_tests {
         push_u64(&mut bin, tensors.len() as u64);
         push_u64(&mut bin, 11); // metadata kv count
 
-        let mut meta_str = |bin: &mut Vec<u8>, key: &str, val: &str| {
+        let meta_str = |bin: &mut Vec<u8>, key: &str, val: &str| {
             push_str(bin, key);
             push_u32(bin, 8); // string
             push_str(bin, val);
         };
-        let mut meta_u32 = |bin: &mut Vec<u8>, key: &str, val: u32| {
+        let meta_u32 = |bin: &mut Vec<u8>, key: &str, val: u32| {
             push_str(bin, key);
             push_u32(bin, 4); // u32
             push_u32(bin, val);
@@ -5464,7 +5460,7 @@ mod tq_gate_tests {
         (0..n)
             .map(|i| {
                 let phase = (i as f32 + seed as f32) * 0.1;
-                (phase.sin() * 0.5 + 0.1) as f32
+                phase.sin() * 0.5 + 0.1
             })
             .collect()
     }
@@ -5475,11 +5471,11 @@ mod tq_gate_tests {
         let mut row_seed = row_seed;
         let mut tensors: Vec<TestTensor> = Vec::new();
         // f32-source rows for a [n_rows, k] projection, quantized row-wise
-        let mut quant_matrix = |tensors: &mut Vec<TestTensor>,
-                                name: String,
-                                n_rows: usize,
-                                k: usize,
-                                f32_seed: &mut u32| {
+        let quant_matrix = |tensors: &mut Vec<TestTensor>,
+                            name: String,
+                            n_rows: usize,
+                            k: usize,
+                            f32_seed: &mut u32| {
             let mut blob = Vec::new();
             for r in 0..n_rows {
                 let row: Vec<f32> = (0..k)
@@ -5589,7 +5585,7 @@ mod tq_gate_tests {
         );
         assert_eq!(
             tensors.len(),
-            3 + (LAYERS as usize) * 9,
+            3 + (LAYERS) * 9,
             "unexpected tensor set for the fixed metadata count"
         );
         write_gguf(path, &tensors);
@@ -5615,17 +5611,15 @@ mod tq_gate_tests {
             let (dtype, w) = qw
                 .get_typed("model.layers.1.mlp.gate_proj.weight")
                 .expect("gate_proj must be typed");
-            let act: Vec<f32> = (0..H as usize)
-                .map(|i| ((i as f32) * 0.11).sin() * 0.5)
-                .collect();
+            let act: Vec<f32> = (0..H).map(|i| ((i as f32) * 0.11).sin() * 0.5).collect();
             let mut out_q = vec![0.0f32; INTER];
             let mut out_f = vec![0.0f32; INTER];
-            mul_mat_q(dtype, w, &act, &mut out_q, 1, INTER, H as usize);
-            let deq = dequantize_to_f32(dtype, w, INTER * H as usize);
+            mul_mat_q(dtype, w, &act, &mut out_q, 1, INTER, H);
+            let deq = dequantize_to_f32(dtype, w, INTER * H);
             for j in 0..INTER {
                 let mut acc = 0.0f32;
-                for i in 0..H as usize {
-                    acc += act[i] * deq[j * H as usize + i];
+                for i in 0..H {
+                    acc += act[i] * deq[j * H + i];
                 }
                 out_f[j] = acc;
             }
@@ -5652,7 +5646,7 @@ mod tq_gate_tests {
                     || dtype == tempura_kernels::ggml::GgmlType::TQ2_0,
                 "{name}: expected a real ggml TQ dtype, got {dtype:?}"
             );
-            assert!(w.len() > 0);
+            assert!(!w.is_empty());
             assert!(
                 qw.get_i2s(name).is_none(),
                 "{name} must NOT resolve through the bitnet I2S route"

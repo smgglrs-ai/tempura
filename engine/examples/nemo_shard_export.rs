@@ -156,10 +156,10 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
 /// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
-        0 | 1 | 7 => *o += 1,    // u8, i8, bool
-        2 | 3 => *o += 2,        // u16, i16
-        4 | 5 | 6 => *o += 4,    // u32, i32, f32
-        10 | 11 | 12 => *o += 8, // u64, i64, f64
+        0 | 1 | 7 => *o += 1, // u8, i8, bool
+        2 | 3 => *o += 2,     // u16, i16
+        4..=6 => *o += 4,     // u32, i32, f32
+        10..=12 => *o += 8,   // u64, i64, f64
         8 => {
             rd_str(b, o);
         }
@@ -664,7 +664,7 @@ fn main() {
         // {arch}.vocab_size key need it (the nemochonk converts carry
         // it; stamp only when absent).
         let vocab_key = format!("{arch_str}.vocab_size");
-        if !kv_names.iter().any(|k| *k == vocab_key) {
+        if !kv_names.contains(&vocab_key) {
             stamp(&vocab_key, cfg.vocab_size as u32);
         }
     }
@@ -697,7 +697,7 @@ fn main() {
         hdr.extend_from_slice(&t.dtype.to_le_bytes());
         hdr.extend_from_slice(&(rels[k] as u64).to_le_bytes());
     }
-    while hdr.len() % ALIGNMENT != 0 {
+    while !hdr.len().is_multiple_of(ALIGNMENT) {
         hdr.push(0);
     }
     let hdr_len = hdr.len();
@@ -765,16 +765,16 @@ fn main() {
         hdr = hdr_len,
         n = kept.len(),
     );
-    let ladder = a.ladder_gib.or_else(|| {
-        // The two known #53 classes
-        if cfg.num_layers == 52 && cfg.hidden_size == 5632 {
+    // The two known #53 classes
+    let ladder = a
+        .ladder_gib
+        .or(if cfg.num_layers == 52 && cfg.hidden_size == 5632 {
             Some(108.7)
         } else if cfg.num_layers == 40 && cfg.hidden_size == 3072 {
             Some(26.5)
         } else {
             None
-        }
-    });
+        });
     match ladder {
         Some(line) => {
             let delta = 100.0 * (file_gib / line - 1.0);
@@ -962,7 +962,7 @@ fn verify(
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 let src_len = st.dims[dim_idx] as usize;
                 assert!(
-                    st.bytes % src_len == 0,
+                    st.bytes.is_multiple_of(src_len),
                     "{}: source not divisible",
                     out.name
                 );
@@ -1131,7 +1131,7 @@ fn verify(
                 let dim_idx = if sl.flat { 0 } else { 1 };
                 let src_len = st.dims[dim_idx] as usize;
                 assert!(
-                    fbytes.len() % src_len == 0,
+                    fbytes.len().is_multiple_of(src_len),
                     "{engine}: full served form not divisible"
                 );
                 let unit = fbytes.len() / src_len;
@@ -1180,7 +1180,7 @@ fn verify(
                     0,
                     "{engine}: pad region not word-aligned"
                 );
-                for (wi, w) in pad_region.chunks_exact(4).enumerate() {
+                for (wi, w) in pad_region.as_chunks::<4>().0.iter().enumerate() {
                     let bits = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
                     if bits != 0 && bits != 0x8000_0000 {
                         panic!(

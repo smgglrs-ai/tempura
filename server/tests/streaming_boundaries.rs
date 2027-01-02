@@ -340,7 +340,7 @@ fn oracle_tokens(state: &AppState, user_msg: &str, enable_thinking: Option<bool>
         .unwrap();
     let ids = tokenizer.encode(&prompt).unwrap();
     let config = state.model.config();
-    let mut session = InferenceSession::new(&config, TraceLevel::Off, REQUEST_SEED);
+    let mut session = InferenceSession::new(config, TraceLevel::Off, REQUEST_SEED);
     let params = SamplingParams {
         temperature: 0.0,
         top_k: 50,
@@ -774,12 +774,11 @@ async fn stream_thinking_mode_reassembles_through_holdback_and_flush() {
         .filter_map(|c| {
             c["choices"][0]["delta"]["reasoning_content"]
                 .as_str()
-                .map(|s| {
+                .inspect(|_s| {
                     assert!(
                         c["choices"][0]["delta"]["content"].is_null(),
                         "reasoning chunks must not carry content"
                     );
-                    s
                 })
         })
         .collect();

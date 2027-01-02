@@ -28,6 +28,8 @@ fn vec_scale_f32(v: &mut [f32], s: f32) {
     }
 }
 
+// Translated ops.cpp helper; its caller path is not wired here.
+#[allow(dead_code)]
 #[inline(always)]
 fn vec_mad_f32(acc: &mut [f32], src: &[f32], vs: f32) {
     for (a, &b) in acc.iter_mut().zip(src) {
@@ -491,8 +493,8 @@ pub fn flash_attn_ext_reduce_partials(
     n_kv: usize,
     chunk_size: usize,
     dv: usize,
-    neq1: usize, // n_tokens (N) -- for dst layout
-    neq2: usize, // n_head
+    _neq1: usize, // n_tokens (N) -- for dst layout
+    _neq2: usize, // n_head
     ith: usize,
     nth: usize,
 ) {

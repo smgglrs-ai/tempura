@@ -1,75 +1,75 @@
-/// Hand-tuned PTX kernel for Q4K x Q8_1 batch GEMM using INT8 tensor cores (sm_120).
-///
-/// # Design: 8-warp K-parallel with mma.sync.aligned.m16n8k32
-///
-/// Grid:  (ceil(N/8), 1, 1) -- one block per n8-column output tile
-/// Block: (256, 1, 1) -- 8 warps
-///
-/// Each block processes all M activation rows against one n8-column weight tile.
-/// The 8 sub-blocks of each k_block are striped across the 8 warps:
-///   warp w handles sub-blocks with (kb*8 + mw) % 8 == w
-/// (originally 4 warps with a %4 stripe; converted to the streamk-proven
-/// 8-warp geometry 2026-11-17 while fixing the fragment mapping -- the 4-warp
-/// stripe produced deterministic odd-column corruption the probe caught).
-///
-/// # Fragment layout (m16n8k32.row.col.s8.s8.s32 -- PTX ISA)
-///
-/// FIXED 2026-11-16f: the original version invented a lane%16/lane/16-based
-/// mapping ("confirmed via nvcc PTX output" -- it was not); every (reg, byte)
-/// landed on the wrong (row, k) / (k, col) / (row, col), which no amount of
-/// nibble-layout fixing could repair (the mxf4-gemv fragment-mapping lesson:
-/// any store permutation "passes" uniform data, and random data shows
-/// 15-40% rel error). The TRUE layout, with
-///   tid = lane & 3 (threadID_in_group), gid = lane >> 2 (groupID):
-///
-/// A (m16 x k32, s8, 4 regs of 4 bytes; byte b of reg = k+b):
-///   a0: row = gid,     k = tid*4 + 0..3
-///   a1: row = gid + 8, k = tid*4 + 0..3
-///   a2: row = gid,     k = 16 + tid*4 + 0..3
-///   a3: row = gid + 8, k = 16 + tid*4 + 0..3
-///
-/// B (k32 x n8, s8, 2 regs of 4 bytes):
-///   b0: col = gid, k = tid*4 + 0..3
-///   b1: col = gid, k = 16 + tid*4 + 0..3
-///
-/// D (m16 x n8, s32, 4 regs):
-///   d_j: row = gid + 8*(j>>1), col = 2*tid + (j&1)
-///   (the mxf4-gemv mma_frag::acc_coords canonical mapping)
-///
-/// NOTE: A and B use the same (reg -> k-half) assignment, so the k-pairing
-/// of products is layout-consistent; the load-bearing mappings are the
-/// A rows, the B column, and the D (row, col) -- all fixed above.
-///
-/// # Q4K weight format (native GGUF 36-u32 = 144 bytes per block)
-///
-/// bytes  0-1:  d    (f16 super-scale)
-/// bytes  2-3:  dmin (f16 super-min)
-/// bytes 4-15:  scales[12] (8 x sc + 8 x m_val, 6-bit each)
-/// bytes 16-143: qs[128] (256 nibbles, 2 per byte)
-///   Byte group j (0..3) = qs[32j..32j+31] holds sub-blocks 2j and 2j+1:
-///     sub-block 2j:   elements 32j..32j+31    = LO nibbles of qs[32j+b]
-///     sub-block 2j+1: elements 32j+32..32j+63 = HI nibbles of qs[32j+b]
-///   (the native-GGUF layout the kpar8 reference parses; the pre-2026-11-16f
-///   version read byte group mw%4 with hi-select mw>=4, pairing nibbles with
-///   the wrong activation elements.)
-///
-/// Dequant convention (kpar8-identical, fixed 2026-11-16f): the nibble is the
-/// RAW unsigned value 0..15 (no -8 offset) and sc/mv are RAW 6-bit integers
-/// (no /32): value = d*sc*nibble - dmin*mv, applied per 32-element sub-block
-/// against the matching Q8_1 block (scale d8, min term dmin*mv*sum(q8)).
-///
-/// # Q8_1 activation format
-///
-/// x_qs: [M rows][k_blocks * 8 Q8_1-blocks][8 u32 = 32 INT8]
-/// x_ds: [M rows][k_blocks * 8 Q8_1-blocks][1 u32 with f16 in low bits]
-///
-/// # K-parallel reduction
-///
-/// Each warp accumulates partial f32 results for the m16 x n8 tile in
-/// smem_partial[8][m16*n8]; warp 0 sums the 8 partials and writes the global
-/// output. The per-row min term (dmin*mv*sum of the row's 32 Q8_1 bytes) is
-/// computed per thread via a 2-step XOR butterfly over the 4-lane group
-/// (each row's 32 bytes are spread across the quad's 4 threads).
+//! Hand-tuned PTX kernel for Q4K x Q8_1 batch GEMM using INT8 tensor cores (sm_120).
+//!
+//! # Design: 8-warp K-parallel with mma.sync.aligned.m16n8k32
+//!
+//! Grid:  (ceil(N/8), 1, 1) -- one block per n8-column output tile
+//! Block: (256, 1, 1) -- 8 warps
+//!
+//! Each block processes all M activation rows against one n8-column weight tile.
+//! The 8 sub-blocks of each k_block are striped across the 8 warps:
+//!   warp w handles sub-blocks with (kb*8 + mw) % 8 == w
+//! (originally 4 warps with a %4 stripe; converted to the streamk-proven
+//! 8-warp geometry 2026-11-17 while fixing the fragment mapping -- the 4-warp
+//! stripe produced deterministic odd-column corruption the probe caught).
+//!
+//! # Fragment layout (m16n8k32.row.col.s8.s8.s32 -- PTX ISA)
+//!
+//! FIXED 2026-11-16f: the original version invented a lane%16/lane/16-based
+//! mapping ("confirmed via nvcc PTX output" -- it was not); every (reg, byte)
+//! landed on the wrong (row, k) / (k, col) / (row, col), which no amount of
+//! nibble-layout fixing could repair (the mxf4-gemv fragment-mapping lesson:
+//! any store permutation "passes" uniform data, and random data shows
+//! 15-40% rel error). The TRUE layout, with
+//!   tid = lane & 3 (threadID_in_group), gid = lane >> 2 (groupID):
+//!
+//! A (m16 x k32, s8, 4 regs of 4 bytes; byte b of reg = k+b):
+//!   a0: row = gid,     k = tid*4 + 0..3
+//!   a1: row = gid + 8, k = tid*4 + 0..3
+//!   a2: row = gid,     k = 16 + tid*4 + 0..3
+//!   a3: row = gid + 8, k = 16 + tid*4 + 0..3
+//!
+//! B (k32 x n8, s8, 2 regs of 4 bytes):
+//!   b0: col = gid, k = tid*4 + 0..3
+//!   b1: col = gid, k = 16 + tid*4 + 0..3
+//!
+//! D (m16 x n8, s32, 4 regs):
+//!   d_j: row = gid + 8*(j>>1), col = 2*tid + (j&1)
+//!   (the mxf4-gemv mma_frag::acc_coords canonical mapping)
+//!
+//! NOTE: A and B use the same (reg -> k-half) assignment, so the k-pairing
+//! of products is layout-consistent; the load-bearing mappings are the
+//! A rows, the B column, and the D (row, col) -- all fixed above.
+//!
+//! # Q4K weight format (native GGUF 36-u32 = 144 bytes per block)
+//!
+//! bytes  0-1:  d    (f16 super-scale)
+//! bytes  2-3:  dmin (f16 super-min)
+//! bytes 4-15:  scales[12] (8 x sc + 8 x m_val, 6-bit each)
+//! bytes 16-143: qs[128] (256 nibbles, 2 per byte)
+//!   Byte group j (0..3) = qs[32j..32j+31] holds sub-blocks 2j and 2j+1:
+//!     sub-block 2j:   elements 32j..32j+31    = LO nibbles of qs[32j+b]
+//!     sub-block 2j+1: elements 32j+32..32j+63 = HI nibbles of qs[32j+b]
+//!   (the native-GGUF layout the kpar8 reference parses; the pre-2026-11-16f
+//!   version read byte group mw%4 with hi-select mw>=4, pairing nibbles with
+//!   the wrong activation elements.)
+//!
+//! Dequant convention (kpar8-identical, fixed 2026-11-16f): the nibble is the
+//! RAW unsigned value 0..15 (no -8 offset) and sc/mv are RAW 6-bit integers
+//! (no /32): value = d*sc*nibble - dmin*mv, applied per 32-element sub-block
+//! against the matching Q8_1 block (scale d8, min term dmin*mv*sum(q8)).
+//!
+//! # Q8_1 activation format
+//!
+//! x_qs: [M rows][k_blocks * 8 Q8_1-blocks][8 u32 = 32 INT8]
+//! x_ds: [M rows][k_blocks * 8 Q8_1-blocks][1 u32 with f16 in low bits]
+//!
+//! # K-parallel reduction
+//!
+//! Each warp accumulates partial f32 results for the m16 x n8 tile in
+//! smem_partial[8][m16*n8]; warp 0 sums the 8 partials and writes the global
+//! output. The per-row min term (dmin*mv*sum of the row's 32 Q8_1 bytes) is
+//! computed per thread via a 2-step XOR butterfly over the 4-lane group
+//! (each row's 32 bytes are spread across the quad's 4 threads).
 
 pub const MIN_CC: u32 = 1200;
 pub const ENTRY: &str = "q4k_mma_batch_sm120";

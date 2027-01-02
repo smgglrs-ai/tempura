@@ -683,7 +683,7 @@ mod tests {
         let values: Vec<f32> = (0..n * k).map(|i| (i as f32) * 0.01).collect();
         let (_, b_scales) = quantize_matrix_to_mxfp4_tiled(&values, n, k);
         // n_tiles = 1, k32_blocks = 2
-        assert_eq!(b_scales.len(), 1 * k32_blocks);
+        assert_eq!(b_scales.len(), k32_blocks);
         // lo = b_scales[0], hi = b_scales[1] (k64_tile 0, lo/hi halves)
         let _lo = b_scales[0];
         let _hi = b_scales[1];

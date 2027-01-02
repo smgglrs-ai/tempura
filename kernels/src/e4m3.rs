@@ -57,13 +57,7 @@ pub fn f32_to_e4m3_bits(x: f32) -> u8 {
     }
     // Saturate to +-448 (max finite; E4M3FN has no inf). Values >= 448
     // clamp to 448 exactly -- matching cvt.rn.satfinite semantics.
-    let x = if x > 448.0 {
-        448.0
-    } else if x < -448.0 {
-        -448.0
-    } else {
-        x
-    };
+    let x = x.clamp(-448.0, 448.0);
     let bits = x.to_bits();
     let abs = bits & 0x7FFF_FFFF;
     let exp = (abs >> 23) & 0xFF;

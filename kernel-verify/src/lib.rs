@@ -1061,7 +1061,7 @@ fn compare_q4k_single(
 ) -> KernelTestResult {
     let test_name = format!("q4k m={} n={} k={}", cfg.m, cfg.n, cfg.k);
 
-    if cfg.k % Q4K_BLOCK_SIZE != 0 {
+    if !cfg.k.is_multiple_of(Q4K_BLOCK_SIZE) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1204,10 +1204,10 @@ fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     for row in 0..n {
         for i in 0..row_packed_bytes {
             let s = seed.wrapping_add(row as u8);
-            let b0 = (s.wrapping_add((i as u8).wrapping_mul(4)) % 4) as u8;
-            let b1 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(1)) % 4) as u8;
-            let b2 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(2)) % 4) as u8;
-            let b3 = (s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(3)) % 4) as u8;
+            let b0 = s.wrapping_add((i as u8).wrapping_mul(4)) % 4;
+            let b1 = s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(1)) % 4;
+            let b2 = s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(2)) % 4;
+            let b3 = s.wrapping_add((i as u8).wrapping_mul(4).wrapping_add(3)) % 4;
             out[row * row_packed_bytes + i] = (b0 << 6) | (b1 << 4) | (b2 << 2) | b3;
         }
     }
@@ -1227,7 +1227,7 @@ fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
 // inference produces.
 
 fn blocks_to_bytes<T: Copy>(blocks: &[T]) -> Vec<u8> {
-    let bytes = blocks.len() * std::mem::size_of::<T>();
+    let bytes = std::mem::size_of_val(blocks);
     unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, bytes).to_vec() }
 }
 
@@ -1469,7 +1469,7 @@ fn compare_vec_dot_single(
 ) -> KernelTestResult {
     let test_name = format!("vec_dot {:?} n={}", format, n);
     let bs = format.block_size();
-    if n % bs != 0 || n == 0 {
+    if !n.is_multiple_of(bs) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1518,7 +1518,7 @@ fn compare_preq_dot_q8_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("preq_dot_q8 n={n}");
-    if n == 0 || n % 256 != 0 {
+    if n == 0 || !n.is_multiple_of(256) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1565,7 +1565,7 @@ fn compare_f32_dot_q6k_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("f32_dot_q6k n={n}");
-    if n == 0 || n % 256 != 0 {
+    if n == 0 || !n.is_multiple_of(256) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1644,7 +1644,7 @@ fn compare_gemm_iq4xs_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("gemm_iq4xs m={m} n={n} k={k}");
-    if m < 8 || k == 0 || k % 256 != 0 || n == 0 {
+    if m < 8 || k == 0 || !k.is_multiple_of(256) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -1735,8 +1735,8 @@ fn make_gemm_iq4xs_acts(m: usize, k: usize, seed: u64) -> Vec<u8> {
     let kblocks = k / 256;
     let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; m * kblocks];
     for r in 0..m {
-        let mut row = &mut blocks[r * kblocks..(r + 1) * kblocks];
-        tempura_kernels::ggml::quantize::quantize_row_q8_k(&src[r * k..(r + 1) * k], &mut row);
+        let row = &mut blocks[r * kblocks..(r + 1) * kblocks];
+        tempura_kernels::ggml::quantize::quantize_row_q8_k(&src[r * k..(r + 1) * k], row);
     }
     let bytes = blocks.len() * std::mem::size_of::<BlockQ8K>();
     unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, bytes).to_vec() }
@@ -1986,7 +1986,7 @@ fn compare_gemm_grid_single(
     rel_tol: f32,
 ) -> KernelTestResult {
     let test_name = format!("gemm_grid[{name}] m={m} n={n} k={k}");
-    if m < 8 || k == 0 || k % 256 != 0 || n == 0 {
+    if m < 8 || k == 0 || !k.is_multiple_of(256) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2081,7 +2081,7 @@ fn compare_quantize_single(
 ) -> KernelTestResult {
     let test_name = format!("quantize {:?} n={}", format, n);
     let bs = format.block_size();
-    if n % bs != 0 || n == 0 {
+    if !n.is_multiple_of(bs) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2310,7 +2310,7 @@ fn compare_dequant_single(
 ) -> KernelTestResult {
     let test_name = format!("dequant {:?} n={}", format, n);
     let bs = format.block_size();
-    if n % bs != 0 || n == 0 {
+    if !n.is_multiple_of(bs) || n == 0 {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2458,7 +2458,7 @@ fn compare_gemv_tl2_single(
     // hold for every real BitNet dim (2560/640/6912/8640/3200); k=96
     // (pre-packed-converter data only) and two_k % 32 != 0 are outside
     // the repack+oracle contract -- see the marker block in tl2.rs.
-    if k % 128 != 0 || k % 96 % 32 != 0 {
+    if !k.is_multiple_of(128) || !(k % 96).is_multiple_of(32) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2811,7 +2811,7 @@ fn compare_q6k_single(
 ) -> KernelTestResult {
     let test_name = format!("q6k m={} n={} k={}", cfg.m, cfg.n, cfg.k);
 
-    if cfg.k % Q6K_BLOCK_SIZE != 0 {
+    if !cfg.k.is_multiple_of(Q6K_BLOCK_SIZE) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -2898,7 +2898,7 @@ fn compare_i2s_single(
 ) -> KernelTestResult {
     let test_name = format!("i2s m={} n={} k={}", cfg.m, cfg.n, cfg.k);
 
-    if cfg.k % I2S_BLOCK_SIZE != 0 {
+    if !cfg.k.is_multiple_of(I2S_BLOCK_SIZE) {
         return KernelTestResult {
             test_name,
             pass: false,
@@ -3292,7 +3292,7 @@ mod tests {
             }
         }
         let mut rng = Rng(0x1234_5678_9abc_def1);
-        let f16 = |r: &mut Rng| (0x1000 + (r.next() % 0x6700) as u16);
+        let f16 = |r: &mut Rng| 0x1000 + (r.next() % 0x6700) as u16;
 
         for nb in [1usize, 3, 8] {
             let xs: Vec<BlockQ4K> = (0..nb)
@@ -4441,6 +4441,7 @@ mod tests {
     ///  - the vec_dot_avx2 mixed twin (vec_dot_best's arm),
     ///  - the vnni dp-busd body (the compile-time dispatch target on
     ///    avx_vnni builds -- the kernel_table TY_Q6K slot's arm).
+    ///
     /// Gate = the documented 1e-4 class band (two-plus orders above the
     /// measured worst). Each body's reassociation class is pinned
     /// BITWISE by a constructed counterexample in kernels (scalar 1.0 vs
@@ -4535,6 +4536,7 @@ mod tests {
     ///    vec_dot_best's arm),
     ///  - the vnni dp-busd body (the compile-time dispatch target on
     ///    avx_vnni builds -- the kernel_table TY_Q4K slot's arm).
+    ///
     /// Gate = the documented 1e-4 class band (two-plus orders above the
     /// measured worst). The TWO grouping classes (lane assignment +
     /// separate acc_m mins) and the vnni mins sub-class are pinned
@@ -7203,8 +7205,8 @@ mod tests {
         ]);
 
         println!(
-            "\n{:<22} {:<16} {:>12} {}",
-            "Kernel", "Reference", "Error bound", "Proof"
+            "\n{:<22} {:<16} {:>12} Proof",
+            "Kernel", "Reference", "Error bound"
         );
         println!("{}", "-".repeat(90));
         for r in &rows {

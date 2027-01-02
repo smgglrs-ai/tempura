@@ -164,7 +164,7 @@ impl<const ROWS: usize, const SLABS: usize, const NB: usize> TileSrc0<ROWS, SLAB
     /// tile itself -- a wrong instantiation is a compile error, not a
     /// silent corruption.)
     pub const fn spec_asserts(spec: TiledFormatSpec) {
-        assert!(TILE_K % spec.subblk == 0);
+        assert!(TILE_K.is_multiple_of(spec.subblk));
         assert!(NB == TILE_K / spec.subblk);
         assert!(spec.bias + spec.wmax <= 255);
         // the no-wrap pin applies to the DEBIAS formats (codes stored as
@@ -344,14 +344,14 @@ mod tests {
             assert!(spec.actbias);
             assert!(spec.wmax <= 64);
         }
-        assert!(!IQ4_XS_SPEC.actbias);
-        assert!(IQ4_XS_SPEC.wmax > 64);
+        const { assert!(!IQ4_XS_SPEC.actbias) };
+        const { assert!(IQ4_XS_SPEC.wmax > 64) };
         // IQ-3b: the K-quant classes (Q4K/Q5K BIAS=0 with mins; Q6K
         // BIAS=32 act-bias at SUBBLK=16)
-        assert!(Q4_K_SPEC.has_min && Q5_K_SPEC.has_min);
+        const { assert!(Q4_K_SPEC.has_min && Q5_K_SPEC.has_min) };
         assert_eq!(Q4_K_SPEC.bias, 0);
         assert_eq!(Q5_K_SPEC.bias, 0);
-        assert!(!Q6_K_SPEC.has_min);
+        const { assert!(!Q6_K_SPEC.has_min) };
         assert_eq!(Q6_K_SPEC.bias, 32);
         assert_eq!(Q6_K_SPEC.subblk, 16);
     }

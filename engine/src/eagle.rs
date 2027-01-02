@@ -149,7 +149,7 @@ impl Eagle3Weights {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
 
-        let mut mat = |name: &str, want: usize| -> Result<Vec<f32>, String> {
+        let mat = |name: &str, want: usize| -> Result<Vec<f32>, String> {
             let view = st
                 .tensor(name)
                 .map_err(|e| format!("eagle: tensor {name}: {e}"))?;
@@ -162,7 +162,9 @@ impl Eagle3Weights {
                 ));
             }
             Ok(bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| bf16_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect())
         };
@@ -207,7 +209,9 @@ impl Eagle3Weights {
         let d2t_view = st.tensor("d2t").map_err(|e| format!("eagle: d2t: {e}"))?;
         let d2t: Vec<i64> = d2t_view
             .data()
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
             .collect();
         if d2t.len() != cfg.draft_vocab_size {
@@ -245,7 +249,9 @@ impl Eagle3Weights {
     pub(crate) fn embed_row_raw(embed_bf16: &[u8], token: u32, h: usize) -> Vec<f32> {
         let off = token as usize * h * 2;
         embed_bf16[off..off + h * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| bf16_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect()
     }
@@ -259,7 +265,10 @@ impl Eagle3Weights {
 /// contract.
 pub fn quantize_q6k_host(w: &[f32], n: usize, k: usize) -> Vec<u8> {
     assert_eq!(w.len(), n * k);
-    assert!(k % Q6K_QK == 0, "eagle: k={k} not a multiple of {Q6K_QK}");
+    assert!(
+        k.is_multiple_of(Q6K_QK),
+        "eagle: k={k} not a multiple of {Q6K_QK}"
+    );
     let k_blocks = k / Q6K_QK;
     let mut out = vec![0u8; n * k_blocks * Q6K_BLOCK_BYTES];
     for row in 0..n {
@@ -280,7 +289,7 @@ fn quantize_q6k_block(x: &[f32], dst: &mut [u8]) {
     // round(sub_scale_l / d), element value = d * s_l * q with 6-bit
     // signed q in [-32, 31].
     let at = |buf: &[u8], i: usize| buf[i];
-    let mut put = |buf: &mut [u8], i: usize, v: u8| buf[i] = v;
+    let put = |buf: &mut [u8], i: usize, v: u8| buf[i] = v;
     // Sub-block amax -> float sub-scales.
     let mut sub_amax = [0.0f32; 16];
     for si in 0..16 {
@@ -367,7 +376,7 @@ mod tests {
                 let (half, pos) = (j / 128, j % 128);
                 let l = pos % 32;
                 let q = match pos / 32 {
-                    0 => ((ql[half * 64 + l] & 0xF) | ((qh[half * 32 + l] & 3) << 4)),
+                    0 => (ql[half * 64 + l] & 0xF) | ((qh[half * 32 + l] & 3) << 4),
                     1 => (ql[half * 64 + l + 32] & 0xF) | (((qh[half * 32 + l] >> 2) & 3) << 4),
                     2 => (ql[half * 64 + l] >> 4) | (((qh[half * 32 + l] >> 4) & 3) << 4),
                     _ => (ql[half * 64 + l + 32] >> 4) | (((qh[half * 32 + l] >> 6) & 3) << 4),

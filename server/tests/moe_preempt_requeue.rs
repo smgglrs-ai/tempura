@@ -19,6 +19,7 @@
 //!     `BatchScheduler::new(max_batch_size, max_seq_len, max_batch_size)`.
 //!     So NO test — and no production path — had ever driven a preemption
 //!     together with a MoE model.
+//!
 //! VERDICT: coverage claim CONFIRMED, with one correction to the audit's
 //! framing: there is no "expert cache state" in this codebase to go
 //! stale — `moe_ffn` (engine/src/moe.rs:19-82) recomputes routing from

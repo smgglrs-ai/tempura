@@ -97,7 +97,6 @@ impl TensorStorage {
 /// `ple_row_indices` precedent): the arms call these and the Kani
 /// harnesses prove them, so a drift in the dequant indexing now fails
 /// the proofs. The f32 scale/zero arithmetic stays with the unit tests.
-
 /// The element range of quantization group g:
 /// `[g * group_size, min((g + 1) * group_size, num_elements))` -- the
 /// tail group clips to num_elements.
@@ -619,10 +618,12 @@ impl QuantizedWeights {
             };
             // qweight [k/8, n] u32: column gather
             let k8 = p.qweight.len() / 4 / n_rows;
-            let mut src = p
+            let src = p
                 .qweight
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect::<Vec<u32>>();
             let mut dst = vec![0u32; k8 * n_rows];
             for r in 0..k8 {
@@ -633,10 +634,12 @@ impl QuantizedWeights {
             p.qweight = dst.iter().flat_map(|w| w.to_le_bytes()).collect();
             // scales [k/g, n] f16-bits: column gather
             let rows = p.scales.len() / 2 / n_rows;
-            let mut s16 = p
+            let s16 = p
                 .scales
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect::<Vec<u16>>();
             let mut d16 = vec![0u16; rows * n_rows];
             for r in 0..rows {
@@ -649,8 +652,10 @@ impl QuantizedWeights {
             // repack (load-time, once per tensor)
             if let Some(qz) = p.qzeros.take() {
                 let words: Vec<u32> = qz
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
                     .collect();
                 let n8 = n_rows / 8;
                 if words.len() == rows * n8 {
@@ -682,7 +687,7 @@ impl QuantizedWeights {
         k: usize,
         head_dim: usize,
     ) {
-        debug_assert!(n_rows % head_dim == 0);
+        debug_assert!(n_rows.is_multiple_of(head_dim));
         let half = head_dim / 2;
         // new row j maps to old row: within head h = j / head_dim,
         // d = j % head_dim: old = h*head_dim + (d < half ? 2*d : 2*(d-half)+1)
@@ -1340,7 +1345,9 @@ impl QuantizedWeights {
 
         fn bf16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
                     let bits = u16::from_le_bytes([c[0], c[1]]);
                     // BF16 -> f32: shift mantissa into high half.
@@ -1383,11 +1390,15 @@ impl QuantizedWeights {
                     let f32_data = match dtype {
                         safetensors::Dtype::BF16 => bf16_bytes_to_f32_vec(data),
                         safetensors::Dtype::F32 => data
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect(),
                         safetensors::Dtype::F16 => data
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
                             .collect(),
                         _ => continue,

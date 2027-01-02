@@ -316,12 +316,8 @@ impl KvCache {
         self.seq_len = 0;
         self.position_offset = 0;
         if self.compressed {
-            for c in &mut self.k_compressed {
-                *c = None;
-            }
-            for c in &mut self.v_compressed {
-                *c = None;
-            }
+            self.k_compressed.fill(None);
+            self.v_compressed.fill(None);
         }
     }
 
@@ -508,12 +504,8 @@ impl KvCache {
         assert!(new_seq_len <= self.seq_len);
         if self.compressed {
             if new_seq_len == 0 {
-                for c in &mut self.k_compressed {
-                    *c = None;
-                }
-                for c in &mut self.v_compressed {
-                    *c = None;
-                }
+                self.k_compressed.fill(None);
+                self.v_compressed.fill(None);
             } else if new_seq_len < self.seq_len {
                 let compressor = self.compressor.as_ref().unwrap();
                 let stride = self.num_kv_heads * self.head_dim;
@@ -1482,7 +1474,7 @@ impl PagedKvCache {
         if layer >= self.num_layers
             || logical_block >= self.block_tables[layer].max_blocks()
             || k.len() != v.len()
-            || k.len() % stride != 0
+            || !k.len().is_multiple_of(stride)
             || k.len() > self.page_stride
         {
             return Err(HydrateError::BadShape);
@@ -1959,7 +1951,7 @@ mod tests {
         assert_eq!(transfer.seq_len, 4);
         // the f16-stored values must up-convert to exactly what f16 holds
         let expected: Vec<f32> = {
-            let mut raw: Vec<f32> = (0..4)
+            let raw: Vec<f32> = (0..4)
                 .flat_map(|i| (0..stride).map(move |d| (i * 10 + d) as f32 * 0.25))
                 .collect();
             let mut enc = vec![0u16; raw.len()];
@@ -1973,7 +1965,7 @@ mod tests {
         };
         assert_eq!(transfer.k_data[0], expected);
 
-        let mut hydrated = KvCache::from_transfer(transfer, &config);
+        let hydrated = KvCache::from_transfer(transfer, &config);
         assert!(hydrated.use_f16);
         assert_eq!(hydrated.seq_len, 4);
         assert_eq!(hydrated.k_data(0, 4).to_vec(), cache.k_data(0, 4).to_vec());
@@ -3085,7 +3077,7 @@ mod tests {
                 let mut xs: Vec<f32> = (0..4096)
                     .map(|i| 248.0f32 + (i as f32) * 0.048828125)
                     .collect();
-                xs.extend([248.0, 252.0, 255.9, 256.0, 264.0, 300.0, 341.333313, 447.9]);
+                xs.extend([248.0, 252.0, 255.9, 256.0, 264.0, 300.0, 341.3333, 447.9]);
                 for &x in &xs {
                     let x = if negative { -x } else { x };
                     let back = fp8_e4m3_to_f32(f32_to_fp8_e4m3(x));

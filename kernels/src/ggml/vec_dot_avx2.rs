@@ -2150,7 +2150,7 @@ pub fn gemm_q4k_8x8_scalar(
                     let uaux0 = u1 & KMASK1;
                     utmp[sb * 4 + 1] = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
                     utmp[sb * 4 + 2] = uaux0;
-                    utmp[sb * 4 + 0] = u0 & KMASK1;
+                    utmp[sb * 4] = u0 & KMASK1;
                 }
 
                 // Materialise as bytes (little-endian, consistent with C memcpy view).
@@ -4371,19 +4371,11 @@ mod tests {
             let z = q4k_ce_block(1.0, |_| 0);
             let za = q4k_ce_act(1.0, |_| 0);
 
-            ce_pins(
-                768,
-                &[a.clone(), b.clone(), c.clone()],
-                &[act_a.clone(), act_b.clone(), act_c.clone()],
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-            );
+            ce_pins(768, &[a, b, c], &[act_a, act_b, act_c], 1.0, 0.0, 0.0, 1.0);
             ce_pins(
                 1024,
-                &[a.clone(), b.clone(), c.clone(), z.clone()],
-                &[act_a.clone(), act_b.clone(), act_c.clone(), za.clone()],
+                &[a, b, c, z],
+                &[act_a, act_b, act_c, za],
                 1.0,
                 0.0,
                 0.0,
@@ -4463,8 +4455,8 @@ mod tests {
 
             ce_pins(
                 768,
-                &[block_m.clone(), a.clone(), b.clone()],
-                &[act_m.clone(), act_a.clone(), act_b.clone()],
+                &[block_m, a, b],
+                &[act_m, act_a, act_b],
                 -4.0,
                 -2.0,
                 -2.0,

@@ -53,6 +53,8 @@ pub(crate) mod q4prof {
     pub const GDN_REC: usize = 8; // the sequential recurrence
     pub const MOE_HOST: usize = 9; // routing + shared expert + host tails
     pub const HEAD: usize = 10;
+    // read only under cfg(feature = "cutile")
+    #[allow(dead_code)]
     pub const BRIDGE: usize = 11; // exec.qmm bridge total
     pub const N: usize = 12;
 
@@ -306,10 +308,8 @@ pub(crate) fn imrope_uses_p(sections: &[u32; 4], pairs: usize) -> Vec<bool> {
         .map(|j| {
             if j % 3 == 0 && j < 3 * s0 {
                 true // t -> p
-            } else if j % 3 == 1 && j < 3 * s1 {
-                false // h -> 0 (frozen)
-            } else if j % 3 == 2 && j < 3 * s2 {
-                false // w -> 0 (frozen)
+            } else if (j % 3 == 1 && j < 3 * s1) || (j % 3 == 2 && j < 3 * s2) {
+                false // h,w -> 0 (frozen)
             } else {
                 true // e -> p
             }
@@ -897,6 +897,8 @@ pub(crate) fn qsa_pool_rows(
 
 /// Stage-B timing attribution (TEMPURA_Q4_QSA_TIMING=1): per-phase
 /// nanosecond totals across every QSA layer, printed every 100 layers.
+// called only from cfg(feature = "cutile") code (cutile_gpu_forward)
+#[allow(dead_code)]
 pub(crate) fn qsa_timing_add(tag: &str, ns: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     const TAGS: [&str; 8] = [
@@ -1011,7 +1013,7 @@ pub(crate) fn ple_gather(
                 let r = rows[hh] as usize;
                 let dst = (t * ple.n_heads + hh) * ple.head_dim;
                 let w = ple.head_dim;
-                if w % bs == 0 {
+                if w.is_multiple_of(bs) {
                     // rows are block-aligned
                     let off = r * (w / bs) * tsz;
                     let nbytes = (w / bs) * tsz;
@@ -1103,11 +1105,10 @@ pub(crate) fn ple_gather_tp(
     let (ple_lo, rows_loc): (usize, usize);
     let mut emb = vec![0.0f32; m * row_elems];
     if let Some((dtype, bytes)) = qw.get_typed(name) {
-        use tempura_kernels::ggml::GgmlType;
         let bs = dtype.block_size();
         let tsz = dtype.type_size();
         assert!(
-            w % bs == 0,
+            w.is_multiple_of(bs),
             "ple_gather_tp: the sharded PLE table must be row-block aligned"
         );
         let row_bytes = (w / bs) * tsz;
@@ -1765,7 +1766,9 @@ fn forward_qwen4_exec(
     #[cfg(feature = "cutile")]
     let gdn_pf = exec.gpu.map(|g| g.q4_gdn_prefill_ok(m)).unwrap_or(false);
     #[cfg(not(feature = "cutile"))]
-    let gdn_pf = false;
+    let _gdn_pf = false;
+    // mutated only under cfg(feature = "cutile")
+    #[allow(unused_mut)]
     let mut gdn_dev_ran = false;
 
     // the MTP block (layers >= trunk) is not run by the v1 forward
@@ -1849,6 +1852,8 @@ fn forward_qwen4_exec(
                 // (all-or-nothing: a mid-forward host fallback would read
                 // a CPU DeltaNet state earlier device layers left
                 // behind). TEMPURA_NO_Q4_GDN_PREFILL=1 bisects.
+                // mutated only under cfg(feature = "cutile")
+                #[allow(unused_mut)]
                 let mut ran_dev = false;
                 #[cfg(feature = "cutile")]
                 if gdn_pf {
@@ -2101,8 +2106,7 @@ fn forward_qwen4_exec(
                 );
             }
             let mut envelope = vec![0.0f32; world * rows * vocab_loc];
-            ep.as_deref_mut()
-                .expect("tp mode requires the EP exchange")
+            ep.expect("tp mode requires the EP exchange")
                 .gather(&seg, &mut envelope)
                 .unwrap_or_else(|e| panic!("ep gather (lm_head): {e}"));
             let mut padded = vec![0.0f32; rows * vocab_padded];
@@ -2917,11 +2921,16 @@ pub(crate) fn moe_ffn(
     // + the token-major combine kernel. TEMPURA_NO_Q4_MOE_GROUPED=1
     // bisects both to the per-expert loop below. The sigmoid-gated
     // shared expert stays on the common path.
+    // both mutated only under cfg(feature = "cutile")
+    #[allow(unused_mut)]
     let mut grouped = false;
+    #[allow(unused_mut)]
     let mut shared_done = false;
     // the shared expert's width (needed by the full device arm)
     let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");
     let has_shared = qw.get_f32(&sh_gate_name).is_some() || qw.get_typed(&sh_gate_name).is_some();
+    // read only under cfg(feature = "cutile")
+    #[allow(unused_variables)]
     let s_inter_opt = if has_shared {
         Some(
             qw.typed_out_cols(&format!("{prefix}.mlp.shared_experts.up_proj.weight"), h)
@@ -3057,7 +3066,11 @@ pub(crate) fn moe_ffn(
             for &e in &order {
                 wsum += probs[e];
             }
-            wsum = wsum.max(6.103515625e-5);
+            // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+            #[allow(clippy::excessive_precision)]
+            {
+                wsum = wsum.max(6.103515625e-5);
+            }
             // routed_scaling_factor (llama.cpp w_scale; absent/1.0 = skip)
             let w_scale = cfg
                 .deepseek_moe
@@ -3202,7 +3215,6 @@ pub(crate) fn moe_ffn(
 /// The shared expert never separates from the routed sum's tail (mono
 /// adds shared AFTER the routed accumulation — the EP combine preserves
 /// that, so the shared add below is the common tail of both paths).
-
 /// EP round 29 — the expert-parallel MoE sublayer (CPU forward, v1):
 /// replicated routing (identical math to the `!grouped` arm — every rank
 /// derives the SAME sel table from the same router bytes), home-rank
@@ -3276,7 +3288,11 @@ fn moe_ffn_ep(
         for &e in &order {
             wsum += probs[e];
         }
-        wsum = wsum.max(6.103515625e-5);
+        // llama.cpp llama-graph.cpp:2672 clamps at 6.103515625e-5 (2^-14) verbatim
+        #[allow(clippy::excessive_precision)]
+        {
+            wsum = wsum.max(6.103515625e-5);
+        }
         let w_scale = cfg
             .deepseek_moe
             .as_ref()

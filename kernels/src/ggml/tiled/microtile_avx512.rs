@@ -91,7 +91,7 @@ pub fn repack_src1_band_scalar<const ROWS: usize, const SLABS: usize>(
     j0: usize,
 ) {
     debug_assert!(SLABS == 1, "the repack serves the SLABS=1 standard path");
-    debug_assert!(j0 % MICRO == 0 && j0 + MICRO <= ROWS);
+    debug_assert!(j0.is_multiple_of(MICRO) && j0 + MICRO <= ROWS);
     let mut band = [[0u8; TILE_K]; MICRO];
     for (t, row) in band.iter_mut().enumerate() {
         for (e, dst) in row.iter_mut().enumerate() {
@@ -128,7 +128,7 @@ pub unsafe fn repack_src1_band_avx512<const ROWS: usize, const SLABS: usize>(
     j0: usize,
 ) {
     debug_assert!(SLABS == 1, "the repack serves the SLABS=1 standard path");
-    debug_assert!(j0 % MICRO == 0 && j0 + MICRO <= ROWS);
+    debug_assert!(j0.is_multiple_of(MICRO) && j0 + MICRO <= ROWS);
     let q_ptr = t1.q.as_mut_ptr() as *mut u8;
     const ROW_STRIDE: usize = TILE_K; // SLABS == 1
     let band_base = j0 * ROW_STRIDE;
@@ -370,8 +370,8 @@ pub unsafe fn run_microtile_vnni<const NB: usize, const AW: usize>(
 ///     :170-183 -- computed AFTER the band pass, no dpbusd dependency,
 ///     no register pressure) and the epilogue's
 ///     `result = d0*cvt(s1) - dmin0*cvt(s2)` (fnmadd, :191-199).
-/// The src1 interleave repack is UNCHANGED (format-agnostic) -- the KQ
-/// caller repacks at the j0 head exactly like the grid arm.
+///     The src1 interleave repack is UNCHANGED (format-agnostic) -- the KQ
+///     caller repacks at the j0 head exactly like the grid arm.
 ///
 /// # Safety
 /// AVX512F+VL+DQ+VNNI (+FMA) must be available at runtime; `t1` must
@@ -560,7 +560,7 @@ mod tests {
     }
 
     fn build_t1<const ROWS: usize>(q8rows: &[BlockQ8K], n_rows: usize) -> TileSrc1<ROWS, 1> {
-        let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(|r| std::slice::from_ref(r)).collect();
+        let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(std::slice::from_ref).collect();
         let mut t = TileSrc1::<ROWS, 1>::zeroed();
         unpack_src1_q8_k(&row_refs, 0, n_rows, &mut t);
         t
@@ -648,7 +648,7 @@ mod tests {
 
         let mut t0: TileSrc0<256, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         super::super::unpack::unpack_iq4_xs(&weights, 1, 256, &mut t0);
-        let mut t1: TileSrc1<256, 1> = build_t1(&q8rows, 16);
+        let t1: TileSrc1<256, 1> = build_t1(&q8rows, 16);
         let mut t1_v: TileSrc1<256, 1> = build_t1(&q8rows, 16);
 
         let mut acc_avx2: TileAcc<256> = TileAcc::zeroed();
@@ -745,7 +745,7 @@ mod tests {
         let q8rows = make_q8k(0x621E, 16);
         let mut t0 = t0_nb16();
         unpack_iq2_xs(&w2xs, 1, 256, &mut t0);
-        let mut t1 = t1_256(&q8rows);
+        let t1 = t1_256(&q8rows);
         let mut t1_v = t1_256(&q8rows);
 
         let mut acc_scalar = acc256();
@@ -807,7 +807,7 @@ mod tests {
             .collect();
         let mut t0b = t0_nb8();
         unpack_iq3_xxs(&w3xxs, 1, 256, &mut t0b);
-        let mut t1b = t1_256(&q8rows);
+        let t1b = t1_256(&q8rows);
         let mut t1bv = t1_256(&q8rows);
         let mut acc_scalar_b = acc256();
         run_microtile_scalar::<256, 256, 256, NB_IQ4_XS>(&t0b, &t1b, 0, 0, &mut acc_scalar_b);
@@ -924,7 +924,7 @@ mod tests {
         let q8rows = make_q8k(0x1010, 32);
         let mut flat: Vec<BlockQ8K> = Vec::new();
         for r in &q8rows {
-            flat.push(r.clone());
+            flat.push(*r);
         }
         let mut t1: TileSrc1<32, 1> = TileSrc1::zeroed();
         unpack_src1_q8_k_contig(&flat, 1, 0, 32, &mut t1);

@@ -20,9 +20,19 @@ fn erf_f32(x: f32) -> f32 {
 }
 
 // -- Constants from vec.h ----------------------------------------------------
+// The tanh-form gelu constants have no consumer here — the wired gelu is the
+// f16 LUT (helpers::gelu_f32_lut); kept for the vec.h translation tie.
+#[allow(dead_code)]
 const GELU_COEF_A: f32 = 0.044715;
+#[allow(dead_code)]
 const GELU_QUICK_COEF: f32 = -1.702;
+// Verbatim llama.cpp constants (ggml-cpu/vec.h: SQRT_2_OVER_PI is
+// 0.79788456080286535587989211986876f, SQRT_2_INV is
+// 0.70710678118654752440084436210484f) — f32-truncated renderings, digits kept
+// for the translation tie.
+#[allow(clippy::excessive_precision, dead_code)]
 const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
+#[allow(clippy::excessive_precision)]
 const SQRT_2_INV: f32 = 0.7071067811865475;
 
 // -- SIMD helper: horizontal sum of 8xf32 AVX register ----------------------
@@ -47,6 +57,9 @@ unsafe fn hsum_f32_8(v: __m256) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
+// Decimal renderings of llama.cpp vec.h's ggml_v_expf constants; digits kept
+// for the translation tie.
+#[allow(clippy::excessive_precision)]
 pub unsafe fn expf_avx2(x: __m256) -> __m256 {
     // 0x1.8p23f = 12582912.0  (magic rounding constant)
     let r = _mm256_set1_ps(12582912.0_f32);
@@ -128,6 +141,9 @@ pub unsafe fn expf_avx2(x: __m256) -> __m256 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq")]
 #[inline]
+// Decimal renderings of llama.cpp vec.h's ggml_v_expf constants; digits kept
+// for the translation tie.
+#[allow(clippy::excessive_precision)]
 pub unsafe fn expf_avx512(x: __m512) -> __m512 {
     let r = _mm512_set1_ps(12582912.0_f32);
     let z = _mm512_fmadd_ps(x, _mm512_set1_ps(1.4426950216_f32), r);
@@ -620,7 +636,7 @@ pub unsafe fn vec_dot_f32_avx512_raw(x: &[f32], y: &[f32]) -> f32 {
     let n = x.len();
     debug_assert_eq!(n, y.len());
     let np = n & !63;
-    let mut sumf = 0.0_f32;
+    let mut sumf;
     let mut s0 = _mm512_setzero_ps();
     let mut s1 = _mm512_setzero_ps();
     let mut s2 = _mm512_setzero_ps();
@@ -1912,7 +1928,9 @@ mod tests {
         fn load_f32s(name: &str) -> Option<Vec<f32>> {
             let b = load_bin(name)?;
             Some(
-                b.chunks_exact(4)
+                b.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect(),
             )
