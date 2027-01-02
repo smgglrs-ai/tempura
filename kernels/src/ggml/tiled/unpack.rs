@@ -1140,7 +1140,7 @@ mod tests {
         t1.bsums[0][15][3] = 999;
         unpack_src1_q8_k(&rows, 0, 2, &mut t1);
         assert_eq!(t1.q[0][0][7], (7 - 125) as i8); // = -118
-        assert_eq!(t1.q[1][0][255], (((255 * 3) % 199) - 99) as i8); // = 70
+        assert_eq!(t1.q[1][0][255], (((255 * 3) % 199) - 99) as i8); // = 69
         assert_eq!(t1.bsums[0][3][0], (3 * 7) - 40);
         assert_eq!(t1.d[0][0], 0.5);
         assert_eq!(t1.d[0][1], 1.5);
