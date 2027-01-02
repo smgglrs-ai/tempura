@@ -1,5 +1,13 @@
 **STATUS 2027-01-02b (main — tempura#69 the nine routed clippy findings triaged + fixed, and tempura#70 rungs 1-2: the D2H exposure census + the pinned-d2h conversion. Session: layer-2 subagent (parent-mandated arc); baseline main `a9355a4c`; repo-tempura + fishtank-gpu held with touch heartbeats; gates fail-closed at three checkpoints on fishtank (r28-battery + bench-gate 8B WITH_OPS + full-workspace clippy). This entry extends as the rungs land — the census below is rung 1's deliverable.)**
 
+**THE GATES (fail-closed, three checkpoints on fishtank, all green — the numbers on tempura#69 issuecomment-8307291795 + tempura#70 issuecomment-8307295397):**
+
+- CP1 `475ac353` (dead-code pair): bench-gate 8B WITH_OPS **12/49/432 arms PASS, fingerprints EXACT** (the standing oxadopt3 class); full-workspace clippy `-D warnings` RC=0; the battery PASS (first pass: UVWIRE-BATTERY + pd-quality 4-arm BIT-EXACT).
+- CP2 `d13edaf4` (the #69 loader+thinking tail): UVWIRE-BATTERY PASS; bench-gate 432 arms PASS; **qwen3 spot-arm nll 13160.8936 EXACT** (0 NaN, bisect-env clean).
+- CP3 `593d82e1` (the tip, all five rung-2 classes): engine+kernels cutile checks/tests RC=0 (the kv mirror's 5 direct sync/append test sites, the fa + elementwise conversions); nixl-vram battery RC=0 (read_range); **Bonsai real-model gate PASS (12 arms, EXACT vs the seeded baseline — class C's hybrid serving path)**; UVWIRE-BATTERY PASS; bench-gate 432 arms PASS (bit-neutral with all classes stacked); qwen3 anchor EXACT; clippy RC=0.
+- Kani: the 41-harness diff bill is same-file-fallback pulls over unchanged logic — rides CI per the clippy-round precedent; the full matrix at the code tip = run `53290975158` (in flight at close). cargo-deny green at the tip.
+- OPERATIONAL: fishtank `/tmp` (tmpfs, 63G) was 100% full — 61.7 GB of another arc's pcaps — and killed the first bench-gate/clippy attempt at the cc scratch (`No space left on device`); the gates now run with `TMPDIR=~/gate-tmp` (disk-backed). Flagged to the orchestrator for the owning arc; the files were not this round's to touch.
+
 **#70 RUNG 2 — THE CONVERSION (every serving-path class landed; one commit per class, all through the `e87100d7` pattern — persistent byte-typed `PinnedHostBuffer` staging, geometric growth, reused):**
 
 - `e0234fef` — class A: the 9 debug/env-gated dumps in `cutile_gpu_forward.rs` through `download_pinned`; the FILE now has zero non-gated pageable D2H (`TEMPURA_PAGEABLE_D2H` is the only pageable path by construction — rung 3's flip-check invariant).
