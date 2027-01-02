@@ -25,6 +25,8 @@ pub enum LoadError {
         expected: String,
         got: String,
     },
+    #[error("unsupported dtype {dtype} for tensor {name}: expected f32/bf16/f16 -- fail-closed, never silently reinterpreted (tempura#69 item 1, the #57 rung-1 discipline)")]
+    UnsupportedDtype { name: String, dtype: String },
 }
 
 pub trait WeightLoader {
@@ -181,7 +183,6 @@ impl SafetensorsLoader {
         }
     }
 
-    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn load_tensors_from_bytes(
         data: &[u8],
         tensors: &mut HashMap<String, Vec<f32>>,
@@ -208,16 +209,18 @@ impl SafetensorsLoader {
                     .iter()
                     .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                     .collect(),
-                // The `_` fallback guesses f32 for unknown dtypes; a
-                // non-4-divisible tail is silently DROPPED here (the
-                // suspected truncation class recorded on org#10 — the
-                // owner's call whether unknown dtypes should error
-                // instead). chunks_exact kept: as_chunks would change
-                // nothing about the tail; the fix is semantic, not lint.
-                _ => bytes
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect(),
+                // Unknown dtypes ERROR, never silent reinterpretation: the
+                // old `_` fallback read every non-f32/bf16/f16 tensor as
+                // f32 via chunks_exact(4) -- misinterpreting the bytes AND
+                // dropping a non-4-divisible tail (fail-open, tempura#69
+                // item 1). The #57 rung-1 pattern: the loader surface
+                // fails closed on anything it cannot represent exactly.
+                other => {
+                    return Err(LoadError::UnsupportedDtype {
+                        name: name.to_string(),
+                        dtype: format!("{other:?}"),
+                    });
+                }
             };
             tensors.insert(name.to_string(), floats);
         }
@@ -292,6 +295,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = SafetensorsLoader::from_dir(dir.path());
         assert!(matches!(result, Err(LoadError::NoFiles)));
+    }
+
+    #[test]
+    fn from_file_rejects_unknown_dtype_fail_closed() {
+        // The #69 item-1 failing-case proof: a dtype outside f32/bf16/f16
+        // must ERROR, never silently reinterpret the bytes as f32 (the
+        // pre-fix `_` arm also DROPPED a non-4-divisible tail via
+        // chunks_exact). A U8 tensor with a 7-byte payload exercises both
+        // failure modes the old fallback hid.
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = vec![1u8, 2, 3, 4, 5, 6, 7];
+        let view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![7], &bytes).unwrap();
+        let mut data: HashMap<String, safetensors::tensor::TensorView<'_>> = HashMap::new();
+        data.insert("w".to_string(), view);
+        let serialized = safetensors::tensor::serialize(&data, &None).unwrap();
+        let path = dir.path().join("model.safetensors");
+        std::fs::write(&path, serialized).unwrap();
+
+        let result = SafetensorsLoader::from_file(&path);
+        match result {
+            Err(LoadError::UnsupportedDtype { name, dtype }) => {
+                assert_eq!(name, "w");
+                assert!(dtype.contains("U8"), "dtype repr: {dtype}");
+            }
+            Err(other) => panic!("expected UnsupportedDtype, got: {other}"),
+            Ok(_) => panic!("expected UnsupportedDtype, got Ok"),
+        }
     }
 
     #[test]
