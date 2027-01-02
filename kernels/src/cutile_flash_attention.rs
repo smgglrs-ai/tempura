@@ -1623,6 +1623,14 @@ pub struct CutileFlashAttention {
     /// construction so every launch site inherits it without threading a
     /// parameter through each caller.
     pub(crate) softcap: f32,
+    /// Pinned pre-faulted D2H staging for the Phase-8 head-output
+    /// downloads (#70 rung 2: a pageable D2H into fresh anon memory
+    /// wedges on the GB10s from ~512 KiB per org#12, and the per-head
+    /// download is seq_len*head_dim*4 bytes -- 256 KiB at a 512-token
+    /// prefill chunk, scaling into the never-completes band; n_heads
+    /// fresh Vecs per call).  Byte-typed, grows geometrically, reused
+    /// (the e87100d7 pattern).
+    d2h_staging: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
 }
 
 unsafe impl Send for CutileFlashAttention {}
@@ -1647,6 +1655,7 @@ impl CutileFlashAttention {
             device,
             stream,
             softcap: 0.0,
+            d2h_staging: std::cell::RefCell::new(None),
         })
     }
 
@@ -1830,6 +1839,41 @@ impl CutileFlashAttention {
     /// Reduces per-layer attention kernel syncs from N (one per head) to 1.
     /// For 20 heads x 30 layers = 600 kernel syncs down to 30.
     #[allow(clippy::too_many_arguments)]
+    /// One DtoHAsync into page-locked, pre-faulted host memory, stream
+    /// sync -- the pinned download primitive for the Phase-8 head
+    /// outputs (the `e87100d7` pattern, #70 rung 2).  Returns the
+    /// staging borrowed; the caller reads `as_slice()[..n_bytes]`.
+    /// Byte-identical to the pageable download, different staging.  An
+    /// associated fn (not `&self`) so callers can hold it alongside
+    /// other borrows.
+    fn d2h_pinned<'a>(
+        stream: &Arc<Stream>,
+        staging_cell: &'a std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
+        src: cuda_core::sys::CUdeviceptr,
+        n_bytes: usize,
+    ) -> Result<std::cell::RefMut<'a, Option<cuda_core::PinnedHostBuffer<u8>>>> {
+        let mut staging = staging_cell.borrow_mut();
+        if staging.as_ref().map(|b| b.len() < n_bytes).unwrap_or(true) {
+            let cur = staging.as_ref().map(|b| b.len()).unwrap_or(0);
+            let new_len = cur.saturating_mul(2).max(n_bytes);
+            let ctx = stream.context().clone();
+            *staging = Some(
+                cuda_core::PinnedHostBuffer::zeroed(&ctx, new_len).map_err(|e| {
+                    KernelError::InvalidConfig(format!("fa pinned D2H staging alloc: {e}"))
+                })?,
+            );
+        }
+        let buf = staging.as_mut().expect("fa pinned D2H staging");
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<u8>(buf.as_mut_ptr(), src, n_bytes, stream.cu_stream())
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("fa pinned D->H copy: {e}")))?;
+        stream
+            .synchronize()
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(staging)
+    }
+
     pub fn forward_batched(
         &self,
         q: &[f32],
@@ -2024,13 +2068,28 @@ impl CutileFlashAttention {
             }
 
             // -- Phase 8: download and scatter all head outputs -----------------
-            // Stream is idle; sync_on here is a fast D2H copy with no GPU wait.
+            // Stream is idle; the pinned download is a fast D2H copy with no
+            // GPU wait.  The per-head result is rebuilt from the staging
+            // bytes with from_le_bytes -- bit-identical to the raw-byte
+            // to_host_vec download on every CUDA host class in scope (all
+            // little-endian; the wire-codec precedent).
             for (head, out_part) in out_parts.into_iter().enumerate() {
-                let host_result: Vec<f32> = out_part
-                    .unpartition()
-                    .to_host_vec()
-                    .sync_on(stream)
-                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+                let t = out_part.unpartition();
+                let n = t.size();
+                let host_result: Vec<f32> = {
+                    let staging = Self::d2h_pinned(
+                        stream,
+                        &self.d2h_staging,
+                        t.device_pointer().cu_deviceptr(),
+                        n * std::mem::size_of::<f32>(),
+                    )?;
+                    let bytes = &staging.as_ref().expect("fa pinned D2H staging").as_slice()
+                        [..n * std::mem::size_of::<f32>()];
+                    bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect()
+                };
 
                 scatter_output_head(
                     &host_result,
