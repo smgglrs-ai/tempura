@@ -1,5 +1,16 @@
 **STATUS 2027-01-02b (main — tempura#69 the nine routed clippy findings triaged + fixed, and tempura#70 rungs 1-2: the D2H exposure census + the pinned-d2h conversion. Session: layer-2 subagent (parent-mandated arc); baseline main `a9355a4c`; repo-tempura + fishtank-gpu held with touch heartbeats; gates fail-closed at three checkpoints on fishtank (r28-battery + bench-gate 8B WITH_OPS + full-workspace clippy). This entry extends as the rungs land — the census below is rung 1's deliverable.)**
 
+**#70 RUNG 2 — THE CONVERSION (every serving-path class landed; one commit per class, all through the `e87100d7` pattern — persistent byte-typed `PinnedHostBuffer` staging, geometric growth, reused):**
+
+- `e0234fef` — class A: the 9 debug/env-gated dumps in `cutile_gpu_forward.rs` through `download_pinned`; the FILE now has zero non-gated pageable D2H (`TEMPURA_PAGEABLE_D2H` is the only pageable path by construction — rung 3's flip-check invariant).
+- `abf5a352` — class B: the kv-cache mirror (all three `sync_host_from_device` dtype arms + the `append_device` fallback) through a `d2h_staging` field + the `d2h_pinned` associated fn (an associated fn so callers can hold it alongside disjoint `&mut` field borrows).
+- `c67574ce` — class C: `forward_batched` Phase-8 per-head downloads (the hybrid prefill attention, the GB10 target path).
+- `dc344372` — class D: the elementwise rare-padding arms — prefix-only download + fail-fast size check (bit-neutral, error-identical); the identical non-scratch arm converted uniformly; a pre-existing duplicated `let n_pad` binding removed.
+- `9bb560a6` — class E: `nixl-vram` `read_range` (the staging-copy round's A2 substrate) through staging on `VramBuffer`.
+- `ea36c9c0` — rider: the stale `Cargo.lock` entry from the clippy round's kernel-api `serde_json` removal.
+
+All conversions byte-neutral by construction; gates at the class-flip checkpoints on fishtank: the full trio PLUS the cutile-featured batteries so the converted GPU paths' unit tests run (the default-features battery cannot see cutile-gated code).
+
 **#70 RUNG 1 — THE D2H EXPOSURE CENSUS (tempura#70; the exposure law from org#12 issuecomment-8294434835: fresh-anon dst clean ≤256 KiB, stochastic 512-768 KiB, never-completes ≥~896 KiB, terminal ≥4 MiB; partially-mapped dst engages at ANY not-present tail 64 KiB-3 MiB, 4-KiB tails clean — and memory pressure manufactures those windows from ANY pageable dst, pre-faulted or not).**
 
 Re-censused at `a9355a4c` (the #70 body's 84 sites drifted to **93 `to_host_vec` sites** + the raw-`cuMemcpyDtoHAsync_v2`/`memcpy_dtoh` forms the to_host_vec grep misses). Units: unique file:line sites. Every site classified by REACHABILITY (who calls it from the server's serving flow — the decisive check: `server/src/lib.rs` builds `KernelPipeline::cpu_native()` ONLY, so the whole `cutile()` pipeline family (rmsnorm/rope/matmul host-out/attention host forwards) is legacy-test surface, never serving) and by DOWNLOAD SIZE at real serving shapes.
