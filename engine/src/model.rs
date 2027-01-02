@@ -943,7 +943,6 @@ where
         let mut deltanet_layer_idx = 0usize;
 
         for layer in 0..cfg.num_layers {
-            let _layer_theta = cfg.layer_rope_theta(layer);
             let layer_start = Instant::now();
             let prefix = format!("model.layers.{layer}");
 
@@ -3696,9 +3695,6 @@ where
                 let gp_ptr = gate_preqs.as_mut_ptr() as usize;
 
                 let kv_cache_ptr = &mut session.cache as *mut crate::kv_cache::KvCache as usize;
-                // kv_len after each layer's append -- written by ith==0, read by all after barrier
-                let mut layer_kv_lens = vec![0usize; cfg.num_layers];
-                let _kv_len_ptr = layer_kv_lens.as_mut_ptr() as usize;
 
                 let n_layers_cap = cfg.num_layers;
                 let h_cap = h;
@@ -3783,13 +3779,6 @@ where
                             let total = q_dim_cap + kv_dim_cap + kv_dim_cap;
                             let s = ith * total / nth;
                             let e = (ith + 1) * total / nth;
-                            let _normed_f32p = unsafe {
-                                (*((np_ptr as *const Option<PreQuantizedActivations>).add(layer)))
-                                    .as_ref()
-                                    .unwrap()
-                                    .q8
-                                    .as_ptr() as *const f32
-                            };
                             // ??? NOTE: for F16 dispatch the actual f32 normed is used not q8
                             // Use the raw normed slice pointer which is safe here
                             let normed_raw = normedp as *const f32;
