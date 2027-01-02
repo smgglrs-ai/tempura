@@ -39,11 +39,27 @@ impl ThinkingStreamFilter {
         self.buffer.push_str(chunk);
         if self.in_thinking {
             if let Some(pos) = self.buffer.find(THINK_END) {
-                let _reasoning = self.buffer[..pos].to_string();
+                // The pre-tag segment is reasoning (held back by the
+                // boundary-prefix holdback, or a same-chunk prefix): the
+                // module contract routes everything before the tag to
+                // reasoning_content -- surface it. The pre-fix code bound
+                // and DISCARDED it, silently losing up to THINK_END_LEN-1
+                // bytes of reasoning at every think-end (a tag-prefix
+                // suffix of the reasoning, e.g. "...x<"), unbounded for
+                // multi-token chunks -- inconsistent with finish(), which
+                // surfaces held-back text.
+                let reasoning = self.buffer[..pos].to_string();
                 self.buffer.drain(..pos + THINK_END_LEN);
                 self.in_thinking = false;
-                let content = std::mem::take(&mut self.buffer);
-                Delta::Content(strip_specials(&content))
+                // The post-tag content stays buffered and flushes on the
+                // next feed()/finish(). Both serving callers feed exactly
+                // one token per chunk (pd.rs / tp.rs
+                // decode_keep_special(&[t])), so the boundary tag arrives
+                // alone and per-token timing is unchanged: the tag's feed
+                // returns Reasoning("") (client-filtered, same as today's
+                // Content("")) and the first content token flushes on its
+                // own feed, as today.
+                Delta::Reasoning(reasoning)
             } else {
                 // Hold back only a tail that could still grow into the
                 // boundary tag (its proper prefix), clamped to a char
@@ -126,8 +142,10 @@ mod tests {
             Delta::Reasoning(String::new())
         );
         let d = f.feed(concat!("nk", ">", "Answer!"));
-        assert_eq!(d, Delta::Content("Answer!".into()));
-        assert_eq!(f.feed(" More."), Delta::Content(" More.".into()));
+        // The held-back "</thi" was the tag's own prefix, so the surfaced
+        // reasoning tail is empty; the post-tag content flushes next feed.
+        assert_eq!(d, Delta::Reasoning(String::new()));
+        assert_eq!(f.feed(" More."), Delta::Content("Answer! More.".into()));
         assert_eq!(f.finish(), Delta::Content(String::new()));
     }
 
@@ -142,7 +160,38 @@ mod tests {
         let mut f = ThinkingStreamFilter::new(true);
         assert_eq!(f.feed("reasoning"), Delta::Reasoning("reasoning".into()));
         let d = f.feed(&format!("{THINK_END}answer"));
-        assert_eq!(d, Delta::Content("answer".into()));
+        assert_eq!(d, Delta::Reasoning(String::new()));
+        assert_eq!(f.feed(" more"), Delta::Content("answer more".into()));
+    }
+
+    #[test]
+    fn think_end_surfaces_held_back_reasoning_suffix() {
+        // The #69 item-7 pin: reasoning ending in a boundary-tag prefix
+        // ("<") was silently DROPPED when the real tag arrived (the
+        // THINK_END branch discarded buffer[..pos]). The held-back suffix
+        // is reasoning and must surface.
+        let mut f = ThinkingStreamFilter::new(true);
+        assert_eq!(f.feed("so x<"), Delta::Reasoning("so x".into()));
+        // buffer holds "<" (a proper tag prefix); the tag token then arrives
+        assert_eq!(f.feed(THINK_END), Delta::Reasoning("<".into()));
+        assert_eq!(f.feed("Hi"), Delta::Content("Hi".into()));
+        assert_eq!(f.finish(), Delta::Content(String::new()));
+    }
+
+    #[test]
+    fn think_end_chunk_with_reasoning_and_content() {
+        // A chunk carrying reasoning + tag + content together: the
+        // reasoning prefix ("wer") must surface as Reasoning -- the
+        // pre-fix code silently discarded it -- and the post-tag content
+        // flushes on the next feed.
+        let mut f = ThinkingStreamFilter::new(true);
+        assert_eq!(f.feed("ans"), Delta::Reasoning("ans".into()));
+        assert_eq!(
+            f.feed(&format!("wer{THINK_END}Hello")),
+            Delta::Reasoning("wer".into())
+        );
+        assert_eq!(f.feed(" world"), Delta::Content("Hello world".into()));
+        assert_eq!(f.finish(), Delta::Content(String::new()));
     }
 
     #[test]
