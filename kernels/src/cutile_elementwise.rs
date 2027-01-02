@@ -1634,6 +1634,12 @@ pub fn moe_token_combine_dev(
 pub struct CutileElementwise {
     device: Arc<Device>,
     stream: Arc<Stream>,
+    /// Pinned pre-faulted D2H staging for the rare-padding download arm
+    /// (#70 rung 2: the slot-pooled GEMM operands are m*inter*4 bytes --
+    /// MiB-class at prefill, the org#12 never-completes band when the
+    /// arm engages).  Byte-typed, grows geometrically, reused (the
+    /// e87100d7 pattern).
+    d2h_staging: std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
 }
 
 unsafe impl Send for CutileElementwise {}
@@ -1654,11 +1660,72 @@ impl CutileElementwise {
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             .new_stream()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-        Ok(Self { device, stream })
+        Ok(Self {
+            device,
+            stream,
+            d2h_staging: std::cell::RefCell::new(None),
+        })
     }
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// One DtoHAsync into page-locked, pre-faulted host memory, stream
+    /// sync -- the pinned download primitive for the rare-padding arm
+    /// (the `e87100d7` pattern, #70 rung 2).  Returns the staging
+    /// borrowed; the caller reads `as_slice()[..n_bytes]`.  Byte-identical
+    /// to the pageable download, different staging.  An associated fn
+    /// (not `&self`) so callers can hold it alongside other borrows.
+    fn d2h_pinned<'a>(
+        stream: &Arc<Stream>,
+        staging_cell: &'a std::cell::RefCell<Option<cuda_core::PinnedHostBuffer<u8>>>,
+        src: cuda_core::sys::CUdeviceptr,
+        n_bytes: usize,
+    ) -> Result<std::cell::RefMut<'a, Option<cuda_core::PinnedHostBuffer<u8>>>> {
+        let mut staging = staging_cell.borrow_mut();
+        if staging.as_ref().map(|b| b.len() < n_bytes).unwrap_or(true) {
+            let cur = staging.as_ref().map(|b| b.len()).unwrap_or(0);
+            let new_len = cur.saturating_mul(2).max(n_bytes);
+            let ctx = stream.context().clone();
+            *staging = Some(
+                cuda_core::PinnedHostBuffer::zeroed(&ctx, new_len).map_err(|e| {
+                    KernelError::InvalidConfig(format!("ew pinned D2H staging alloc: {e}"))
+                })?,
+            );
+        }
+        let buf = staging.as_mut().expect("ew pinned D2H staging");
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<u8>(buf.as_mut_ptr(), src, n_bytes, stream.cu_stream())
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("ew pinned D->H copy: {e}")))?;
+        stream
+            .synchronize()
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(staging)
+    }
+
+    /// Download the first `n` f32 elements of device tensor `t` through
+    /// the pinned staging and return them as a fresh `Vec` (bit-identical
+    /// to `to_host_vec()[..n]` on every CUDA host class in scope).
+    fn download_pinned_prefix_f32(
+        &self,
+        t: &Arc<Tensor<f32>>,
+        n: usize,
+        stream: &Arc<Stream>,
+    ) -> Result<Vec<f32>> {
+        let n_bytes = n * std::mem::size_of::<f32>();
+        let staging = Self::d2h_pinned(
+            stream,
+            &self.d2h_staging,
+            t.device_pointer().cu_deviceptr(),
+            n_bytes,
+        )?;
+        let bytes = &staging.as_ref().expect("ew pinned D2H staging").as_slice()[..n_bytes];
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -1794,22 +1861,20 @@ impl CutileElementwise {
             // seq_len*inter (the prefill batch reuses a buffer when one of
             // >= m*n already exists at the slot -- models whose per-call n
             // varies, e.g. the MLA MoE experts): download only the first n
-            // elements (the kernel reads exactly that prefix).
-            let gate_full = gate
-                .to_host_vec()
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_full = up
-                .to_host_vec()
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            if gate_full.len() < n || up_full.len() < n {
+            // elements (the kernel reads exactly that prefix) through the
+            // PINNED PRE-FAULTED staging (#70 rung 2: the org#12 exposure
+            // class -- a pageable D2H into fresh anon memory wedges on the
+            // GB10s from ~512 KiB and these operands are m*inter*4 bytes,
+            // MiB-class at prefill).
+            if gate.size() < n || up.size() < n {
                 return Err(KernelError::DimensionMismatch {
                     expected: n,
-                    got: gate_full.len().min(up_full.len()),
+                    got: gate.size().min(up.size()),
                 });
             }
-            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
+            let gate_full = self.download_pinned_prefix_f32(gate, n, stream)?;
+            let up_full = self.download_pinned_prefix_f32(up, n, stream)?;
+            let (gv, uv) = pad_pair(&gate_full, &up_full, n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -1954,7 +2019,6 @@ impl CutileElementwise {
     ) -> Result<Arc<Tensor<f32>>> {
         let n = seq_len * inter;
         let n_pad = n.div_ceil(SILU_B) * SILU_B;
-        let n_pad = n.div_ceil(SILU_B) * SILU_B;
         // Launch on the CALLER's stream (see silu_mul_device): this struct's
         // private stream has no events tying it to the surrounding ops.
 
@@ -2006,22 +2070,20 @@ impl CutileElementwise {
             // seq_len*inter (the prefill batch reuses a buffer when one of
             // >= m*n already exists at the slot -- models whose per-call n
             // varies, e.g. the MLA MoE experts): download only the first n
-            // elements (the kernel reads exactly that prefix).
-            let gate_full = gate
-                .to_host_vec()
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_full = up
-                .to_host_vec()
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            if gate_full.len() < n || up_full.len() < n {
+            // elements (the kernel reads exactly that prefix) through the
+            // PINNED PRE-FAULTED staging (#70 rung 2: the org#12 exposure
+            // class -- a pageable D2H into fresh anon memory wedges on the
+            // GB10s from ~512 KiB and these operands are m*inter*4 bytes,
+            // MiB-class at prefill).
+            if gate.size() < n || up.size() < n {
                 return Err(KernelError::DimensionMismatch {
                     expected: n,
-                    got: gate_full.len().min(up_full.len()),
+                    got: gate.size().min(up.size()),
                 });
             }
-            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
+            let gate_full = self.download_pinned_prefix_f32(gate, n, stream)?;
+            let up_full = self.download_pinned_prefix_f32(up, n, stream)?;
+            let (gv, uv) = pad_pair(&gate_full, &up_full, n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -2095,22 +2157,20 @@ impl CutileElementwise {
             // seq_len*inter (the prefill batch reuses a buffer when one of
             // >= m*n already exists at the slot -- models whose per-call n
             // varies, e.g. the MLA MoE experts): download only the first n
-            // elements (the kernel reads exactly that prefix).
-            let gate_full = gate
-                .to_host_vec()
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_full = up
-                .to_host_vec()
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            if gate_full.len() < n || up_full.len() < n {
+            // elements (the kernel reads exactly that prefix) through the
+            // PINNED PRE-FAULTED staging (#70 rung 2: the org#12 exposure
+            // class -- a pageable D2H into fresh anon memory wedges on the
+            // GB10s from ~512 KiB and these operands are m*inter*4 bytes,
+            // MiB-class at prefill).
+            if gate.size() < n || up.size() < n {
                 return Err(KernelError::DimensionMismatch {
                     expected: n,
-                    got: gate_full.len().min(up_full.len()),
+                    got: gate.size().min(up.size()),
                 });
             }
-            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
+            let gate_full = self.download_pinned_prefix_f32(gate, n, stream)?;
+            let up_full = self.download_pinned_prefix_f32(up, n, stream)?;
+            let (gv, uv) = pad_pair(&gate_full, &up_full, n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
